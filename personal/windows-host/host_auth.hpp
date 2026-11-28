@@ -1372,7 +1372,9 @@ public:
     // being sent, and no datagram starts under the old key after it, so
     // once the call that voided returns (before a takeover's AUTH_OK goes
     // out) nothing more goes to the old viewer. False: not current, not
-    // sent. `send` must not call into the broker.
+    // sent. `send` must not call into the broker, and must not wait: H3 r3
+    // (Pepper's review r2), the sockets are non-blocking and a datagram the
+    // kernel has no room for is dropped, never retried (sendDatagramNow).
     template <class Send>
     bool sendIfCurrent(uint64_t gen, Send&& send) {
         std::lock_guard<std::mutex> g(sendGate_);
@@ -1529,9 +1531,11 @@ private:
 // session (SessionBroker::sendIfCurrent). A takeover, a block or a policy
 // change that lands mid-frame ends the frame there (`cut`): nothing more
 // under the old key, the next frame starts the new session with an IDR.
-// `send(i)`: false when the socket refused packet i.
+// `send(i)`: what became of packet i (H3 r3: Dropped, the send buffer was
+// full; the packet is lost and the frame goes on, no retry, no wait).
+enum class DatagramSend { Sent, Dropped, Failed };
 struct FrameSend {
-    size_t sent = 0, failed = 0;
+    size_t sent = 0, dropped = 0, failed = 0;
     bool cut = false;
 };
 template <class Pace, class Send>
@@ -1539,12 +1543,13 @@ FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t pack
     FrameSend r;
     for (size_t i = 0; i < packets; ++i) {
         pace(i);
-        bool ok = false;
-        if (!broker.sendIfCurrent(gen, [&] { ok = send(i); })) {
+        DatagramSend d = DatagramSend::Failed;
+        if (!broker.sendIfCurrent(gen, [&] { d = send(i); })) {
             r.cut = true;
             break;
         }
-        if (ok) ++r.sent;
+        if (d == DatagramSend::Sent) ++r.sent;
+        else if (d == DatagramSend::Dropped) ++r.dropped;
         else ++r.failed;
     }
     return r;
@@ -1679,6 +1684,43 @@ private:
     std::mutex m_;
     uint64_t total_ = 0, pending_ = 0;
     std::string lastPeer_ = "-", lastReason_ = "-";
+    double lastLog_ = -1e300;
+};
+
+// H3 r3 (Pepper's review r2): datagrams dropped because the socket's send
+// buffer was full (video, pong, cursor). One log line per `interval`
+// seconds at most, with the count since the last line and the total; the
+// callers report after the send gate is released, never inside it.
+class SendDropLog {
+public:
+    SendDropLog(std::function<double()> now, std::function<void(const std::string&)> write, double interval = 10)
+        : now_(std::move(now)), write_(std::move(write)), interval_(interval) {}
+
+    void drop(const char* path, int err, uint64_t n = 1) {
+        if (!n) return;
+        std::unique_lock<std::mutex> g(m_);
+        total_ += n;
+        pending_ += n;
+        const double t = now_();
+        if (t - lastLog_ < interval_) return;
+        lastLog_ = t;
+        const std::string line = std::string("udp.send_dropped path=") + path + " err=" + std::to_string(err) +
+                                 " n=" + std::to_string(pending_) + " total=" + std::to_string(total_);
+        pending_ = 0;
+        g.unlock();
+        if (write_) write_(line);
+    }
+    uint64_t total() {
+        std::lock_guard<std::mutex> g(m_);
+        return total_;
+    }
+
+private:
+    std::function<double()> now_;
+    std::function<void(const std::string&)> write_;
+    double interval_;
+    std::mutex m_;
+    uint64_t total_ = 0, pending_ = 0;
     double lastLog_ = -1e300;
 };
 

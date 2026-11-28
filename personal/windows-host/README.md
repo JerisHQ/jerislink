@@ -167,6 +167,14 @@ each other's change.
   send in progress, and nothing goes out under the old session after it.
   A frame cut part way counts in `session_drops`. With no session the stream idles (`stream.idle
   reason=no_session`); each new session starts on a keyframe.
+- H3 r3: the UDP sockets (video, MRM1) are non-blocking, so a send under
+  that gate never waits in Windows. A datagram the send buffer has no
+  room for (`WSAEWOULDBLOCK`, `WSAENOBUFS`) is dropped, not retried; a
+  video frame goes on without it. Drops log one `udp.send_dropped` line
+  per 10 s at most (path, error, count since the last line, total) and
+  count in `udp_send_dropped` (video packets also in `send_fail`, pongs
+  in `pong_drops`, cursor packets in `cursor_fail`). A takeover or
+  block therefore finishes while the buffer is full.
 
 Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 `auth.global_locked`, `auth.lockdown`, `auth.lockdown_cleared`, `auth.replaced`, `auth.policy_changed`,
@@ -373,7 +381,7 @@ keyframes, encode time, video send failures (`send_fail`, `send_err`),
 input and cursor counters, and (H3) the password and UDP counters
 (`auth_fail`, `auth_rejected`, `auth_old_viewer`, `auth_resume_refused`,
 `input_owner_voided`, `replaced`, `udp_no_session`, `udp_rejected`, `udp_bad_tag`, `udp_bad`,
-`udp_replay`, `udp_stale`, `udp_late_ok`, `pong_drops`, `session_drops`).
+`udp_replay`, `udp_stale`, `udp_late_ok`, `pong_drops`, `udp_send_dropped`, `session_drops`).
 
 ## Build
 

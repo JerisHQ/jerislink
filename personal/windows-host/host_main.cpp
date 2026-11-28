@@ -225,6 +225,8 @@ struct State {
     jlh::auth::SessionBroker* broker = nullptr;
     jlh::auth::AuthGuard* guard = nullptr;
     jlh::auth::BadTagLog* mrm1BadTag = nullptr;
+    // H3 r3: datagrams dropped for a full send buffer (one line per 10 s).
+    jlh::auth::SendDropLog* sendDrops = nullptr;
     // UDP counters (the Mac's mouse_udp_* names, in the stats line).
     std::atomic<uint64_t> udpNoSession{0}, udpRejected{0}, udpBad{0}, udpReplay{0}, udpStale{0}, udpLateOk{0};
     std::atomic<uint64_t> pongDrops{0};
@@ -265,6 +267,9 @@ struct State {
     // moves from (r10: InputClaims::cursorPeer, Pepper's review of
     // f919167, item 3), never to whichever socket was heard from last.
     SOCKET mrm1Sock = INVALID_SOCKET;
+    // H3 r3: the video socket (bound to bindAddr, any port), opened by
+    // main() with the others. Both UDP sockets are non-blocking.
+    SOCKET videoSock = INVALID_SOCKET;
 };
 State* gState = nullptr;
 
@@ -631,18 +636,21 @@ struct SessionView {
 };
 
 // One datagram to `to`, sealed with the session's h2v tag (flag 0x80 on
-// byte 4, 8 bytes appended). False: not sent (no taggers, too long, or the
+// byte 4, 8 bytes appended). Failed: not sent (no taggers, too long, or the
 // socket refused it). H3 r2: callers send under the broker's send gate
 // (SessionBroker::sendIfCurrent), so no datagram goes out under a session
-// that was voided before it started.
-bool sendSealed(SOCKET s, const jlh::auth::UdpSession& sess, const uint8_t* p, size_t n, const sockaddr_in& to) {
-    if (!sess.tags) return false;
+// that was voided before it started. H3 r3 (Pepper's review r2): the socket
+// is non-blocking, so nothing waits in the kernel under the gate; with the
+// send buffer full the datagram is dropped (Dropped, *err the socket
+// error), never retried. Callers log drops after the gate (SendDropLog).
+jlh::auth::DatagramSend sendSealed(SOCKET s, const jlh::auth::UdpSession& sess, const uint8_t* p, size_t n,
+                                   const sockaddr_in& to, int* err = nullptr) {
+    if (!sess.tags) return jlh::auth::DatagramSend::Failed;
     uint8_t out[2048];
-    if (n + jlh::auth::kTagBytes > sizeof(out)) return false;
+    if (n + jlh::auth::kTagBytes > sizeof(out)) return jlh::auth::DatagramSend::Failed;
     const size_t m = sess.tags->seal(p, n, out);
-    if (!m) return false;
-    return sendto(s, reinterpret_cast<const char*>(out), int(m), 0, reinterpret_cast<const sockaddr*>(&to),
-                  sizeof(to)) == int(m);
+    if (!m) return jlh::auth::DatagramSend::Failed;
+    return jlh::auth::sendDatagramNow(s, out, m, reinterpret_cast<const sockaddr*>(&to), int(sizeof(to)), err);
 }
 
 // H3 (the Mac MouseMoveUDPServer, PR-C): a datagram counts only when it
@@ -661,6 +669,11 @@ void mrm1Listener(State& st, SOCKET u) {
     uint64_t windowGen = 0;  // the generation `window` belongs to (0: none yet)
     jlh::auth::SeqReplayWindow window;
     while (st.running) {
+        // H3 r3: the socket is non-blocking (pongs and the cursor go out of
+        // it under the send gate), so wait for a datagram in slices.
+        const int ready = jlh::auth::waitSocket(u, false, 200);
+        if (ready < 0) Sleep(10);
+        if (ready != 1) continue;
         sockaddr_in from{};
         int len = sizeof(from);
         int n = recvfrom(u, reinterpret_cast<char*>(b), sizeof(b), 0, reinterpret_cast<sockaddr*>(&from), &len);
@@ -780,11 +793,14 @@ void mrm1Listener(State& st, SOCKET u) {
                 continue;
             }
             const auto pong = jlh::mrm1Pong(b, size_t(n));
-            bool sent = false;
+            auto sent = jlh::auth::DatagramSend::Failed;
+            int err = 0;
             if (!st.broker->sendIfCurrent(sv.s->generation,
-                                          [&] { sent = sendSealed(u, *sv.s, pong.data(), pong.size(), from); }) ||
-                !sent)
+                                          [&] { sent = sendSealed(u, *sv.s, pong.data(), pong.size(), from, &err); }) ||
+                sent != jlh::auth::DatagramSend::Sent) {
                 ++st.pongDrops;
+                if (sent == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("pong", err);
+            }
         }
     }
 }
@@ -864,14 +880,17 @@ void cursorLoop(State& st) {
         const bool changed = !haveShape || shape != last;
         if (!changed && now - lastSent < std::chrono::milliseconds(kCursorResendMs)) continue;
         const auto pkt = jlh::mrm1Cursor(seq++, shape);
-        bool sent = false;
-        if (!st.broker->sendIfCurrent(sv.s->generation,
-                                      [&] { sent = sendSealed(st.mrm1Sock, *sv.s, pkt.data(), pkt.size(), peer); }))
+        auto sent = jlh::auth::DatagramSend::Failed;
+        int err = 0;
+        if (!st.broker->sendIfCurrent(
+                sv.s->generation, [&] { sent = sendSealed(st.mrm1Sock, *sv.s, pkt.data(), pkt.size(), peer, &err); }))
             continue;  // the session moved: the next poll starts over for the new one
-        if (sent)
+        if (sent == jlh::auth::DatagramSend::Sent) {
             ++st.cursorSent;
-        else
+        } else {
             ++st.cursorSendFail;
+            if (sent == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("cursor", err);
+        }
         if (changed && haveShape) {
             ++st.cursorChanges;
             if (changesLogged < 20) {
@@ -972,18 +991,13 @@ int runProbe(const Options& o) {
 
 class VideoSender {
 public:
-    explicit VideoSender(State& st) : pacer_(st.bitrateMbps) {
-        s_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr = st.bindAddr;  // the viewer checks the source is the host it connected to
-        bind(s_, reinterpret_cast<sockaddr*>(&a), sizeof(a));
-        int sndbuf = 4 << 20;
-        setsockopt(s_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+    // H3 r3: st.videoSock, opened by main() (bound to bindAddr: the viewer
+    // checks the source is the host it connected to; 4 MiB SO_SNDBUF;
+    // non-blocking).
+    explicit VideoSender(State& st) : pacer_(st.bitrateMbps), s_(st.videoSock), drops_(st.sendDrops) {
         to_.sin_family = AF_INET;
         to_.sin_port = htons(kVideoPort);
     }
-    ~VideoSender() { closesocket(s_); }
     void setBitrate(int mbps) { pacer_.setBitrate(mbps); }
 
     // A datagram the socket refused is counted in takeFailed() (design
@@ -991,7 +1005,9 @@ public:
     // sealed with its key (the Mac UDPFrameSender: 1200-byte packets plus
     // the 8-byte tag). H3 r2 (Pepper's review r1, item 2): every packet is
     // checked against the session and sent under the broker's send gate;
-    // a session change mid-frame ends the frame (cut).
+    // a session change mid-frame ends the frame (cut). H3 r3: a packet the
+    // send buffer has no room for is dropped and counted (send_fail, and
+    // udp.send_dropped after the frame); the frame goes on, no retry.
     jlh::auth::FrameSend send(const std::vector<uint8_t>& au, bool key, jlh::auth::SessionBroker& broker,
                               const jlh::auth::UdpSession& sess, const in_addr& viewer) {
         to_.sin_addr = viewer;
@@ -1010,14 +1026,14 @@ public:
             },
             [&](size_t i) {
                 const auto& p = packets[i];
-                if (sendSealed(s_, sess, p.data(), p.size(), to_)) {
-                    bytes_ += p.size() + jlh::auth::kTagBytes;
-                    return true;
-                }
-                lastError_ = WSAGetLastError();
-                return false;
+                int err = 0;
+                const auto d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
+                if (d == jlh::auth::DatagramSend::Sent) bytes_ += p.size() + jlh::auth::kTagBytes;
+                else lastError_ = err;
+                return d;
             });
-        failed_ += r.failed;
+        failed_ += r.failed + r.dropped;
+        if (r.dropped && drops_) drops_->drop("video", lastError_, r.dropped);
         return r;
     }
     uint64_t takeBytes() { const uint64_t b = bytes_; bytes_ = 0; return b; }
@@ -1036,6 +1052,7 @@ private:
     }
     jlh::Pacer pacer_;
     SOCKET s_ = INVALID_SOCKET;
+    jlh::auth::SendDropLog* drops_ = nullptr;
     sockaddr_in to_{};
     uint64_t nextFrameId_ = 1;
     uint64_t bytes_ = 0;
@@ -1208,7 +1225,8 @@ void videoLoop(State& st) {
                  "pointer_udp_up_pending=%llu pointer_udp_legacy_off=%llu pointer_sync=%llu cursor_sent=%llu "
                  "cursor_fail=%llu cursor_changes=%llu auth_fail=%llu auth_rejected=%llu auth_old_viewer=%llu "
                  "auth_resume_refused=%llu replaced=%llu udp_no_session=%llu udp_rejected=%llu udp_bad_tag=%llu "
-                 "udp_bad=%llu udp_replay=%llu udp_stale=%llu udp_late_ok=%llu pong_drops=%llu session_drops=%llu "
+                 "udp_bad=%llu udp_replay=%llu udp_stale=%llu udp_late_ok=%llu pong_drops=%llu udp_send_dropped=%llu "
+                 "session_drops=%llu "
                  "backend=%s",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
@@ -1234,7 +1252,7 @@ void videoLoop(State& st) {
                  (unsigned long long)st.mrm1BadTag->total(), (unsigned long long)st.udpBad.load(),
                  (unsigned long long)st.udpReplay.load(), (unsigned long long)st.udpStale.load(),
                  (unsigned long long)st.udpLateOk.load(), (unsigned long long)st.pongDrops.load(),
-                 (unsigned long long)nSessionDrops, cap.backend());
+                 (unsigned long long)st.sendDrops->total(), (unsigned long long)nSessionDrops, cap.backend());
             nCaptured = nEncoded = nKeys = nPackets = 0;
             encMsSum = 0;
         }
@@ -1244,6 +1262,13 @@ void videoLoop(State& st) {
 }
 
 SOCKET listenOn(const in_addr& addr, uint16_t port, int type) {
+    if (type == SOCK_DGRAM) {
+        // H3 r3: non-blocking (pongs and the cursor go out of it).
+        int err = 0;
+        const SOCKET u = jlh::auth::openUdpSocket(addr.s_addr, htons(port), 0, true, &err);
+        if (u == INVALID_SOCKET) logf("net.bind FAIL %s:%u err=%d", ipString(addr).c_str(), unsigned(port), err);
+        return u;
+    }
     SOCKET s = socket(AF_INET, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP);
     if (s == INVALID_SOCKET) return s;
     BOOL excl = TRUE;
@@ -1342,6 +1367,7 @@ int main(int argc, char** argv) {
     static jlh::auth::AuthFailureLog failureLog(failureStore);
     static jlh::auth::AuthCounters counters;
     static jlh::auth::BadTagLog mrm1BadTag("mrm1", monoSeconds, logLine);
+    static jlh::auth::SendDropLog sendDrops(monoSeconds, logLine);
     static jlh::settings::PolicyHolder holder(policySource, guard, broker, logLine);
     holder.load();
     if (!holder.passwordSet()) {
@@ -1406,12 +1432,17 @@ int main(int argc, char** argv) {
     });
     st.guard = &guard;
     st.mrm1BadTag = &mrm1BadTag;
+    st.sendDrops = &sendDrops;
     SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 
     SOCKET ctl = listenOn(st.bindAddr, kControlPort, SOCK_STREAM);
     SOCKET mrm1 = listenOn(st.bindAddr, kMrm1Port, SOCK_DGRAM);
-    if (ctl == INVALID_SOCKET || mrm1 == INVALID_SOCKET) return 2;
+    int videoErr = 0;
+    SOCKET video = jlh::auth::openUdpSocket(st.bindAddr.s_addr, 0, 4 << 20, false, &videoErr);
+    if (video == INVALID_SOCKET) logf("net.bind FAIL %s:0 (video) err=%d", st.bindIp.c_str(), videoErr);
+    if (ctl == INVALID_SOCKET || mrm1 == INVALID_SOCKET || video == INVALID_SOCKET) return 2;
     st.mrm1Sock = mrm1;
+    st.videoSock = video;
     // Settings changes (the window, regedit): the password or whitelist
     // voids every connection, a blacklisted address loses its own at once.
     static jlh::config::PolicyWatcher watcher(loc, [] { holder.tick(); });
@@ -1427,6 +1458,7 @@ int main(int argc, char** argv) {
     st.running = false;
     closesocket(ctl);
     closesocket(mrm1);
+    closesocket(video);
     logf("exit");
     MFShutdown();
     // Connection threads are detached and may sit in recv(): leave now.

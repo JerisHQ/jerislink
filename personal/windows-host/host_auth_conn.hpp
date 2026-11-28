@@ -8,7 +8,9 @@
 // Portable (Winsock or POSIX), so auth_test runs it over real loopback
 // sockets on Linux and Windows. Viewer sockets are non-blocking (the Mac
 // r12): a send never waits in the kernel, and every wait for room is cut
-// into kSendSliceMs slices that ask `revoked` first.
+// into kSendSliceMs slices that ask `revoked` first. H3 r3 (Pepper's
+// review r2): the UDP sockets the host sends from are non-blocking too, and
+// a datagram the send buffer has no room for is dropped (sendDatagramNow).
 //
 // Windows differences (the Mac restarts its control service instead):
 // - a takeover, a password or whitelist change, a blocked address and the
@@ -120,6 +122,75 @@ inline void closeSocketHandle(SocketHandle s) {
 #else
     close(s);
 #endif
+}
+
+// H3 r3: the send buffer is full (a non-blocking socket would wait).
+inline bool sockBufferFull(int e) {
+#ifdef _WIN32
+    return e == WSAEWOULDBLOCK || e == WSAENOBUFS;
+#else
+    return e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS;
+#endif
+}
+
+// H3 r3 (Pepper's review r2): every UDP socket the host sends from (video;
+// MRM1, which carries pongs and the cursor) is non-blocking, so a send
+// under the broker's send gate never waits in the kernel. `sndbuf` > 0
+// sets SO_SNDBUF first. False: not usable, the caller closes it.
+inline bool prepareDatagramSocket(SocketHandle s, int sndbuf) {
+    if (sndbuf > 0) setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+    return setNonBlocking(s);
+}
+
+// A UDP socket bound to ipNet:port (both network order; port 0: any),
+// prepared as above; SO_EXCLUSIVEADDRUSE on Windows when `exclusive`.
+// Invalid on failure, with the socket error in *err.
+inline SocketHandle openUdpSocket(uint32_t ipNet, uint16_t portNet, int sndbuf, bool exclusive, int* err) {
+#ifdef _WIN32
+    const SocketHandle bad = INVALID_SOCKET;
+#else
+    const SocketHandle bad = -1;
+#endif
+    SocketHandle s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == bad) {
+        if (err) *err = sockError();
+        return bad;
+    }
+#ifdef _WIN32
+    if (exclusive) {
+        BOOL on = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
+    }
+#else
+    (void)exclusive;
+#endif
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = ipNet;
+    a.sin_port = portNet;
+    if (bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0 || !prepareDatagramSocket(s, sndbuf)) {
+        if (err) *err = sockError();
+        closeSocketHandle(s);
+        return bad;
+    }
+    return s;
+}
+
+// H3 r3: one datagram, without waiting. Dropped: the send buffer was full,
+// the datagram is lost (no retry: the caller counts it and goes on).
+// Failed: any other refusal. `to`: null on a connected socket. *err: the
+// socket error when not Sent.
+inline DatagramSend sendDatagramNow(SocketHandle s, const uint8_t* p, size_t n, const sockaddr* to, int toLen,
+                                    int* err = nullptr) {
+#ifdef _WIN32
+    const long r = sendto(s, reinterpret_cast<const char*>(p), int(std::min<size_t>(n, INT_MAX)), 0, to, toLen);
+#else
+    const long r = long(sendto(s, p, n, MSG_NOSIGNAL, to, socklen_t(toLen)));
+#endif
+    if (r >= 0 && size_t(r) == n) return DatagramSend::Sent;
+    const int e = r < 0 ? sockError() : 0;
+    if (err) *err = e;
+    return r < 0 && sockBufferFull(e) ? DatagramSend::Dropped : DatagramSend::Failed;
 }
 
 // 1: ready; 0: nothing within `ms` (or a signal); -1: the socket failed.
