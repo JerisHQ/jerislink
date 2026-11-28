@@ -175,6 +175,11 @@ each other's change.
   count in `udp_send_dropped` (video packets also in `send_fail`, pongs
   in `pong_drops`, cursor packets in `cursor_fail`). A takeover or
   block therefore finishes while the buffer is full.
+- H3 r4: a `udp.send_dropped` line carries the error of the drops it
+  counts, never that of a later send failure in the same frame. `send_err`
+  in the stats line is the error of the last video send in that second
+  that failed for another reason, 0 if none (drops count in `send_fail`
+  but never set `send_err`).
 
 Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 `auth.global_locked`, `auth.lockdown`, `auth.lockdown_cleared`, `auth.replaced`, `auth.policy_changed`,

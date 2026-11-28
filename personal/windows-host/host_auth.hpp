@@ -46,6 +46,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1533,9 +1534,15 @@ private:
 // under the old key, the next frame starts the new session with an IDR.
 // `send(i)`: what became of packet i (H3 r3: Dropped, the send buffer was
 // full; the packet is lost and the frame goes on, no retry, no wait).
+// H3 r4 (Pepper's review of r3, item 1): `send(i, err)` also gives the
+// socket error, and the frame keeps a drop's error apart from a failure's
+// (`dropErr`, `failErr`: the last of each). A drop is logged with its own
+// error (logFrameDrops), never with the code of a failure later in the
+// same frame.
 enum class DatagramSend { Sent, Dropped, Failed };
 struct FrameSend {
     size_t sent = 0, dropped = 0, failed = 0;
+    int dropErr = 0, failErr = 0;
     bool cut = false;
 };
 template <class Pace, class Send>
@@ -1544,13 +1551,23 @@ FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t pack
     for (size_t i = 0; i < packets; ++i) {
         pace(i);
         DatagramSend d = DatagramSend::Failed;
-        if (!broker.sendIfCurrent(gen, [&] { d = send(i); })) {
+        int err = 0;
+        if (!broker.sendIfCurrent(gen, [&] {
+                if constexpr (std::is_invocable_v<Send&, size_t, int&>) d = send(i, err);
+                else d = send(i);
+            })) {
             r.cut = true;
             break;
         }
-        if (d == DatagramSend::Sent) ++r.sent;
-        else if (d == DatagramSend::Dropped) ++r.dropped;
-        else ++r.failed;
+        if (d == DatagramSend::Sent) {
+            ++r.sent;
+        } else if (d == DatagramSend::Dropped) {
+            ++r.dropped;
+            r.dropErr = err;
+        } else {
+            ++r.failed;
+            r.failErr = err;
+        }
     }
     return r;
 }
@@ -1723,6 +1740,11 @@ private:
     uint64_t total_ = 0, pending_ = 0;
     double lastLog_ = -1e300;
 };
+
+// H3 r4: a frame's drops, after the send gate, with the drop's own error.
+inline void logFrameDrops(SendDropLog* log, const char* path, const FrameSend& r) {
+    if (log && r.dropped) log->drop(path, r.dropErr, r.dropped);
+}
 
 // Why a received datagram's tag did not check (BadTagLog reasons).
 inline const char* badTagReason(const uint8_t* p, size_t n) {

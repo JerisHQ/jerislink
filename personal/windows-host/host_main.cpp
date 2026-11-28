@@ -1008,6 +1008,8 @@ public:
     // a session change mid-frame ends the frame (cut). H3 r3: a packet the
     // send buffer has no room for is dropped and counted (send_fail, and
     // udp.send_dropped after the frame); the frame goes on, no retry.
+    // H3 r4: udp.send_dropped carries the drop's own error; send_err is
+    // only for other send failures (takeFailError).
     jlh::auth::FrameSend send(const std::vector<uint8_t>& au, bool key, jlh::auth::SessionBroker& broker,
                               const jlh::auth::UdpSession& sess, const in_addr& viewer) {
         to_.sin_addr = viewer;
@@ -1024,21 +1026,22 @@ public:
                 }
                 pacer_.spend(now, n + jlh::auth::kTagBytes);
             },
-            [&](size_t i) {
+            [&](size_t i, int& err) {
                 const auto& p = packets[i];
-                int err = 0;
                 const auto d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
                 if (d == jlh::auth::DatagramSend::Sent) bytes_ += p.size() + jlh::auth::kTagBytes;
-                else lastError_ = err;
                 return d;
             });
         failed_ += r.failed + r.dropped;
-        if (r.dropped && drops_) drops_->drop("video", lastError_, r.dropped);
+        if (r.failed) lastError_ = r.failErr;
+        jlh::auth::logFrameDrops(drops_, "video", r);
         return r;
     }
     uint64_t takeBytes() { const uint64_t b = bytes_; bytes_ = 0; return b; }
     uint64_t takeFailed() { const uint64_t f = failed_; failed_ = 0; return f; }
-    int lastError() const { return lastError_; }
+    // The error of the last send that failed (not a drop) since the last
+    // call; 0 when there was none.
+    int takeFailError() { const int e = lastError_; lastError_ = 0; return e; }
 
 private:
     static int64_t nowUs() {
@@ -1232,7 +1235,7 @@ void videoLoop(State& st) {
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
                  (unsigned long long)nPackets, (unsigned long long)sendFail, (unsigned long long)sendFailTotal,
-                 sendFail ? sender.lastError() : 0, st.controlConnections.load(), (unsigned long long)st.pings.load(),
+                 sender.takeFailError(), st.controlConnections.load(), (unsigned long long)st.pings.load(),
                  (unsigned long long)st.input.injected(), (unsigned long long)st.input.failed(),
                  (unsigned long long)st.input.ignored(), (unsigned long long)st.input.upsHeld(),
                  (unsigned long long)st.inputTakeovers.load(), (unsigned long long)st.inputOwnerVoided.load(),

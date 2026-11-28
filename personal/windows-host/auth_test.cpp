@@ -26,6 +26,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1816,6 +1817,56 @@ static void testFrameSendDrops() {
     CHECK((tries == std::vector<int>(8, 1)));
 }
 
+// H3 r4 (Pepper's review of r3, item 1): in one frame a packet dropped for
+// a full buffer, then one that fails for another reason. The drop line
+// carries the drop's error, not the later failure's; the failure keeps its
+// own (send_err). Codes: 10035 WSAEWOULDBLOCK, 10055 WSAENOBUFS,
+// 10051 WSAENETUNREACH, 10065 WSAEHOSTUNREACH.
+static void testFrameDropThenFail() {
+    SessionBroker b(portableTags(), [](const std::string&) {});
+    CHECK(takeOver(b, 1).refused == SessionBroker::Refusal::None);
+    struct Step {
+        DatagramSend d;
+        int err;
+    };
+    auto run = [&](const std::vector<Step>& steps, std::vector<std::string>& lines) {
+        FakeClock clock;
+        SendDropLog log([&clock] { return clock.t.load(); }, [&lines](const std::string& l) { lines.push_back(l); });
+        const FrameSend r = sendFrameWhileCurrent(b, b.generation(), steps.size(), [](size_t) {},
+                                                  [&](size_t i, int& err) {
+                                                      err = steps[i].err;
+                                                      return steps[i].d;
+                                                  });
+        logFrameDrops(&log, "video", r);
+        return r;
+    };
+    {
+        std::vector<std::string> lines;
+        const FrameSend r = run({{DatagramSend::Dropped, 10035}, {DatagramSend::Failed, 10051}}, lines);
+        CHECK(!r.cut && r.sent == 0 && r.dropped == 1 && r.failed == 1);
+        CHECK(r.dropErr == 10035 && r.failErr == 10051);
+        CHECK(lines.size() == 1 && lines[0] == "udp.send_dropped path=video err=10035 n=1 total=1");
+    }
+    {  // a failure first, two drops, another failure, packets sent in between
+        std::vector<std::string> lines;
+        const FrameSend r = run({{DatagramSend::Failed, 10065},
+                                 {DatagramSend::Sent, 0},
+                                 {DatagramSend::Dropped, 10055},
+                                 {DatagramSend::Dropped, 10035},
+                                 {DatagramSend::Failed, 10051},
+                                 {DatagramSend::Sent, 0}},
+                                lines);
+        CHECK(!r.cut && r.sent == 2 && r.dropped == 2 && r.failed == 2);
+        CHECK(r.dropErr == 10035 && r.failErr == 10051);
+        CHECK(lines.size() == 1 && lines[0] == "udp.send_dropped path=video err=10035 n=2 total=2");
+    }
+    {  // a failure alone: no drop line
+        std::vector<std::string> lines;
+        const FrameSend r = run({{DatagramSend::Failed, 10051}}, lines);
+        CHECK(r.dropped == 0 && r.failed == 1 && r.dropErr == 0 && r.failErr == 10051 && lines.empty());
+    }
+}
+
 // A video frame whose every packet meets a full buffer (every platform):
 // the void kinds of testSendGate finish within the bound and cut the frame;
 // each packet before the cut was tried once.
@@ -1868,8 +1919,15 @@ static void testRealFullBuffer() {
     if (rx == kNoSocket || tx == kNoSocket) return;
     const char* kind = "loopback TCP pair";
 #else
-    int sv[2];
-    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    // H3 r4 (Pepper's review of r3, item 2): no pair, no test; never a
+    // descriptor socketpair did not set.
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+        const int e = errno;
+        CHECK(!"socketpair(AF_UNIX, SOCK_DGRAM) failed");
+        std::printf("  (socketpair failed: errno %d, %s; full-buffer test not run)\n", e, std::strerror(e));
+        return;
+    }
     const SocketHandle tx = sv[0], rx = sv[1];
     const char* kind = "AF_UNIX datagram pair";
 #endif
@@ -1939,6 +1997,28 @@ static void testRealFullBuffer() {
                     (long long)ms);
     }
 
+    {
+        // H3 r4: the kernel's own codes. One frame: a packet into the full
+        // buffer (dropped), then one on a socket that is not there (failed).
+        // The drop line has the full-buffer error, the failure keeps its own.
+        SessionBroker b(portableTags(), [](const std::string&) {});
+        CHECK(takeOver(b, 1).refused == SessionBroker::Refusal::None);
+        fill();
+        FakeClock clock;
+        std::vector<std::string> lines;
+        SendDropLog log([&clock] { return clock.t.load(); }, [&lines](const std::string& l) { lines.push_back(l); });
+        const FrameSend fr = sendFrameWhileCurrent(b, b.generation(), 2, [](size_t) {}, [&](size_t i, int& err) {
+            return sendDatagramNow(i == 0 ? tx : kNoSocket, pkt, sizeof(pkt), nullptr, 0, &err);
+        });
+        logFrameDrops(&log, "video", fr);
+        CHECK(!fr.cut && fr.dropped == 1 && fr.failed == 1 && fr.sent == 0);
+        CHECK(sockBufferFull(fr.dropErr) && fr.failErr != 0 && !sockBufferFull(fr.failErr));
+        CHECK(lines.size() == 1 &&
+              lines[0] == "udp.send_dropped path=video err=" + std::to_string(fr.dropErr) + " n=1 total=1");
+        std::printf("  (%s full, then no socket, one frame: drop error %d, failure error %d, log \"%s\")\n", kind,
+                    fr.dropErr, fr.failErr, lines.empty() ? "" : lines[0].c_str());
+    }
+
     const char* names[3] = {"takeover", "policy change", "block"};
     for (int k = 0; k < 3; ++k) {
         SessionBroker b(portableTags(), [](const std::string&) {});
@@ -1988,6 +2068,7 @@ static void testSendBufferFull() {
     testUdpSocketNonBlocking();
     testSendDropLog();
     testFrameSendDrops();
+    testFrameDropThenFail();
     testVoidWhileDropping();
     testRealFullBuffer();
 }
