@@ -1846,28 +1846,52 @@ static void testVoidWhileDropping() {
     }
 }
 
-#ifndef _WIN32
-// A real full send buffer (Linux, macOS): an AF_UNIX datagram pair whose
-// reader does not read. sendDatagramNow on the socket prepareDatagramSocket
-// made returns Dropped at once, and a takeover, policy change or block
-// finishes while a sender keeps sending into it under the gate. The
-// watchdog only matters when the socket blocks (the fix switched off):
-// after the bound it drains the reader until the stuck call returns, so
-// the run reports a failure instead of hanging.
+// A real full send buffer, filled by the kernel's own accounting: on Linux
+// and macOS an AF_UNIX datagram pair whose reader does not read; on Windows
+// (no AF_UNIX datagrams, and loopback UDP never pushes back) a loopback TCP
+// pair with small buffers, whose reader does not read either. The kernel
+// then says WSAEWOULDBLOCK / EAGAIN as it would for a full UDP buffer.
+// sendDatagramNow on the socket prepareDatagramSocket made returns Dropped
+// at once, and a takeover, policy change or block finishes while a sender
+// keeps sending into it under the gate. The watchdog only matters when the
+// socket blocks (the fix switched off): after the bound it drains the
+// reader until the stuck call returns, so the run reports a failure
+// instead of hanging.
 static void testRealFullBuffer() {
+#ifdef _WIN32
+    uint16_t port = 0;
+    const SocketHandle l = listenLoopback(port);
+    const SocketHandle rx = connectLoopback(port, 4096);
+    const SocketHandle tx = rx == kNoSocket ? kNoSocket : accept(l, nullptr, nullptr);
+    closeSock(l);
+    CHECK(rx != kNoSocket && tx != kNoSocket);
+    if (rx == kNoSocket || tx == kNoSocket) return;
+    const char* kind = "loopback TCP pair";
+#else
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
     const SocketHandle tx = sv[0], rx = sv[1];
+    const char* kind = "AF_UNIX datagram pair";
+#endif
     CHECK(prepareDatagramSocket(tx, 8 << 10));
     uint8_t pkt[1208] = {};
     auto drain = [&] {
-        uint8_t b[2048];
-        while (recv(rx, b, sizeof(b), MSG_DONTWAIT) > 0) {
+        uint8_t b[4096];
+        while (waitSocket(rx, false, 0) == 1 && rawRecv(rx, b, sizeof(b)) > 0) {
         }
     };
-    auto fill = [&] {  // the test's own non-blocking sends, whatever the socket's mode
+    auto fill = [&] {  // until the kernel has no room, never waiting, whatever the socket's mode
         int n = 0;
-        while (n < 100000 && send(tx, pkt, sizeof(pkt), MSG_DONTWAIT) == ssize_t(sizeof(pkt))) ++n;
+        for (; n < 200000; ++n) {
+#ifdef _WIN32
+            // Winsock has no per-call MSG_DONTWAIT: send only while select
+            // says there is room, until a send is refused.
+            if (waitSocket(tx, true, 0) != 1) break;
+            if (sendDatagramNow(tx, pkt, sizeof(pkt), nullptr, 0) != DatagramSend::Sent) break;
+#else
+            if (send(tx, pkt, sizeof(pkt), MSG_DONTWAIT) != ssize_t(sizeof(pkt))) break;
+#endif
+        }
         return n;
     };
     auto bounded = [&](auto&& fn, int64_t boundMs) -> int64_t {
@@ -1889,13 +1913,13 @@ static void testRealFullBuffer() {
     };
 
     const int filled = fill();
-    CHECK(filled > 0 && filled < 100000);
+    CHECK(filled > 0 && filled < 200000);
     DatagramSend d = DatagramSend::Sent;
     int err = 0;
     const int64_t one = bounded([&] { d = sendDatagramNow(tx, pkt, sizeof(pkt), nullptr, 0, &err); }, 1000);
     CHECK(d == DatagramSend::Dropped && sockBufferFull(err));
     CHECK(one >= 0 && one < 100);
-    std::printf("  (full buffer after %d datagrams: send returned in %lld ms, error %d)\n", filled, (long long)one,
+    std::printf("  (%s full after %d sends: send returned in %lld ms, error %d)\n", kind, filled, (long long)one,
                 err);
 
     {
@@ -1909,23 +1933,27 @@ static void testRealFullBuffer() {
                                            [&](size_t) { return sendDatagramNow(tx, pkt, sizeof(pkt), nullptr, 0); });
             },
             1000);
-        CHECK(!fr.cut && fr.dropped == 50 && fr.sent == 0 && fr.failed == 0);
+        CHECK(!fr.cut && fr.dropped > 0 && fr.failed == 0 && fr.sent + fr.dropped == 50);
         CHECK(ms >= 0 && ms < 200);
+        std::printf("  (%s full, 50-packet frame: %zu dropped, %zu sent, %lld ms)\n", kind, fr.dropped, fr.sent,
+                    (long long)ms);
     }
 
     const char* names[3] = {"takeover", "policy change", "block"};
-    for (int kind = 0; kind < 3; ++kind) {
+    for (int k = 0; k < 3; ++k) {
         SessionBroker b(portableTags(), [](const std::string&) {});
         CHECK(takeOver(b, 1).refused == SessionBroker::Refusal::None);
         const uint64_t gen = b.generation();
         fill();
         std::atomic<bool> inGate{false}, senderDone{false};
-        std::atomic<uint64_t> dropped{0}, other{0};
+        std::atomic<uint64_t> dropped{0}, sent{0}, failed{0};
         std::thread sender([&] {
             while (b.sendIfCurrent(gen, [&] {
                 inGate = true;
-                if (sendDatagramNow(tx, pkt, sizeof(pkt), nullptr, 0) == DatagramSend::Dropped) ++dropped;
-                else ++other;
+                const DatagramSend r = sendDatagramNow(tx, pkt, sizeof(pkt), nullptr, 0);
+                if (r == DatagramSend::Dropped) ++dropped;
+                else if (r == DatagramSend::Sent) ++sent;
+                else ++failed;
             }))
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             senderDone = true;
@@ -1934,8 +1962,8 @@ static void testRealFullBuffer() {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const int64_t took = bounded(
             [&] {
-                if (kind == 0) (void)takeOver(b, 2);
-                else if (kind == 1) b.voidAll(CloseReason::Policy, true);
+                if (k == 0) (void)takeOver(b, 2);
+                else if (k == 1) b.voidAll(CloseReason::Policy, true);
                 else (void)b.kickPeer("100.64.0.1", CloseReason::Blocked);
             },
             1000);
@@ -1946,14 +1974,14 @@ static void testRealFullBuffer() {
         sender.join();
         CHECK(took >= 0 && took < 500);
         CHECK(b.generation() != gen && !b.sendIfCurrent(gen, [] {}));
-        CHECK(dropped.load() > 0 && other.load() == 0);
-        std::printf("  (full buffer, %s: finished in %lld ms; %llu sends dropped, %llu not)\n", names[kind],
-                    (long long)took, (unsigned long long)dropped.load(), (unsigned long long)other.load());
+        CHECK(dropped.load() > 0 && failed.load() == 0);
+        std::printf("  (%s full, %s: finished in %lld ms; sends %llu dropped, %llu sent, %llu failed)\n", kind,
+                    names[k], (long long)took, (unsigned long long)dropped.load(), (unsigned long long)sent.load(),
+                    (unsigned long long)failed.load());
     }
-    close(tx);
-    close(rx);
+    closeSock(tx);
+    closeSock(rx);
 }
-#endif
 
 static void testSendBufferFull() {
     testBufferFullErrors();
@@ -1961,9 +1989,7 @@ static void testSendBufferFull() {
     testSendDropLog();
     testFrameSendDrops();
     testVoidWhileDropping();
-#ifndef _WIN32
     testRealFullBuffer();
-#endif
 }
 
 // Item 3: a blacklist that is there but does not read at start is not an
