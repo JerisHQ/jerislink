@@ -1618,10 +1618,20 @@ public:
         slot_.close();
     }
 
-    // The newest grab, swapped into `g` (the buffer `g` held goes back to
-    // the capture thread). False when none came before `deadline` or the
-    // thread has ended (lost() says why).
-    bool take(GdiGrab& g, Clock::time_point deadline) { return slot_.take(g, deadline); }
+    // The newest grab begun since the last newSession(), swapped into `g`
+    // (the buffer `g` held goes back to the capture thread). False when
+    // none came before `deadline` or the thread has ended (lost() says why).
+    // take(), newSession() and hasPicture(): the encode thread only.
+    bool take(GdiGrab& g, Clock::time_point deadline) { return feed_.take(g, deadline); }
+
+    // A new viewer session (a new AUTH, a takeover): a grab begun before
+    // this call, still in BitBlt or waiting in the slot, is never handed out,
+    // and hasPicture() is false until take() returns a grab begun after it.
+    void newSession() { feed_.newSession(); }
+
+    // True once take() returned a grab of this session: only then may the
+    // encode thread encode the picture it converted from it.
+    bool hasPicture() const { return feed_.picture(); }
 
     // True once the thread ended on a capture error (desktop size changed,
     // BitBlt failed): the caller stops this one and opens capture again.
@@ -1674,6 +1684,7 @@ private:
         while (!stop_) {
             std::this_thread::sleep_until(next);  // at once when behind
             if (stop_) break;
+            const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
             const int r = cap.acquire(0, f, err);
@@ -1704,7 +1715,7 @@ private:
                     copyMs_ += msBetween(t1, t2);
                     if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
                 }
-                slot_.put(work);
+                slot_.put(work, epoch);
             }
             next += interval_;
             const auto now = Clock::now();
@@ -1715,6 +1726,7 @@ private:
     }
 
     jlh::LatestSlot<GdiGrab> slot_;
+    jlh::SessionFeed<GdiGrab> feed_{slot_};
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::chrono::microseconds interval_{33'333};
@@ -1984,6 +1996,13 @@ void videoLoop(State& st) {
             }
             streaming = true;
             needKey = true;
+            if (gdi) {
+                // GDI: the new viewer's first IDR is encoded from a grab
+                // begun after this point, never from one begun before (still
+                // in BitBlt or waiting in the slot) nor from the picture
+                // converted for the session before.
+                gdi->newSession();
+            }
             streamGen = sv.s->generation;
             logf("stream.start viewer=%s:%u gen=%llu udp=%s", sv.s->peerIp.c_str(), unsigned(kVideoPort),
                  (unsigned long long)streamGen, sv.s->tags ? "tagged" : "no_taggers");
@@ -2077,7 +2096,7 @@ void videoLoop(State& st) {
                      writeBmp(o.snapshotPath, f) ? "written" : "FAILED", f.width, f.height);
             }
         }
-        if (!haveFrame) continue;
+        if (gdi ? !gdi->hasPicture() : !haveFrame) continue;  // GDI: a picture of this session
         const auto now = Clock::now();
         const bool keyAsked = st.keyframeRequested.load() && now - lastKey >= std::chrono::milliseconds(kKeyframeMinGapMs);
         const bool stale = now - lastSend >= std::chrono::milliseconds(kStaticRefreshMs);

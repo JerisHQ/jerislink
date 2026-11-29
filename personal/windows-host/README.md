@@ -234,7 +234,10 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
   capture error (desktop size changed, BitBlt failed) ends the thread and
   capture opens again, as before. Duplication (DDA) keeps the single
   thread: it waits for the desktop to change, and its frames are not
-  copied out.
+  copied out. When a viewer connects or takes over, the grab waiting
+  between the threads and the picture already converted are dropped, and
+  a grab that began before is thrown away when it ends: the new viewer's
+  first IDR is made from a grab that began after the takeover.
 - `--video-bench N` runs the video loop's work on this PC with no viewer:
   capture, NV12, the MF encoder and the pacer's waits for the MR02 packets
   (no socket). With GDI it runs the old serial loop for N seconds, then the
@@ -242,9 +245,11 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
   `fps` (frames out a second), `grab_ms_*` (BitBlt), `copy_ms_avg` (out of
   the DIB section, threaded only), `nv12_ms_avg`, `enc_ms_*`, `send_ms_avg`
   (pacing), `frame_ms_*` (the video thread's own time per frame) and
-  `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time between frames out: the
-  jitter a viewer sees), plus `dropped`. With DDA it runs the serial loop
-  only. The first frame of each (encoder open, IDR) is not counted. Exit 0,
+  `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time from the host finishing
+  one frame's paced packetization to finishing the next: a host-side
+  number; the network and the viewer's receive, decode and present are not
+  in it), plus `dropped`. With DDA it runs the serial loop only. The
+  first frame of each (encoder open, IDR) is not counted. Exit 0,
   2 capture failed, 3 encoder failed, 4 no frame in 10 s.
 - Colour: BGRA to NV12 on the CPU, BT.709 limited range. Larger than
   `--max-size` is point-sampled down (the software encoder is capped at
@@ -443,9 +448,9 @@ then `backend`, and (2026-11-29) where a frame's time goes, after
 with DDA the acquire, its wait for a change included), `copy_ms_avg`
 (GDI's copy out of the DIB section), `nv12_ms_avg`, `send_ms_avg` (the
 paced send), `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time between
-frames sent in that second) and `capture_dropped` (grabs replaced before
-the video thread took them). With GDI `capture_fps` counts the capture
-thread's grabs.
+frames sent in that second, a host-side number) and `capture_dropped`
+(grabs replaced before the video thread took them). With GDI
+`capture_fps` counts the capture thread's grabs.
 
 ## Sound (H4)
 

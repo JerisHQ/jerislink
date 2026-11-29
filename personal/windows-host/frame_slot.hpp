@@ -28,18 +28,41 @@ public:
     // so three buffers (the producer's, the slot's, the consumer's) go round
     // with no allocation once they have grown.
     bool put(T& item) {
-        bool replaced = false;
-        {
-            std::lock_guard<std::mutex> g(m_);
-            using std::swap;
-            swap(slot_, item);
-            replaced = full_;
-            full_ = true;
+        std::unique_lock<std::mutex> l(m_);
+        return putLocked(l, item);
+    }
+
+    // As put(), for an item begun under `epoch` (read with epoch() before
+    // the grab started). An item from an earlier epoch is stale: it is not
+    // put, `item` is left as it was, and put() returns false (counted in
+    // stale() and dropped()).
+    bool put(T& item, uint64_t epoch) {
+        std::unique_lock<std::mutex> l(m_);
+        if (epoch != epoch_) {
             ++puts_;
-            if (replaced) ++dropped_;
+            ++stale_;
+            ++dropped_;
+            return false;
         }
-        cv_.notify_one();
-        return replaced;
+        return putLocked(l, item);
+    }
+
+    // The current epoch. The producer reads it before it starts a grab and
+    // passes it to put().
+    uint64_t epoch() const { std::lock_guard<std::mutex> g(m_); return epoch_; }
+
+    // Starts a new epoch (2026-11-29, a new viewer session): an item waiting
+    // in the slot is dropped, and so is every item begun before this call
+    // that is put later. Returns the new epoch.
+    uint64_t advanceEpoch() {
+        std::lock_guard<std::mutex> g(m_);
+        ++epoch_;
+        if (full_) {
+            full_ = false;  // its buffer stays here and goes back to the producer on its next put
+            ++stale_;
+            ++dropped_;
+        }
+        return epoch_;
     }
 
     // Waits until an item is in the slot, `deadline` passes or close(). True
@@ -69,15 +92,66 @@ public:
 
     uint64_t puts() const { std::lock_guard<std::mutex> g(m_); return puts_; }
     uint64_t takes() const { std::lock_guard<std::mutex> g(m_); return takes_; }
+    // Items never taken: replaced by a newer one, or stale.
     uint64_t dropped() const { std::lock_guard<std::mutex> g(m_); return dropped_; }
+    // Items dropped by advanceEpoch(): waiting in the slot then, or begun before it.
+    uint64_t stale() const { std::lock_guard<std::mutex> g(m_); return stale_; }
 
 private:
+    bool putLocked(std::unique_lock<std::mutex>& l, T& item) {
+        using std::swap;
+        swap(slot_, item);
+        const bool replaced = full_;
+        full_ = true;
+        ++puts_;
+        if (replaced) ++dropped_;
+        l.unlock();
+        cv_.notify_one();
+        return replaced;
+    }
+
     mutable std::mutex m_;
     std::condition_variable cv_;
     T slot_{};
     bool full_ = false;
     bool closed_ = false;
-    uint64_t puts_ = 0, takes_ = 0, dropped_ = 0;
+    uint64_t epoch_ = 0;
+    uint64_t puts_ = 0, takes_ = 0, dropped_ = 0, stale_ = 0;
+};
+
+// The encode thread's side of a LatestSlot across viewer sessions
+// (2026-11-29, review of #85). After a takeover the new viewer's first IDR
+// could come from the picture converted for the old viewer (when no grab came
+// before the take() deadline) or from a grab begun before the takeover. Now
+// newSession() (a new AUTH, a takeover) starts a new slot epoch, which drops
+// the grab waiting in the slot and every grab begun before it (one still in
+// BitBlt included), and forgets the cached picture. take() then hands out
+// only grabs begun after newSession(), and picture() stays false until one
+// has been taken: only then may the encode thread encode (the first IDR, a
+// keyframe request, the static refresh). One thread only (the encode thread).
+template <class T>
+class SessionFeed {
+public:
+    explicit SessionFeed(LatestSlot<T>& slot) : slot_(slot) {}
+
+    void newSession() {
+        slot_.advanceEpoch();
+        picture_ = false;
+    }
+
+    template <class C, class D>
+    bool take(T& item, std::chrono::time_point<C, D> deadline) {
+        if (!slot_.take(item, deadline)) return false;
+        picture_ = true;
+        return true;
+    }
+
+    // True once a grab of this session was taken.
+    bool picture() const { return picture_; }
+
+private:
+    LatestSlot<T>& slot_;
+    bool picture_ = false;
 };
 
 // Nearest-rank percentile, q in [0, 1]: the smallest value with at least
