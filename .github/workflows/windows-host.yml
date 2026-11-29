@@ -21,11 +21,11 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
-      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1, Annex B, BT.709 colour, MF software encoder loopback)
+      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
-      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed or non-tailnet options (64)
+      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet or conflicting options (64)
         shell: pwsh
         run: |
           $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
@@ -39,7 +39,13 @@ jobs:
             @('--allow 100.64.0.1', 64),
             @('--bind 127.0.0.1', 64),
             @('--bind 0.0.0.0', 64),
-            @('--probe --connection-settings', 64)
+            @('--probe --connection-settings', 64),
+            @('--audio-probe 0', 64),
+            @('--audio-probe 601', 64),
+            @('--audio-probe', 64),
+            @('--audio-probe 3 --no-audio', 64),
+            @('--audio-probe 3 --probe', 64),
+            @('--audio-probe 3 --connection-settings', 64)
           )
           foreach ($c in $cases) {
             $a = @()
@@ -49,9 +55,17 @@ jobs:
             Write-Host "args: [$($c[0])] exit: $code"
             if ($code -ne $c[1]) { throw "expected exit $($c[1]), got $code for: [$($c[0])]" }
           }
-          Write-Host 'OK: no password, no listening; --dev-no-password, --allow and non-tailnet --bind are refused'
+          Write-Host 'OK: no password, no listening; --dev-no-password, --allow, non-tailnet --bind and conflicting probe options are refused'
+          exit 0
+      - name: Audio probe (WASAPI loopback, or generated silence with no output device, through Opus and MRA1 v2 over loopback UDP into the viewer's parser and jitter buffer; needs no password and listens on 127.0.0.1 only)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          & $exe --audio-probe 3
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { throw "audio probe exit $code (0 = every packet sent came back, parsed and decoded)" }
           exit 0
       - uses: actions/upload-artifact@v4
         with:
-          name: jerislink-windows-host-h3-unsigned
+          name: jerislink-windows-host-h4-unsigned
           path: personal/windows-host/build/Release/JerisLinkHost.exe

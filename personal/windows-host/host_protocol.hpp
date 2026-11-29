@@ -216,6 +216,10 @@ inline const char* slotRefusalName(ConnectionSlots::Taken t) {
 // close the connection, or a read-only view never reconnects).
 constexpr uint8_t kViewerCapHostInfo = 0x08;
 constexpr uint8_t kAckExtHostInfo = 0x01;  // ACK payload [10]: one MRC1 0x06 HOST_INFO follows
+// H4: ACK flag 0x80, as the macOS host sets it: this host sends MRA1 audio
+// when the viewer asks with MRM1 0x45. Only on an accepted VIDEO_CONFIG,
+// and not with --no-audio.
+constexpr uint8_t kAckFlagAudio = 0x80;
 struct VideoConfigDecision {
     std::vector<uint8_t> ack;  // the 0x41 payload: 10 bytes, 11 when HOST_INFO follows
     bool accepted = false;
@@ -224,7 +228,7 @@ struct VideoConfigDecision {
     bool bitrateChanged = false;
 };
 inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int currentBitrateMbps, int width,
-                                             int height) {
+                                             int height, bool audio = false) {
     VideoConfigDecision d;
     const bool shapeOk = n == 6 && p[0] == 1;
     const uint8_t codec = shapeOk ? p[1] : 0;
@@ -248,6 +252,7 @@ inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int cur
     if (codec == 2) flags |= 0x04;                 // asked for HEVC, got H.264
     const bool sized = width > 0 && height > 0 && width <= 0xFFFF && height <= 0xFFFF;
     if (sized) flags |= 0x08;
+    if (audio) flags |= kAckFlagAudio;
     ack(0, flags, selected, sized ? width : 0, sized ? height : 0);
     d.accepted = true;
     d.bitrateMbps = selected;
@@ -1093,15 +1098,20 @@ inline int toAbsolute(int pixel, int origin, int size) {
 
 constexpr uint8_t kMrm1Pointer = 0x24, kMrm1Cursor = 0x31;
 constexpr uint8_t kMrm1KeyframeRequest = 0x40, kMrm1Ping = 0x43, kMrm1Pong = 0x44;
+constexpr uint8_t kMrm1AudioRequest = 0x45;
 
 struct Mrm1Packet {
     uint8_t type = 0;
     uint32_t seq = 0;
     uint16_t nx = 0, ny = 0;  // 0x24 only
+    uint8_t audioFlags = 0;   // 0x45 only: 0x01 send audio, 0x02 Opus (audio_core.hpp)
+    uint16_t audioPort = 0;   // 0x45 only: the viewer player socket's port
 };
 // Only the types this host handles, each at its exact length: 0x24 pointer
-// (14), 0x40 keyframe request (10), 0x43 ping (18). Anything else (NACK,
-// receiver report, audio, junk) is dropped before it can touch host state.
+// (14), 0x40 keyframe request (10), 0x43 ping (18), H4: 0x45 audio request
+// (13: flags u8, port u16 BE; as the Mac, a request to send with port 0 is
+// malformed and unknown flag bits are ignored). Anything else (NACK,
+// receiver report, junk) is dropped before it can touch host state.
 inline std::optional<Mrm1Packet> parseMrm1(const uint8_t* p, size_t n) {
     if (n < 10 || p[0] != 'M' || p[1] != 'R' || p[2] != 'M' || p[3] != '1' || p[4] != 1) return std::nullopt;
     Mrm1Packet m;
@@ -1109,6 +1119,13 @@ inline std::optional<Mrm1Packet> parseMrm1(const uint8_t* p, size_t n) {
     m.seq = (uint32_t(p[6]) << 24) | (uint32_t(p[7]) << 16) | (uint32_t(p[8]) << 8) | p[9];
     if (m.type == kMrm1KeyframeRequest) return n == 10 ? std::optional<Mrm1Packet>(m) : std::nullopt;
     if (m.type == kMrm1Ping) return n == 18 ? std::optional<Mrm1Packet>(m) : std::nullopt;
+    if (m.type == kMrm1AudioRequest) {
+        if (n != 13) return std::nullopt;
+        m.audioFlags = p[10];
+        m.audioPort = uint16_t((uint16_t(p[11]) << 8) | p[12]);
+        if ((m.audioFlags & 0x01) && m.audioPort == 0) return std::nullopt;
+        return m;
+    }
     if (m.type == kMrm1Pointer) {
         if (n != 14) return std::nullopt;
         m.nx = uint16_t((uint16_t(p[10]) << 8) | p[11]);
