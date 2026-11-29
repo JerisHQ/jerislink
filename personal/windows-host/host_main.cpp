@@ -1,4 +1,4 @@
-// JerisLink Windows host, H3 (design doc 2026-11-27, phases H1 to H3).
+// JerisLink Windows host, H4 (design doc 2026-11-27, phases H1 to H4).
 //
 // H1: captures the screen, encodes H.264 with the Media Foundation software
 // encoder and sends it as MR02 to one viewer, so the existing viewer shows
@@ -17,13 +17,22 @@
 // DPAPI); the connection settings window (settings_window.cpp) sets them.
 // There is no mode without a password (D9): with none set the host does not
 // listen.
-// No audio, clipboard, files, NACK or ABR yet.
+// H4: what this PC plays goes to the viewer as MRA1 v2 (Opus 48 kHz stereo,
+// 10 ms, as the macOS host sends it; audio_core.hpp), captured with WASAPI
+// loopback on the default output device, which it follows
+// (audio_wasapi.hpp): only while the session's viewer asks (MRM1 0x45), to
+// the port it names, with silence while nothing plays or there is no
+// output device. VIDEO_CONFIG's ACK says so (flag 0x80); --no-audio turns
+// it all off.
+// No clipboard, files, NACK or ABR yet.
 //
 //   JerisLinkHost.exe [--bind <tailnet ip>] [--fps 30] [--bitrate 25]
 //                     [--max-size 1920x1080] [--capture auto|dda|gdi]
 //                     [--log file] [--seconds N] [--snapshot file.bmp]
+//                     [--no-audio]
 //   JerisLinkHost.exe --connection-settings
 //   JerisLinkHost.exe --probe [--capture ...] [--snapshot file.bmp]
+//   JerisLinkHost.exe --audio-probe N [--log file]
 //
 // Runs elevated (the key is readable by SYSTEM and Administrators only).
 // Ports as the macOS host: control TCP 38400, MRM1 UDP 38412 on the bind
@@ -51,8 +60,16 @@
 #include "host_auth_conn.hpp"
 #include "host_config_win.hpp"
 #include "settings_window.hpp"
+#include "audio_wasapi.hpp"  // H4; its windows.h after the Winsock headers
+// H4: --audio-probe plays what it sends through the viewer's own parser
+// and jitter buffer.
+#include "../windows-client/audio_jitter.hpp"
+#include <avrt.h>
 #include <mfapi.h>
 #include <objbase.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002  // Windows 10 1803 and later
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -108,6 +125,8 @@ struct Options {
     int maxW = 1920, maxH = 1080;
     int seconds = 0;
     jlh::CaptureMode capture = jlh::CaptureMode::Auto;
+    bool audio = true;          // H4: --no-audio turns it off
+    int audioProbeSeconds = 0;  // H4: --audio-probe N
 };
 
 std::mutex gLogMutex;
@@ -159,6 +178,15 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (k == "--probe") o.probe = true;
         else if (k == "--connection-settings") o.connectionSettings = true;
+        else if (k == "--no-audio") o.audio = false;
+        else if (k == "--audio-probe") {
+            if (!val(v)) return false;
+            o.audioProbeSeconds = std::atoi(v.c_str());
+            if (o.audioProbeSeconds < 1 || o.audioProbeSeconds > 600) {
+                err = "--audio-probe must be 1..600 seconds";
+                return false;
+            }
+        }
         else if (k == "--bind") { if (!val(o.bindIp)) return false; }
         else if (k == "--log") { if (!val(o.logPath)) return false; }
         else if (k == "--snapshot") { if (!val(o.snapshotPath)) return false; }
@@ -177,11 +205,15 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     }
     if (o.fps < 1 || o.fps > 240) { err = "--fps must be 1..240"; return false; }
     if (o.bitrateMbps < 4 || o.bitrateMbps > 100) { err = "--bitrate must be 4..100"; return false; }
-    if (o.probe && o.connectionSettings) {
-        err = "--probe and --connection-settings do not go together";
+    if (int(o.probe) + int(o.connectionSettings) + int(o.audioProbeSeconds > 0) > 1) {
+        err = "--probe, --audio-probe and --connection-settings do not go together";
         return false;
     }
-    if (o.probe || o.connectionSettings) return true;
+    if (o.audioProbeSeconds > 0 && !o.audio) {
+        err = "--audio-probe and --no-audio do not go together";
+        return false;
+    }
+    if (o.probe || o.connectionSettings || o.audioProbeSeconds > 0) return true;
     // D11: only a tailnet address, never 0.0.0.0 or another interface.
     if (!o.bindIp.empty() && !jlh::auth::isTailnetIpv4(o.bindIp)) {
         err = "--bind must be a tailnet IPv4 on this PC (100.64.0.0/10), got " + o.bindIp;
@@ -268,8 +300,15 @@ struct State {
     // f919167, item 3), never to whichever socket was heard from last.
     SOCKET mrm1Sock = INVALID_SOCKET;
     // H3 r3: the video socket (bound to bindAddr, any port), opened by
-    // main() with the others. Both UDP sockets are non-blocking.
+    // main() with the others. Both UDP sockets are non-blocking. H4: audio
+    // goes from it too, as the Mac sends MRA1 from its video sender.
     SOCKET videoSock = INVALID_SOCKET;
+    // H4: the viewer's audio request (MRM1 0x45: the MRM1 thread notes it,
+    // the audio thread acts on it) and the audio counters.
+    std::mutex audioMutex;
+    jlh::audio::RequestState audioRequest;  // guarded by audioMutex
+    std::atomic<uint64_t> audioRequests{0}, audioIgnored{0}, audioPackets{0}, audioSendFail{0},
+        audioSessionDrops{0}, audioEncodeErr{0}, audioDeviceChanges{0};
 };
 State* gState = nullptr;
 
@@ -453,8 +492,9 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
             break;
         case jlh::kMsgVideoConfig: {
             if (!isControl) break;
+            // H4: flag 0x80 tells the viewer it may ask for audio (0x45).
             const auto d = jlh::decideVideoConfig(payload.data(), payload.size(), st.bitrateMbps.load(),
-                                                  st.streamW.load(), st.streamH.load());
+                                                  st.streamW.load(), st.streamH.load(), st.opt.audio);
             if (d.accepted && d.bitrateChanged) st.bitrateMbps = d.bitrateMbps;
             // HOST_INFO rides behind the ACK, in the same send, only when this
             // VIDEO_CONFIG said the viewer reads it (host_protocol.hpp says
@@ -697,10 +737,11 @@ void mrm1Listener(State& st, SOCKET u) {
         const bool newGen = sv.s->generation != windowGen;
         const auto m = jlh::parseMrm1(b, size_t(n));
         if (!m) {
-            // 0x41 NACK, 0x42 receiver report, 0x45 audio: not yet, not
-            // counted. Anything else is malformed.
+            // 0x41 NACK, 0x42 receiver report: not yet, not counted.
+            // Anything else is malformed (H4: a 0x45 of the wrong size, or
+            // asking for audio to port 0, too).
             const bool known = n >= 10 && std::memcmp(b, "MRM1", 4) == 0 && b[4] == 1 &&
-                               (b[5] == 0x41 || b[5] == 0x42 || b[5] == 0x45);
+                               (b[5] == 0x41 || b[5] == 0x42);
             if (!known) ++st.udpBad;
             continue;
         }
@@ -710,8 +751,9 @@ void mrm1Listener(State& st, SOCKET u) {
             break;
         case jlh::auth::SeqReplayWindow::Verdict::Late:
             w.mark(m->seq);
-            if (m->type == jlh::kMrm1Pointer) {
-                // A move sets the pointer: only the newest counts.
+            if (m->type == jlh::kMrm1Pointer || m->type == jlh::kMrm1AudioRequest) {
+                // A move sets the pointer, an audio request the audio
+                // state (H4, as the Mac): only the newest counts.
                 window = w;
                 ++st.udpStale;
                 continue;
@@ -800,6 +842,41 @@ void mrm1Listener(State& st, SOCKET u) {
                 sent != jlh::auth::DatagramSend::Sent) {
                 ++st.pongDrops;
                 if (sent == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("pong", err);
+            }
+        } else if (m->type == jlh::kMrm1AudioRequest) {
+            // H4 (the Mac AudioStreamer): the request belongs to the session
+            // it came in; the audio thread sends to this viewer's address
+            // and the port it names, until it says stop, stops repeating
+            // it for 10 s, or the session moves (RequestState).
+            const uint64_t k = ++st.audioRequests;
+            if (!st.opt.audio) {
+                if (++st.audioIgnored <= 3) logf("audio.request_ignored peer=%s reason=no_audio", peer.c_str());
+                continue;
+            }
+            jlh::audio::RequestState::Noted noted;
+            {
+                std::lock_guard<std::mutex> g(st.audioMutex);
+                noted = st.audioRequest.note(m->audioFlags, m->audioPort, sv.s->generation, msSinceStart());
+            }
+            switch (noted) {
+            case jlh::audio::RequestState::Noted::Started:
+            case jlh::audio::RequestState::Noted::Moved:
+                logf("audio.request peer=%s port=%u gen=%llu flags=0x%02x %s total=%llu", peer.c_str(),
+                     unsigned(m->audioPort), (unsigned long long)sv.s->generation, unsigned(m->audioFlags),
+                     noted == jlh::audio::RequestState::Noted::Started ? "start" : "moved", (unsigned long long)k);
+                break;
+            case jlh::audio::RequestState::Noted::Stopped:
+                logf("audio.request peer=%s stop total=%llu", peer.c_str(), (unsigned long long)k);
+                break;
+            case jlh::audio::RequestState::Noted::NotOpus:
+                // Every viewer that asks asks for Opus; s16 PCM (MRA1 v1,
+                // the Mac's A1) is not sent from here.
+                if (++st.audioIgnored <= 3)
+                    logf("audio.request_ignored peer=%s reason=not_opus flags=0x%02x", peer.c_str(),
+                         unsigned(m->audioFlags));
+                break;
+            case jlh::audio::RequestState::Noted::Refreshed:
+                break;
             }
         }
     }
@@ -902,6 +979,302 @@ void cursorLoop(State& st) {
         haveShape = true;
         lastSent = now;
     }
+}
+
+// -------------------------------------------------------------------- audio
+
+// H4: COM (MTA) and MMCSS "Audio" for the thread a LoopbackSource runs on.
+struct AudioThreadScope {
+    bool com = false;
+    HANDLE mmcss = nullptr;
+    AudioThreadScope() {
+        com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        DWORD index = 0;
+        mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &index);
+    }
+    ~AudioThreadScope() {
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        if (com) CoUninitialize();
+    }
+    AudioThreadScope(const AudioThreadScope&) = delete;
+    AudioThreadScope& operator=(const AudioThreadScope&) = delete;
+};
+
+// H4: the audio thread's few-ms wait: a high-resolution waitable timer
+// where Windows has one (10 1803 and later), else Sleep, whose default
+// 15.6 ms tick only makes packets leave two at a time (the loopback buffer
+// holds 200 ms, so nothing is lost).
+class AudioTick {
+public:
+    AudioTick()
+        : timer_(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {}
+    ~AudioTick() {
+        if (timer_) CloseHandle(timer_);
+    }
+    AudioTick(const AudioTick&) = delete;
+    AudioTick& operator=(const AudioTick&) = delete;
+    bool highRes() const { return timer_ != nullptr; }
+    void wait(int ms) {
+        if (timer_) {
+            LARGE_INTEGER due;
+            due.QuadPart = -int64_t(ms) * 10'000;  // relative, 100 ns units
+            if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) &&
+                WaitForSingleObject(timer_, 1000) == WAIT_OBJECT_0)
+                return;
+        }
+        Sleep(DWORD(ms));
+    }
+
+private:
+    HANDLE timer_;
+};
+
+void logString(const std::string& s) { logf("%s", s.c_str()); }
+
+// H4 (design doc §3, the Mac AudioStreamer): the audio thread. Idle, with
+// nothing captured and no device held, until the session's viewer asks
+// (MRM1 0x45, noted by mrm1Listener). Then every ~5 ms it reads what
+// loopback has (LoopbackSource::pump: the default output device, followed
+// across switches, or silence with none), encodes 10 ms Opus packets
+// (Pipeline) and sends each as MRA1 v2, sealed with the session's key, from
+// the video socket to the viewer's address and the port its request named,
+// under the broker's send gate (nothing goes to a voided session). The
+// request ending (the viewer's stop, 10 s without a repeat, another
+// session) lets the device go. One sequence for the host's life, from the
+// tick count (a viewer that outlives a host restart resyncs on the jump);
+// each start, destination and device change carries the restart flag.
+void audioLoop(State& st) {
+    AudioThreadScope scope;
+    jlh::audio::LoopbackSource src(logString);
+    jlh::audio::Pipeline pipe;
+    std::string err;
+    if (!src.init(err) || !pipe.open(err)) {
+        logf("audio.init FAIL %s; no sound is sent", err.c_str());
+        return;
+    }
+    pipe.setFirstSeq(uint32_t(GetTickCount64()));
+    AudioTick tick;
+    logf("audio.ready codec=opus rate=%d channels=%d frames=%d kbps=%d mmcss=%s timer=%s", jlh::audio::kSampleRate,
+         jlh::audio::kChannels, jlh::audio::kFramesPerPacket, jlh::audio::kOpusBitrate / 1000,
+         scope.mmcss ? "yes" : "no", tick.highRes() ? "high_res" : "sleep");
+    SessionView sv;
+    bool on = false;
+    uint64_t gen = 0;
+    uint16_t port = 0;
+    sockaddr_in to{};
+    uint64_t startPackets = 0;
+    auto levelsAt = Clock::now();
+    const auto send = [&](const uint8_t* p, size_t n) {
+        auto sent = jlh::auth::DatagramSend::Failed;
+        int e = 0;
+        if (!st.broker->sendIfCurrent(gen, [&] { sent = sendSealed(st.videoSock, *sv.s, p, n, to, &e); })) {
+            ++st.audioSessionDrops;  // the session moved: the next poll stops
+            return;
+        }
+        if (sent == jlh::auth::DatagramSend::Sent) {
+            ++st.audioPackets;
+        } else {
+            ++st.audioSendFail;
+            if (sent == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("audio", e);
+        }
+    };
+    const jlh::audio::LoopbackSource::Sink sink = [&](const int16_t* pcm, size_t frames, uint64_t us, bool disc) {
+        pipe.push(pcm, frames, us, disc, send);
+    };
+    while (st.running) {
+        jlh::audio::RequestState::Want w;
+        {
+            std::lock_guard<std::mutex> g(st.audioMutex);
+            w = st.audioRequest.poll(msSinceStart(), st.broker->generation());
+        }
+        if (w.on) {
+            sv.refresh(*st.broker);
+            if (!sv.s || sv.s->generation != w.gen) {
+                w.on = false;
+                w.why = jlh::audio::RequestState::Off::Session;
+            }
+        }
+        if (!w.on) {
+            if (on) {
+                on = false;
+                src.stop();
+                logf("audio.stop reason=%s packets=%llu", jlh::audio::offName(w.why),
+                     (unsigned long long)(pipe.packets() - startPackets));
+            }
+            tick.wait(50);
+            continue;
+        }
+        if (!on || w.gen != gen || w.port != port) {
+            const bool moved = on;
+            on = true;
+            gen = w.gen;
+            port = w.port;
+            to = sockaddr_in{};
+            to.sin_family = AF_INET;
+            to.sin_addr = sv.addr;
+            to.sin_port = htons(port);
+            pipe.restart();  // the viewer resyncs on the first packet
+            startPackets = pipe.packets();
+            (void)pipe.takeLevel();
+            (void)pipe.takeWindowPayloadBytes();
+            levelsAt = Clock::now() + std::chrono::seconds(5);
+            logf("audio.start viewer=%s:%u gen=%llu%s", sv.s->peerIp.c_str(), unsigned(port), (unsigned long long)gen,
+                 moved ? " moved=yes" : "");
+        }
+        src.pump(sink);
+        st.audioEncodeErr = pipe.encodeErrors();
+        st.audioDeviceChanges = src.stats().deviceChanges;
+        if (Clock::now() >= levelsAt) {
+            levelsAt = Clock::now() + std::chrono::seconds(5);
+            const auto lv = pipe.takeLevel();
+            const auto& s = src.stats();
+            logf("audio.levels device=\"%s\" capturing=%s frames_5s=%llu rms_dbfs=%.1f peak_dbfs=%.1f "
+                 "opus_kbps=%.1f packets=%llu captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
+                 "glitches=%llu device_changes=%llu",
+                 src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
+                 (unsigned long long)lv.frames, lv.rmsDb, lv.peakDb,
+                 pipe.takeWindowPayloadBytes() * 8.0 / 5.0 / 1000.0, (unsigned long long)(pipe.packets() - startPackets),
+                 (unsigned long long)s.capturedFrames, (unsigned long long)s.silenceFrames,
+                 (unsigned long long)s.silentBlocks, (unsigned long long)s.glitches,
+                 (unsigned long long)s.deviceChanges);
+        }
+        tick.wait(5);
+    }
+    src.stop();
+}
+
+// H4: --audio-probe N. The audio path short of a viewer, for N seconds:
+// this PC's default output device through LoopbackSource (switches
+// followed, silence with none) and the Opus Pipeline, each MRA1 v2 packet
+// over UDP on 127.0.0.1 (untagged: there is no session), received and
+// played on a 10 ms clock through the viewer's own parser and jitter buffer
+// (windows-client/audio_jitter.hpp), which decodes the Opus. One line a
+// second: what was captured and how loud, what was sent, received and
+// decoded, and how loud it came out. Needs no password and no elevation.
+// Exit 0 when packets went out and every one came back, parsed and decoded;
+// 1 otherwise; 3 when no sound path opens at all (COM, the device
+// enumerator, Opus, the sockets).
+int runAudioProbe(int seconds) {
+    AudioThreadScope scope;
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        logf("probe.audio FAIL step=winsock");
+        return 3;
+    }
+    const SOCKET rx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    const SOCKET tx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int atLen = sizeof(at);
+    u_long nonBlocking = 1;
+    const int rcvBuf = 1 << 20;
+    if (rx == INVALID_SOCKET || tx == INVALID_SOCKET || bind(rx, reinterpret_cast<sockaddr*>(&at), sizeof(at)) != 0 ||
+        getsockname(rx, reinterpret_cast<sockaddr*>(&at), &atLen) != 0 || ioctlsocket(rx, FIONBIO, &nonBlocking) != 0) {
+        logf("probe.audio FAIL step=socket err=%d", WSAGetLastError());
+        return 3;
+    }
+    setsockopt(rx, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
+    jlh::audio::LoopbackSource src(logString);
+    jlh::audio::Pipeline pipe;
+    std::string err;
+    if (!src.init(err) || !pipe.open(err)) {
+        logf("probe.audio FAIL %s", err.c_str());
+        return 3;
+    }
+    pipe.setFirstSeq(uint32_t(GetTickCount64()));
+    AudioTick tick;
+    jl::audio::JitterBuffer jb;
+    jlh::audio::LevelMeter decoded;
+    uint64_t sent = 0, sendFail = 0, received = 0, parseBad = 0, restarts = 0;
+    const jlh::audio::LoopbackSource::Sink sink = [&](const int16_t* pcm, size_t frames, uint64_t us, bool disc) {
+        pipe.push(pcm, frames, us, disc, [&](const uint8_t* p, size_t n) {
+            if (sendto(tx, reinterpret_cast<const char*>(p), int(n), 0, reinterpret_cast<const sockaddr*>(&at),
+                       sizeof(at)) == int(n))
+                ++sent;
+            else
+                ++sendFail;
+        });
+    };
+    uint8_t buf[2048];
+    const auto drain = [&] {
+        for (;;) {
+            const int n = recvfrom(rx, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+            if (n <= 0) return;
+            ++received;
+            jl::audio::Mra1Packet pkt;
+            if (!jl::audio::parseMra1(buf, size_t(n), pkt) || pkt.version != jl::audio::kVersionOpus ||
+                pkt.frames != jl::audio::kOpusFramesPerPacket) {
+                ++parseBad;
+                continue;
+            }
+            if (pkt.flags & jl::audio::kFlagRestart) ++restarts;
+            jb.push(pkt, jlh::audio::LoopbackSource::nowUs());
+        }
+    };
+    logf("probe.audio start seconds=%d to=127.0.0.1:%u codec=opus rate=%d channels=%d frames=%d kbps=%d "
+         "mmcss=%s timer=%s",
+         seconds, unsigned(ntohs(at.sin_port)), jlh::audio::kSampleRate, jlh::audio::kChannels,
+         jlh::audio::kFramesPerPacket, jlh::audio::kOpusBitrate / 1000, scope.mmcss ? "yes" : "no",
+         tick.highRes() ? "high_res" : "sleep");
+    std::vector<int16_t> out(size_t(jl::audio::kOpusFramesPerPacket) * jl::audio::kChannels);
+    const uint64_t t0 = jlh::audio::LoopbackSource::nowUs();
+    const uint64_t end = t0 + uint64_t(seconds) * 1'000'000;
+    uint64_t pulled = 0, nextLine = t0 + 1'000'000;
+    int second = 0;
+    const auto line = [&](const char* what) {
+        const auto in = pipe.takeLevel();
+        const auto dec = decoded.take();
+        const auto& s = src.stats();
+        const auto& j = jb.stats();
+        logf("probe.audio %s t=%d device=\"%s\" capturing=%s in_frames=%llu in_rms_dbfs=%.1f in_peak_dbfs=%.1f "
+             "sent=%llu send_fail=%llu received=%llu bad=%llu restarts=%llu decoded_rms_dbfs=%.1f "
+             "decoded_peak_dbfs=%.1f lost=%llu late=%llu underruns=%llu plc_frames=%llu decode_err=%llu "
+             "encode_err=%llu buffered_ms=%.1f captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
+             "glitches=%llu device_changes=%llu no_device=%llu",
+             what, second, src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
+             (unsigned long long)in.frames, in.rmsDb, in.peakDb, (unsigned long long)sent,
+             (unsigned long long)sendFail, (unsigned long long)received, (unsigned long long)parseBad,
+             (unsigned long long)restarts, dec.rmsDb, dec.peakDb, (unsigned long long)j.lost,
+             (unsigned long long)j.late, (unsigned long long)j.underruns, (unsigned long long)j.plcFrames,
+             (unsigned long long)j.decodeErrors, (unsigned long long)pipe.encodeErrors(), j.bufferedMs,
+             (unsigned long long)s.capturedFrames, (unsigned long long)s.silenceFrames,
+             (unsigned long long)s.silentBlocks, (unsigned long long)s.glitches, (unsigned long long)s.deviceChanges,
+             (unsigned long long)s.noDevice);
+    };
+    for (;;) {
+        const uint64_t now = jlh::audio::LoopbackSource::nowUs();
+        if (now >= end) break;
+        src.pump(sink);
+        drain();
+        // The viewer's device takes 10 ms at a time on its own clock.
+        const uint64_t due = (now - t0) * uint64_t(jl::audio::kSampleRate) / 1'000'000;
+        while (pulled + jl::audio::kOpusFramesPerPacket <= due) {
+            jb.pull(out.data(), jl::audio::kOpusFramesPerPacket);
+            decoded.add(out.data(), jl::audio::kOpusFramesPerPacket);
+            pulled += jl::audio::kOpusFramesPerPacket;
+        }
+        if (now >= nextLine) {
+            nextLine += 1'000'000;
+            ++second;
+            line("tick");
+        }
+        tick.wait(5);
+    }
+    src.stop();
+    Sleep(50);  // the last datagrams on their way
+    drain();
+    const auto& j = jb.stats();
+    const bool ok = sent > 0 && sendFail == 0 && received == sent && parseBad == 0 && j.decodeErrors == 0 &&
+                    pipe.encodeErrors() == 0;
+    ++second;
+    line("end");
+    logf("probe.audio result=%s packets=%llu expected_about=%llu", ok ? "ok" : "FAIL", (unsigned long long)sent,
+         (unsigned long long)(uint64_t(seconds) * 100));
+    closesocket(rx);
+    closesocket(tx);
+    WSACleanup();
+    return ok ? 0 : 1;
 }
 
 // -------------------------------------------------------------------- probe
@@ -1229,7 +1602,8 @@ void videoLoop(State& st) {
                  "cursor_fail=%llu cursor_changes=%llu auth_fail=%llu auth_rejected=%llu auth_old_viewer=%llu "
                  "auth_resume_refused=%llu replaced=%llu udp_no_session=%llu udp_rejected=%llu udp_bad_tag=%llu "
                  "udp_bad=%llu udp_replay=%llu udp_stale=%llu udp_late_ok=%llu pong_drops=%llu udp_send_dropped=%llu "
-                 "session_drops=%llu "
+                 "session_drops=%llu audio_requests=%llu audio_ignored=%llu audio_packets=%llu audio_send_fail=%llu "
+                 "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
@@ -1255,7 +1629,11 @@ void videoLoop(State& st) {
                  (unsigned long long)st.mrm1BadTag->total(), (unsigned long long)st.udpBad.load(),
                  (unsigned long long)st.udpReplay.load(), (unsigned long long)st.udpStale.load(),
                  (unsigned long long)st.udpLateOk.load(), (unsigned long long)st.pongDrops.load(),
-                 (unsigned long long)st.sendDrops->total(), (unsigned long long)nSessionDrops, cap.backend());
+                 (unsigned long long)st.sendDrops->total(), (unsigned long long)nSessionDrops,
+                 (unsigned long long)st.audioRequests.load(), (unsigned long long)st.audioIgnored.load(),
+                 (unsigned long long)st.audioPackets.load(), (unsigned long long)st.audioSendFail.load(),
+                 (unsigned long long)st.audioSessionDrops.load(), (unsigned long long)st.audioEncodeErr.load(),
+                 (unsigned long long)st.audioDeviceChanges.load(), cap.backend());
             nCaptured = nEncoded = nKeys = nPackets = 0;
             encMsSum = 0;
         }
@@ -1312,9 +1690,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "JerisLinkHost: %s\n", err.c_str());
         std::fprintf(stderr,
                      "usage: JerisLinkHost [--bind <tailnet ip>] [--fps N] [--bitrate Mbps] [--max-size WxH] "
-                     "[--capture auto|dda|gdi] [--log file] [--seconds N] [--snapshot file.bmp]\n"
+                     "[--capture auto|dda|gdi] [--log file] [--seconds N] [--snapshot file.bmp] [--no-audio]\n"
                      "       JerisLinkHost --connection-settings\n"
-                     "       JerisLinkHost --probe [--capture ...] [--snapshot file.bmp]\n");
+                     "       JerisLinkHost --probe [--capture ...] [--snapshot file.bmp]\n"
+                     "       JerisLinkHost --audio-probe N [--log file]\n");
         return 64;
     }
     if (o.connectionSettings) return runSettings();
@@ -1325,10 +1704,16 @@ int main(int argc, char** argv) {
         logf("init FAIL com/mf");
         return 1;
     }
-    logf("JerisLinkHost %s (H3: capture + MF software H.264 + MR02 + SendInput + cursor shape + password)",
+    logf("JerisLinkHost %s (H4: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
+         "loopback Opus audio)",
          JERISLINK_VERSION_STRING);
     if (o.probe) {
         const int rc = runProbe(o);
+        MFShutdown();
+        return rc;
+    }
+    if (o.audioProbeSeconds > 0) {
+        const int rc = runAudioProbe(o.audioProbeSeconds);
         MFShutdown();
         return rc;
     }
@@ -1450,13 +1835,15 @@ int main(int argc, char** argv) {
     // voids every connection, a blacklisted address loses its own at once.
     static jlh::config::PolicyWatcher watcher(loc, [] { holder.tick(); });
     logf("listening control=tcp:%s:%u mrm1=udp:%s:%u video_to=<session viewer>:%u mode=%s auth=password "
-         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d",
+         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s",
          st.bindIp.c_str(), unsigned(kControlPort), st.bindIp.c_str(), unsigned(kMrm1Port), unsigned(kVideoPort),
-         plan.mode.c_str(), settings.whitelist.size(), o.fps, o.bitrateMbps, o.maxW, o.maxH);
+         plan.mode.c_str(), settings.whitelist.size(), o.fps, o.bitrateMbps, o.maxW, o.maxH,
+         o.audio ? "on_request" : "off");
     std::thread(controlListener, std::ref(st), ctl).detach();
     std::thread(mrm1Listener, std::ref(st), mrm1).detach();
     std::thread(cursorLoop, std::ref(st)).detach();
     std::thread(inputRetryLoop, std::ref(st)).detach();
+    if (o.audio) std::thread(audioLoop, std::ref(st)).detach();
     videoLoop(st);
     st.running = false;
     closesocket(ctl);

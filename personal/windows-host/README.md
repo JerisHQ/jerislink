@@ -1,4 +1,4 @@
-# JerisLink Windows host (H1 + H2 + H3, dev only)
+# JerisLink Windows host (H1 to H4, dev only)
 
 Phase H1 of the Windows host design (2026-11-27): capture the screen, encode
 H.264 with the Media Foundation software encoder and send it as MR02 to one
@@ -13,20 +13,25 @@ Phase H3: the connection password, as the macOS host v0.4.0 (PR-C) does it
 registry with the key under DPAPI, and a connection settings window. There
 is no mode without a password any more.
 
-Not in H1 to H3: secure desktop (UAC prompts, lock screen, sign-in screen),
-audio, clipboard, files, NACK/retransmit, ABR, HEVC, hardware encoders,
+Phase H4: the sound. What Windows plays goes to the viewer as Opus, the
+way the macOS host sends it, and keeps going when the output device
+changes or there is none (see Sound below).
+
+Not in H1 to H4: secure desktop (UAC prompts, lock screen, sign-in screen),
+clipboard, files, NACK/retransmit, ABR, HEVC, hardware encoders,
 service/installer. The viewer's requests for those are refused or ignored
 the way an older macOS host would.
 
-## Running (H3)
+## Running (H4)
 
 ```
 JerisLinkHost.exe --connection-settings
 JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--fps 30] [--bitrate 25] [--max-size 1920x1080]
                   [--capture auto|dda|gdi] [--log host.log] [--seconds N]
-                  [--snapshot frame.bmp]
+                  [--snapshot frame.bmp] [--no-audio]
 JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--snapshot frame.bmp]
+JerisLinkHost.exe --audio-probe N [--log probe.log]
 ```
 
 - Both the host and the settings window run elevated: the key is readable
@@ -45,6 +50,9 @@ JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--snapshot frame.bmp]
   next start.
 - `--probe` captures one frame, encodes ten and exits: a quick check that
   capture and the encoder work on this machine. It needs no password.
+- `--audio-probe N` checks the sound path for N seconds and exits (see
+  Sound). `--no-audio` sends no sound. Neither goes with `--probe` or
+  `--connection-settings`, nor with each other (exit 64).
 - `--snapshot` writes the captured frame as BMP (after 10 s of streaming,
   or at once with `--probe`).
 - Exit codes: 64 bad arguments, 77 not elevated, 78 no password, or the
@@ -193,6 +201,7 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 | 38400 | TCP on the bind address | MRC1 control: AUTH, transition probe, ping, video config, input, HOST_INFO |
 | 38412 | UDP on the bind address | MRM1: keyframe request, ping, pointer moves; cursor shape back (tagged) |
 | 38402 | UDP to the session viewer | MR02 video, 1200-byte packets plus the 8-byte tag |
+| the viewer's (MRM1 0x45) | UDP to the session viewer, from the video socket | H4: MRA1 v2 Opus sound, one packet per 10 ms plus the 8-byte tag |
 
 ## How it works
 
@@ -376,8 +385,8 @@ made, with other viewers on the same PC, after a port change and after a
 reconnect (`testLegacyTcpMoves` in `host_test.cpp`). The cost: with tcp a
 0.4.x viewer opens no MRM1 socket (`udp_plan.hpp`), so it gets no cursor
 shape and sends no keyframe requests (the host sends a keyframe every
-second, so a broken picture heals within about 1 s). NACK, ABR and audio
-are not in H2 either way. A viewer from this
+second, so a broken picture heals within about 1 s), and it never asks
+for sound (H4; see Sound). NACK and ABR are not in the host either way. A viewer from this
 build does not need the option: it names its socket with 0x27. This is
 the Windows host only; nothing changes for the macOS host.
 
@@ -386,7 +395,69 @@ keyframes, encode time, video send failures (`send_fail`, `send_err`),
 input and cursor counters, and (H3) the password and UDP counters
 (`auth_fail`, `auth_rejected`, `auth_old_viewer`, `auth_resume_refused`,
 `input_owner_voided`, `replaced`, `udp_no_session`, `udp_rejected`, `udp_bad_tag`, `udp_bad`,
-`udp_replay`, `udp_stale`, `udp_late_ok`, `pong_drops`, `udp_send_dropped`, `session_drops`).
+`udp_replay`, `udp_stale`, `udp_late_ok`, `pong_drops`, `udp_send_dropped`, `session_drops`),
+and (H4) the sound counters (`audio_requests`, `audio_ignored`, `audio_packets`,
+`audio_send_fail`, `audio_session_drops`, `audio_encode_err`, `audio_device_changes`).
+
+## Sound (H4)
+
+What Windows plays on the default output device goes to the viewer: WASAPI
+loopback in shared mode, 48 kHz stereo, Opus at 128 kbit/s in 10 ms
+packets, as MRA1 v2 datagrams sealed with the session tag. This is the
+format the macOS host sends, so the viewer needs no change and no new wire
+is added (`audio_core.hpp` has the layout).
+
+- Only when the viewer asks. The ACK of VIDEO_CONFIG carries flag 0x80
+  (the host has sound); the viewer then asks with MRM1 0x45 once a second
+  and names its sound port. Sound stops at once when the viewer says stop
+  or another session takes over, and 10 s after the last request (as the
+  macOS host).
+- The viewer asks over MRM1, so which viewer you use matters:
+
+  | Viewer | Sound | Mouse moves |
+  | --- | --- | --- |
+  | Store 0.4.1, default options | yes | no (it does not send 0x27) |
+  | 0.4.x with `--source-ip <host> --mouse-move-transport tcp` | no (no MRM1 socket, so it never asks) | yes |
+  | `Jerislink.exe` from the H2 hand-test package | yes | yes |
+
+- Silence: while nothing plays, a silent stream of the host's own (zeros,
+  never audible) keeps the device's mix running, so loopback keeps
+  delivering and the viewer gets one packet every 10 ms whether anything
+  plays or not.
+- Another output device: the host follows the default device. A switch in
+  Sound settings, a headset plugged in, or the device going away or being
+  disabled reopens the capture on the new default at once (Windows tells
+  the host; it also checks once a second). The next packet carries the
+  restart flag, so the viewer resyncs.
+- No output device at all: nothing can be captured, so the host sends
+  silence on its own clock. The connection and the sound stream stay up,
+  and the first device that appears is used (at once when Windows reports
+  it, otherwise within 2 s).
+- The host never changes the volume, mutes or takes a device exclusively.
+  Volume and mute on the viewer side are the viewer's.
+- Unlike the macOS host, the bit rate does not adapt and no share of the
+  video bit rate is set aside for sound (there is no ABR on this host
+  yet). 128 kbit/s is about 0.13 Mbit/s next to 25 Mbit/s of video.
+- `--no-audio`: the ACK leaves out 0x80 and requests are ignored (logged
+  as `audio.request_ignored reason=no_audio`).
+- `--audio-probe N` checks the sound path without a viewer, for N seconds
+  (1 to 600): loopback (or silence with no device) through Opus and MRA1 v2
+  over UDP on 127.0.0.1 into the viewer's own parser and jitter buffer
+  (`../windows-client/audio_jitter.hpp`), which decodes it. A
+  `probe.audio tick` line each second shows the captured level, packets
+  sent and received, the decoded level, loss, late packets, underruns,
+  concealed frames, decode errors and device changes. It ends with
+  `probe.audio result=ok` (exit 0: every packet sent came back, parsed and
+  decoded) or `result=FAIL` (exit 1; 3 if it could not start). It needs no
+  password and opens nothing on the network.
+
+Log lines: `audio.ready`, `audio.request` (start, moved, stop),
+`audio.start viewer=... gen=...`, `audio.stop reason=viewer|timeout|session`,
+`audio.capture open device="..." mix=...`,
+`audio.device_changed reason=... from="..." to="..."`, `audio.no_device`,
+`audio.capture FAIL`, and every 5 s while sound is sent an `audio.levels`
+line (device, captured level, Opus kbit/s, packets, silent blocks,
+glitches, device changes).
 
 ## Build
 
@@ -395,13 +466,22 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 build\Release\JerisLinkHostTest.exe
 build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
+build\Release\JerisLinkHost.exe --audio-probe 3
 ```
+
+The build compiles the vendored libopus (`../third_party/opus`) the same
+way the viewer does.
 
 `JerisLinkHostTest` checks the wire formats against the viewer's own
 parsers (`../windows-client/video_receiver.hpp`, `h264_nal_summary.hpp`,
-`host_info.hpp`) and key codes (`keymap.hpp`), input decoding, pointer
-mapping, the colour values, and on Windows a loopback through the real MF
-encoder. It injects no input.
+`host_info.hpp`, H4: `audio_jitter.hpp`) and key codes (`keymap.hpp`),
+input decoding, pointer mapping, the colour values, (H4) the sound: MRA1
+v2 against the viewer's parser, a tone in uneven blocks through the Opus
+pipeline into the viewer's jitter buffer (level and channels kept, no
+loss), the restart flag, silence, sample format conversion, the 0x45
+request and its timeout, and the silence clock, and on Windows a loopback
+through the real MF encoder. It injects no input and opens no sound
+device.
 
 `JerisLinkHostAuthTest` (H3) checks the password exchange against
 `../protocol/auth_vectors.json`, CNG against the portable HMAC, the

@@ -1,10 +1,12 @@
-// JerisLink Windows host, H1 and H2 tests.
+// JerisLink Windows host, H1 to H4 tests.
 //
 // Wire formats against the viewer's own parsers (video_receiver.hpp,
-// h264_nal_summary.hpp, host_info.hpp) and key codes (keymap.hpp), colour
-// conversion values, and on Windows a loopback: synthetic frames -> the
-// real MF software encoder -> MR02 -> jl::VideoReceiver -> an IDR access
-// unit with SPS of the right size. Nothing here injects input.
+// h264_nal_summary.hpp, host_info.hpp, H4: audio_jitter.hpp) and key codes
+// (keymap.hpp), colour conversion values, H4: captured sound through the
+// Opus pipeline into the viewer's jitter buffer, which decodes it, and on
+// Windows a loopback: synthetic frames -> the real MF software encoder ->
+// MR02 -> jl::VideoReceiver -> an IDR access unit with SPS of the right
+// size. Nothing here injects input or opens a sound device.
 
 #include "color_convert.hpp"
 #include "host_protocol.hpp"
@@ -14,6 +16,9 @@
 #include "../windows-client/host_info.hpp"
 #include "../windows-client/keymap.hpp"
 #include "../windows-client/video_receiver.hpp"
+// H4
+#include "audio_core.hpp"
+#include "../windows-client/audio_jitter.hpp"
 
 #ifdef _WIN32
 #include "encoder_mf.hpp"
@@ -25,8 +30,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -187,6 +194,19 @@ static void testVideoConfig() {
     }
     d = jlh::decideVideoConfig(autoReq, 5, 25, 1920, 1080);
     CHECK(!d.accepted);
+    // H4: with audio on, an accepted ACK says so (0x80, which the viewer
+    // reads as hostSupportsAudio); a refusal never does, and --no-audio
+    // (audio false) leaves it as before.
+    d = jlh::decideVideoConfig(autoReq, 6, 25, 1920, 1080, true);
+    CHECK(d.accepted && d.ack[3] == (0x08 | 0x80));
+    d = jlh::decideVideoConfig(hevc, 6, 25, 0, 0, true);
+    CHECK(d.accepted && d.ack[3] == (0x04 | 0x01 | 0x80));
+    for (const uint8_t* p : {noH264, badCodec, badRate, badVer}) {
+        d = jlh::decideVideoConfig(p, 6, 25, 1920, 1080, true);
+        CHECK(!d.accepted && !(d.ack[3] & 0x80));
+    }
+    d = jlh::decideVideoConfig(autoReq, 6, 25, 1920, 1080, false);
+    CHECK(d.accepted && d.ack[3] == 0x08);
 }
 
 static void testMrm1() {
@@ -199,7 +219,7 @@ static void testMrm1() {
     CHECK(m && m->type == 0x43);
     CHECK(!jlh::parseMrm1(ping, 17));
     // Types the host does not handle never reach host state, whatever their size.
-    for (uint8_t type : {uint8_t(0x41), uint8_t(0x42), uint8_t(0x44), uint8_t(0x45), uint8_t(0x99)}) {
+    for (uint8_t type : {uint8_t(0x41), uint8_t(0x42), uint8_t(0x44), uint8_t(0x99)}) {
         uint8_t other[32] = {'M', 'R', 'M', '1', 1, type, 0, 0, 0, 1};
         for (size_t n : {size_t(10), size_t(18), size_t(32)}) CHECK(!jlh::parseMrm1(other, n));
     }
@@ -211,6 +231,24 @@ static void testMrm1() {
     CHECK(m && m->type == 0x24 && m->seq == 0x80000005u && m->nx == 0x1234 && m->ny == 0xFFFF);
     for (size_t n : {size_t(10), size_t(13), size_t(18)}) {
         uint8_t other[18] = {'M', 'R', 'M', '1', 1, 0x24, 0, 0, 0, 1};
+        CHECK(!jlh::parseMrm1(other, n));
+    }
+    // H4: 0x45 audio request, exactly 13 bytes: flags, then the viewer's
+    // audio port big-endian (the Mac parseAudioRequest). Asking for audio
+    // to port 0 is malformed; flags 0 (stop) carries port 0.
+    const uint8_t aud[13] = {'M', 'R', 'M', '1', 1, 0x45, 0, 0, 0, 7, 0x03, 0x9C, 0x41};
+    m = jlh::parseMrm1(aud, 13);
+    CHECK(m && m->type == 0x45 && m->seq == 7 && m->audioFlags == 0x03 && m->audioPort == 0x9C41);
+    const uint8_t audStop[13] = {'M', 'R', 'M', '1', 1, 0x45, 0, 0, 0, 8, 0x00, 0, 0};
+    m = jlh::parseMrm1(audStop, 13);
+    CHECK(m && m->type == 0x45 && m->audioFlags == 0 && m->audioPort == 0);
+    const uint8_t audPort0[13] = {'M', 'R', 'M', '1', 1, 0x45, 0, 0, 0, 9, 0x03, 0, 0};
+    CHECK(!jlh::parseMrm1(audPort0, 13));
+    const uint8_t audNoOpus[13] = {'M', 'R', 'M', '1', 1, 0x45, 0, 0, 0, 10, 0x01, 0x9C, 0x41};
+    m = jlh::parseMrm1(audNoOpus, 13);  // parses; RequestState ignores it
+    CHECK(m && m->audioFlags == 0x01);
+    for (size_t n : {size_t(10), size_t(12), size_t(14), size_t(18)}) {
+        uint8_t other[18] = {'M', 'R', 'M', '1', 1, 0x45, 0, 0, 0, 1, 0x03, 0x9C, 0x41};
         CHECK(!jlh::parseMrm1(other, n));
     }
     const auto pong = jlh::mrm1Pong(ping, 18);
@@ -2682,6 +2720,290 @@ static void testColor() {
     CHECK(dst[0] == 16 && dst[1] == 235 && dst[2] == 16 && dst[3] == 235);
 }
 
+// ------------------------------------------------------------------ H4 audio
+
+// The host's MRA1 v2 against the viewer's parser and constants.
+static void testMra1Layout() {
+    namespace ha = jlh::audio;
+    namespace va = jl::audio;
+    CHECK(ha::kHeaderBytes == va::kHeaderBytes && ha::kMaxOpusPayload == va::kMaxOpusPayload);
+    CHECK(ha::kVersionOpus == va::kVersionOpus && ha::kFlagRestart == va::kFlagRestart);
+    CHECK(ha::kRequestEnable == va::kRequestEnable && ha::kRequestOpus == va::kRequestOpus);
+    CHECK(ha::kFramesPerPacket == va::kOpusFramesPerPacket && ha::kSampleRate == va::kSampleRate &&
+          ha::kChannels == va::kChannels);
+
+    const uint8_t opus[3] = {0xF8, 0xFF, 0xFE};
+    uint8_t pkt[ha::kMaxPacketBytes];
+    size_t n = ha::writeMra1Opus(pkt, sizeof(pkt), 0xA1B2C3D4u, 0x0102030405060708ull, ha::kFlagRestart, 480, opus, 3);
+    CHECK(n == 23);
+    const uint8_t head[20] = {'M', 'R', 'A', '1', 2, 0x01, 0xA1, 0xB2, 0xC3, 0xD4,
+                              1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0xE0};
+    CHECK(std::memcmp(pkt, head, 20) == 0 && std::memcmp(pkt + 20, opus, 3) == 0);
+    va::Mra1Packet p;
+    CHECK(va::parseMra1(pkt, n, p));
+    CHECK(p.version == 2 && p.flags == 1 && p.seq == 0xA1B2C3D4u && p.captureUs == 0x0102030405060708ull &&
+          p.frames == 480 && p.payloadBytes == 3 && p.payload == pkt + 20);
+
+    // Payload limits: empty and over 1275 bytes are never written; 1275 is.
+    std::vector<uint8_t> big(ha::kMaxOpusPayload + 1, 0x55);
+    CHECK(ha::writeMra1Opus(pkt, sizeof(pkt), 1, 0, 0, 480, big.data(), 0) == 0);
+    CHECK(ha::writeMra1Opus(pkt, sizeof(pkt), 1, 0, 0, 480, big.data(), big.size()) == 0);
+    n = ha::writeMra1Opus(pkt, sizeof(pkt), 1, 0, 0, 480, big.data(), ha::kMaxOpusPayload);
+    CHECK(n == ha::kMaxPacketBytes && va::parseMra1(pkt, n, p) && p.payloadBytes == ha::kMaxOpusPayload);
+    CHECK(ha::writeMra1Opus(pkt, 22, 1, 0, 0, 480, opus, 3) == 0);  // no room
+}
+
+// RMS of one channel of interleaved stereo s16, dBFS.
+static double channelDb(const std::vector<int16_t>& pcm, size_t fromFrame, size_t toFrame, int ch) {
+    double sum = 0;
+    for (size_t i = fromFrame; i < toFrame; ++i) {
+        const double v = pcm[i * 2 + size_t(ch)] / 32768.0;
+        sum += v * v;
+    }
+    const size_t n = toFrame - fromFrame;
+    return jlh::audio::LevelMeter::dbfs(n ? std::sqrt(sum / double(n)) : 0);
+}
+
+// Feeds `packets` (MRA1 datagrams) one per 10 ms into the viewer's jitter
+// buffer and plays 480 frames after each, as the viewer's output would.
+static std::vector<int16_t> playThroughViewer(jl::audio::JitterBuffer& jb,
+                                              const std::vector<std::vector<uint8_t>>& packets) {
+    std::vector<int16_t> out;
+    int16_t buf[480 * 2];
+    for (const auto& d : packets) {
+        jl::audio::Mra1Packet p;
+        CHECK(jl::audio::parseMra1(d.data(), d.size(), p));
+        jb.push(p, p.captureUs + 30'000);
+        jb.pull(buf, 480);
+        out.insert(out.end(), buf, buf + 960);
+    }
+    return out;
+}
+
+// One second of a tone (left 1 kHz at -6 dBFS peak, right 500 Hz at
+// -18 dBFS peak), handed over in uneven blocks as WASAPI does, comes out of
+// the viewer's Opus decoder at the same level on the same side.
+static void testAudioPipelineThroughViewer() {
+    namespace ha = jlh::audio;
+    const size_t total = 48000;
+    std::vector<int16_t> pcm(total * 2);
+    const double pi = 3.14159265358979323846;
+    for (size_t i = 0; i < total; ++i) {
+        pcm[i * 2] = int16_t(std::lround(0.5 * 32767 * std::sin(2 * pi * 1000 * double(i) / 48000)));
+        pcm[i * 2 + 1] = int16_t(std::lround(0.125 * 32767 * std::sin(2 * pi * 500 * double(i) / 48000)));
+    }
+    ha::Pipeline pipe;
+    std::string err;
+    CHECK(pipe.open(err));
+    CHECK(pipe.lookaheadFrames() > 0 && pipe.lookaheadFrames() < 1000);
+    pipe.setFirstSeq(0xFFFFFFF0u);  // wraps on the way
+    CHECK(pipe.restartPending());
+    std::vector<std::vector<uint8_t>> packets;
+    const uint64_t t0 = 5'000'000;
+    const size_t blocks[] = {441, 97, 1000, 13, 480, 960, 7, 2001};
+    size_t done = 0, b = 0;
+    uint64_t payload = 0;
+    while (done < total) {
+        const size_t f = std::min(blocks[b++ % (sizeof(blocks) / sizeof(blocks[0]))], total - done);
+        pipe.push(pcm.data() + done * 2, f, t0 + uint64_t(done) * 1'000'000 / 48000, false,
+                  [&](const uint8_t* d, size_t m) {
+                      packets.emplace_back(d, d + m);
+                      payload += m - ha::kHeaderBytes;
+                  });
+        done += f;
+    }
+    CHECK(packets.size() == 100 && pipe.packets() == 100 && pipe.encodeErrors() == 0);
+    CHECK(pipe.payloadBytes() == payload && pipe.takeWindowPayloadBytes() == payload &&
+          pipe.takeWindowPayloadBytes() == 0);
+    CHECK(!pipe.restartPending() && pipe.lastSeq() == 0xFFFFFFF0u + 100u);
+    for (size_t k = 0; k < packets.size(); ++k) {
+        jl::audio::Mra1Packet p;
+        const auto& d = packets[k];
+        if (!jl::audio::parseMra1(d.data(), d.size(), p)) {
+            CHECK(false);
+            continue;
+        }
+        CHECK(p.version == 2 && p.frames == 480);
+        CHECK(p.seq == uint32_t(0xFFFFFFF0u + 1u + uint32_t(k)));
+        CHECK(p.flags == (k == 0 ? 0x01 : 0x00));
+        CHECK(p.captureUs == t0 + uint64_t(k) * 10'000);
+        CHECK(opus_packet_get_nb_channels(p.payload) == 2);
+        CHECK(opus_packet_get_nb_samples(p.payload, opus_int32(p.payloadBytes), 48000) == 480);
+    }
+    const auto lvl = pipe.takeLevel();
+    CHECK(lvl.frames == total && std::fabs(lvl.peakDb - (-6.02)) < 0.1);
+    CHECK(pipe.takeLevel().frames == 0);
+
+    jl::audio::JitterBuffer jb;
+    const auto out = playThroughViewer(jb, packets);
+    const auto st = jb.stats();
+    CHECK(st.codec == 2 && st.packetFrames == 480 && st.packetsRx == 100);
+    CHECK(st.decodeErrors == 0 && st.lost == 0 && st.late == 0 && st.underruns == 0 && st.resets == 0 &&
+          st.plcFrames == 0);
+    // Skip the prebuffer and the codec delay at the start, the buffered tail at the end.
+    const double l = channelDb(out, 9600, 43200, 0), r = channelDb(out, 9600, 43200, 1);
+    const double wantL = 20 * std::log10(0.5 / std::sqrt(2.0)), wantR = 20 * std::log10(0.125 / std::sqrt(2.0));
+    CHECK(std::fabs(l - wantL) < 1.0);
+    CHECK(std::fabs(r - wantR) < 1.0);
+    std::printf("audio loopback packets=%zu opus_bytes=%llu kbps=%.0f decoded_l=%.2f dBFS (want %.2f) "
+                "decoded_r=%.2f dBFS (want %.2f)\n",
+                packets.size(), (unsigned long long)payload, double(payload) * 8 / 1000, l, wantL, r, wantR);
+}
+
+// A discontinuity drops the partial packet, starts the encoder over and
+// flags the next packet, which makes the viewer resync; silence (no
+// device) is encoded and plays as silence.
+static void testAudioRestart() {
+    namespace ha = jlh::audio;
+    ha::Pipeline pipe;
+    std::string err;
+    CHECK(pipe.open(err));
+    pipe.setFirstSeq(41);
+    std::vector<int16_t> tone(2000 * 2);
+    for (size_t i = 0; i < 2000; ++i) tone[i * 2] = tone[i * 2 + 1] = int16_t((i % 48) < 24 ? 8000 : -8000);
+    std::vector<std::vector<uint8_t>> packets;
+    auto emit = [&](const uint8_t* d, size_t m) { packets.emplace_back(d, d + m); };
+    pipe.push(tone.data(), 700, 1'000'000, false, emit);  // one packet, 220 frames left over
+    CHECK(packets.size() == 1);
+    pipe.push(tone.data(), 300, 2'000'000, true, emit);  // the 220 go; 300 pending from 2 s
+    CHECK(packets.size() == 1 && pipe.restartPending());
+    pipe.push(tone.data() + 600, 180, 2'006'250, false, emit);
+    CHECK(packets.size() == 2);
+    pipe.push(tone.data(), 480, 2'010'000, false, emit);
+    CHECK(packets.size() == 3);
+    std::vector<jl::audio::Mra1Packet> p(packets.size());
+    for (size_t k = 0; k < packets.size(); ++k) CHECK(jl::audio::parseMra1(packets[k].data(), packets[k].size(), p[k]));
+    CHECK(p[0].seq == 42 && p[0].flags == 1 && p[0].captureUs == 1'000'000);
+    CHECK(p[1].seq == 43 && p[1].flags == 1 && p[1].captureUs == 2'000'000);
+    CHECK(p[2].seq == 44 && p[2].flags == 0 && p[2].captureUs == 2'010'000);
+
+    // Silence, as the host makes it with no device: still one packet per
+    // 10 ms, decoded as silence.
+    std::vector<int16_t> zeros(4800 * 2);
+    ha::PcmFormat f;
+    CHECK(ha::toStereoS16(nullptr, 4800, f, zeros.data()));
+    pipe.push(zeros.data(), 4800, 2'020'000, true, emit);
+    CHECK(packets.size() == 13 && pipe.encodeErrors() == 0);
+    for (size_t k = 3; k < packets.size(); ++k) {
+        jl::audio::Mra1Packet q;
+        CHECK(jl::audio::parseMra1(packets[k].data(), packets[k].size(), q));
+        CHECK(q.flags == (k == 3 ? 1 : 0) && q.captureUs == 2'020'000 + uint64_t(k - 3) * 10'000);
+    }
+    jl::audio::JitterBuffer jb;
+    const auto out = playThroughViewer(jb, packets);
+    const auto st = jb.stats();
+    CHECK(st.decodeErrors == 0 && st.resets == 2);  // the two restarts after the first packet
+    CHECK(channelDb(out, out.size() / 2 - 2400, out.size() / 2, 0) < -60);  // the silent tail
+}
+
+static void testAudioLevelMeter() {
+    jlh::audio::LevelMeter m;
+    auto e = m.take();
+    CHECK(e.frames == 0 && e.rmsDb == -120 && e.peakDb == -120);
+    std::vector<int16_t> sq(960);
+    for (size_t i = 0; i < sq.size(); ++i) sq[i] = (i / 2) % 2 ? int16_t(-16384) : int16_t(16384);
+    m.add(sq.data(), 480);
+    auto l = m.take();
+    CHECK(l.frames == 480 && std::fabs(l.rmsDb - (-6.02)) < 0.01 && std::fabs(l.peakDb - (-6.02)) < 0.01);
+    CHECK(m.take().frames == 0);
+    CHECK(jlh::audio::LevelMeter::dbfs(1e-9) == -120 && jlh::audio::LevelMeter::dbfs(-1) == -120);
+}
+
+static void testAudioConvert() {
+    namespace ha = jlh::audio;
+    int16_t out[12];
+    // 32-bit float stereo (what Windows hands over with AUTOCONVERTPCM).
+    const float fs[6] = {0.5f, -0.5f, 1.5f, std::nanf(""), -2.0f, 0.0f};
+    ha::PcmFormat f{2, 32, true, 8};
+    CHECK(ha::toStereoS16(reinterpret_cast<const uint8_t*>(fs), 3, f, out));
+    CHECK(out[0] == 16384 && out[1] == -16384 && out[2] == 32767 && out[3] == 0 && out[4] == -32767 && out[5] == 0);
+    // Mono to both sides.
+    const float mono[2] = {0.25f, -1.0f};
+    CHECK(ha::toStereoS16(reinterpret_cast<const uint8_t*>(mono), 2, ha::PcmFormat{1, 32, true, 4}, out));
+    CHECK(out[0] == 8192 && out[1] == 8192 && out[2] == -32767 && out[3] == -32767);
+    // 5.1: front left and front right.
+    const float six[6] = {0.1f, 0.2f, 0.9f, 0.9f, 0.9f, 0.9f};
+    CHECK(ha::toStereoS16(reinterpret_cast<const uint8_t*>(six), 1, ha::PcmFormat{6, 32, true, 24}, out));
+    CHECK(out[0] == 3277 && out[1] == 6553);
+    // 16-bit, 24-bit and 32-bit integer: the top 16 bits.
+    const uint8_t s16[4] = {0x34, 0x12, 0xCC, 0xED};
+    CHECK(ha::toStereoS16(s16, 1, ha::PcmFormat{2, 16, false, 4}, out));
+    CHECK(out[0] == 0x1234 && out[1] == int16_t(0xEDCC));
+    const uint8_t s24[6] = {0x00, 0x34, 0x12, 0xFF, 0x00, 0x80};
+    CHECK(ha::toStereoS16(s24, 1, ha::PcmFormat{2, 24, false, 6}, out));
+    CHECK(out[0] == 0x1234 && out[1] == -32768);
+    const uint8_t s32[8] = {0, 0, 0x34, 0x12, 0xFF, 0xFF, 0xFF, 0x7F};
+    CHECK(ha::toStereoS16(s32, 1, ha::PcmFormat{2, 32, false, 8}, out));
+    CHECK(out[0] == 0x1234 && out[1] == 32767);
+    // No data: silence.
+    std::fill(out, out + 12, int16_t(7));
+    CHECK(ha::toStereoS16(nullptr, 6, f, out));
+    CHECK(std::all_of(out, out + 12, [](int16_t v) { return v == 0; }));
+    // Formats it does not take.
+    for (const ha::PcmFormat& bad : {ha::PcmFormat{2, 16, true, 4}, ha::PcmFormat{2, 32, true, 6},
+                                     ha::PcmFormat{0, 32, true, 0}, ha::PcmFormat{33, 32, true, 132},
+                                     ha::PcmFormat{2, 20, false, 5}, ha::PcmFormat{2, 24, false, 8}}) {
+        CHECK(!ha::convertible(bad));
+        CHECK(!ha::toStereoS16(s16, 1, bad, out));
+    }
+}
+
+// 0x45 bookkeeping: on, refreshed, moved, timed out, stopped, another session.
+static void testAudioRequest() {
+    using RS = jlh::audio::RequestState;
+    CHECK(jlh::audio::kRequestTimeoutMs == 10'000);
+    RS r;
+    auto w = r.poll(0, 5);
+    CHECK(!w.on && w.why == RS::Off::None);
+    CHECK(r.note(0x03, 40001, 5, 1000) == RS::Noted::Started);
+    w = r.poll(1500, 5);
+    CHECK(w.on && w.port == 40001 && w.gen == 5);
+    CHECK(r.note(0x03, 40001, 5, 2000) == RS::Noted::Refreshed);
+    CHECK(r.poll(12000, 5).on);  // 10 s after the last request
+    w = r.poll(12001, 5);
+    CHECK(!w.on && w.why == RS::Off::Timeout);
+    CHECK(r.note(0x03, 40001, 5, 13000) == RS::Noted::Started);
+    CHECK(r.note(0x03, 40002, 5, 13500) == RS::Noted::Moved);
+    CHECK(r.poll(13500, 5).port == 40002);
+    CHECK(r.note(0x01, 40003, 5, 14000) == RS::Noted::NotOpus);  // ignored: still Opus to 40002
+    w = r.poll(14000, 5);
+    CHECK(w.on && w.port == 40002);
+    // Another session (or none) ends it; the old session's request does not carry over.
+    w = r.poll(14000, 6);
+    CHECK(!w.on && w.why == RS::Off::Session);
+    CHECK(!r.poll(14001, 5).on);
+    CHECK(r.note(0x03, 40002, 6, 15000) == RS::Noted::Started);
+    CHECK(r.note(0x03, 40002, 7, 15100) == RS::Noted::Moved);  // a new session asks
+    CHECK(r.poll(15100, 7).on);
+    CHECK(r.note(0x00, 0, 7, 16000) == RS::Noted::Stopped);
+    w = r.poll(16000, 7);
+    CHECK(!w.on && w.why == RS::Off::Viewer);
+    CHECK(r.poll(30000, 0).why == RS::Off::Viewer);  // nothing new to say
+    CHECK(std::string(jlh::audio::offName(RS::Off::Timeout)) == "timeout" &&
+          std::string(jlh::audio::offName(RS::Off::Session)) == "session" &&
+          std::string(jlh::audio::offName(RS::Off::Viewer)) == "viewer" &&
+          std::string(jlh::audio::offName(RS::Off::None)) == "none");
+}
+
+static void testSilenceClock() {
+    jlh::audio::SilenceClock c;
+    uint64_t first = 0;
+    CHECK(c.due(1'000'000, first) == 0 && !c.running());
+    c.start(1'000'000);
+    CHECK(c.running() && c.due(1'000'000, first) == 0);
+    CHECK(c.due(1'010'000, first) == 480 && first == 1'000'000);
+    CHECK(c.due(1'015'000, first) == 240 && first == 1'010'000);
+    CHECK(c.due(1'015'000, first) == 0);
+    CHECK(c.due(1'015'010, first) == 0);  // under one frame
+    // A stalled thread gets the last 200 ms, ending now.
+    CHECK(c.due(3'015'000, first) == 9600 && first == 2'815'000);
+    CHECK(c.due(3'025'000, first) == 480 && first == 3'015'000);
+    c.stop();
+    CHECK(c.due(4'000'000, first) == 0);
+    c.start(10'000'000);
+    CHECK(c.due(10'010'000, first) == 480 && first == 10'000'000);
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -2773,6 +3095,13 @@ int main() {
     testTaskManagerChord();
     testAnnexB();
     testColor();
+    testMra1Layout();
+    testAudioPipelineThroughViewer();
+    testAudioRestart();
+    testAudioLevelMeter();
+    testAudioConvert();
+    testAudioRequest();
+    testSilenceClock();
 #ifdef _WIN32
     testEncoderLoopback();
 #endif
