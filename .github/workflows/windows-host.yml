@@ -21,7 +21,7 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
-      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, MF software encoder loopback)
+      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the GDI pipeline's one-frame hand-off, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
@@ -45,7 +45,15 @@ jobs:
             @('--audio-probe', 64),
             @('--audio-probe 3 --no-audio', 64),
             @('--audio-probe 3 --probe', 64),
-            @('--audio-probe 3 --connection-settings', 64)
+            @('--audio-probe 3 --connection-settings', 64),
+            @('--gdi-captureblt maybe', 64),
+            @('--gdi-captureblt', 64),
+            @('--video-bench 0', 64),
+            @('--video-bench 121', 64),
+            @('--video-bench', 64),
+            @('--video-bench 3 --probe', 64),
+            @('--video-bench 3 --audio-probe 3', 64),
+            @('--video-bench 3 --connection-settings', 64)
           )
           foreach ($c in $cases) {
             $a = @()
@@ -64,6 +72,22 @@ jobs:
           & $exe --audio-probe 3
           $code = $LASTEXITCODE
           if ($code -ne 0) { throw "audio probe exit $code (0 = every packet sent came back, parsed and decoded)" }
+          exit 0
+      - name: Video bench (GDI, CAPTUREBLT on then off; each runs the old serial loop and then the threaded pipeline through capture, NV12, the MF encoder and the pacer, nothing sent; needs no password)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          foreach ($blt in @('on', 'off')) {
+            $out = & $exe --capture gdi --gdi-captureblt $blt --video-bench 8
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) { throw "video bench captureblt=$blt exit $code (2 capture, 3 encoder, 4 no frame)" }
+            foreach ($p in @('serial', 'threaded')) {
+              $line = $out | Where-Object { $_ -match "bench.result pipeline=$p backend=gdi captureblt=$blt " }
+              if (-not $line) { throw "no bench.result line for pipeline=$p captureblt=$blt" }
+              if ($line -notmatch ' sent=([0-9]+) ' -or [int]$Matches[1] -lt 1) { throw "pipeline=$p captureblt=$blt sent no frame" }
+            }
+          }
           exit 0
       - uses: actions/upload-artifact@v4
         with:
