@@ -32,7 +32,8 @@
 //                     [--no-audio]
 //   JerisLinkHost.exe --connection-settings
 //   JerisLinkHost.exe --probe [--capture ...] [--snapshot file.bmp]
-//   JerisLinkHost.exe --audio-probe N [--log file]
+//   JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
+//                     [--log file]
 //
 // Runs elevated (the key is readable by SYSTEM and Administrators only).
 // Ports as the macOS host: control TCP 38400, MRM1 UDP 38412 on the bind
@@ -127,6 +128,9 @@ struct Options {
     jlh::CaptureMode capture = jlh::CaptureMode::Auto;
     bool audio = true;          // H4: --no-audio turns it off
     int audioProbeSeconds = 0;  // H4: --audio-probe N
+    // Pepper's H4 review, item 1: --audio-probe-keepalive-fault FROM-TO,
+    // seconds into the probe while the silent render stream acts as broken.
+    int audioFaultFrom = -1, audioFaultTo = -1;
 };
 
 std::mutex gLogMutex;
@@ -187,6 +191,15 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
                 return false;
             }
         }
+        else if (k == "--audio-probe-keepalive-fault") {
+            if (!val(v)) return false;
+            char tail = 0;
+            if (std::sscanf(v.c_str(), "%d-%d%c", &o.audioFaultFrom, &o.audioFaultTo, &tail) != 2 ||
+                o.audioFaultFrom < 0 || o.audioFaultTo <= o.audioFaultFrom) {
+                err = "--audio-probe-keepalive-fault takes FROM-TO seconds, FROM < TO";
+                return false;
+            }
+        }
         else if (k == "--bind") { if (!val(o.bindIp)) return false; }
         else if (k == "--log") { if (!val(o.logPath)) return false; }
         else if (k == "--snapshot") { if (!val(o.snapshotPath)) return false; }
@@ -211,6 +224,10 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     }
     if (o.audioProbeSeconds > 0 && !o.audio) {
         err = "--audio-probe and --no-audio do not go together";
+        return false;
+    }
+    if (o.audioFaultTo > 0 && (o.audioProbeSeconds == 0 || o.audioFaultTo > o.audioProbeSeconds)) {
+        err = "--audio-probe-keepalive-fault goes only with --audio-probe N, TO at most N";
         return false;
     }
     if (o.probe || o.connectionSettings || o.audioProbeSeconds > 0) return true;
@@ -307,6 +324,9 @@ struct State {
     // the audio thread acts on it) and the audio counters.
     std::mutex audioMutex;
     jlh::audio::RequestState audioRequest;  // guarded by audioMutex
+    // Pepper's H4 review, item 2: what the MRM1 thread noted, logged by the
+    // audio thread (one line a second at most). Guarded by audioMutex.
+    jlh::audio::RequestLog audioRequestLog;
     std::atomic<uint64_t> audioRequests{0}, audioIgnored{0}, audioPackets{0}, audioSendFail{0},
         audioSessionDrops{0}, audioEncodeErr{0}, audioDeviceChanges{0};
 };
@@ -848,36 +868,22 @@ void mrm1Listener(State& st, SOCKET u) {
             // it came in; the audio thread sends to this viewer's address
             // and the port it names, until it says stop, stops repeating
             // it for 10 s, or the session moves (RequestState).
+            // Pepper's H4 review, item 2: this is the pointer's thread, so
+            // it only counts. The audio thread writes the lines
+            // (RequestLog, one a second at most); with --no-audio there is
+            // no audio thread and the stats line's audio_ignored counts
+            // them.
             const uint64_t k = ++st.audioRequests;
             if (!st.opt.audio) {
-                if (++st.audioIgnored <= 3) logf("audio.request_ignored peer=%s reason=no_audio", peer.c_str());
+                ++st.audioIgnored;
                 continue;
             }
-            jlh::audio::RequestState::Noted noted;
-            {
-                std::lock_guard<std::mutex> g(st.audioMutex);
-                noted = st.audioRequest.note(m->audioFlags, m->audioPort, sv.s->generation, msSinceStart());
-            }
-            switch (noted) {
-            case jlh::audio::RequestState::Noted::Started:
-            case jlh::audio::RequestState::Noted::Moved:
-                logf("audio.request peer=%s port=%u gen=%llu flags=0x%02x %s total=%llu", peer.c_str(),
-                     unsigned(m->audioPort), (unsigned long long)sv.s->generation, unsigned(m->audioFlags),
-                     noted == jlh::audio::RequestState::Noted::Started ? "start" : "moved", (unsigned long long)k);
-                break;
-            case jlh::audio::RequestState::Noted::Stopped:
-                logf("audio.request peer=%s stop total=%llu", peer.c_str(), (unsigned long long)k);
-                break;
-            case jlh::audio::RequestState::Noted::NotOpus:
-                // Every viewer that asks asks for Opus; s16 PCM (MRA1 v1,
-                // the Mac's A1) is not sent from here.
-                if (++st.audioIgnored <= 3)
-                    logf("audio.request_ignored peer=%s reason=not_opus flags=0x%02x", peer.c_str(),
-                         unsigned(m->audioFlags));
-                break;
-            case jlh::audio::RequestState::Noted::Refreshed:
-                break;
-            }
+            std::lock_guard<std::mutex> g(st.audioMutex);
+            const auto noted = st.audioRequest.note(m->audioFlags, m->audioPort, sv.s->generation, msSinceStart());
+            // Every viewer that asks asks for Opus; s16 PCM (MRA1 v1, the
+            // Mac's A1) is not sent from here.
+            if (noted == jlh::audio::RequestState::Noted::NotOpus) ++st.audioIgnored;
+            st.audioRequestLog.note(noted, from.sin_addr.s_addr, m->audioFlags, m->audioPort, sv.s->generation, k);
         }
     }
 }
@@ -1063,6 +1069,7 @@ void audioLoop(State& st) {
     uint16_t port = 0;
     sockaddr_in to{};
     uint64_t startPackets = 0;
+    jlh::audio::StreamLog streamLog;
     auto levelsAt = Clock::now();
     const auto send = [&](const uint8_t* p, size_t n) {
         auto sent = jlh::auth::DatagramSend::Failed;
@@ -1083,9 +1090,31 @@ void audioLoop(State& st) {
     };
     while (st.running) {
         jlh::audio::RequestState::Want w;
+        jlh::audio::RequestLog::Line req;
+        bool reqLine;
         {
             std::lock_guard<std::mutex> g(st.audioMutex);
             w = st.audioRequest.poll(msSinceStart(), st.broker->generation());
+            reqLine = st.audioRequestLog.take(msSinceStart(), req);
+        }
+        if (reqLine) {
+            // The MRM1 thread's requests since the last line (Pepper's H4
+            // review, item 2): written here, outside the lock.
+            in_addr peer{};
+            peer.s_addr = req.peer;
+            logf("audio.request start=%llu moved=%llu stop=%llu not_opus=%llu last=%s peer=%s port=%u gen=%llu "
+                 "flags=0x%02x total=%llu ignored_total=%llu",
+                 (unsigned long long)req.started, (unsigned long long)req.moved, (unsigned long long)req.stopped,
+                 (unsigned long long)req.notOpus, jlh::audio::notedName(req.last), ipString(peer).c_str(),
+                 unsigned(req.port), (unsigned long long)req.gen, unsigned(req.flags), (unsigned long long)req.total,
+                 (unsigned long long)st.audioIgnored.load());
+        }
+        jlh::audio::StreamLog::Folded folded;
+        if (streamLog.take(msSinceStart(), folded)) {
+            logf("audio.folded start=%llu moved=%llu stop=%llu last=%s now=%s port=%u gen=%llu packets=%llu",
+                 (unsigned long long)folded.starts, (unsigned long long)folded.moves,
+                 (unsigned long long)folded.stops, jlh::audio::streamKindName(folded.last), on ? "on" : "off",
+                 unsigned(port), (unsigned long long)gen, (unsigned long long)pipe.packets());
         }
         if (w.on) {
             sv.refresh(*st.broker);
@@ -1098,8 +1127,10 @@ void audioLoop(State& st) {
             if (on) {
                 on = false;
                 src.stop();
-                logf("audio.stop reason=%s packets=%llu", jlh::audio::offName(w.why),
-                     (unsigned long long)(pipe.packets() - startPackets));
+                if (streamLog.note(jlh::audio::StreamLog::Kind::Stop, msSinceStart())) {
+                    logf("audio.stop reason=%s packets=%llu", jlh::audio::offName(w.why),
+                         (unsigned long long)(pipe.packets() - startPackets));
+                }
             }
             tick.wait(50);
             continue;
@@ -1118,8 +1149,11 @@ void audioLoop(State& st) {
             (void)pipe.takeLevel();
             (void)pipe.takeWindowPayloadBytes();
             levelsAt = Clock::now() + std::chrono::seconds(5);
-            logf("audio.start viewer=%s:%u gen=%llu%s", sv.s->peerIp.c_str(), unsigned(port), (unsigned long long)gen,
-                 moved ? " moved=yes" : "");
+            if (streamLog.note(moved ? jlh::audio::StreamLog::Kind::Moved : jlh::audio::StreamLog::Kind::Start,
+                               msSinceStart())) {
+                logf("audio.start viewer=%s:%u gen=%llu%s", sv.s->peerIp.c_str(), unsigned(port),
+                     (unsigned long long)gen, moved ? " moved=yes" : "");
+            }
         }
         src.pump(sink);
         st.audioEncodeErr = pipe.encodeErrors();
@@ -1130,13 +1164,16 @@ void audioLoop(State& st) {
             const auto& s = src.stats();
             logf("audio.levels device=\"%s\" capturing=%s frames_5s=%llu rms_dbfs=%.1f peak_dbfs=%.1f "
                  "opus_kbps=%.1f packets=%llu captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
-                 "glitches=%llu device_changes=%llu keepalive=%s",
+                 "glitches=%llu device_changes=%llu keepalive=%s keepalive_lost=%llu keepalive_failures=%llu "
+                 "fill_frames=%llu fill_spans=%llu join_dropped=%llu",
                  src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
                  (unsigned long long)lv.frames, lv.rmsDb, lv.peakDb,
                  pipe.takeWindowPayloadBytes() * 8.0 / 5.0 / 1000.0, (unsigned long long)(pipe.packets() - startPackets),
                  (unsigned long long)s.capturedFrames, (unsigned long long)s.silenceFrames,
                  (unsigned long long)s.silentBlocks, (unsigned long long)s.glitches,
-                 (unsigned long long)s.deviceChanges, s.keepAlive ? "yes" : "no");
+                 (unsigned long long)s.deviceChanges, s.keepAlive ? "yes" : "no",
+                 (unsigned long long)s.keepAliveLost, (unsigned long long)s.keepAliveFailures,
+                 (unsigned long long)s.fillFrames, (unsigned long long)s.fillSpans, (unsigned long long)s.joinDropped);
         }
         tick.wait(5);
     }
@@ -1154,7 +1191,12 @@ void audioLoop(State& st) {
 // Exit 0 when packets went out and every one came back, parsed and decoded;
 // 1 otherwise; 3 when no sound path opens at all (COM, the device
 // enumerator, Opus, the sockets).
-int runAudioProbe(int seconds) {
+//
+// Pepper's H4 review, item 1: faultFrom..faultTo (seconds, -1: none) the
+// silent render stream acts as broken (LoopbackSource::setKeepAliveFault)
+// with the device still there. Then it also needs the stream let go and
+// back by the end, and no gap over 100 ms between packets sent.
+int runAudioProbe(int seconds, int faultFrom, int faultTo) {
     AudioThreadScope scope;
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -1187,8 +1229,16 @@ int runAudioProbe(int seconds) {
     jl::audio::JitterBuffer jb;
     jlh::audio::LevelMeter decoded;
     uint64_t sent = 0, sendFail = 0, received = 0, parseBad = 0, restarts = 0;
+    // The longest wait between two packets sent: this line's, the whole run's.
+    uint64_t lastSentUs = 0, lineGapUs = 0, maxGapUs = 0;
     const jlh::audio::LoopbackSource::Sink sink = [&](const int16_t* pcm, size_t frames, uint64_t us, bool disc) {
         pipe.push(pcm, frames, us, disc, [&](const uint8_t* p, size_t n) {
+            const uint64_t t = jlh::audio::LoopbackSource::nowUs();
+            if (lastSentUs) {
+                lineGapUs = std::max(lineGapUs, t - lastSentUs);
+                maxGapUs = std::max(maxGapUs, t - lastSentUs);
+            }
+            lastSentUs = t;
             if (sendto(tx, reinterpret_cast<const char*>(p), int(n), 0, reinterpret_cast<const sockaddr*>(&at),
                        sizeof(at)) == int(n))
                 ++sent;
@@ -1213,10 +1263,11 @@ int runAudioProbe(int seconds) {
         }
     };
     logf("probe.audio start seconds=%d to=127.0.0.1:%u codec=opus rate=%d channels=%d frames=%d kbps=%d "
-         "mmcss=%s timer=%s",
+         "mmcss=%s timer=%s keepalive_fault=%d-%d",
          seconds, unsigned(ntohs(at.sin_port)), jlh::audio::kSampleRate, jlh::audio::kChannels,
          jlh::audio::kFramesPerPacket, jlh::audio::kOpusBitrate / 1000, scope.mmcss ? "yes" : "no",
-         tick.highRes() ? "high_res" : "sleep");
+         tick.highRes() ? "high_res" : "sleep", faultFrom, faultTo);
+    bool fault = false;
     std::vector<int16_t> out(size_t(jl::audio::kOpusFramesPerPacket) * jl::audio::kChannels);
     const uint64_t t0 = jlh::audio::LoopbackSource::nowUs();
     const uint64_t end = t0 + uint64_t(seconds) * 1'000'000;
@@ -1231,7 +1282,8 @@ int runAudioProbe(int seconds) {
              "sent=%llu send_fail=%llu received=%llu bad=%llu restarts=%llu decoded_rms_dbfs=%.1f "
              "decoded_peak_dbfs=%.1f lost=%llu late=%llu underruns=%llu plc_frames=%llu decode_err=%llu "
              "encode_err=%llu buffered_ms=%.1f captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
-             "glitches=%llu device_changes=%llu no_device=%llu keepalive=%s keepalive_failures=%llu",
+             "glitches=%llu device_changes=%llu no_device=%llu keepalive=%s keepalive_failures=%llu "
+             "keepalive_lost=%llu fill_frames=%llu fill_spans=%llu join_dropped=%llu send_gap_max_ms=%.1f fault=%s",
              what, second, src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
              (unsigned long long)in.frames, in.rmsDb, in.peakDb, (unsigned long long)sent,
              (unsigned long long)sendFail, (unsigned long long)received, (unsigned long long)parseBad,
@@ -1241,11 +1293,21 @@ int runAudioProbe(int seconds) {
              (unsigned long long)s.capturedFrames, (unsigned long long)s.silenceFrames,
              (unsigned long long)s.silentBlocks, (unsigned long long)s.glitches, (unsigned long long)s.deviceChanges,
              (unsigned long long)s.noDevice, s.keepAlive ? "yes" : "no",
-             (unsigned long long)s.keepAliveFailures);
+             (unsigned long long)s.keepAliveFailures, (unsigned long long)s.keepAliveLost,
+             (unsigned long long)s.fillFrames, (unsigned long long)s.fillSpans, (unsigned long long)s.joinDropped,
+             lineGapUs / 1000.0, fault ? "on" : "off");
+        lineGapUs = 0;
     };
     for (;;) {
         const uint64_t now = jlh::audio::LoopbackSource::nowUs();
         if (now >= end) break;
+        const uint64_t sec = (now - t0) / 1'000'000;
+        const bool f = faultFrom >= 0 && sec >= uint64_t(faultFrom) && sec < uint64_t(faultTo);
+        if (f != fault) {
+            fault = f;
+            src.setKeepAliveFault(f);
+            logf("probe.audio keepalive_fault=%s t=%.3f", f ? "on" : "off", (now - t0) / 1e6);
+        }
         src.pump(sink);
         drain();
         // The viewer's device takes 10 ms at a time on its own clock.
@@ -1262,16 +1324,22 @@ int runAudioProbe(int seconds) {
         }
         tick.wait(5);
     }
+    const bool keepBack = src.stats().keepAlive;  // before stop() lets the device go
     src.stop();
     Sleep(50);  // the last datagrams on their way
     drain();
     const auto& j = jb.stats();
+    const auto& s = src.stats();
+    const bool faultOk = faultFrom < 0 || (s.keepAliveLost >= 1 && keepBack && maxGapUs < 100'000);
     const bool ok = sent > 0 && sendFail == 0 && received == sent && parseBad == 0 && j.decodeErrors == 0 &&
-                    pipe.encodeErrors() == 0;
+                    pipe.encodeErrors() == 0 && faultOk;
     ++second;
     line("end");
-    logf("probe.audio result=%s packets=%llu expected_about=%llu", ok ? "ok" : "FAIL", (unsigned long long)sent,
-         (unsigned long long)(uint64_t(seconds) * 100));
+    logf("probe.audio result=%s packets=%llu expected_about=%llu send_gap_max_ms=%.1f keepalive_fault=%s "
+         "keepalive_lost=%llu keepalive_back=%s fill_frames=%llu join_dropped=%llu",
+         ok ? "ok" : "FAIL", (unsigned long long)sent, (unsigned long long)(uint64_t(seconds) * 100),
+         maxGapUs / 1000.0, faultFrom < 0 ? "none" : faultOk ? "ok" : "FAIL", (unsigned long long)s.keepAliveLost,
+         keepBack ? "yes" : "no", (unsigned long long)s.fillFrames, (unsigned long long)s.joinDropped);
     closesocket(rx);
     closesocket(tx);
     WSACleanup();
@@ -1694,7 +1762,7 @@ int main(int argc, char** argv) {
                      "[--capture auto|dda|gdi] [--log file] [--seconds N] [--snapshot file.bmp] [--no-audio]\n"
                      "       JerisLinkHost --connection-settings\n"
                      "       JerisLinkHost --probe [--capture ...] [--snapshot file.bmp]\n"
-                     "       JerisLinkHost --audio-probe N [--log file]\n");
+                     "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n");
         return 64;
     }
     if (o.connectionSettings) return runSettings();
@@ -1714,7 +1782,7 @@ int main(int argc, char** argv) {
         return rc;
     }
     if (o.audioProbeSeconds > 0) {
-        const int rc = runAudioProbe(o.audioProbeSeconds);
+        const int rc = runAudioProbe(o.audioProbeSeconds, o.audioFaultFrom, o.audioFaultTo);
         MFShutdown();
         return rc;
     }

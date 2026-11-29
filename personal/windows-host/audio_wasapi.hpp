@@ -15,7 +15,11 @@
 // whether anything plays or not. Opening that stream can fail for a moment
 // right after a switch (AUDCLNT_E_DEVICE_IN_USE was seen on jenny-win01
 // when the default moved while a sound played): it is tried again once a
-// second while the capture runs.
+// second while the capture runs. Pepper's H4 review, item 1: a stream that
+// ran and then fails (topping it up returns an error) is released and
+// opened again the same way, and while it is down and loopback hands over
+// nothing, silence is made on this PC's clock with the capture still open
+// (jlh::audio::GapFill): the packets never stop.
 //
 // The default device follows Windows: a device switch (Sound settings, a
 // headset plugged in), a device that goes away or is disabled, or a
@@ -68,6 +72,10 @@ public:
         uint64_t silenceFrames = 0;  // made here while nothing could be captured
         bool keepAlive = false;      // the silent render stream runs
         uint64_t keepAliveFailures = 0;  // tries to open it that failed
+        uint64_t keepAliveLost = 0;      // it ran, then failed: released, opened again a second later
+        uint64_t fillFrames = 0;     // silence made while a capture was open but handed over nothing
+        uint64_t fillSpans = 0;      // times that began
+        uint64_t joinDropped = 0;    // captured frames dropped, their time already filled
     };
 
     explicit LoopbackSource(Log log);
@@ -93,13 +101,22 @@ public:
     // timeline.
     static uint64_t nowUs();
 
+    // --audio-probe-keepalive-fault only: while on, the silent render
+    // stream acts as broken (topping it up and opening it fail with
+    // E_FAIL), so the probe shows the stream released, the gap filled and
+    // the stream back once it is off. Never set by the host itself.
+    void setKeepAliveFault(bool on) { keepFault_ = on; }
+
 private:
     bool tryOpen(uint64_t now);
     void reopen(const char* reason, uint64_t now);
     void closeDevice();
     bool openKeepAlive();
-    void topUpKeepAlive();
+    long topUpKeepAlive();  // HRESULT
+    void loseKeepAlive(long hr, uint64_t now);
     long readAll(const Sink& sink);  // HRESULT
+    void handOn(const Sink& sink, const int16_t* pcm, size_t frames, uint64_t captureUs);
+    void handOnSilence(const Sink& sink, size_t frames, uint64_t firstUs);
     bool deviceActive();
     std::wstring defaultId();
     void fail(const char* step, long hr);
@@ -126,8 +143,11 @@ private:
     uint64_t nextDefaultCheckUs_ = 0;
     uint64_t nextKeepTryUs_ = 0;
     bool keepFailLogged_ = false;  // this capture's silent render stream failed and was logged
+    bool keepFault_ = false;
+    bool fillLogged_ = false;      // this capture's first gap fill was logged
     SilenceClock silence_;
-    std::vector<int16_t> buf_;
+    GapFill gap_;
+    std::vector<int16_t> buf_, zeros_;
     Stats st_;
 };
 

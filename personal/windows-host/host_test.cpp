@@ -3004,6 +3004,215 @@ static void testSilenceClock() {
     CHECK(c.due(10'010'000, first) == 480 && first == 10'000'000);
 }
 
+// Pepper's H4 review, item 1: GapFill's timeline. Loopback delivers, stops
+// (the silent render stream broke, nothing plays), comes back early, late,
+// all of it already filled, far away; a held-up thread; a new capture.
+static void testGapFill() {
+    namespace ha = jlh::audio;
+    CHECK(ha::GapFill::kStallUs == 30'000 && ha::GapFill::kLagUs == 20'000 && ha::GapFill::kJoinMaxUs == 200'000);
+    ha::GapFill g;
+    uint64_t first = 0;
+    bool restart = true;
+    g.reset(1'000'000);
+    auto j = g.captured(1'000'000, 480, 1'010'000);
+    CHECK(j.silence == 0 && j.skip == 0 && !j.restart && g.endUs() == 1'010'000);
+    CHECK(g.due(1'020'000, first, restart) == 0 && !restart && !g.filling());
+    CHECK(g.due(1'039'999, first, restart) == 0 && !g.filling());  // 30 ms since the block came: not yet
+    // Nothing for 30 ms: silence from the timeline's end to 20 ms before now.
+    CHECK(g.due(1'040'000, first, restart) == 480 && first == 1'010'000 && !restart);
+    CHECK(g.filling() && g.spans() == 1);
+    CHECK(g.due(1'045'000, first, restart) == 240 && first == 1'020'000);  // every pump while it lasts
+    CHECK(g.due(1'045'000, first, restart) == 0 && g.endUs() == 1'025'000);
+    // Back 5 ms after the filled end: 5 ms of silence first, then the block.
+    j = g.captured(1'030'000, 480, 1'050'000);
+    CHECK(j.silence == 240 && j.silenceUs == 1'025'000 && j.skip == 0 && !j.restart);
+    CHECK(!g.filling() && g.endUs() == 1'040'000);
+    // Stalls again; a block that starts 5 ms inside the fill loses those 5 ms.
+    CHECK(g.due(1'079'999, first, restart) == 0);
+    CHECK(g.due(1'080'000, first, restart) == 960 && first == 1'040'000 && g.spans() == 2);
+    j = g.captured(1'055'000, 480, 1'085'000);
+    CHECK(j.skip == 240 && j.silence == 0 && !j.restart && g.endUs() == 1'065'000);
+    // A block wholly inside the fill is dropped; the timeline stays and no
+    // fill follows until loopback stalls again.
+    CHECK(g.due(1'115'000, first, restart) == 1440 && first == 1'065'000 && g.spans() == 3);
+    j = g.captured(1'070'000, 240, 1'116'000);
+    CHECK(j.skip == 240 && j.silence == 0 && !j.restart && !g.filling() && g.endUs() == 1'095'000);
+    CHECK(g.due(1'120'000, first, restart) == 0 && !g.filling());
+    CHECK(g.due(1'146'000, first, restart) == 1488 && first == 1'095'000 && g.endUs() == 1'126'000);
+    // Back more than 200 ms after the filled end: a restart, not 274 ms of silence.
+    j = g.captured(1'400'000, 480, 1'400'000);
+    CHECK(j.restart && j.silence == 0 && j.skip == 0 && g.endUs() == 1'410'000);
+    j = g.captured(1'410'000, 480, 1'410'000);  // not after a fill: as it is
+    CHECK(!j.restart && j.silence == 0 && j.skip == 0);
+    // A held-up thread: the last 200 ms, ending 20 ms before now, as a restart.
+    CHECK(g.due(3'000'000, first, restart) == 9600 && restart && first == 2'780'000);
+    // A stamp far behind the fill (a timestamp error): a restart too.
+    j = g.captured(1'000'000, 480, 3'001'000);
+    CHECK(j.restart && j.skip == 0 && j.silence == 0);
+    // A new capture that hands over nothing at all.
+    g.reset(5'000'000);
+    CHECK(!g.filling() && g.due(5'029'999, first, restart) == 0);
+    CHECK(g.due(5'030'000, first, restart) == 480 && first == 5'000'000 && !restart);
+}
+
+// Pepper's H4 review, item 1, end to end on a simulated clock: the device
+// stays, its silent render stream runs, breaks (nothing plays, so loopback
+// goes quiet), a sound plays while it is down, and it comes back. Pumped
+// every 5 ms like the audio thread, through GapFill as LoopbackSource
+// does, the Opus pipeline and the viewer's jitter buffer pulling 10 ms
+// every 10 ms: the packets never stop, stay one run (no restart flag, no
+// viewer reset), the tone comes through and the quiet parts are silent.
+static void testGapFillKeepsPackets() {
+    namespace ha = jlh::audio;
+    const uint64_t t0 = 10'000'000, len = 3'000'000;
+    const uint64_t breakAt = t0 + 500'000, backAt = t0 + 2'000'000;  // the silent stream's life
+    const uint64_t toneFrom = t0 + 1'200'000, toneTo = t0 + 1'400'000;
+    const double pi = 3.14159265358979323846;
+    ha::Pipeline pipe;
+    std::string err;
+    CHECK(pipe.open(err));
+    pipe.setFirstSeq(7);
+    ha::GapFill gap;
+    gap.reset(t0);
+    bool disc = true;
+    uint64_t fillFrames = 0, dropped = 0, nowUs = t0;
+    std::vector<std::vector<uint8_t>> packets;
+    std::vector<uint64_t> sentAt;
+    const auto emit = [&](const uint8_t* d, size_t m) {
+        packets.emplace_back(d, d + m);
+        sentAt.push_back(nowUs);
+    };
+    std::vector<int16_t> zeros, block(480 * 2);
+    const auto silence = [&](size_t n, uint64_t us) {
+        zeros.assign(n * 2, 0);
+        pipe.push(zeros.data(), n, us, disc, emit);
+        disc = false;
+        fillFrames += n;
+    };
+    // Loopback's 10 ms blocks while the mix runs, each readable 13 ms after
+    // its first frame.
+    uint64_t nextBlock = t0;
+    for (nowUs = t0; nowUs < t0 + len; nowUs += 5'000) {
+        for (; nextBlock + 13'000 <= nowUs; nextBlock += 10'000) {
+            const bool tone = nextBlock >= toneFrom && nextBlock < toneTo;
+            if (!(nextBlock < breakAt || nextBlock >= backAt || tone)) continue;
+            for (size_t i = 0; i < 480; ++i) {
+                const double s = tone ? 0.5 * std::sin(2 * pi * 1000 * double(nextBlock - t0 + i * 1'000'000 / 48000) / 1e6) : 0;
+                block[i * 2] = block[i * 2 + 1] = int16_t(std::lround(s * 32767));
+            }
+            const auto j = gap.captured(nextBlock, 480, nowUs);
+            if (j.restart) disc = true;
+            if (j.silence) silence(j.silence, j.silenceUs);
+            dropped += j.skip;
+            if (j.skip < 480) {
+                pipe.push(block.data() + j.skip * 2, 480 - j.skip, nextBlock + ha::Chunker::framesToUs(j.skip), disc,
+                          emit);
+                disc = false;
+            }
+        }
+        uint64_t first = 0;
+        bool restart = false;
+        if (const size_t n = gap.due(nowUs, first, restart)) {
+            if (restart) disc = true;
+            silence(n, first);
+        }
+    }
+    CHECK(gap.spans() == 2);              // after the break, after the tone
+    CHECK(fillFrames > 48000 && fillFrames < 72000);  // about 1.3 s of the 1.5 s down
+    CHECK(dropped < 480);
+    CHECK(packets.size() >= 296 && packets.size() <= 300);
+    uint64_t maxGap = 0;
+    for (size_t k = 1; k < sentAt.size(); ++k) maxGap = std::max(maxGap, sentAt[k] - sentAt[k - 1]);
+    CHECK(sentAt.front() <= t0 + 20'000 && maxGap <= 40'000);
+    // One run: consecutive sequence numbers, the restart flag only first.
+    for (size_t k = 0; k < packets.size(); ++k) {
+        jl::audio::Mra1Packet p;
+        CHECK(jl::audio::parseMra1(packets[k].data(), packets[k].size(), p));
+        CHECK(p.seq == 8 + uint32_t(k) && p.flags == (k == 0 ? 1 : 0));
+    }
+    // The viewer, 1 ms after each send, pulling 10 ms every 10 ms.
+    jl::audio::JitterBuffer jb;
+    std::vector<int16_t> out;
+    int16_t buf[480 * 2];
+    size_t next = 0;
+    for (uint64_t t = t0 + 10'000; t <= t0 + len; t += 10'000) {
+        for (; next < packets.size() && sentAt[next] + 1'000 <= t; ++next) {
+            jl::audio::Mra1Packet p;
+            CHECK(jl::audio::parseMra1(packets[next].data(), packets[next].size(), p));
+            jb.push(p, sentAt[next] + 1'000);
+        }
+        jb.pull(buf, 480);
+        out.insert(out.end(), buf, buf + 960);
+    }
+    const auto st = jb.stats();
+    CHECK(st.resets == 0 && st.lost == 0 && st.late == 0 && st.decodeErrors == 0);
+    CHECK(st.underruns <= 2);  // at most one as each fill begins
+    const auto at = [&](uint64_t us) { return size_t((us - t0) * 48 / 1000); };
+    const double toneDb = channelDb(out, at(toneFrom + 60'000), at(toneTo - 20'000), 0);
+    CHECK(std::fabs(toneDb - 20 * std::log10(0.5 / std::sqrt(2.0))) < 1.5);
+    CHECK(channelDb(out, at(t0 + 700'000), at(t0 + 1'100'000), 0) < -60);
+    CHECK(channelDb(out, at(t0 + 1'600'000), at(t0 + 2'900'000), 0) < -60);
+    std::printf("gap fill: packets=%zu max_gap_ms=%.1f fill_frames=%llu dropped=%llu underruns=%llu tone=%.2f dBFS\n",
+                packets.size(), maxGap / 1000.0, (unsigned long long)fillFrames, (unsigned long long)dropped,
+                (unsigned long long)st.underruns, toneDb);
+}
+
+// Pepper's H4 review, item 2: the MRM1 thread counts, the audio thread logs
+// one line a second at most with the counts since the last.
+static void testAudioRequestLog() {
+    using RS = jlh::audio::RequestState;
+    jlh::audio::RequestLog log;
+    jlh::audio::RequestLog::Line l;
+    CHECK(jlh::audio::RequestLog::kIntervalMs == 1000);
+    CHECK(!log.take(0, l));
+    log.note(RS::Noted::Refreshed, 9, 0x03, 40001, 5, 1);
+    CHECK(!log.take(0, l));  // a repeat is not a line
+    log.note(RS::Noted::Started, 0x0100007fu, 0x03, 40001, 5, 2);
+    CHECK(log.take(0, l) && l.started == 1 && l.moved == 0 && l.stopped == 0 && l.notOpus == 0);
+    CHECK(l.last == RS::Noted::Started && l.peer == 0x0100007fu && l.port == 40001 && l.gen == 5 &&
+          l.flags == 0x03 && l.total == 2);
+    // A viewer toggling sound fast: no line before the second is up, then
+    // one with all of it.
+    for (uint64_t i = 0; i < 50; ++i) {
+        log.note(RS::Noted::Stopped, 9, 0x00, 0, 5, 3 + 2 * i);
+        log.note(RS::Noted::Started, 9, 0x03, 40001, 5, 4 + 2 * i);
+    }
+    log.note(RS::Noted::Moved, 9, 0x03, 40002, 6, 103);
+    log.note(RS::Noted::NotOpus, 9, 0x01, 40003, 6, 104);
+    CHECK(!log.take(10, l) && !log.take(999, l));
+    CHECK(log.take(1000, l) && l.started == 50 && l.stopped == 50 && l.moved == 1 && l.notOpus == 1);
+    CHECK(l.last == RS::Noted::NotOpus && l.port == 40003 && l.gen == 6 && l.flags == 0x01 && l.total == 104);
+    CHECK(!log.take(5000, l));  // nothing new
+    log.note(RS::Noted::Stopped, 9, 0x00, 0, 6, 105);
+    CHECK(log.take(5000, l) && l.stopped == 1 && l.started == 0 && l.last == RS::Noted::Stopped);
+    CHECK(std::string(jlh::audio::notedName(RS::Noted::Started)) == "start" &&
+          std::string(jlh::audio::notedName(RS::Noted::Moved)) == "moved" &&
+          std::string(jlh::audio::notedName(RS::Noted::Stopped)) == "stop" &&
+          std::string(jlh::audio::notedName(RS::Noted::NotOpus)) == "not_opus" &&
+          std::string(jlh::audio::notedName(RS::Noted::Refreshed)) == "refresh");
+
+    // The audio thread's own start and stop lines: the first at once, the
+    // rest folded into one line a second.
+    using K = jlh::audio::StreamLog::Kind;
+    jlh::audio::StreamLog sl;
+    jlh::audio::StreamLog::Folded fo;
+    CHECK(jlh::audio::StreamLog::kIntervalMs == 1000);
+    CHECK(!sl.take(0, fo));
+    CHECK(sl.note(K::Start, 100));                  // written
+    CHECK(!sl.take(1200, fo));                      // nothing folded
+    CHECK(sl.note(K::Stop, 1200));                  // a second on: written
+    for (int i = 0; i < 100; ++i) CHECK(!sl.note(K::Moved, 1300 + i));  // a port per request
+    CHECK(!sl.note(K::Stop, 1500) && !sl.note(K::Start, 1600));
+    CHECK(!sl.take(2199, fo));
+    CHECK(sl.take(2200, fo) && fo.moves == 100 && fo.stops == 1 && fo.starts == 1 && fo.last == K::Start);
+    CHECK(!sl.note(K::Stop, 2300));                 // within the second after the folded line
+    CHECK(!sl.take(3199, fo) && sl.take(3200, fo) && fo.stops == 1 && fo.starts == 0 && fo.last == K::Stop);
+    CHECK(!sl.take(9000, fo) && sl.note(K::Start, 9000));  // quiet since: at once again
+    CHECK(std::string(jlh::audio::streamKindName(K::Start)) == "start" &&
+          std::string(jlh::audio::streamKindName(K::Moved)) == "moved" &&
+          std::string(jlh::audio::streamKindName(K::Stop)) == "stop");
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -3102,6 +3311,9 @@ int main() {
     testAudioConvert();
     testAudioRequest();
     testSilenceClock();
+    testGapFill();
+    testGapFillKeepsPackets();
+    testAudioRequestLog();
 #ifdef _WIN32
     testEncoderLoopback();
 #endif

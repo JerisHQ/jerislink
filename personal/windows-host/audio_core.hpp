@@ -344,6 +344,113 @@ private:
     bool running_ = false;
 };
 
+// -------------------------------------------------------------- gap fill
+
+// Pepper's H4 review, item 1: silence on the host's clock while a capture
+// is open but loopback hands over nothing. Loopback only delivers while
+// the device's mix runs; the silent render stream keeps it running, but
+// that stream can fail to open or break later, and then nothing comes
+// while nothing plays.
+//
+// The timeline is the end of what was handed on (captured or filled), on
+// the capture clock (LoopbackSource::nowUs). When no captured block has
+// arrived for kStallUs, silence fills the timeline up to kLagUs before
+// now, and keeps doing so on every pump until a block arrives: the viewer
+// keeps getting one packet per 10 ms. The block that ends a fill joins the
+// filled timeline: a small gap before it is filled too, frames whose time
+// was already filled are dropped (kLagUs, more than loopback's own delay,
+// keeps that rare), and a jump of more than kJoinMaxUs either way restarts
+// the stream instead. Otherwise the packets stay one run: no restart flag,
+// so the viewer neither resyncs nor buffers again.
+class GapFill {
+public:
+    static constexpr uint64_t kStallUs = 30'000;
+    static constexpr uint64_t kLagUs = 20'000;
+    static constexpr uint64_t kJoinMaxUs = 200'000;
+
+    // A capture opened at nowUs: nothing handed on yet, the timeline
+    // starts there.
+    void reset(uint64_t nowUs) {
+        anchorUs_ = nowUs;
+        frames_ = 0;
+        lastBlockUs_ = nowUs;
+        filling_ = false;
+    }
+    bool filling() const { return filling_; }
+    uint64_t spans() const { return spans_; }
+    uint64_t endUs() const { return anchorUs_ + frames_ * 1'000'000 / kSampleRate; }
+
+    struct Join {
+        size_t silence = 0;      // silent frames to hand on before the block, from silenceUs
+        uint64_t silenceUs = 0;
+        size_t skip = 0;         // frames to drop from the block's start (all of them: drop it)
+        bool restart = false;    // hand the block on as a discontinuity
+    };
+    // A captured block of `frames` from captureUs on, read at nowUs.
+    Join captured(uint64_t captureUs, size_t frames, uint64_t nowUs) {
+        Join j;
+        lastBlockUs_ = nowUs;
+        if (filling_) {
+            filling_ = false;
+            const uint64_t end = endUs();
+            if (captureUs >= end) {
+                const uint64_t gap = captureUs - end;
+                if (gap > kJoinMaxUs) {
+                    j.restart = true;
+                } else {
+                    j.silence = size_t(gap * kSampleRate / 1'000'000);
+                    j.silenceUs = end;
+                }
+            } else {
+                const uint64_t over = end - captureUs;
+                if (over > kJoinMaxUs) {
+                    j.restart = true;
+                } else {
+                    const uint64_t skip = (over * kSampleRate + 999'999) / 1'000'000;
+                    if (skip >= frames) {
+                        j.skip = frames;  // all of it was filled: the timeline stays
+                        return j;
+                    }
+                    j.skip = size_t(skip);
+                }
+            }
+        }
+        anchorUs_ = captureUs;
+        frames_ = frames;
+        return j;
+    }
+    // Silence due by nowUs (0: none), the first frame at firstUs. At most
+    // 200 ms at once: after a longer hold-up of the thread the timeline
+    // jumps to the last 200 ms and restart says so.
+    size_t due(uint64_t nowUs, uint64_t& firstUs, bool& restart) {
+        restart = false;
+        if (!filling_) {
+            if (nowUs < lastBlockUs_ + kStallUs) return 0;
+            filling_ = true;
+            ++spans_;
+        }
+        if (nowUs < anchorUs_ + kLagUs) return 0;
+        const uint64_t total = (nowUs - kLagUs - anchorUs_) * kSampleRate / 1'000'000;
+        if (total <= frames_) return 0;
+        uint64_t n = total - frames_;
+        constexpr uint64_t kMax = kSampleRate / 5;
+        if (n > kMax) {
+            frames_ = total - kMax;
+            n = kMax;
+            restart = true;
+        }
+        firstUs = anchorUs_ + frames_ * 1'000'000 / kSampleRate;
+        frames_ += n;
+        return size_t(n);
+    }
+
+private:
+    uint64_t anchorUs_ = 0, frames_ = 0;  // the timeline ends frames_ after anchorUs_
+    uint64_t lastBlockUs_ = 0;            // when loopback last handed over a block
+    bool filling_ = false;
+    uint64_t spans_ = 0;
+};
+
 // ---------------------------------------------------------------- request
 
 // What the viewer asked for with MRM1 0x45, and until when. The MRM1
@@ -409,6 +516,121 @@ inline const char* offName(RequestState::Off o) {
     case RequestState::Off::Timeout: return "timeout";
     case RequestState::Off::Viewer: return "viewer";
     case RequestState::Off::Session: return "session";
+    }
+    return "?";
+}
+
+inline const char* notedName(RequestState::Noted n) {
+    switch (n) {
+    case RequestState::Noted::Started: return "start";
+    case RequestState::Noted::Refreshed: return "refresh";
+    case RequestState::Noted::Moved: return "moved";
+    case RequestState::Noted::Stopped: return "stop";
+    case RequestState::Noted::NotOpus: return "not_opus";
+    }
+    return "?";
+}
+
+// Pepper's H4 review, item 2: the requests the MRM1 thread noted, for the
+// audio thread to log. The MRM1 thread (the pointer's) only counts here,
+// under the lock it already holds for RequestState, and never writes the
+// log; the audio thread takes one line at most every kIntervalMs with the
+// counts since the last line and the last request's details. A repeat
+// (Refreshed, once a second per viewer) is not a line.
+class RequestLog {
+public:
+    static constexpr int64_t kIntervalMs = 1000;
+    struct Line {
+        uint64_t started = 0, moved = 0, stopped = 0, notOpus = 0;
+        RequestState::Noted last = RequestState::Noted::Refreshed;
+        uint32_t peer = 0;  // IPv4, network byte order
+        uint16_t port = 0;
+        uint64_t gen = 0;
+        uint8_t flags = 0;
+        uint64_t total = 0;  // 0x45 requests counted when the last one came
+    };
+
+    void note(RequestState::Noted n, uint32_t peer, uint8_t flags, uint16_t port, uint64_t gen, uint64_t total) {
+        switch (n) {
+        case RequestState::Noted::Started: ++p_.started; break;
+        case RequestState::Noted::Moved: ++p_.moved; break;
+        case RequestState::Noted::Stopped: ++p_.stopped; break;
+        case RequestState::Noted::NotOpus: ++p_.notOpus; break;
+        case RequestState::Noted::Refreshed: return;
+        }
+        p_.last = n;
+        p_.peer = peer;
+        p_.flags = flags;
+        p_.port = port;
+        p_.gen = gen;
+        p_.total = total;
+        pending_ = true;
+    }
+    // The line due at nowMs, if any.
+    bool take(int64_t nowMs, Line& out) {
+        if (!pending_ || nowMs < nextMs_) return false;
+        out = p_;
+        p_ = Line{};
+        pending_ = false;
+        nextMs_ = nowMs + kIntervalMs;
+        return true;
+    }
+
+private:
+    Line p_;
+    bool pending_ = false;
+    int64_t nextMs_ = INT64_MIN;
+};
+
+// The audio thread's own audio.start (and moved) and audio.stop lines, one
+// a second at most (Pepper's H4 review, item 2, the same rule as
+// RequestLog): every line takes the log lock the video thread shares and
+// holds up this thread's packets while it is written, and a viewer can
+// move its port or turn sound on and off on every request. The first
+// change in a second is written at once; the rest are counted, and once
+// the second is up one line says how many and how it ended.
+class StreamLog {
+public:
+    static constexpr int64_t kIntervalMs = 1000;
+    enum class Kind : uint8_t { Start, Moved, Stop };
+    struct Folded {
+        uint64_t starts = 0, moves = 0, stops = 0;
+        Kind last = Kind::Stop;
+    };
+
+    // A change at nowMs. True: write its line now. False: it is counted
+    // for the next take().
+    bool note(Kind k, int64_t nowMs) {
+        if (!pending_ && nowMs >= nextMs_) {
+            nextMs_ = nowMs + kIntervalMs;
+            return true;
+        }
+        ++(k == Kind::Start ? f_.starts : k == Kind::Moved ? f_.moves : f_.stops);
+        f_.last = k;
+        pending_ = true;
+        return false;
+    }
+    // The changes not written, once their second is up.
+    bool take(int64_t nowMs, Folded& out) {
+        if (!pending_ || nowMs < nextMs_) return false;
+        out = f_;
+        f_ = Folded{};
+        pending_ = false;
+        nextMs_ = nowMs + kIntervalMs;
+        return true;
+    }
+
+private:
+    Folded f_;
+    bool pending_ = false;
+    int64_t nextMs_ = INT64_MIN;
+};
+
+inline const char* streamKindName(StreamLog::Kind k) {
+    switch (k) {
+    case StreamLog::Kind::Start: return "start";
+    case StreamLog::Kind::Moved: return "moved";
+    case StreamLog::Kind::Stop: return "stop";
     }
     return "?";
 }

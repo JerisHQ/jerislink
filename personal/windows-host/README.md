@@ -31,7 +31,8 @@ JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--capture auto|dda|gdi] [--log host.log] [--seconds N]
                   [--snapshot frame.bmp] [--no-audio]
 JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--snapshot frame.bmp]
-JerisLinkHost.exe --audio-probe N [--log probe.log]
+JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
+                  [--log probe.log]
 ```
 
 - Both the host and the settings window run elevated: the key is readable
@@ -426,7 +427,16 @@ is added (`audio_core.hpp` has the layout).
   plays or not. Right after a switch Windows can refuse that stream for a
   moment (`audio.keepalive FAIL hr=0x8889000a`, device in use, was seen on
   a test PC when the default moved while a sound played); the host tries
-  again every second and logs `audio.keepalive open` when it runs.
+  again every second and logs `audio.keepalive open` when it runs. A
+  silent stream that ran and then fails is released and opened again the
+  same way (`audio.keepalive lost hr=...`, once per capture).
+- While that silent stream is down and nothing plays, loopback hands over
+  nothing although the device is still there. After 30 ms without a
+  buffer the host makes silence on its own clock (`audio.gap_fill`, once
+  per capture), 20 ms behind, so packets keep coming every 10 ms. When
+  loopback delivers again its audio joins the same timeline (a short gap
+  is filled, an overlap trimmed), so the viewer sees one stream with no
+  restart and does not buffer again.
 - Another output device: the host follows the default device. A switch in
   Sound settings, a headset plugged in, or the device going away or being
   disabled reopens the capture on the new default at once (Windows tells
@@ -441,8 +451,8 @@ is added (`audio_core.hpp` has the layout).
 - Unlike the macOS host, the bit rate does not adapt and no share of the
   video bit rate is set aside for sound (there is no ABR on this host
   yet). 128 kbit/s is about 0.13 Mbit/s next to 25 Mbit/s of video.
-- `--no-audio`: the ACK leaves out 0x80 and requests are ignored (logged
-  as `audio.request_ignored reason=no_audio`).
+- `--no-audio`: the ACK leaves out 0x80 and requests are ignored, counted
+  in the stats line's `audio_ignored` and not logged.
 - `--audio-probe N` checks the sound path without a viewer, for N seconds
   (1 to 600): loopback (or silence with no device) through Opus and MRA1 v2
   over UDP on 127.0.0.1 into the viewer's own parser and jitter buffer
@@ -452,16 +462,29 @@ is added (`audio_core.hpp` has the layout).
   concealed frames, decode errors and device changes. It ends with
   `probe.audio result=ok` (exit 0: every packet sent came back, parsed and
   decoded) or `result=FAIL` (exit 1; 3 if it could not start). It needs no
-  password and opens nothing on the network.
+  password and opens nothing on the network. `send_gap_max_ms` is the
+  longest time between two packets sent.
+- `--audio-probe-keepalive-fault FROM-TO` (with `--audio-probe N`, TO at
+  most N): from second FROM to second TO the silent stream acts as broken,
+  so the probe shows it released, the gap filled and the stream back. The
+  result then also needs the stream lost at least once, running again at
+  the end and no gap between packets over 100 ms
+  (`keepalive_fault=ok`). For tests only; the host never sets it.
 
-Log lines: `audio.ready`, `audio.request` (start, moved, stop),
-`audio.start viewer=... gen=...`, `audio.stop reason=viewer|timeout|session`,
+Log lines: `audio.ready`, `audio.request` (one line a second at most with
+the start, moved, stop and not_opus requests since the last and the last
+one's details; the pointer's thread only counts them),
+`audio.start viewer=... gen=...`, `audio.stop reason=viewer|timeout|session`
+(the first change in a second; the rest are counted into one
+`audio.folded start=... moved=... stop=... now=on|off` line a second later),
 `audio.capture open device="..." mix=...`,
 `audio.device_changed reason=... from="..." to="..."`, `audio.no_device`,
-`audio.capture FAIL`, `audio.keepalive FAIL|open`, and every 5 s while
-sound is sent an `audio.levels` line (device, captured level, Opus
-kbit/s, packets, silent blocks, glitches, device changes, whether the
-silent stream runs).
+`audio.capture FAIL`, `audio.keepalive FAIL|open|lost`, `audio.gap_fill`,
+and every 5 s while sound is sent an `audio.levels` line (device, captured
+level, Opus kbit/s, packets, silent blocks, glitches, device changes,
+whether the silent stream runs, how often it was lost or failed to open,
+silence filled while loopback was quiet and captured frames dropped as
+already filled).
 
 ## Build
 

@@ -210,7 +210,9 @@ void LoopbackSource::closeDevice() {
 
 bool LoopbackSource::openKeepAlive() {
     WAVEFORMATEX* mix = nullptr;
-    HRESULT hr = dev_->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&keepClient_));
+    HRESULT hr = keepFault_ ? E_FAIL
+                            : dev_->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                             reinterpret_cast<void**>(&keepClient_));
     if (SUCCEEDED(hr)) hr = keepClient_->GetMixFormat(&mix);
     if (SUCCEEDED(hr)) hr = keepClient_->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kBufferHns, 0, mix, nullptr);
     if (mix) {
@@ -223,8 +225,8 @@ bool LoopbackSource::openKeepAlive() {
         hr = keepClient_->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&keepRender_));
     if (SUCCEEDED(hr)) {
         keepFrames_ = frames;
-        topUpKeepAlive();
-        hr = keepClient_->Start();
+        hr = topUpKeepAlive();
+        if (SUCCEEDED(hr)) hr = keepClient_->Start();
     }
     if (FAILED(hr)) {
         ++st_.keepAliveFailures;
@@ -233,8 +235,8 @@ bool LoopbackSource::openKeepAlive() {
             keepFailLogged_ = true;
             char b[160];
             std::snprintf(b, sizeof(b),
-                          "audio.keepalive FAIL hr=0x%08lx (tried again every second; until then loopback may "
-                          "skip silence)",
+                          "audio.keepalive FAIL hr=0x%08lx (tried again every second; until then silence is "
+                          "filled while loopback is quiet)",
                           static_cast<unsigned long>(hr));
             log_(b);
         }
@@ -246,15 +248,42 @@ bool LoopbackSource::openKeepAlive() {
     return true;
 }
 
-void LoopbackSource::topUpKeepAlive() {
-    if (!keepRender_ || !keepClient_) return;
+// Zeros up to the stream's buffer. An error (the device invalidated the
+// stream, the audio service restarted) goes back to pump, which lets the
+// stream go (loseKeepAlive) instead of topping up a dead one forever.
+long LoopbackSource::topUpKeepAlive() {
+    if (!keepRender_ || !keepClient_) return S_OK;
+    if (keepFault_) return E_FAIL;
     UINT32 pad = 0;
-    if (FAILED(keepClient_->GetCurrentPadding(&pad)) || pad >= keepFrames_) return;
+    HRESULT hr = keepClient_->GetCurrentPadding(&pad);
+    if (FAILED(hr) || pad >= keepFrames_) return hr;
     const UINT32 room = keepFrames_ - pad;
     BYTE* p = nullptr;
-    if (SUCCEEDED(keepRender_->GetBuffer(room, &p)) && p) {
-        std::memset(p, 0, size_t(room) * keepBlockAlign_);
-        keepRender_->ReleaseBuffer(room, 0);
+    hr = keepRender_->GetBuffer(room, &p);
+    if (FAILED(hr)) return hr;
+    if (!p) return E_POINTER;
+    std::memset(p, 0, size_t(room) * keepBlockAlign_);
+    return keepRender_->ReleaseBuffer(room, 0);
+}
+
+// Pepper's H4 review, item 1: the silent render stream ran and then
+// failed. It is let go and pump opens it again a second later, as after a
+// failed open; GapFill keeps the packets going meanwhile. One line until
+// it is back (a failed reopen is counted, not logged again).
+void LoopbackSource::loseKeepAlive(long hr, uint64_t now) {
+    if (keepClient_) keepClient_->Stop();
+    release(keepRender_);
+    release(keepClient_);
+    keepFrames_ = 0;
+    st_.keepAlive = false;
+    ++st_.keepAliveLost;
+    nextKeepTryUs_ = now + kKeepRetryUs;
+    if (!keepFailLogged_) {
+        keepFailLogged_ = true;
+        char b[96];
+        std::snprintf(b, sizeof(b), "audio.keepalive lost hr=0x%08lx", static_cast<unsigned long>(hr));
+        log_(std::string(b) + " device=\"" + devName_ +
+             "\" (released; opened again every second; silence filled while loopback is quiet)");
     }
 }
 
@@ -360,6 +389,8 @@ bool LoopbackSource::tryOpen(uint64_t now) {
     noDeviceLogged_ = false;
     lastFail_.clear();
     silence_.stop();
+    gap_.reset(nowUs());
+    fillLogged_ = false;
     nextDefaultCheckUs_ = now + kDefaultCheckUs;
     nextKeepTryUs_ = now + kKeepRetryUs;
     log_("audio.capture open device=\"" + devName_ + "\" mix=" + mixText + " capture=" +
@@ -377,7 +408,18 @@ void LoopbackSource::reopen(const char* reason, uint64_t now) {
          (open_ ? devName_ : std::string("none")) + "\"");
 }
 
+void LoopbackSource::handOn(const Sink& sink, const int16_t* pcm, size_t frames, uint64_t captureUs) {
+    sink(pcm, frames, captureUs, discontinuity_);
+    discontinuity_ = false;
+}
+
+void LoopbackSource::handOnSilence(const Sink& sink, size_t frames, uint64_t firstUs) {
+    zeros_.assign(frames * kChannels, 0);
+    handOn(sink, zeros_.data(), frames, firstUs);
+}
+
 long LoopbackSource::readAll(const Sink& sink) {
+    const uint64_t now = nowUs();
     // At most 64 buffers per pump (200 ms at 3 ms each): the thread comes
     // back for the rest.
     for (int i = 0; i < 64; ++i) {
@@ -404,8 +446,16 @@ long LoopbackSource::readAll(const Sink& sink) {
         st_.capturedFrames += frames;
         // GetBuffer's QPC position is in 100 ns units.
         const uint64_t us = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || qpc == 0 ? nowUs() : qpc / 10;
-        sink(buf_.data(), frames, us, discontinuity_);
-        discontinuity_ = false;
+        // After a gap fill the block joins the filled timeline (GapFill).
+        const GapFill::Join j = gap_.captured(us, frames, now);
+        if (j.restart) discontinuity_ = true;
+        if (j.silence) {
+            st_.fillFrames += j.silence;
+            handOnSilence(sink, j.silence, j.silenceUs);
+        }
+        st_.joinDropped += j.skip;
+        if (j.skip < frames)
+            handOn(sink, buf_.data() + j.skip * kChannels, frames - j.skip, us + Chunker::framesToUs(j.skip));
     }
     return S_OK;
 }
@@ -439,10 +489,12 @@ void LoopbackSource::pump(const Sink& sink) {
             if (openKeepAlive()) {
                 st_.keepAlive = true;
                 keepFailLogged_ = false;
-                log_("audio.keepalive open device=\"" + devName_ + "\" (on a later try)");
+                log_("audio.keepalive open device=\"" + devName_ + "\" (on a later try; lost=" +
+                     std::to_string(st_.keepAliveLost) + " failures=" + std::to_string(st_.keepAliveFailures) + ")");
             }
         }
-        topUpKeepAlive();
+        const HRESULT kh = topUpKeepAlive();
+        if (FAILED(kh)) loseKeepAlive(kh, now);
         const HRESULT hr = readAll(sink);
         if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
             reopen("invalidated", nowUs());
@@ -450,6 +502,27 @@ void LoopbackSource::pump(const Sink& sink) {
             fail("read", hr);
             closeDevice();
             nextTryUs_ = 0;
+        }
+    }
+    if (open_) {
+        // Pepper's H4 review, item 1: open, but loopback handed over
+        // nothing for a while (its device's mix stopped: the silent render
+        // stream is down and nothing plays).
+        uint64_t first = 0;
+        bool restart = false;
+        const size_t n = gap_.due(nowUs(), first, restart);
+        if (gap_.spans() != st_.fillSpans) {
+            st_.fillSpans = gap_.spans();
+            if (!fillLogged_) {  // later ones: fill_spans in audio.levels
+                fillLogged_ = true;
+                log_("audio.gap_fill device=\"" + devName_ + "\" keepalive=" + (st_.keepAlive ? "yes" : "no") +
+                     " (loopback handed over nothing: silence on this PC's clock until it does)");
+            }
+        }
+        if (n) {
+            if (restart) discontinuity_ = true;
+            st_.fillFrames += n;
+            handOnSilence(sink, n, first);
         }
     }
     if (!open_) {
@@ -461,10 +534,8 @@ void LoopbackSource::pump(const Sink& sink) {
         uint64_t first = 0;
         const size_t n = silence_.due(t, first);
         if (n) {
-            buf_.assign(n * kChannels, 0);
             st_.silenceFrames += n;
-            sink(buf_.data(), n, first, discontinuity_);
-            discontinuity_ = false;
+            handOnSilence(sink, n, first);
         }
     }
 }
