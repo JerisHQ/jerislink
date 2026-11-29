@@ -76,6 +76,7 @@ public:
         uint64_t fillFrames = 0;     // silence made while a capture was open but handed over nothing
         uint64_t fillSpans = 0;      // times that began
         uint64_t joinDropped = 0;    // captured frames dropped, their time already filled
+    uint64_t faultDropped = 0;   // --audio-probe-keepalive-fault only: silent loopback buffers dropped
     };
 
     explicit LoopbackSource(Log log);
@@ -103,8 +104,10 @@ public:
 
     // --audio-probe-keepalive-fault only: while on, the silent render
     // stream acts as broken (topping it up and opening it fail with
-    // E_FAIL), so the probe shows the stream released, the gap filled and
-    // the stream back once it is off. Never set by the host itself.
+    // E_FAIL) and loopback as a real card's without it (silent buffers are
+    // dropped: nothing comes while nothing plays), so the probe shows the
+    // stream released, the gap filled, sound joining and the stream back
+    // once it is off. Never set by the host itself.
     void setKeepAliveFault(bool on) { keepFault_ = on; }
 
 private:

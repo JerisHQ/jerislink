@@ -465,10 +465,12 @@ is added (`audio_core.hpp` has the layout).
   password and opens nothing on the network. `send_gap_max_ms` is the
   longest time between two packets sent.
 - `--audio-probe-keepalive-fault FROM-TO` (with `--audio-probe N`, TO at
-  most N): from second FROM to second TO the silent stream acts as broken,
-  so the probe shows it released, the gap filled and the stream back. The
+  most N): from second FROM to second TO the silent stream acts as broken
+  and loopback as a real card's without it (silent buffers are dropped, as
+  nothing comes while nothing plays), so the probe shows the stream
+  released, the gap filled, sound joining and the stream back. The
   result then also needs the stream lost at least once, running again at
-  the end and no gap between packets over 100 ms
+  the end, silence filled and no gap between packets over 100 ms
   (`keepalive_fault=ok`). For tests only; the host never sets it.
 
 Log lines: `audio.ready`, `audio.request` (one line a second at most with

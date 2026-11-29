@@ -1195,7 +1195,8 @@ void audioLoop(State& st) {
 // Pepper's H4 review, item 1: faultFrom..faultTo (seconds, -1: none) the
 // silent render stream acts as broken (LoopbackSource::setKeepAliveFault)
 // with the device still there. Then it also needs the stream let go and
-// back by the end, and no gap over 100 ms between packets sent.
+// back by the end, silence filled meanwhile, and no gap over 100 ms
+// between packets sent.
 int runAudioProbe(int seconds, int faultFrom, int faultTo) {
     AudioThreadScope scope;
     WSADATA wsa{};
@@ -1283,7 +1284,8 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
              "decoded_peak_dbfs=%.1f lost=%llu late=%llu underruns=%llu plc_frames=%llu decode_err=%llu "
              "encode_err=%llu buffered_ms=%.1f captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
              "glitches=%llu device_changes=%llu no_device=%llu keepalive=%s keepalive_failures=%llu "
-             "keepalive_lost=%llu fill_frames=%llu fill_spans=%llu join_dropped=%llu send_gap_max_ms=%.1f fault=%s",
+             "keepalive_lost=%llu fill_frames=%llu fill_spans=%llu join_dropped=%llu send_gap_max_ms=%.1f fault=%s "
+             "fault_dropped=%llu",
              what, second, src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
              (unsigned long long)in.frames, in.rmsDb, in.peakDb, (unsigned long long)sent,
              (unsigned long long)sendFail, (unsigned long long)received, (unsigned long long)parseBad,
@@ -1295,7 +1297,7 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
              (unsigned long long)s.noDevice, s.keepAlive ? "yes" : "no",
              (unsigned long long)s.keepAliveFailures, (unsigned long long)s.keepAliveLost,
              (unsigned long long)s.fillFrames, (unsigned long long)s.fillSpans, (unsigned long long)s.joinDropped,
-             lineGapUs / 1000.0, fault ? "on" : "off");
+             lineGapUs / 1000.0, fault ? "on" : "off", (unsigned long long)s.faultDropped);
         lineGapUs = 0;
     };
     for (;;) {
@@ -1330,7 +1332,8 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
     drain();
     const auto& j = jb.stats();
     const auto& s = src.stats();
-    const bool faultOk = faultFrom < 0 || (s.keepAliveLost >= 1 && keepBack && maxGapUs < 100'000);
+    const bool faultOk =
+        faultFrom < 0 || (s.keepAliveLost >= 1 && keepBack && s.fillFrames > 0 && maxGapUs < 100'000);
     const bool ok = sent > 0 && sendFail == 0 && received == sent && parseBad == 0 && j.decodeErrors == 0 &&
                     pipe.encodeErrors() == 0 && faultOk;
     ++second;

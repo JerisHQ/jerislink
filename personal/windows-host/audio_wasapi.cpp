@@ -8,6 +8,7 @@
 #include <propidl.h>
 #include <propsys.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -439,6 +440,16 @@ long LoopbackSource::readAll(const Sink& sink) {
         const bool ok = frames == 0 || toStereoS16(silent ? nullptr : data, frames, fmt_, buf_.data());
         cap_->ReleaseBuffer(frames);
         if (!ok || frames == 0) continue;
+        // --audio-probe-keepalive-fault: with its silent stream down, a
+        // real card's loopback hands over nothing while nothing plays
+        // (VB-CABLE on jenny-win01 still does). Silent buffers are read
+        // and dropped, so the probe sees the gap filled and the join.
+        if (keepFault_ &&
+            (silent || std::all_of(buf_.data(), buf_.data() + size_t(frames) * kChannels,
+                                   [](int16_t v) { return v == 0; }))) {
+            ++st_.faultDropped;
+            continue;
+        }
         if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !firstBlock_) ++st_.glitches;
         firstBlock_ = false;
         ++st_.blocks;
