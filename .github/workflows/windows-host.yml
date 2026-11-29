@@ -17,11 +17,15 @@ jobs:
         working-directory: personal/windows-host
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: CI decision test (windows-host-dda-ci.psm1, when a DDA step may be skipped and what a pinned --capture-output must log; no Windows needed)
+        working-directory: .
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-host-dda-ci.test.ps1
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
-      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin across removal / reorder / re-plug, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
+      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin to one monitor (display-config target) across removal / reorder / re-plug / another monitor on the same source, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
@@ -114,26 +118,38 @@ jobs:
             }
           }
           exit 0
-      - name: Capture thread stops at once (video bench at --fps 1, one grab a second; stop() ends the pacing wait and DDA's readback wait instead of waiting for them, bench.stop stop_ms under 250; GDI always, DDA where the runner can duplicate an output)
+      - name: Capture thread stops at once (video bench at --fps 1, one grab a second; stop() ends the pacing wait and DDA's readback wait instead of waiting for them, bench.stop stop_ms under 250; GDI always; DDA skipped only on exit 2 with one of the "DDA cannot run here" errors windows-host-dda-ci.psm1 lists, any other non-zero exit fails)
         shell: pwsh
         timeout-minutes: 3
         run: |
+          Import-Module (Join-Path $env:GITHUB_WORKSPACE '.github/scripts/windows-host-dda-ci.psm1')
           $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
           foreach ($backend in @('gdi', 'dda')) {
             $out = & $exe --capture $backend --video-bench 3 --fps 1
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Host $_ }
-            $line = $out | Where-Object { $_ -match 'bench\.stop pipeline=threaded ' }
-            if ($backend -eq 'gdi' -and $code -ne 0) { throw "video bench --capture gdi --fps 1 exit $code (2 capture, 3 encoder, 4 no frame)" }
-            if (-not $line) {
-              if ($backend -eq 'gdi') { throw "no bench.stop line (gdi)" }
-              Write-Host "::notice::DDA stop not checked: this runner did not duplicate an output (exit $code)"
+            $r = Test-BenchStop -Backend $backend -ExitCode $code -Output $out
+            if ($r.Status -eq 'skip') {
+              Write-Host "::notice::DDA stop not checked: DDA cannot run on this runner (exit $code, $($r.Reason))"
               continue
             }
-            if ($line -notmatch ' stop_ms=([0-9.]+)') { throw "no stop_ms in: $line" }
-            $ms = [double]$Matches[1]
-            if ($ms -ge 250) { throw "$backend stop() took $ms ms at --fps 1 (before the fix: up to the 1 s pacing wait)" }
-            Write-Host "OK: $backend stop() returned in $ms ms at --fps 1"
+            Write-Host "OK: $backend stop() returned in $($r.Ms) ms at --fps 1"
+          }
+          exit 0
+      - name: DDA output pinned to its monitor (--probe --capture dda --capture-output 0; output 0 on one monitor opens with that target= and pinned, on none or several it is refused with targets=N; skipped only when DDA cannot run on this runner)
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          Import-Module (Join-Path $env:GITHUB_WORKSPACE '.github/scripts/windows-host-dda-ci.psm1')
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          $out = & $exe --probe --capture dda --capture-output 0
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          $r = Test-DdaPinProbe -ExitCode $code -Output $out
+          switch ($r.Status) {
+            'skip' { Write-Host "::notice::DDA pin not checked: DDA cannot run on this runner (exit $code, $($r.Reason))" }
+            'refused' { Write-Host "::notice::output 0 is on $($r.Targets) monitors here: checked that --capture-output 0 is refused (targets=$($r.Targets)), not that it opens" }
+            default { Write-Host "OK: --capture-output 0 opened and pinned to $($r.Target)" }
           }
           exit 0
       - uses: actions/upload-artifact@v4

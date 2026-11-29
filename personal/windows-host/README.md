@@ -63,18 +63,28 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   adapter) or a device name (`\\.\DISPLAY2` or `DISPLAY2`, any case).
   Without it the first output is captured, as before. `--probe` lists the
   outputs (`probe.outputs 0=\\.\DISPLAY1 "adapter" 0,0 1920x1080
-  luid=0x1a2b; ...`, the adapter's LUID) and the `capture.open` line says
-  which one was opened (`output="\\.\DISPLAY2" index=1 outputs=2
-  luid=0x1c3d4 pinned`). The output is looked up once, on the first open
-  that finds it, and kept (pinned) until the host exits: every reopen
-  after that opens that output only, known by its device name on the
-  adapter with the same LUID, wherever DXGI lists it then. So when the
-  output is removed and another takes its index, the other one is not
-  captured; the open fails and the host keeps trying until the pinned
-  one is back (see How it works). An output that is not there fails the
-  open with `dda.no_output want=... have=...` (`want=... pinned=...
-  have=...` once pinned). If the output comes back under another device
-  name or on another adapter LUID, restart the host. For a virtual
+  luid=0x1a2b target=0x1a2b:4352 monitor="\\?\DISPLAY#..."; ...`, the
+  adapter's LUID and, from Windows' display configuration, the monitor
+  each output is shown on: its target id and device path, `target=none`
+  for none, one `target=` each when cloned) and the `capture.open` line
+  says which one was opened (`output="\\.\DISPLAY2" index=1 outputs=2
+  luid=0x1c3d4 target=0x1c3d4:4357 monitor="..." pinned`). The output is
+  looked up once, on the first open that finds it on exactly one monitor,
+  and kept (pinned) until the host exits: every reopen after that opens
+  that output only, known by its device name on the adapter with the same
+  LUID, shown on that same monitor (target id and device path, 2026-11-30)
+  and on no other, wherever DXGI lists it then. So when the output is
+  removed and another takes its index, or the same `\\.\DISPLAYn` comes
+  back showing another monitor, nothing else is captured; the open fails
+  and the host keeps trying until the pinned one is back (see How it
+  works). An output that is not there fails the open with
+  `dda.no_output want=... have=...` (`want=... pinned=... have=...` once
+  pinned); one that is there but on no monitor or on several (cloned) is
+  not pinned and fails with `want=... targets=0` or `targets=2`, as it
+  does when the monitors could not be read (then the `--probe` log has
+  `probe.outputs targets FAIL display_config.query err=N`). If the output
+  comes back under another device name, on another adapter LUID or on
+  another monitor, restart the host. For a virtual
   display such as Parsec VDD: the display has to be plugged in by
   something else (the host neither adds nor keeps one). The pointer
   lands on the captured output, as it did on the first one (its desktop
@@ -277,7 +287,8 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 - Capture lost or not there (2026-11-29): a capture error ends the capture
   thread (GDI: desktop size changed, BitBlt failed; DDA: access lost on a
   mode change, a desktop switch or a secure desktop, the device removed,
-  the output gone, the pinned `--capture-output` not there) and capture
+  the output gone, the pinned `--capture-output` not there or showing
+  another monitor) and capture
   opens again after 100 ms, then 200, 400, 800 and 1000 ms between tries
   while it keeps failing, back to 100 ms once a frame comes. Before, a
   failed open waited 1 s and a loss 100 ms with no limit on loss after
@@ -629,11 +640,21 @@ ending a pacing wait and a readback poll within 500 ms) and the percentile its
 stats use, `--capture-output` (`capture_output.hpp`: what it takes,
 which output it picks on a two-display list, the `dda.no_output` text,
 the pin: output removed and another in its index, reordered, plugged back,
-the same name on another adapter),
+the same name on another adapter, (2026-11-30) the same name and adapter
+showing another monitor, on no monitor or cloned),
 the DXGI error names and the wait before capture opens again, and on
 Windows a loopback through the real MF
 encoder. It injects no input and opens no sound
 device.
+
+The `windows-host` workflow runs `--video-bench` and `--probe` with
+`--capture dda` on the GitHub runner. It skips a DDA step only when the
+host says DDA cannot run there: exit 2, capture never opened, and one
+`capture FAIL` line that is `dda.no_output` with no output at all,
+`hr=0x887a0004 (unsupported)`, or a duplicate refused with
+`access_denied` or `session_disconnected`. Any other non-zero exit fails
+the step (`.github/scripts/windows-host-dda-ci.psm1`, tested by
+`windows-host-dda-ci.test.ps1` in the same workflow).
 
 `JerisLinkHostAuthTest` (H3) checks the password exchange against
 `../protocol/auth_vectors.json`, CNG against the portable HMAC, the

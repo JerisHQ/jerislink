@@ -49,6 +49,59 @@ std::string narrow(const wchar_t* w) {
     return s;
 }
 
+uint64_t luidOf(const LUID& l) { return (uint64_t(uint32_t(l.HighPart)) << 32) | l.LowPart; }
+
+// The active display paths (2026-11-30, review of #86 r2): each one's GDI
+// source name and its target, the monitor that source is shown on, for
+// OutputChoice. Empty and the error when any of it cannot be read: a cloned
+// source whose second path was left out would look like one on a single
+// monitor.
+std::string queryDisplayPaths(std::vector<DisplayPath>& out) {
+    out.clear();
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG r = ERROR_INSUFFICIENT_BUFFER;
+    // A display that comes between the two calls makes the buffers short.
+    for (int tries = 0; tries < 3 && r == ERROR_INSUFFICIENT_BUFFER; ++tries) {
+        UINT32 np = 0, nm = 0;
+        r = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm);
+        if (r != ERROR_SUCCESS) break;
+        if (np == 0) {
+            paths.clear();
+            break;
+        }
+        paths.resize(np);
+        modes.resize(nm ? nm : 1);
+        r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+        if (r == ERROR_SUCCESS) paths.resize(np);
+    }
+    if (r != ERROR_SUCCESS) return "display_config.query err=" + std::to_string(r);
+    for (const DISPLAYCONFIG_PATH_INFO& p : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+        sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sn.header.size = sizeof(sn);
+        sn.header.adapterId = p.sourceInfo.adapterId;
+        sn.header.id = p.sourceInfo.id;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn{};
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = p.targetInfo.adapterId;
+        tn.header.id = p.targetInfo.id;
+        if ((r = DisplayConfigGetDeviceInfo(&sn.header)) != ERROR_SUCCESS ||
+            (r = DisplayConfigGetDeviceInfo(&tn.header)) != ERROR_SUCCESS) {
+            out.clear();
+            return "display_config.name err=" + std::to_string(r);
+        }
+        DisplayPath d;
+        d.source = narrow(sn.viewGdiDeviceName);
+        d.target.adapterLuid = luidOf(p.targetInfo.adapterId);
+        d.target.id = p.targetInfo.id;
+        d.target.monitor = narrow(tn.monitorDevicePath);
+        out.push_back(std::move(d));
+    }
+    return {};
+}
+
 // Every adapter's outputs, in DXGI's order (2026-11-29). Holds a reference
 // to each output and its adapter until it goes.
 struct DxgiOutputs {
@@ -65,8 +118,12 @@ struct DxgiOutputs {
     }
 
     // A new factory each time: one made before a display change lists the
-    // outputs as they were. Empty, or the error.
-    std::string enumerate() {
+    // outputs as they were. Then each output's monitors (attachTargets()),
+    // read after the outputs: a change between the two is a mode change,
+    // which loses the duplication opened on them, and the reopen reads both
+    // again. Empty, or the error; displayConfigError gets the error of the
+    // monitors, whose outputs then have none.
+    std::string enumerate(std::string& displayConfigError) {
         IDXGIFactory1* factory = nullptr;
         const HRESULT h = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
         if (FAILED(h)) return hr("dda.factory", h);
@@ -86,7 +143,7 @@ struct DxgiOutputs {
                 e.top = int(od.DesktopCoordinates.top);
                 e.width = int(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
                 e.height = int(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
-                e.adapterLuid = (uint64_t(uint32_t(ad.AdapterLuid.HighPart)) << 32) | ad.AdapterLuid.LowPart;
+                e.adapterLuid = luidOf(ad.AdapterLuid);
                 entries.push_back(e);
                 adapter->AddRef();
                 adapters.push_back(adapter);
@@ -96,15 +153,18 @@ struct DxgiOutputs {
             release(adapter);
         }
         release(factory);
+        std::vector<DisplayPath> paths;
+        displayConfigError = queryDisplayPaths(paths);
+        attachTargets(entries, paths);
         return {};
     }
 };
 
 }  // namespace
 
-bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error) {
+bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError) {
     DxgiOutputs d;
-    error = d.enumerate();
+    error = d.enumerate(displayConfigError);
     out = d.entries;
     return error.empty();
 }
@@ -171,18 +231,24 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     else if (mode != CaptureMode::Gdi) {
         // 2026-11-29: every adapter's outputs, then the one --capture-output
         // names (the first when it names none, as before); once one was
-        // found, only that one (OutputChoice).
+        // found, only that one, on the same monitor (OutputChoice).
         DxgiOutputs outs;
-        ddaError = outs.enumerate();
+        std::string displayConfigError;
+        ddaError = outs.enumerate(displayConfigError);
         int pick = -1;
-        if (ddaError.empty() && (pick = ddaOutput_.pick(outs.entries)) < 0) ddaError = ddaOutput_.missing(outs.entries);
+        if (ddaError.empty() && (pick = ddaOutput_.pick(outs.entries)) < 0) {
+            ddaError = ddaOutput_.missing(outs.entries);
+            if (!displayConfigError.empty()) ddaError += " " + displayConfigError;
+        }
         if (pick >= 0) {
             const OutputEntry& e = outs.entries[size_t(pick)];
             IDXGIAdapter1* adapter = outs.adapters[size_t(pick)];
             IDXGIOutput* output = outs.outputs[size_t(pick)];
             impl_->description = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
                                  std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
-                                 " luid=" + luidText(e.adapterLuid) + (ddaOutput_.pinned() ? " pinned" : "");
+                                 " luid=" + luidText(e.adapterLuid);
+            for (const DisplayTarget& tg : e.targets) impl_->description += " target=" + targetText(tg);
+            if (ddaOutput_.pinned()) impl_->description += " pinned";
             impl_->left = e.left;
             impl_->top = e.top;
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};

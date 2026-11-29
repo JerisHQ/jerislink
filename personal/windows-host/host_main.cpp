@@ -1412,10 +1412,14 @@ int runProbe(const Options& o) {
     std::string err;
     jlh::CapturedFrame f;
     if (o.capture != jlh::CaptureMode::Gdi) {
-        // 2026-11-29: what --capture-output can name, by index and device name.
+        // 2026-11-29: what --capture-output can name, by index and device
+        // name, and (2026-11-30) the monitors each one is shown on.
         std::vector<jlh::OutputEntry> outs;
-        if (jlh::listDxgiOutputs(outs, err)) logf("probe.outputs %s", jlh::describeOutputs(outs).c_str());
+        std::string displayConfigErr;
+        if (jlh::listDxgiOutputs(outs, err, displayConfigErr))
+            logf("probe.outputs %s", jlh::describeOutputs(outs).c_str());
         else logf("probe.outputs FAIL %s", err.c_str());
+        if (!displayConfigErr.empty()) logf("probe.outputs targets FAIL %s", displayConfigErr.c_str());
     }
     if (!cap.open(o.capture, err)) {
         logf("probe.capture FAIL %s", err.c_str());

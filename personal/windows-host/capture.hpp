@@ -84,8 +84,9 @@ private:
 };
 
 // Every DXGI output, adapter by adapter, in the order --capture-output
-// counts them (--probe logs them). False with `error` when DXGI does not
-// start.
-bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error);
+// counts them (--probe logs them), each with the monitors it is shown on.
+// False with `error` when DXGI does not start; `displayConfigError` when
+// the monitors could not be read (the outputs then have none).
+bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError);
 
 }  // namespace jlh

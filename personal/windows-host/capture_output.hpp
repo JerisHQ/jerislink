@@ -6,8 +6,9 @@
 // frames a second, so no capture of it gets past that; a virtual display
 // (Parsec VDD, a second adapter's output \\.\DISPLAY2) is composed at about
 // 57, and duplication read it at 55 fps, 1.8 ms a frame. --capture-output
-// names the output to duplicate, and capture keeps to that output after
-// that (OutputChoice). Portable: host_test.cpp checks it on any platform.
+// names the output to duplicate, and capture keeps to that output, and to
+// the monitor it was shown on, after that (OutputChoice). Portable:
+// host_test.cpp checks it on any platform.
 #pragma once
 
 #include <algorithm>
@@ -17,6 +18,12 @@
 #include <vector>
 
 namespace jlh {
+
+inline std::string upperAscii(std::string s) {
+    for (char& c : s)
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    return s;
+}
 
 // --capture-output: an index into the outputs in DXGI's order (every
 // adapter's outputs, adapter by adapter), or a GDI device name.
@@ -42,8 +49,7 @@ inline bool parseOutputSpec(const std::string& s, OutputSpec& out) {
         out = OutputSpec{OutputSpec::Kind::Index, n, {}};
         return true;
     }
-    std::string u;
-    for (char c : s) u.push_back(c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : c);
+    std::string u = upperAscii(s);
     const std::string prefix = "\\\\.\\";
     if (u.compare(0, prefix.size(), prefix) == 0) u.erase(0, prefix.size());
     if (u.compare(0, 7, "DISPLAY") != 0 || !digits(u.substr(7))) return false;
@@ -60,15 +66,6 @@ inline std::string outputSpecText(const OutputSpec& s) {
     }
 }
 
-// One DXGI output, in enumeration order.
-struct OutputEntry {
-    std::string adapter;  // the adapter's description
-    std::string device;   // "\\.\DISPLAY1"
-    bool attached = false;
-    int left = 0, top = 0, width = 0, height = 0;  // DesktopCoordinates
-    uint64_t adapterLuid = 0;  // the adapter's LUID: HighPart << 32 | LowPart
-};
-
 // "0x1a2b": a LUID for the log.
 inline std::string luidText(uint64_t v) {
     const char* digits = "0123456789abcdef";
@@ -78,6 +75,55 @@ inline std::string luidText(uint64_t v) {
         v >>= 4;
     } while (v);
     return "0x" + s;
+}
+
+// The monitor a GDI source is shown on: the target of an active display
+// path, as QueryDisplayConfig has it (2026-11-30, review of #86 r2). A GDI
+// name (\\.\DISPLAY2) names a source, and an adapter LUID an adapter; on
+// the same adapter the same source can be put on another monitor.
+struct DisplayTarget {
+    uint64_t adapterLuid = 0;  // DISPLAYCONFIG_PATH_TARGET_INFO.adapterId
+    uint32_t id = 0;           // .id: the target (connector) on that adapter
+    std::string monitor;       // DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath
+};
+
+// The same target with the same monitor on it; the device path case-blind.
+inline bool sameTarget(const DisplayTarget& a, const DisplayTarget& b) {
+    return a.adapterLuid == b.adapterLuid && a.id == b.id && upperAscii(a.monitor) == upperAscii(b.monitor);
+}
+
+// 0x1c3d4:4357 monitor="\\?\DISPLAY#..."
+inline std::string targetText(const DisplayTarget& t) {
+    return luidText(t.adapterLuid) + ":" + std::to_string(t.id) + " monitor=\"" + t.monitor + "\"";
+}
+
+// One DXGI output, in enumeration order.
+struct OutputEntry {
+    std::string adapter;  // the adapter's description
+    std::string device;   // "\\.\DISPLAY1"
+    bool attached = false;
+    int left = 0, top = 0, width = 0, height = 0;  // DesktopCoordinates
+    uint64_t adapterLuid = 0;  // the adapter's LUID: HighPart << 32 | LowPart
+    // The monitors this output's source is shown on (attachTargets()):
+    // none while it is shown on none or they could not be read, more than
+    // one when it is cloned.
+    std::vector<DisplayTarget> targets = {};
+};
+
+// One active display path: its GDI source (viewGdiDeviceName) and target.
+struct DisplayPath {
+    std::string source;  // "\\.\DISPLAY2"
+    DisplayTarget target;
+};
+
+// Gives each output the targets of the active paths whose source it is, by
+// GDI device name (one name, one source, on the whole system), case-blind.
+inline void attachTargets(std::vector<OutputEntry>& outs, const std::vector<DisplayPath>& paths) {
+    for (OutputEntry& o : outs) {
+        o.targets.clear();
+        for (const DisplayPath& p : paths)
+            if (!o.device.empty() && upperAscii(p.source) == upperAscii(o.device)) o.targets.push_back(p.target);
+    }
 }
 
 // The position in `outs` of the output `spec` names, or -1. First: the
@@ -99,7 +145,9 @@ inline int matchOutput(const std::vector<OutputEntry>& outs, const OutputSpec& s
 }
 
 // For the log and the dda.no_output error, one output after another:
-// 0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1920x1080 luid=0x1a2b; ...
+// 0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1920x1080 luid=0x1a2b
+// target=0x1a2b:4352 monitor="\\?\DISPLAY#..."; ... ("target=none" when
+// shown on no monitor, one target= per monitor when cloned).
 inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
     if (outs.empty()) return "none";
     std::string s;
@@ -109,6 +157,8 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
         s += std::to_string(i) + "=" + o.device + " \"" + o.adapter + "\" " + std::to_string(o.left) + "," +
              std::to_string(o.top) + " " + std::to_string(o.width) + "x" + std::to_string(o.height) +
              " luid=" + luidText(o.adapterLuid);
+        if (o.targets.empty()) s += " target=none";
+        for (const DisplayTarget& t : o.targets) s += " target=" + targetText(t);
         if (!o.attached) s += " detached";
     }
     return s;
@@ -122,9 +172,19 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // and tries again). Before, every reopen looked the index up again: with
 // --capture-output 1, once \\.\DISPLAY2 was removed the next output
 // (\\.\DISPLAY3) took index 1 and was streamed instead, and the pointer
-// followed it. The pin lasts until set() (the host sets it once, so until
-// the host exits). Without --capture-output nothing is pinned: every open
-// takes the first output, as before. One thread at a time.
+// followed it.
+//
+// The name and LUID still let through the same source put on another
+// monitor of the same adapter (2026-11-30, review of #86 r2). So the pin
+// holds the monitor too: the one target the output was shown on when it was
+// pinned (DisplayTarget: target LUID, target id, monitor device path). An
+// output is pinned only while it is shown on exactly one monitor, and opened
+// again only while it is shown on exactly that one; on none, on another, or
+// on more than one (cloned), the open fails with dda.no_output and the
+// caller waits and tries again. The pin lasts until set() (the host sets it
+// once, so until the host exits). Without --capture-output nothing is
+// pinned and nothing is checked: every open takes the first output, as
+// before. One thread at a time.
 class OutputChoice {
 public:
     void set(const OutputSpec& spec) {
@@ -132,49 +192,57 @@ public:
         pinned_ = false;
         device_.clear();
         luid_ = 0;
+        target_ = DisplayTarget{};
     }
     const OutputSpec& spec() const { return spec_; }
     bool pinned() const { return pinned_; }
 
     // The position in `outs` to open, or -1. Pins the output the spec
-    // names the first time it is there.
+    // names the first time it is there on one monitor.
     int pick(const std::vector<OutputEntry>& outs) {
         if (!pinned_) {
             const int i = matchOutput(outs, spec_);
-            if (i >= 0 && spec_.kind != OutputSpec::Kind::First) {
-                pinned_ = true;
-                device_ = upper(outs[size_t(i)].device);
-                luid_ = outs[size_t(i)].adapterLuid;
-            }
+            if (i < 0 || spec_.kind == OutputSpec::Kind::First) return i;
+            const OutputEntry& e = outs[size_t(i)];
+            if (e.targets.size() != 1) return -1;  // which monitor is not clear: the next open looks again
+            pinned_ = true;
+            device_ = upperAscii(e.device);
+            luid_ = e.adapterLuid;
+            target_ = e.targets[0];
             return i;
         }
-        for (size_t i = 0; i < outs.size(); ++i)
-            if (outs[i].adapterLuid == luid_ && upper(outs[i].device) == device_) return int(i);
+        for (size_t i = 0; i < outs.size(); ++i) {
+            const OutputEntry& e = outs[i];
+            if (e.adapterLuid == luid_ && upperAscii(e.device) == device_ && e.targets.size() == 1 &&
+                sameTarget(e.targets[0], target_))
+                return int(i);
+        }
         return -1;
     }
 
-    // The error for a pick() that returned -1.
+    // The error for a pick() that returned -1. Before the pin, targets=N
+    // when the output the spec names is there but on N monitors, not one.
     std::string missing(const std::vector<OutputEntry>& outs) const {
         if (spec_.kind == OutputSpec::Kind::First) return "dda.no_output";
         std::string s = "dda.no_output want=" + outputSpecText(spec_);
         if (pinned_) s += " pinned=" + pinText();
+        else if (const int i = matchOutput(outs, spec_); i >= 0)
+            s += " targets=" + std::to_string(outs[size_t(i)].targets.size());
         return s + " have=" + describeOutputs(outs);
     }
 
-    // "\\.\DISPLAY2 luid=0x1a2b", or "" while nothing is pinned.
-    std::string pinText() const { return pinned_ ? device_ + " luid=" + luidText(luid_) : std::string(); }
-
-private:
-    static std::string upper(std::string s) {
-        for (char& c : s)
-            if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
-        return s;
+    // \\.\DISPLAY2 luid=0x1a2b target=0x1a2b:4357 monitor="\\?\DISPLAY#...",
+    // or "" while nothing is pinned.
+    std::string pinText() const {
+        return pinned_ ? device_ + " luid=" + luidText(luid_) + " target=" + targetText(target_) : std::string();
     }
 
+private:
     OutputSpec spec_;
     bool pinned_ = false;
     std::string device_;  // upper case
     uint64_t luid_ = 0;
+    DisplayTarget target_;
 };
 
 // The DXGI and Win32 results capture meets, by name, for the log; nullptr

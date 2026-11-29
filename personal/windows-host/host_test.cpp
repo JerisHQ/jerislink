@@ -3728,13 +3728,56 @@ static void testCaptureOutputSpec() {
 
     CHECK(jlh::describeOutputs({}) == "none");
     CHECK(jlh::describeOutputs(outs) ==
-          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2; "
-          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4");
+          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 target=none; "
+          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 target=none");
     outs[1].attached = false;
     outs[1].left = -1920;
-    CHECK(jlh::describeOutputs(outs).find(
-              "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" -1920,0 1920x1080 luid=0x1c3d4 detached") !=
-          std::string::npos);
+    CHECK(jlh::describeOutputs(outs).find("1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" -1920,0 1920x1080 "
+                                          "luid=0x1c3d4 target=none detached") != std::string::npos);
+
+    // 2026-11-30, review of #86 r2: each output's monitors, from the active
+    // display paths (QueryDisplayConfig), by GDI source name.
+    const jlh::DisplayTarget mon1{0xa1b2, 4352,
+                                  "\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
+    const jlh::DisplayTarget mon2{0x1c3d4, 4357,
+                                  "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
+    const jlh::DisplayTarget mon3{0x1c3d4, 4358,
+                                  "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4358#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
+    CHECK(jlh::targetText(mon2) ==
+          "0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\"");
+    CHECK(jlh::sameTarget(mon2, mon2) && !jlh::sameTarget(mon2, mon3) && !jlh::sameTarget(mon1, mon2));
+    jlh::DisplayTarget t = mon2;
+    t.monitor = "\\\\?\\display#psccdd0#4&2c3d&0&uid4357#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}";
+    CHECK(jlh::sameTarget(mon2, t));  // a device path is case-blind
+    t = mon2;
+    t.adapterLuid = 0x2e5f6;
+    CHECK(!jlh::sameTarget(mon2, t));  // the same target id on another adapter
+    t = mon2;
+    t.id = 4358;
+    CHECK(!jlh::sameTarget(mon2, t));  // the same monitor path on another target id
+    t = mon2;
+    t.monitor = "\\\\?\\DISPLAY#DEL4321#5&9f&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    CHECK(!jlh::sameTarget(mon2, t));  // another monitor on the same connector
+    outs[1].attached = true;
+    outs[1].left = 1920;
+    outs[1].targets = {mon3};
+    jlh::attachTargets(outs, {{"\\\\.\\DISPLAY1", mon1}, {"\\\\.\\display2", mon2}, {"\\\\.\\DISPLAY9", mon3}});
+    CHECK(outs[0].targets.size() == 1 && jlh::sameTarget(outs[0].targets[0], mon1));
+    CHECK(outs[1].targets.size() == 1 && jlh::sameTarget(outs[1].targets[0], mon2));  // the old one is gone, case-blind
+    CHECK(jlh::describeOutputs(outs) ==
+          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 target=0xa1b2:4352 "
+          "monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\"; "
+          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 target=0x1c3d4:4357 "
+          "monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\"");
+    jlh::attachTargets(outs, {{"\\\\.\\DISPLAY2", mon2}, {"\\\\.\\DISPLAY2", mon3}});  // cloned onto two
+    CHECK(outs[0].targets.empty() && outs[1].targets.size() == 2);
+    CHECK(jlh::describeOutputs(outs).find("luid=0x1c3d4 target=0x1c3d4:4357 monitor=") != std::string::npos &&
+          jlh::describeOutputs(outs).find("UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" target=0x1c3d4:4358") !=
+              std::string::npos);
+    jlh::attachTargets(outs, {});  // no paths (or they could not be read)
+    CHECK(outs[0].targets.empty() && outs[1].targets.empty());
+    jlh::attachTargets(odd, {{"", mon1}});  // an output without a name gets no path without one
+    CHECK(odd[0].targets.empty() && odd[1].targets.empty());
     CHECK(jlh::luidText(0) == "0x0" && jlh::luidText(0x1c3d4) == "0x1c3d4" &&
           jlh::luidText(0xffffffff00000001ull) == "0xffffffff00000001");
     CHECK(jlh::outputSpecText(jlh::OutputSpec{}) == "first");
@@ -3866,13 +3909,32 @@ static void testRepeatOnNewSession() {
 // index 1 and was streamed (and the pointer mapped to it). Now the output
 // found first is pinned by device name and adapter LUID, and only that one
 // is opened again: removed (none), reordered and plugged back (found where
-// it is now).
+// it is now). 2026-11-30, review of #86 r2: and only while it is shown on
+// the same monitor (target LUID, target id, monitor device path) as when it
+// was pinned: the same name on the same adapter on another target or
+// another monitor is refused, so are no monitor and two (cloned).
 static void testOutputPin() {
     using E = jlh::OutputEntry;
+    using T = jlh::DisplayTarget;
     const uint64_t basic = 0xa1b2, vdd = 0x1c3d4, other = 0x2e5f6;
-    const E d1{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, basic};
-    const E d2{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080, vdd};
-    const E d3{"Another virtual display", "\\\\.\\DISPLAY3", true, 1920, 0, 2560, 1440, other};
+    const std::string guid = "#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    const T m1{basic, 4352, "\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352" + guid};
+    const T m2{vdd, 4357, "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357" + guid};
+    const T m3{other, 4360, "\\\\?\\DISPLAY#XYZ0001#4&3e4f&0&UID4360" + guid};
+    const T m2OtherTarget{vdd, 4358, "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4358" + guid};  // same adapter
+    const T m2OtherMonitor{vdd, 4357, "\\\\?\\DISPLAY#DEL4321#5&9f&0&UID4357" + guid};   // same connector
+    const E d1{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, basic, {m1}};
+    const E d2{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080, vdd, {m2}};
+    const E d3{"Another virtual display", "\\\\.\\DISPLAY3", true, 1920, 0, 2560, 1440, other, {m3}};
+    auto on = [](E e, std::vector<T> targets) {
+        e.targets = std::move(targets);
+        return e;
+    };
+    const std::string d1Text = "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 "
+                               "target=0xa1b2:4352 monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352" + guid + "\"";
+    const std::string pin2 =
+        "\\\\.\\DISPLAY2 luid=0x1c3d4 target=0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357" + guid +
+        "\"";
     jlh::OutputSpec s;
     jlh::OutputChoice c;
     CHECK(jlh::parseOutputSpec("1", s));
@@ -3880,42 +3942,71 @@ static void testOutputPin() {
     c.set(s);
     CHECK(!c.pinned() && c.pinText().empty());
     CHECK(c.pick({d1}) == -1 && !c.pinned());  // not there yet: nothing pinned, the next open looks again
-    CHECK(c.missing({d1}) == "dda.no_output want=index 1 have=0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" "
-                             "0,0 1920x1080 luid=0xa1b2");
-    CHECK(c.pick({d1, d2}) == 1 && c.pinned());  // the first open that finds it
-    CHECK(c.pinText() == "\\\\.\\DISPLAY2 luid=0x1c3d4");
+    CHECK(c.missing({d1}) == "dda.no_output want=index 1 have=" + d1Text);
+    // There, but on no monitor, or on two: which monitor is not clear, so
+    // nothing is pinned and the next open looks again.
+    CHECK(c.pick({d1, on(d2, {})}) == -1 && !c.pinned());
+    CHECK(c.missing({d1, on(d2, {})}).find("dda.no_output want=index 1 targets=0 have=") == 0);
+    CHECK(c.pick({d1, on(d2, {m2, m2OtherTarget})}) == -1 && !c.pinned());
+    CHECK(c.missing({d1, on(d2, {m2, m2OtherTarget})}).find("dda.no_output want=index 1 targets=2 have=") == 0);
+    CHECK(c.pick({d1, d2}) == 1 && c.pinned());  // the first open that finds it on one monitor
+    CHECK(c.pinText() == pin2);
     CHECK(c.pick({d1, d2}) == 1);  // a reopen, nothing changed
     // Removed, and another output takes index 1: not that one.
     CHECK(c.pick({d1, d3}) == -1);
     CHECK(c.missing({d1, d3}) ==
-          "dda.no_output want=index 1 pinned=\\\\.\\DISPLAY2 luid=0x1c3d4 have=0=\\\\.\\DISPLAY1 \"Microsoft Basic "
-          "Render Driver\" 0,0 1920x1080 luid=0xa1b2; 1=\\\\.\\DISPLAY3 \"Another virtual display\" 1920,0 2560x1440 "
-          "luid=0x2e5f6");
+          "dda.no_output want=index 1 pinned=" + pin2 + " have=" + d1Text +
+              "; 1=\\\\.\\DISPLAY3 \"Another virtual display\" 1920,0 2560x1440 luid=0x2e5f6 target=0x2e5f6:4360 "
+              "monitor=\"\\\\?\\DISPLAY#XYZ0001#4&3e4f&0&UID4360" + guid + "\"");
     CHECK(c.pick({d1}) == -1 && c.pick({}) == -1);
     CHECK(c.pick({d2, d1}) == 0);      // reordered: where it is now
     CHECK(c.pick({d1, d3, d2}) == 2);  // plugged back after another one
     E sameNameOtherAdapter = d2;
     sameNameOtherAdapter.adapterLuid = other;
     CHECK(c.pick({d1, sameNameOtherAdapter}) == -1);  // the name on another adapter is another output
+    // The same GDI name on the same adapter, put on another monitor: not
+    // the output that was pinned.
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == -1);   // another target (connector) of that adapter
+    CHECK(c.pick({d1, on(d2, {m2OtherMonitor})}) == -1);  // another monitor on the same target
+    CHECK(c.pick({d1, on(d2, {m3})}) == -1);              // a target of another adapter
+    CHECK(c.pick({d1, on(d2, {T{vdd, 4358, m2.monitor}})}) == -1);  // its monitor path on another target id
+    CHECK(c.pick({d1, on(d2, {T{other, 4357, m2.monitor}})}) == -1);  // ... on another adapter
+    CHECK(c.pick({d1, on(d2, {})}) == -1);                // on no monitor (or the monitors could not be read)
+    CHECK(c.pick({d1, on(d2, {m2, m2OtherTarget})}) == -1);  // cloned onto a second one: not clear
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget, m2})}) == -1);
+    CHECK(c.missing({d1, on(d2, {m2OtherTarget})}).find("dda.no_output want=index 1 pinned=" + pin2 + " have=") == 0);
+    CHECK(c.pick({d1, d2}) == 1);  // back on its monitor
     E lower = d2;
     lower.device = "\\\\.\\display2";
-    CHECK(c.pick({d1, lower}) == 1);  // DXGI's case is not ours
-    CHECK(c.pinText() == "\\\\.\\DISPLAY2 luid=0x1c3d4");  // still the first one found
+    lower.targets[0].monitor = "\\\\?\\display#psccdd0#4&2c3d&0&uid4357" + guid;
+    CHECK(c.pick({d1, lower}) == 1);  // DXGI's and the device path's case are not ours
+    CHECK(c.pinText() == pin2);       // still the first one found
 
     // By name: the same.
     CHECK(jlh::parseOutputSpec("display2", s));
     c.set(s);  // a new spec forgets the pin
-    CHECK(!c.pinned());
+    CHECK(!c.pinned() && c.pinText().empty());
+    CHECK(c.pick({on(d2, {m2, m2OtherTarget}), d1}) == -1 && !c.pinned());
+    CHECK(c.missing({on(d2, {}), d1}).find("dda.no_output want=\\\\.\\DISPLAY2 targets=0 have=") == 0);
     CHECK(c.pick({d2, d1}) == 0 && c.pinned());
     CHECK(c.pick({d1, d3}) == -1);
     CHECK(c.pick({d1, sameNameOtherAdapter}) == -1);
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == -1);
+    CHECK(c.pick({d1, on(d2, {m2OtherMonitor})}) == -1);
     CHECK(c.pick({d3, d1, d2}) == 2);
 
-    // No --capture-output: nothing pinned, the first output on every open,
-    // as before.
+    // Pinned on another monitor: m2OtherTarget is now the one.
+    c.set(s);
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == 1 && c.pinned());
+    CHECK(c.pick({d1, d2}) == -1 && c.pick({d1, on(d2, {m2OtherTarget})}) == 1);
+
+    // No --capture-output: nothing pinned and no monitor checked, the first
+    // output on every open, as before.
     c.set(jlh::OutputSpec{});
     CHECK(c.pick({d1, d2}) == 0 && !c.pinned());
     CHECK(c.pick({d3, d1}) == 0 && !c.pinned());
+    CHECK(c.pick({on(d1, {}), d2}) == 0 && !c.pinned());
+    CHECK(c.pick({on(d1, {m1, m2}), d2}) == 0 && !c.pinned());
     CHECK(c.pick({}) == -1 && c.missing({}) == "dda.no_output");
 }
 
