@@ -193,7 +193,8 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
         close();
         return false;
     }
-    impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + "gdi primary";
+    impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + "gdi primary" +
+                         (gdiCaptureBlt_ ? " captureblt=on" : " captureblt=off");
     impl_->backend = CaptureMode::Gdi;
     return true;
 }
@@ -208,7 +209,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
             error = "gdi.size_changed";
             return -1;
         }
-        if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, 0, 0, SRCCOPY | CAPTUREBLT)) {
+        if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, 0, 0, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
             error = "gdi.bitblt failed err=" + std::to_string(GetLastError());
             return -1;
         }

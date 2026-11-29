@@ -1,0 +1,171 @@
+// JerisLink Windows host: the one-frame hand-off of the GDI pipeline, and
+// the percentile the stats line and --video-bench print.
+//
+// The GDI capture thread puts each grab here and the encode thread takes the
+// newest one. One slot: a grab the encode thread has not taken yet is
+// replaced by the next (counted in dropped()), so the encoder never works
+// through a queue of old frames. Portable: host_test.cpp checks it on any
+// platform.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace jlh {
+
+template <class T>
+class LatestSlot {
+public:
+    // Never waits. `item` goes into the slot and comes back holding what the
+    // slot held before: an untaken item (dropped, returns true) or the
+    // buffer the consumer last swapped in. Items are swapped, never copied,
+    // so three buffers (the producer's, the slot's, the consumer's) go round
+    // with no allocation once they have grown.
+    bool put(T& item) {
+        std::unique_lock<std::mutex> l(m_);
+        return putLocked(l, item);
+    }
+
+    // As put(), for an item begun under `epoch` (read with epoch() before
+    // the grab started). An item from an earlier epoch is stale: it is not
+    // put, `item` is left as it was, and put() returns false (counted in
+    // stale() and dropped()).
+    bool put(T& item, uint64_t epoch) {
+        std::unique_lock<std::mutex> l(m_);
+        if (epoch != epoch_) {
+            ++puts_;
+            ++stale_;
+            ++dropped_;
+            return false;
+        }
+        return putLocked(l, item);
+    }
+
+    // The current epoch. The producer reads it before it starts a grab and
+    // passes it to put().
+    uint64_t epoch() const { std::lock_guard<std::mutex> g(m_); return epoch_; }
+
+    // Starts a new epoch (2026-11-29, a new viewer session): an item waiting
+    // in the slot is dropped, and so is every item begun before this call
+    // that is put later. Returns the new epoch.
+    uint64_t advanceEpoch() {
+        std::lock_guard<std::mutex> g(m_);
+        ++epoch_;
+        if (full_) {
+            full_ = false;  // its buffer stays here and goes back to the producer on its next put
+            ++stale_;
+            ++dropped_;
+        }
+        return epoch_;
+    }
+
+    // Waits until an item is in the slot, `deadline` passes or close(). True
+    // with the item swapped into `item` (the slot keeps the old one for the
+    // producer). An item put before close() is still handed out.
+    template <class C, class D>
+    bool take(T& item, std::chrono::time_point<C, D> deadline) {
+        std::unique_lock<std::mutex> l(m_);
+        cv_.wait_until(l, deadline, [&] { return full_ || closed_; });
+        if (!full_) return false;
+        using std::swap;
+        swap(slot_, item);
+        full_ = false;
+        ++takes_;
+        return true;
+    }
+
+    // Wakes a waiting take() for good: it returns false from now on once the
+    // slot is empty.
+    void close() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    uint64_t puts() const { std::lock_guard<std::mutex> g(m_); return puts_; }
+    uint64_t takes() const { std::lock_guard<std::mutex> g(m_); return takes_; }
+    // Items never taken: replaced by a newer one, or stale.
+    uint64_t dropped() const { std::lock_guard<std::mutex> g(m_); return dropped_; }
+    // Items dropped by advanceEpoch(): waiting in the slot then, or begun before it.
+    uint64_t stale() const { std::lock_guard<std::mutex> g(m_); return stale_; }
+
+private:
+    bool putLocked(std::unique_lock<std::mutex>& l, T& item) {
+        using std::swap;
+        swap(slot_, item);
+        const bool replaced = full_;
+        full_ = true;
+        ++puts_;
+        if (replaced) ++dropped_;
+        l.unlock();
+        cv_.notify_one();
+        return replaced;
+    }
+
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    T slot_{};
+    bool full_ = false;
+    bool closed_ = false;
+    uint64_t epoch_ = 0;
+    uint64_t puts_ = 0, takes_ = 0, dropped_ = 0, stale_ = 0;
+};
+
+// The encode thread's side of a LatestSlot across viewer sessions
+// (2026-11-29, review of #85). After a takeover the new viewer's first IDR
+// could come from the picture converted for the old viewer (when no grab came
+// before the take() deadline) or from a grab begun before the takeover. Now
+// newSession() (a new AUTH, a takeover) starts a new slot epoch, which drops
+// the grab waiting in the slot and every grab begun before it (one still in
+// BitBlt included), and forgets the cached picture. take() then hands out
+// only grabs begun after newSession(), and picture() stays false until one
+// has been taken: only then may the encode thread encode (the first IDR, a
+// keyframe request, the static refresh). One thread only (the encode thread).
+template <class T>
+class SessionFeed {
+public:
+    explicit SessionFeed(LatestSlot<T>& slot) : slot_(slot) {}
+
+    void newSession() {
+        slot_.advanceEpoch();
+        picture_ = false;
+    }
+
+    template <class C, class D>
+    bool take(T& item, std::chrono::time_point<C, D> deadline) {
+        if (!slot_.take(item, deadline)) return false;
+        picture_ = true;
+        return true;
+    }
+
+    // True once a grab of this session was taken.
+    bool picture() const { return picture_; }
+
+private:
+    LatestSlot<T>& slot_;
+    bool picture_ = false;
+};
+
+// Nearest-rank percentile, q in [0, 1]: the smallest value with at least
+// q of the values at or below it (q = 0.5 of {1, 2, 3, 4} is 2). Reorders
+// v. 0 when v is empty.
+inline double percentile(std::vector<double>& v, double q) {
+    if (v.empty()) return 0.0;
+    if (q < 0) q = 0;
+    if (q > 1) q = 1;
+    size_t rank = size_t(q * double(v.size()) + 0.999999999);  // ceil, without <cmath>
+    if (rank < 1) rank = 1;
+    if (rank > v.size()) rank = v.size();
+    std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(rank - 1), v.end());
+    return v[rank - 1];
+}
+
+}  // namespace jlh

@@ -4,6 +4,8 @@
 // has one; GDI BitBlt of the primary screen as the fallback (and with
 // --capture gdi), for a desktop where duplication is not available. Both
 // hand back BGRA in CPU memory: H1 converts and encodes in software.
+// GDI opens, grabs and closes on one thread: ReleaseDC must be called from
+// the thread that called GetDC (the host's GDI pipeline runs it on its own).
 #pragma once
 
 #include "host_protocol.hpp"
@@ -31,6 +33,10 @@ public:
 
     bool open(CaptureMode mode, std::string& error);
     void close();
+    // GDI only: BitBlt with CAPTUREBLT (on, the default: what H1 to H4 did)
+    // or plain SRCCOPY (--gdi-captureblt off). Set it before open();
+    // describe() says which.
+    void setGdiCaptureBlt(bool on) { gdiCaptureBlt_ = on; }
     const char* backend() const;  // "dda", "gdi" or "none"
     std::string describe() const; // adapter / output, for the log
     // Where the captured monitor sits on the virtual desktop, in pixels (H2
@@ -48,6 +54,7 @@ private:
     // texture, pixel format). Reopening would hit it again, so Auto then
     // uses GDI for the rest of the process.
     std::string ddaUnusable_;
+    bool gdiCaptureBlt_ = true;
 };
 
 }  // namespace jlh

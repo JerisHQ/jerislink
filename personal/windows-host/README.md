@@ -28,9 +28,13 @@ the way an older macOS host would.
 JerisLinkHost.exe --connection-settings
 JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--fps 30] [--bitrate 25] [--max-size 1920x1080]
-                  [--capture auto|dda|gdi] [--log host.log] [--seconds N]
-                  [--snapshot frame.bmp] [--no-audio]
+                  [--capture auto|dda|gdi] [--gdi-captureblt on|off]
+                  [--log host.log] [--seconds N] [--snapshot frame.bmp]
+                  [--no-audio]
 JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--snapshot frame.bmp]
+JerisLinkHost.exe --video-bench N [--capture auto|dda|gdi]
+                  [--gdi-captureblt on|off] [--fps 30] [--bitrate 25]
+                  [--max-size 1920x1080]
 JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
                   [--log probe.log]
 ```
@@ -51,9 +55,17 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   next start.
 - `--probe` captures one frame, encodes ten and exits: a quick check that
   capture and the encoder work on this machine. It needs no password.
+- `--gdi-captureblt on|off` (GDI capture only): `on`, the default, is the
+  BitBlt H1 to H4 always did (`SRCCOPY | CAPTUREBLT`, layered windows
+  included); `off` is plain `SRCCOPY`. The `capture.open` line says which.
+  `--probe` and `--video-bench` take it too.
+- `--video-bench N` times the video loop's own work for N seconds (1 to
+  120) with nothing on the network, then exits; see How it works. It needs
+  no password.
 - `--audio-probe N` checks the sound path for N seconds and exits (see
-  Sound). `--no-audio` sends no sound. Neither goes with `--probe` or
-  `--connection-settings`, nor with each other (exit 64).
+  Sound). `--no-audio` sends no sound. `--probe`, `--audio-probe`,
+  `--video-bench` and `--connection-settings` go one at a time, and
+  `--audio-probe` not with `--no-audio` (exit 64).
 - `--snapshot` writes the captured frame as BMP (after 10 s of streaming,
   or at once with `--probe`).
 - Exit codes: 64 bad arguments, 77 not elevated, 78 no password, or the
@@ -208,6 +220,37 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 
 - Capture: DXGI Desktop Duplication of the first output; GDI BitBlt when
   duplication is not available (`--capture auto`).
+- GDI pipeline (2026-11-29): with GDI (`--capture gdi`, or `auto` without
+  duplication) the grabs run on a thread of their own and the video thread
+  converts, encodes and sends the newest one. One frame sits between them:
+  a grab the video thread has not taken yet is replaced by the next
+  (`capture_dropped` in `stats`), never queued, so the stream never works
+  through old frames. The grabs are paced to `--fps` when they are faster
+  than that and run back to back when they are not. Before, one thread did
+  grab, convert, encode and send one after another, so a BitBlt of 54 to
+  74 ms (win01, a Hyper-V VM on the Basic Render Driver) held the stream
+  at about 10.7 fps. The capture thread opens, grabs and closes its own
+  GDI capture: a screen DC is released on the thread that got it. A
+  capture error (desktop size changed, BitBlt failed) ends the thread and
+  capture opens again, as before. Duplication (DDA) keeps the single
+  thread: it waits for the desktop to change, and its frames are not
+  copied out. When a viewer connects or takes over, the grab waiting
+  between the threads and the picture already converted are dropped, and
+  a grab that began before is thrown away when it ends: the new viewer's
+  first IDR is made from a grab that began after the takeover.
+- `--video-bench N` runs the video loop's work on this PC with no viewer:
+  capture, NV12, the MF encoder and the pacer's waits for the MR02 packets
+  (no socket). With GDI it runs the old serial loop for N seconds, then the
+  threaded one for N seconds, and prints a `bench.result` line for each:
+  `fps` (frames out a second), `grab_ms_*` (BitBlt), `copy_ms_avg` (out of
+  the DIB section, threaded only), `nv12_ms_avg`, `enc_ms_*`, `send_ms_avg`
+  (pacing), `frame_ms_*` (the video thread's own time per frame) and
+  `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time from the host finishing
+  one frame's paced packetization to finishing the next: a host-side
+  number; the network and the viewer's receive, decode and present are not
+  in it), plus `dropped`. With DDA it runs the serial loop only. The
+  first frame of each (encoder open, IDR) is not counted. Exit 0,
+  2 capture failed, 3 encoder failed, 4 no frame in 10 s.
 - Colour: BGRA to NV12 on the CPU, BT.709 limited range. Larger than
   `--max-size` is point-sampled down (the software encoder is capped at
   1920x1080).
@@ -398,7 +441,16 @@ input and cursor counters, and (H3) the password and UDP counters
 `input_owner_voided`, `replaced`, `udp_no_session`, `udp_rejected`, `udp_bad_tag`, `udp_bad`,
 `udp_replay`, `udp_stale`, `udp_late_ok`, `pong_drops`, `udp_send_dropped`, `session_drops`),
 and (H4) the sound counters (`audio_requests`, `audio_ignored`, `audio_packets`,
-`audio_send_fail`, `audio_session_drops`, `audio_encode_err`, `audio_device_changes`).
+`audio_send_fail`, `audio_session_drops`, `audio_encode_err`, `audio_device_changes`),
+then `backend`, and (2026-11-29) where a frame's time goes, after
+`backend` so the fields before it are as they were: `pipeline`
+(`threaded` with GDI, `serial` with DDA), `capture_ms_avg` (the BitBlt;
+with DDA the acquire, its wait for a change included), `copy_ms_avg`
+(GDI's copy out of the DIB section), `nv12_ms_avg`, `send_ms_avg` (the
+paced send), `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time between
+frames sent in that second, a host-side number) and `capture_dropped`
+(grabs replaced before the video thread took them). With GDI
+`capture_fps` counts the capture thread's grabs.
 
 ## Sound (H4)
 
@@ -514,8 +566,11 @@ input decoding, pointer mapping, the colour values, (H4) the sound: MRA1
 v2 against the viewer's parser, a tone in uneven blocks through the Opus
 pipeline into the viewer's jitter buffer (level and channels kept, no
 loss), the restart flag, silence, sample format conversion, the 0x45
-request and its timeout, and the silence clock, and on Windows a loopback
-through the real MF encoder. It injects no input and opens no sound
+request and its timeout, and the silence clock, (2026-11-29) the GDI
+pipeline's one-frame hand-off (`frame_slot.hpp`: newest wins, buffers
+swapped round, a producer and a consumer on two threads) and the
+percentile its stats use, and on Windows a loopback through the real MF
+encoder. It injects no input and opens no sound
 device.
 
 `JerisLinkHostAuthTest` (H3) checks the password exchange against

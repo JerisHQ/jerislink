@@ -6,11 +6,14 @@
 // Opus pipeline into the viewer's jitter buffer, which decodes it, and on
 // Windows a loopback: synthetic frames -> the real MF software encoder ->
 // MR02 -> jl::VideoReceiver -> an IDR access unit with SPS of the right
-// size. Nothing here injects input or opens a sound device.
+// size. 2026-11-29: the GDI pipeline's one-frame hand-off (LatestSlot), its
+// takeover rule (SessionFeed) and the percentile its stats use. Nothing here injects input or opens a sound
+// device.
 
 #include "color_convert.hpp"
 #include "host_protocol.hpp"
 #include "control_read.hpp"  // r10; its Winsock headers before any windows.h
+#include "frame_slot.hpp"     // 2026-11-29: the GDI pipeline's one-frame hand-off
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -34,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -3444,6 +3448,241 @@ static void testAudioRequestLog() {
           std::string(jlh::audio::streamKindName(K::Stop)) == "stop");
 }
 
+// 2026-11-29, the GDI pipeline's hand-off: one slot, the newest item wins,
+// buffers are swapped round and never copied or reallocated, take() waits
+// for an item, its deadline or close().
+static void testLatestSlot() {
+    using Ms = std::chrono::milliseconds;
+    using SC = std::chrono::steady_clock;
+    {
+        jlh::LatestSlot<std::vector<int>> s;
+        std::vector<int> got;
+        CHECK(!s.take(got, SC::now()));  // empty, deadline passed
+        std::vector<int> a{1};
+        CHECK(!s.put(a));  // nothing replaced
+        CHECK(a.empty());  // a holds what the slot held
+        CHECK(s.take(got, SC::now()) && got == std::vector<int>{1});
+        CHECK(!s.take(got, SC::now()));  // taken once only
+        std::vector<int> b{2}, c{3};
+        CHECK(!s.put(b));
+        CHECK(s.put(c));  // 2 was never taken: dropped
+        CHECK(b.empty() && c == std::vector<int>{2});  // the dropped item comes back to the producer
+        CHECK(s.take(got, SC::now()) && got == std::vector<int>{3});
+        CHECK(s.puts() == 3 && s.takes() == 2 && s.dropped() == 1);
+    }
+    {
+        // Three buffers go round: no allocation once they have grown.
+        jlh::LatestSlot<std::vector<uint8_t>> s;
+        std::vector<uint8_t> work(4096), mine(4096);
+        std::set<const uint8_t*> seen{work.data(), mine.data()};
+        for (int i = 0; i < 50; ++i) {
+            work.resize(4096);
+            work[0] = uint8_t(i);
+            s.put(work);
+            if (!work.empty()) seen.insert(work.data());
+            if (i % 3 != 2) {  // some untaken: dropped, and the producer keeps going
+                CHECK(s.take(mine, SC::now()) && mine.size() == 4096 && mine[0] == uint8_t(i));
+                seen.insert(mine.data());
+            }
+        }
+        CHECK(seen.size() <= 3);
+    }
+    {
+        // A deadline with nothing put: false once it has passed.
+        jlh::LatestSlot<int> s;
+        int v = 0;
+        const auto t0 = SC::now();
+        CHECK(!s.take(v, t0 + Ms(30)));
+        CHECK(SC::now() - t0 >= Ms(25));
+    }
+    {
+        // close(): an item put before it is still handed out, then false at
+        // once, whatever the deadline.
+        jlh::LatestSlot<int> s;
+        int v = 7;
+        s.put(v);
+        s.close();
+        CHECK(s.take(v, SC::now() + Ms(5000)) && v == 7);
+        const auto t0 = SC::now();
+        CHECK(!s.take(v, SC::now() + Ms(5000)));
+        CHECK(SC::now() - t0 < Ms(1000));
+    }
+    {
+        // close() wakes a take() that is waiting.
+        jlh::LatestSlot<int> s;
+        std::atomic<bool> returned{false};
+        bool got = true;
+        const auto t0 = SC::now();
+        std::thread w([&] {
+            int v = 0;
+            got = s.take(v, SC::now() + Ms(5000));
+            returned = true;
+        });
+        std::this_thread::sleep_for(Ms(20));
+        s.close();
+        w.join();
+        CHECK(returned && !got);
+        CHECK(SC::now() - t0 < Ms(2000));
+    }
+    {
+        // A fast producer and a slow consumer: every item taken is newer
+        // than the last one, its buffer is whole, and taken + dropped is
+        // what was put.
+        struct Item {
+            uint64_t seq = 0;
+            std::vector<uint8_t> buf;
+        };
+        jlh::LatestSlot<Item> s;
+        constexpr uint64_t kPuts = 20000;
+        std::thread producer([&] {
+            Item it;
+            for (uint64_t i = 1; i <= kPuts; ++i) {
+                it.seq = i;
+                it.buf.assign(256, uint8_t(i));
+                s.put(it);
+            }
+            s.close();
+        });
+        Item got;
+        uint64_t last = 0, taken = 0, bad = 0;
+        while (s.take(got, SC::now() + Ms(5000))) {
+            if (got.seq <= last) ++bad;
+            if (got.buf.size() != 256 || got.buf.front() != uint8_t(got.seq) || got.buf.back() != uint8_t(got.seq))
+                ++bad;
+            last = got.seq;
+            ++taken;
+            if (taken % 64 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        producer.join();
+        CHECK(bad == 0);
+        CHECK(last == kPuts);  // the last put is never lost
+        CHECK(taken + s.dropped() == kPuts && s.puts() == kPuts && s.takes() == taken);
+    }
+}
+
+// Regression (review of #85, 2026-11-29): the capture has not returned when
+// the takeover is done. The GDI path drives these two the same way: the
+// capture thread reads epoch() before each grab and puts with it; the encode
+// thread calls newSession() on a takeover, takes, and encodes only while
+// picture() is true. Neither the grab begun before the takeover nor the
+// picture converted for the old viewer may reach the new one: the new
+// viewer's first IDR is from a grab begun after the takeover.
+static void testSessionFeedTakeover() {
+    using Ms = std::chrono::milliseconds;
+    using SC = std::chrono::steady_clock;
+    {
+        jlh::LatestSlot<std::vector<int>> slot;
+        jlh::SessionFeed<std::vector<int>> feed(slot);
+        std::vector<int> picture;  // what the encode thread converted last
+        CHECK(!feed.picture());
+        {
+            std::vector<int> g{1};  // the old viewer's grab
+            CHECK(!slot.put(g, slot.epoch()));
+        }
+        CHECK(feed.take(picture, SC::now()) && picture == std::vector<int>{1} && feed.picture());
+
+        std::promise<void> grabBegun, takeoverDone;
+        std::future<void> begun = grabBegun.get_future();
+        std::shared_future<void> done = takeoverDone.get_future().share();
+        bool stalePut = true, staleKept = false, freshPut = true;
+        std::thread capture([&] {
+            std::vector<int> g;
+            const uint64_t e = slot.epoch();  // grab 2 begins
+            grabBegun.set_value();
+            done.wait();  // and returns after the takeover
+            g.assign(1, 2);
+            stalePut = slot.put(g, e);
+            staleKept = g == std::vector<int>{2};  // not put: the producer keeps it
+            const uint64_t e2 = slot.epoch();  // grab 3 begins after the takeover
+            g.assign(1, 3);
+            freshPut = slot.put(g, e2);
+        });
+        begun.wait();
+        feed.newSession();  // the takeover, with grab 2 still in BitBlt
+        CHECK(!feed.picture());  // no IDR from the old viewer's picture
+        CHECK(!feed.take(picture, SC::now() + Ms(30)));  // the take times out
+        CHECK(!feed.picture() && picture == std::vector<int>{1});  // and still nothing to encode
+        takeoverDone.set_value();
+        CHECK(feed.take(picture, SC::now() + Ms(5000)));
+        CHECK(picture == std::vector<int>{3} && feed.picture());  // the new viewer's first picture
+        capture.join();
+        CHECK(!stalePut && staleKept && !freshPut);
+        CHECK(!feed.take(picture, SC::now()));  // grab 2 never comes later either
+        CHECK(slot.stale() == 1 && slot.dropped() == 1 && slot.puts() == 3 && slot.takes() == 2);
+    }
+    {
+        // A grab waiting in the slot when the takeover comes is dropped too.
+        jlh::LatestSlot<std::vector<int>> slot;
+        jlh::SessionFeed<std::vector<int>> feed(slot);
+        std::vector<int> picture, g{1};
+        slot.put(g, slot.epoch());  // grab 1, not taken yet
+        feed.newSession();
+        CHECK(!feed.take(picture, SC::now() + Ms(20)) && !feed.picture() && picture.empty());
+        g.assign(1, 2);
+        CHECK(!slot.put(g, slot.epoch()));  // begun after the takeover
+        CHECK(g == std::vector<int>{1});    // the dropped grab's buffer comes back to the producer
+        CHECK(feed.take(picture, SC::now()) && picture == std::vector<int>{2} && feed.picture());
+        CHECK(slot.stale() == 1 && slot.dropped() == 1 && slot.puts() == 2 && slot.takes() == 1);
+    }
+    {
+        // Takeovers while a producer runs flat out: every grab taken began in
+        // the session it is taken in, and taken + dropped is what was put.
+        // The producer runs until the consumer has had kSessions sessions
+        // (a fixed number of puts can all be done before the consumer has
+        // taken 7, and then no takeover happens).
+        struct Item {
+            uint64_t epoch = 0, seq = 0;
+        };
+        jlh::LatestSlot<Item> slot;
+        jlh::SessionFeed<Item> feed(slot);
+        constexpr uint64_t kMinPuts = 20000, kSessions = 200;
+        std::atomic<uint64_t> sessionsDone{0};
+        uint64_t produced = 0;  // the producer's; read after join()
+        std::thread producer([&] {
+            Item it;
+            while (produced < kMinPuts || sessionsDone.load() < kSessions) {
+                const uint64_t e = slot.epoch();
+                it.epoch = e;
+                it.seq = ++produced;
+                slot.put(it, e);
+            }
+            slot.close();
+        });
+        Item got;
+        uint64_t taken = 0, wrong = 0, sessions = 0, current = slot.epoch();
+        while (feed.take(got, SC::now() + Ms(5000))) {
+            if (got.epoch != current) ++wrong;
+            ++taken;
+            if (taken % 7 == 0) {
+                feed.newSession();
+                current = slot.epoch();  // only this thread moves it
+                sessionsDone.store(++sessions);
+                if (feed.picture()) ++wrong;
+            }
+        }
+        producer.join();
+        CHECK(wrong == 0);
+        CHECK(sessions >= kSessions && produced >= kMinPuts);
+        CHECK(taken + slot.dropped() == produced && slot.puts() == produced);
+    }
+}
+
+static void testPercentile() {
+    std::vector<double> v;
+    CHECK(jlh::percentile(v, 0.5) == 0.0);
+    v = {4, 1, 3, 2};
+    CHECK(jlh::percentile(v, 0.5) == 2 && jlh::percentile(v, 0.9) == 4);
+    CHECK(jlh::percentile(v, 0.0) == 1 && jlh::percentile(v, 1.0) == 4);
+    CHECK(jlh::percentile(v, -1) == 1 && jlh::percentile(v, 2) == 4);  // clamped
+    v = {5};
+    CHECK(jlh::percentile(v, 0.1) == 5 && jlh::percentile(v, 0.9) == 5);
+    v.clear();
+    for (int i = 100; i >= 1; --i) v.push_back(i);
+    CHECK(jlh::percentile(v, 0.5) == 50 && jlh::percentile(v, 0.9) == 90 && jlh::percentile(v, 0.99) == 99);
+    v = {10, 20, 30};
+    CHECK(jlh::percentile(v, 0.5) == 20 && jlh::percentile(v, 0.9) == 30);
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -3547,6 +3786,9 @@ int main() {
     testGapFillStaleBlocks();
     testGapFillIntermittentStale();
     testAudioRequestLog();
+    testLatestSlot();
+    testSessionFeedTakeover();
+    testPercentile();
 #ifdef _WIN32
     testEncoderLoopback();
 #endif
