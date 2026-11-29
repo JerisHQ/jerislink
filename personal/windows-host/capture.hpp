@@ -1,13 +1,16 @@
 // JerisLink Windows host: screen capture (H1).
 //
-// DXGI Desktop Duplication on the first output of the first adapter that
-// has one; GDI BitBlt of the primary screen as the fallback (and with
-// --capture gdi), for a desktop where duplication is not available. Both
-// hand back BGRA in CPU memory: H1 converts and encodes in software.
-// GDI opens, grabs and closes on one thread: ReleaseDC must be called from
-// the thread that called GetDC (the host's GDI pipeline runs it on its own).
+// DXGI Desktop Duplication of one output: the first output of the first
+// adapter that has one, or (2026-11-29, --capture-output with --capture dda)
+// the one named by index or device name. GDI BitBlt of the primary screen
+// as the fallback (and with --capture gdi), for a desktop where duplication
+// is not available. Both hand back BGRA in CPU memory: H1 converts and
+// encodes in software. Open, grab and close on one thread: ReleaseDC must be
+// called from the thread that called GetDC, and the D3D11 device is not
+// shared (the host's capture pipeline runs both on a thread of its own).
 #pragma once
 
+#include "capture_output.hpp"
 #include "host_protocol.hpp"
 
 #include <cstdint>
@@ -37,6 +40,11 @@ public:
     // or plain SRCCOPY (--gdi-captureblt off). Set it before open();
     // describe() says which.
     void setGdiCaptureBlt(bool on) { gdiCaptureBlt_ = on; }
+    // DDA only (2026-11-29): the output to duplicate. Set it before open().
+    // An output the spec does not match fails open() with dda.no_output and
+    // the outputs there are; Auto then uses GDI, so the host lets
+    // --capture-output go only with --capture dda.
+    void setDdaOutput(const OutputSpec& spec) { ddaOutput_ = spec; }
     const char* backend() const;  // "dda", "gdi" or "none"
     std::string describe() const; // adapter / output, for the log
     // Where the captured monitor sits on the virtual desktop, in pixels (H2
@@ -47,6 +55,12 @@ public:
     // open() again, e.g. after ACCESS_LOST or a desktop switch).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
+    // DDA (2026-11-29): the frame acquire() last returned 1 for, again,
+    // from the copy capture holds (valid until the next acquire()). After
+    // acquire() timed out that is the desktop as it is now. 1, or 0 when
+    // there is none (none yet, or GDI); -1: error, as acquire().
+    int repeat(CapturedFrame& out, std::string& error);
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;
@@ -55,6 +69,12 @@ private:
     // uses GDI for the rest of the process.
     std::string ddaUnusable_;
     bool gdiCaptureBlt_ = true;
+    OutputSpec ddaOutput_;
 };
+
+// Every DXGI output, adapter by adapter, in the order --capture-output
+// counts them (--probe logs them). False with `error` when DXGI does not
+// start.
+bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error);
 
 }  // namespace jlh

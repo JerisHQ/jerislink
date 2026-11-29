@@ -19,9 +19,12 @@ void release(T*& p) {
     if (p) { p->Release(); p = nullptr; }
 }
 
+// "dda.acquire hr=0x887a0026 (access_lost)": the name when capture_output.hpp knows it.
 std::string hr(const char* what, HRESULT h) {
-    char b[96];
-    std::snprintf(b, sizeof(b), "%s hr=0x%08lx", what, static_cast<unsigned long>(h));
+    char b[128];
+    const char* name = dxgiErrorName(static_cast<uint32_t>(h));
+    std::snprintf(b, sizeof(b), name ? "%s hr=0x%08lx (%s)" : "%s hr=0x%08lx", what, static_cast<unsigned long>(h),
+                  name);
     return b;
 }
 
@@ -44,7 +47,64 @@ std::string narrow(const wchar_t* w) {
     return s;
 }
 
+// Every adapter's outputs, in DXGI's order (2026-11-29). Holds a reference
+// to each output and its adapter until it goes.
+struct DxgiOutputs {
+    std::vector<OutputEntry> entries;
+    std::vector<IDXGIAdapter1*> adapters;  // one per entry
+    std::vector<IDXGIOutput*> outputs;     // one per entry
+
+    DxgiOutputs() = default;
+    DxgiOutputs(const DxgiOutputs&) = delete;
+    DxgiOutputs& operator=(const DxgiOutputs&) = delete;
+    ~DxgiOutputs() {
+        for (auto*& a : adapters) release(a);
+        for (auto*& o : outputs) release(o);
+    }
+
+    // A new factory each time: one made before a display change lists the
+    // outputs as they were. Empty, or the error.
+    std::string enumerate() {
+        IDXGIFactory1* factory = nullptr;
+        const HRESULT h = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(h)) return hr("dda.factory", h);
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(a, &adapter)); ++a) {
+            DXGI_ADAPTER_DESC1 ad{};
+            adapter->GetDesc1(&ad);
+            IDXGIOutput* output = nullptr;
+            for (UINT i = 0; SUCCEEDED(adapter->EnumOutputs(i, &output)); ++i) {
+                DXGI_OUTPUT_DESC od{};
+                output->GetDesc(&od);
+                OutputEntry e;
+                e.adapter = narrow(ad.Description);
+                e.device = narrow(od.DeviceName);
+                e.attached = od.AttachedToDesktop != FALSE;
+                e.left = int(od.DesktopCoordinates.left);
+                e.top = int(od.DesktopCoordinates.top);
+                e.width = int(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
+                e.height = int(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
+                entries.push_back(e);
+                adapter->AddRef();
+                adapters.push_back(adapter);
+                outputs.push_back(output);  // this entry's reference
+                output = nullptr;
+            }
+            release(adapter);
+        }
+        release(factory);
+        return {};
+    }
+};
+
 }  // namespace
+
+bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error) {
+    DxgiOutputs d;
+    error = d.enumerate();
+    out = d.entries;
+    return error.empty();
+}
 
 struct ScreenCapture::Impl {
     CaptureMode backend = CaptureMode::Auto;  // Auto = none open
@@ -56,6 +116,9 @@ struct ScreenCapture::Impl {
     ID3D11Texture2D* staging = nullptr;
     bool frameHeld = false;
     bool mapped = false;
+    bool staged = false;  // staging holds the frame acquire() last returned 1 for (repeat())
+    const uint8_t* mappedBits = nullptr;
+    size_t mappedPitch = 0;
     int w = 0, h = 0;
     int left = 0, top = 0;  // DesktopCoordinates of the output (GDI: the primary screen, 0,0)
     // GDI
@@ -103,37 +166,34 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     std::string ddaError;
     if (mode == CaptureMode::Auto && !ddaUnusable_.empty()) ddaError = "dda.disabled " + ddaUnusable_;
     else if (mode != CaptureMode::Gdi) {
-        IDXGIFactory1* factory = nullptr;
-        HRESULT h = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-        if (FAILED(h)) ddaError = hr("dda.factory", h);
-        IDXGIAdapter1* adapter = nullptr;
-        IDXGIOutput* output = nullptr;
-        for (UINT a = 0; factory && !output && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
-            if (adapter->EnumOutputs(0, &output) == DXGI_ERROR_NOT_FOUND) {
-                output = nullptr;
-                release(adapter);
-            }
+        // 2026-11-29: every adapter's outputs, then the one --capture-output
+        // names (the first when it names none, as before).
+        DxgiOutputs outs;
+        ddaError = outs.enumerate();
+        int pick = -1;
+        if (ddaError.empty() && (pick = matchOutput(outs.entries, ddaOutput_)) < 0) {
+            ddaError = ddaOutput_.kind == OutputSpec::Kind::First
+                           ? std::string("dda.no_output")
+                           : "dda.no_output want=" + outputSpecText(ddaOutput_) +
+                                 " have=" + describeOutputs(outs.entries);
         }
-        release(factory);
-        if (!output && ddaError.empty()) ddaError = "dda.no_output";
-        if (output) {
-            DXGI_ADAPTER_DESC1 ad{};
-            adapter->GetDesc1(&ad);
-            DXGI_OUTPUT_DESC od{};
-            output->GetDesc(&od);
-            impl_->description = "adapter=\"" + narrow(ad.Description) + "\" output=\"" + narrow(od.DeviceName) + "\"";
-            impl_->left = int(od.DesktopCoordinates.left);
-            impl_->top = int(od.DesktopCoordinates.top);
+        if (pick >= 0) {
+            const OutputEntry& e = outs.entries[size_t(pick)];
+            IDXGIAdapter1* adapter = outs.adapters[size_t(pick)];
+            IDXGIOutput* output = outs.outputs[size_t(pick)];
+            impl_->description = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
+                                 std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size());
+            impl_->left = e.left;
+            impl_->top = e.top;
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-            h = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
-                                  UINT(std::size(levels)), D3D11_SDK_VERSION, &impl_->device, nullptr, &impl_->ctx);
+            HRESULT h = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                          levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &impl_->device, nullptr,
+                                          &impl_->ctx);
             IDXGIOutput1* out1 = nullptr;
             if (FAILED(h)) ddaError = hr("dda.device", h);
             else if (FAILED(h = output->QueryInterface(IID_PPV_ARGS(&out1)))) ddaError = hr("dda.output1", h);
             else if (FAILED(h = out1->DuplicateOutput(impl_->device, &impl_->dup))) ddaError = hr("dda.duplicate", h);
             release(out1);
-            release(output);
-            release(adapter);
             DXGI_OUTDUPL_DESC dd{};
             if (impl_->dup) impl_->dup->GetDesc(&dd);
             // DDA hands back the unrotated scan-out image. H1 does not rotate
@@ -222,6 +282,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     }
     if (m.mapped) { m.ctx->Unmap(m.staging, 0); m.mapped = false; }
     if (m.frameHeld) { m.dup->ReleaseFrame(); m.frameHeld = false; }
+    // Every exit below with 0 leaves the staging copy as it was (repeat()).
     DXGI_OUTDUPL_FRAME_INFO fi{};
     IDXGIResource* res = nullptr;
     HRESULT h = m.dup->AcquireNextFrame(UINT(timeoutMs), &fi, &res);
@@ -248,6 +309,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         return -1;
     }
     if (int(td.Width) != m.w || int(td.Height) != m.h) {
+        m.staged = false;
         release(m.staging);
         h = makeStaging(m.device, td.Width, td.Height, &m.staging);
         if (FAILED(h)) {
@@ -260,14 +322,25 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     }
     m.ctx->CopyResource(m.staging, tex);
     release(tex);
-    D3D11_MAPPED_SUBRESOURCE map{};
-    h = m.ctx->Map(m.staging, 0, D3D11_MAP_READ, 0, &map);
-    if (FAILED(h)) { error = hr("dda.map", h); return -1; }
-    m.mapped = true;
-    out.bgra = static_cast<const uint8_t*>(map.pData);
+    m.staged = true;
+    return repeat(out, error);
+}
+
+int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
+    if (!impl_ || impl_->backend != CaptureMode::Dda || !impl_->staged) return 0;
+    Impl& m = *impl_;
+    if (!m.mapped) {
+        D3D11_MAPPED_SUBRESOURCE map{};
+        const HRESULT h = m.ctx->Map(m.staging, 0, D3D11_MAP_READ, 0, &map);
+        if (FAILED(h)) { error = hr("dda.map", h); return -1; }
+        m.mapped = true;
+        m.mappedBits = static_cast<const uint8_t*>(map.pData);
+        m.mappedPitch = map.RowPitch;
+    }
+    out.bgra = m.mappedBits;
     out.width = m.w;
     out.height = m.h;
-    out.stride = map.RowPitch;
+    out.stride = m.mappedPitch;
     return 1;
 }
 

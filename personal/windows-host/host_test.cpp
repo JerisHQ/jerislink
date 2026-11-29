@@ -6,14 +6,17 @@
 // Opus pipeline into the viewer's jitter buffer, which decodes it, and on
 // Windows a loopback: synthetic frames -> the real MF software encoder ->
 // MR02 -> jl::VideoReceiver -> an IDR access unit with SPS of the right
-// size. 2026-11-29: the GDI pipeline's one-frame hand-off (LatestSlot), its
-// takeover rule (SessionFeed) and the percentile its stats use. Nothing here injects input or opens a sound
-// device.
+// size. 2026-11-29: the capture pipeline's one-frame hand-off (LatestSlot),
+// its takeover rule (SessionFeed) and the percentile its stats use; DDA's
+// output choice (--capture-output), the DXGI error names, the wait before
+// capture opens again, and the repeat of a still desktop for a new session.
+// Nothing here injects input, captures the screen or opens a sound device.
 
 #include "color_convert.hpp"
 #include "host_protocol.hpp"
 #include "control_read.hpp"  // r10; its Winsock headers before any windows.h
-#include "frame_slot.hpp"     // 2026-11-29: the GDI pipeline's one-frame hand-off
+#include "frame_slot.hpp"     // 2026-11-29: the capture pipeline's one-frame hand-off
+#include "capture_output.hpp" // 2026-11-29: --capture-output, DXGI error names, reopen backoff
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -3683,6 +3686,177 @@ static void testPercentile() {
     CHECK(jlh::percentile(v, 0.5) == 20 && jlh::percentile(v, 0.9) == 30);
 }
 
+// 2026-11-29, --capture-output: what it takes, which output it picks, and
+// what the log and dda.no_output say.
+static void testCaptureOutputSpec() {
+    using K = jlh::OutputSpec::Kind;
+    jlh::OutputSpec s;
+    CHECK(jlh::parseOutputSpec("0", s) && s.kind == K::Index && s.index == 0);
+    CHECK(jlh::parseOutputSpec("1", s) && s.kind == K::Index && s.index == 1);
+    CHECK(jlh::parseOutputSpec("63", s) && s.kind == K::Index && s.index == 63);
+    CHECK(jlh::parseOutputSpec("\\\\.\\DISPLAY2", s) && s.kind == K::Name && s.name == "\\\\.\\DISPLAY2");
+    CHECK(jlh::parseOutputSpec("display2", s) && s.kind == K::Name && s.name == "\\\\.\\DISPLAY2");
+    CHECK(jlh::parseOutputSpec("\\\\.\\Display10", s) && s.kind == K::Name && s.name == "\\\\.\\DISPLAY10");
+    const jlh::OutputSpec before = s;
+    for (const char* bad : {"", "-1", "64", "100", "1000", "01", "00", "+1", " 1", "1 ", "1.5", "0x1", "DISPLAY",
+                            "DISPLAY0", "DISPLAY01", "DISPLAY2x", "\\\\.\\", "\\\\.\\DISPLAY", "\\\\?\\DISPLAY2",
+                            ".\\DISPLAY2", "\\\\.\\\\DISPLAY2", "MONITOR2", "DISPLAY-1", "DISPLAY1000"}) {
+        if (jlh::parseOutputSpec(bad, s)) {
+            std::printf("FAIL parseOutputSpec took [%s]\n", bad);
+            ++gFailures;
+        }
+    }
+    CHECK(s.kind == before.kind && s.name == before.name);  // a refused spec leaves it as it was
+
+    // win01 with the virtual display (c3-223414vdd): two adapters, one output each.
+    std::vector<jlh::OutputEntry> outs = {
+        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080},
+        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080},
+    };
+    CHECK(jlh::matchOutput(outs, jlh::OutputSpec{}) == 0);  // no --capture-output: the first, as before
+    CHECK(jlh::parseOutputSpec("1", s) && jlh::matchOutput(outs, s) == 1);
+    CHECK(jlh::parseOutputSpec("2", s) && jlh::matchOutput(outs, s) == -1);
+    CHECK(jlh::parseOutputSpec("display2", s) && jlh::matchOutput(outs, s) == 1);
+    CHECK(jlh::parseOutputSpec("\\\\.\\DISPLAY1", s) && jlh::matchOutput(outs, s) == 0);
+    CHECK(jlh::parseOutputSpec("DISPLAY3", s) && jlh::matchOutput(outs, s) == -1);  // the output is gone
+    CHECK(jlh::parseOutputSpec("DISPLAY1", s) && jlh::matchOutput({}, s) == -1);
+    CHECK(jlh::matchOutput({}, jlh::OutputSpec{}) == -1);
+    std::vector<jlh::OutputEntry> lower = {{"x", "\\\\.\\display7", true, 0, 0, 8, 8}};  // DXGI's own case is not ours
+    CHECK(jlh::parseOutputSpec("DISPLAY7", s) && jlh::matchOutput(lower, s) == 0);
+    std::vector<jlh::OutputEntry> odd = {{"x", "", false, 0, 0, 0, 0}, {"x", "WINDISC", true, 0, 0, 8, 8}};
+    CHECK(jlh::parseOutputSpec("DISPLAY1", s) && jlh::matchOutput(odd, s) == -1);  // names that are no DISPLAYn
+
+    CHECK(jlh::describeOutputs({}) == "none");
+    CHECK(jlh::describeOutputs(outs) ==
+          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080; "
+          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080");
+    outs[1].attached = false;
+    outs[1].left = -1920;
+    CHECK(jlh::describeOutputs(outs).find("1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" -1920,0 1920x1080 detached") !=
+          std::string::npos);
+    CHECK(jlh::outputSpecText(jlh::OutputSpec{}) == "first");
+    CHECK(jlh::parseOutputSpec("3", s) && jlh::outputSpecText(s) == "index 3");
+    CHECK(jlh::parseOutputSpec("display2", s) && jlh::outputSpecText(s) == "\\\\.\\DISPLAY2");
+
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0026u)) == "access_lost");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0027u)) == "wait_timeout");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0005u)) == "device_removed");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0007u)) == "device_reset");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0022u)) == "not_currently_available");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0028u)) == "session_disconnected");
+    CHECK(std::string(jlh::dxgiErrorName(0x80070005u)) == "access_denied");
+    CHECK(jlh::dxgiErrorName(0) == nullptr && jlh::dxgiErrorName(0x887A0003u) == nullptr);
+#ifdef _WIN32
+    // The names against the SDK's own values.
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_ACCESS_LOST))) == "access_lost");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_WAIT_TIMEOUT))) == "wait_timeout");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_DEVICE_REMOVED))) == "device_removed");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_DEVICE_RESET))) == "device_reset");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_DEVICE_HUNG))) == "device_hung");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_INVALID_CALL))) == "invalid_call");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_NOT_FOUND))) == "not_found");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_UNSUPPORTED))) == "unsupported");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE))) == "not_currently_available");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_SESSION_DISCONNECTED))) == "session_disconnected");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(E_ACCESSDENIED))) == "access_denied");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(E_INVALIDARG))) == "invalid_arg");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(E_OUTOFMEMORY))) == "out_of_memory");
+#endif
+}
+
+// 2026-11-29: after capture failed to open or was lost, the wait before it
+// opens again (100 ms doubling to 1 s, back to 100 ms once a frame came),
+// and which failures reach the log.
+static void testReopenBackoff() {
+    using Ms = std::chrono::milliseconds;
+    jlh::ReopenBackoff b;
+    const long long want[] = {100, 200, 400, 800, 1000, 1000, 1000};
+    std::vector<uint64_t> logged;
+    for (int i = 0; i < 7; ++i) {
+        CHECK(b.failed("dda.no_output") == Ms(want[i]));
+        if (b.shouldLog()) logged.push_back(b.failures());
+    }
+    for (int i = 7; i < 70; ++i) {
+        CHECK(b.failed("dda.no_output") == Ms(1000));  // never longer: the output may come back any time
+        if (b.shouldLog()) logged.push_back(b.failures());
+    }
+    CHECK((logged == std::vector<uint64_t>{1, 2, 4, 8, 16, 32, 64}));
+    CHECK(b.failed("dda.duplicate hr=0x80070005 (access_denied)") == Ms(1000) && b.shouldLog());  // another error
+    CHECK(b.failed("dda.duplicate hr=0x80070005 (access_denied)") == Ms(1000) && !b.shouldLog());
+    CHECK(b.failures() == 72);
+    b.succeeded();
+    CHECK(b.failures() == 0);
+    CHECK(b.failed("dda.acquire hr=0x887a0026 (access_lost)") == Ms(100) && b.shouldLog());
+    CHECK(b.failed("dda.acquire hr=0x887a0026 (access_lost)") == Ms(200) && b.shouldLog());
+    b.succeeded();
+    CHECK(b.failed("dda.acquire hr=0x887a0026 (access_lost)") == Ms(100) && b.shouldLog());  // logged again after a frame
+    for (int i = 0; i < 100000; ++i) b.failed("x");  // no overflow in the doubling
+    CHECK(b.failed("x") == Ms(1000));
+}
+
+// 2026-11-29, DDA on the capture thread: duplication hands out a frame only
+// when the desktop changed. A new session on a still desktop gets the frame
+// the capture holds, put again under the new epoch, as the capture thread
+// does it (epoch() before the acquire; acquire times out; RepeatOnNewSession
+// says whether to put the held frame). A grab put under the epoch is not
+// repeated; a repeat begun before a takeover is stale and is asked again.
+static void testRepeatOnNewSession() {
+    using Ms = std::chrono::milliseconds;
+    using SC = std::chrono::steady_clock;
+    jlh::LatestSlot<std::vector<int>> slot;
+    jlh::SessionFeed<std::vector<int>> feed(slot);
+    jlh::RepeatOnNewSession rep;
+    std::vector<int> held{1}, work, picture;  // `held`: what duplication handed out last
+    // One pass of the capture thread with a desktop that does not change
+    // (acquire times out), or with a new frame `changed`.
+    auto pass = [&](int changed) {
+        const uint64_t e = slot.epoch();
+        bool put = false;
+        if (changed) {
+            held.assign(1, changed);
+            put = true;
+        } else if (rep.wanted(e)) {
+            put = true;
+        }
+        if (put) {
+            work = held;
+            slot.put(work, e);
+            rep.put(e);
+        }
+        return put;
+    };
+    CHECK(rep.wanted(slot.epoch()));  // nothing put yet
+    CHECK(pass(1));                   // the first frame after open
+    CHECK(feed.take(picture, SC::now()) && picture == std::vector<int>{1});
+    CHECK(!pass(0) && !pass(0));  // still desktop, same session: nothing again
+    CHECK(!feed.take(picture, SC::now()));
+
+    feed.newSession();  // a takeover; the desktop stays still
+    CHECK(!feed.picture());
+    CHECK(pass(0));  // the held frame, under the new epoch
+    CHECK(feed.take(picture, SC::now() + Ms(100)) && picture == std::vector<int>{1} && feed.picture());
+    CHECK(!pass(0));  // once only
+
+    // A takeover between the epoch read and the put: the repeat is stale,
+    // and the next pass repeats under the newer epoch.
+    {
+        const uint64_t e = slot.epoch();
+        feed.newSession();
+        work = held;
+        slot.put(work, e);  // stale: dropped
+        rep.put(e);
+    }
+    CHECK(!feed.take(picture, SC::now() + Ms(20)) && !feed.picture());
+    CHECK(pass(0));
+    CHECK(feed.take(picture, SC::now() + Ms(100)) && picture == std::vector<int>{1} && feed.picture());
+
+    // A change after the takeover: that frame, no repeat needed after it.
+    feed.newSession();
+    CHECK(pass(2) && !pass(0));
+    CHECK(feed.take(picture, SC::now() + Ms(100)) && picture == std::vector<int>{2} && feed.picture());
+    CHECK(slot.stale() == 1);
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -3789,6 +3963,9 @@ int main() {
     testLatestSlot();
     testSessionFeedTakeover();
     testPercentile();
+    testCaptureOutputSpec();
+    testReopenBackoff();
+    testRepeatOnNewSession();
 #ifdef _WIN32
     testEncoderLoopback();
 #endif

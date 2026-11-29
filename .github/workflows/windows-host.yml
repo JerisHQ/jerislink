@@ -21,11 +21,11 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
-      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the GDI pipeline's one-frame hand-off, MF software encoder loopback)
+      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice / DXGI error names / reopen backoff / still-desktop repeat, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
-      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet or conflicting options (64)
+      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64)
         shell: pwsh
         run: |
           $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
@@ -53,7 +53,18 @@ jobs:
             @('--video-bench', 64),
             @('--video-bench 3 --probe', 64),
             @('--video-bench 3 --audio-probe 3', 64),
-            @('--video-bench 3 --connection-settings', 64)
+            @('--video-bench 3 --connection-settings', 64),
+            @('--capture-output 1', 64),
+            @('--capture auto --capture-output DISPLAY2', 64),
+            @('--capture gdi --capture-output 0', 64),
+            @('--probe --capture gdi --capture-output 1', 64),
+            @('--capture dda --capture-output', 64),
+            @('--capture dda --capture-output 64', 64),
+            @('--capture dda --capture-output -1', 64),
+            @('--capture dda --capture-output 01', 64),
+            @('--capture dda --capture-output DISPLAY0', 64),
+            @('--capture dda --capture-output \\.\DISPLAY', 64),
+            @('--capture dda --capture-output MONITOR2', 64)
           )
           foreach ($c in $cases) {
             $a = @()
@@ -63,7 +74,21 @@ jobs:
             Write-Host "args: [$($c[0])] exit: $code"
             if ($code -ne $c[1]) { throw "expected exit $($c[1]), got $code for: [$($c[0])]" }
           }
-          Write-Host 'OK: no password, no listening; --dev-no-password, --allow, non-tailnet --bind and conflicting probe options are refused'
+          Write-Host 'OK: no password, no listening; --dev-no-password, --allow, non-tailnet --bind, conflicting probe options and a --capture-output without --capture dda or malformed are refused'
+          exit 0
+      - name: DDA output that is not there (--probe --capture dda --capture-output names a missing output; exit 2 at once with dda.no_output and the outputs DXGI has, no screen needed)
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          foreach ($c in @(@('\\.\DISPLAY99', 'want=\\.\DISPLAY99 have='), @('63', 'want=index 63 have='))) {
+            $out = & $exe --probe --capture dda --capture-output $c[0]
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 2) { throw "probe --capture-output $($c[0]) exit $code, want 2 (capture failed)" }
+            if (-not ($out | Where-Object { $_ -match 'probe\.outputs ' })) { throw "no probe.outputs line" }
+            if (-not ($out | Where-Object { $_.Contains("probe.capture FAIL dda.no_output $($c[1])") })) { throw "no dda.no_output $($c[1]) line" }
+          }
           exit 0
       - name: Audio probe (WASAPI loopback, or generated silence with no output device, through Opus and MRA1 v2 over loopback UDP into the viewer's parser and jitter buffer; needs no password and listens on 127.0.0.1 only)
         shell: pwsh

@@ -1,11 +1,11 @@
-// JerisLink Windows host: the one-frame hand-off of the GDI pipeline, and
+// JerisLink Windows host: the one-frame hand-off of the capture pipeline, and
 // the percentile the stats line and --video-bench print.
 //
-// The GDI capture thread puts each grab here and the encode thread takes the
-// newest one. One slot: a grab the encode thread has not taken yet is
-// replaced by the next (counted in dropped()), so the encoder never works
-// through a queue of old frames. Portable: host_test.cpp checks it on any
-// platform.
+// The capture thread (GDI, and since 2026-11-29 DDA) puts each grab here and
+// the encode thread takes the newest one. One slot: a grab the encode thread
+// has not taken yet is replaced by the next (counted in dropped()), so the
+// encoder never works through a queue of old frames. Portable: host_test.cpp
+// checks it on any platform.
 #pragma once
 
 #include <algorithm>
@@ -124,8 +124,8 @@ private:
 // could come from the picture converted for the old viewer (when no grab came
 // before the take() deadline) or from a grab begun before the takeover. Now
 // newSession() (a new AUTH, a takeover) starts a new slot epoch, which drops
-// the grab waiting in the slot and every grab begun before it (one still in
-// BitBlt included), and forgets the cached picture. take() then hands out
+// the grab waiting in the slot and every grab begun before it (one still
+// running included), and forgets the cached picture. take() then hands out
 // only grabs begun after newSession(), and picture() stays false until one
 // has been taken: only then may the encode thread encode (the first IDR, a
 // keyframe request, the static refresh). One thread only (the encode thread).
@@ -152,6 +152,31 @@ public:
 private:
     LatestSlot<T>& slot_;
     bool picture_ = false;
+};
+
+// The capture thread's side of a new session with DDA (2026-11-29).
+// Duplication hands out a frame only when the desktop changed, so on a still
+// desktop no grab would begin after newSession() and the new viewer would get
+// no picture until something moved. Instead, when an acquire begun under the
+// slot's current epoch times out (nothing changed since the last frame
+// duplication handed out, whose copy capture still holds) and no grab has
+// been put under that epoch yet, the thread puts that copy again under it:
+// the desktop as it is now, after the session began. One thread only (the
+// capture thread).
+class RepeatOnNewSession {
+public:
+    // acquire() under `epoch` returned 0 (timed out): put the held frame again?
+    bool wanted(uint64_t epoch) const { return !put_ || epoch != epoch_; }
+    // A grab begun under `epoch` was put (a stale put included: the next
+    // pass reads the newer epoch and asks again).
+    void put(uint64_t epoch) {
+        put_ = true;
+        epoch_ = epoch;
+    }
+
+private:
+    bool put_ = false;
+    uint64_t epoch_ = 0;
 };
 
 // Nearest-rank percentile, q in [0, 1]: the smallest value with at least
