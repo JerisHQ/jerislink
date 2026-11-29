@@ -363,12 +363,15 @@ private:
 // wholly inside what was filled is dropped and the fill goes on (Pepper's
 // second H4 review: ending the fill there let the next such block out as
 // it was, back in time). A jump of more than kJoinMaxUs ahead restarts the
-// stream instead of filling it; stamps that stay behind the fill for more
-// than kJoinMaxUs are a clock that disagrees, not loopback catching up, and
-// the stream restarts on them rather than drop the sound for good: the only
-// way the timeline goes back, and the restart flag says so. Otherwise the
-// packets stay one run: no restart flag, so the viewer neither resyncs nor
-// buffers again.
+// stream instead of filling it; blocks wholly behind the fill that keep
+// coming, with no stall between them, for more than kJoinMaxUs are a clock
+// that disagrees, not loopback catching up, and the stream restarts on them
+// rather than drop the sound for good: the only way the timeline goes back,
+// and the restart flag says so. Such blocks that come now and then, with
+// loopback stalled between them, are dropped and never restart (Pepper's
+// third H4 review: the 200 ms had counted the time with no block).
+// Otherwise the packets stay one run: no restart flag, so the viewer
+// neither resyncs nor buffers again.
 class GapFill {
 public:
     static constexpr uint64_t kStallUs = 30'000;
@@ -382,7 +385,6 @@ public:
         frames_ = 0;
         lastBlockUs_ = nowUs;
         filling_ = false;
-        stale_ = false;
     }
     bool filling() const { return filling_; }
     uint64_t spans() const { return spans_; }
@@ -397,6 +399,9 @@ public:
     // A captured block of `frames` from captureUs on, read at nowUs.
     Join captured(uint64_t captureUs, size_t frames, uint64_t nowUs) {
         Join j;
+        // The first block after loopback stalled (nothing for kStallUs, as
+        // for starting the fill) starts a new run of blocks.
+        if (nowUs >= lastBlockUs_ + kStallUs) runSinceUs_ = nowUs;
         lastBlockUs_ = nowUs;
         if (filling_) {
             const uint64_t end = endUs();
@@ -414,12 +419,13 @@ public:
                     j.skip = size_t(skip);  // the part past the fill goes on from its end
                 } else {
                     // All of it was filled: dropped, the timeline stays and
-                    // the fill goes on.
-                    if (!stale_) {
-                        stale_ = true;
-                        staleSinceUs_ = nowUs;
-                    }
-                    if (nowUs <= staleSinceUs_ + kJoinMaxUs) {
+                    // the fill goes on. A fill starts with a stall, so every
+                    // block of this run so far was dropped like this one.
+                    // Only when they have kept coming for more than
+                    // kJoinMaxUs is that a clock running behind, and the
+                    // stream restarts on them. The time with no block at
+                    // all does not count (Pepper's third H4 review).
+                    if (nowUs <= runSinceUs_ + kJoinMaxUs) {
                         j.skip = frames;
                         return j;
                     }
@@ -427,7 +433,6 @@ public:
                 }
             }
             filling_ = false;
-            stale_ = false;
         }
         anchorUs_ = captureUs;
         frames_ = frames;
@@ -462,8 +467,8 @@ private:
     uint64_t anchorUs_ = 0, frames_ = 0;  // the timeline ends frames_ after anchorUs_
     uint64_t lastBlockUs_ = 0;            // when loopback last handed over a block
     bool filling_ = false;
-    bool stale_ = false;                  // this fill has dropped a block wholly inside it,
-    uint64_t staleSinceUs_ = 0;           // the first one at this time
+    uint64_t runSinceUs_ = 0;             // when the first block after loopback last stalled came
+                                          // (set before a fill reads it: a fill starts with a stall)
     uint64_t spans_ = 0;
 };
 

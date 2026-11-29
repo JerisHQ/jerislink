@@ -438,8 +438,10 @@ is added (`audio_core.hpp` has the layout).
   is filled, an overlap trimmed), so the viewer sees one stream with no
   restart and does not buffer again. Buffers stamped wholly inside the
   silence already sent are dropped and the fill goes on until audio
-  reaches past it, so the timeline never steps back; only stamps that
-  stay behind for over 200 ms restart.
+  reaches past it, so the timeline never steps back. Only such buffers
+  that keep coming, with no pause between them, for over 200 ms restart
+  the stream (a clock that disagrees); ones that come now and then while
+  loopback pauses are dropped and restart nothing.
 - Another output device: the host follows the default device. A switch in
   Sound settings, a headset plugged in, or the device going away or being
   disabled reopens the capture on the new default at once (Windows tells

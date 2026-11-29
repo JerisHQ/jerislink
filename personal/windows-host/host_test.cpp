@@ -3048,20 +3048,55 @@ static void testGapFill() {
     // A held-up thread: the last 200 ms, ending 20 ms before now, as a restart.
     CHECK(g.due(3'000'000, first, restart) == 9600 && restart && first == 2'780'000);
     // Stamps far behind the fill are dropped too while the fill goes on;
-    // only when they stay behind for more than kJoinMaxUs (a clock that
-    // disagrees, not loopback catching up) does the stream restart on them.
+    // only when such blocks keep coming, with no stall between them, for
+    // more than kJoinMaxUs (a clock that disagrees, not loopback catching
+    // up) does the stream restart on them.
     j = g.captured(1'000'000, 480, 3'001'000);
     CHECK(j.skip == 480 && !j.restart && j.silence == 0 && g.filling() && g.endUs() == 2'980'000);
-    CHECK(g.due(3'100'000, first, restart) == 4800 && first == 2'980'000 && !restart);
-    j = g.captured(1'010'000, 480, 3'201'000);  // 200 ms after the first: still dropped
-    CHECK(j.skip == 480 && !j.restart && g.filling() && g.endUs() == 3'080'000);
-    j = g.captured(1'020'000, 480, 3'201'001);
-    CHECK(j.restart && j.skip == 0 && j.silence == 0 && !g.filling() && g.endUs() == 1'030'000);
-    j = g.captured(1'030'000, 480, 3'211'000);  // then on as it comes
+    for (uint64_t k = 1; k <= 20; ++k) {  // every 10 ms; the last 200 ms after the first: still dropped
+        const uint64_t now = 3'001'000 + k * 10'000;
+        j = g.captured(1'000'000 + k * 10'000, 480, now);
+        CHECK(j.skip == 480 && !j.restart && j.silence == 0 && g.filling());
+        CHECK(g.due(now + 5'000, first, restart) > 0 && !restart && g.endUs() == now + 5'000 - 20'000);
+    }
+    j = g.captured(1'210'000, 480, 3'201'001);
+    CHECK(j.restart && j.skip == 0 && j.silence == 0 && !g.filling() && g.endUs() == 1'220'000);
+    j = g.captured(1'220'000, 480, 3'211'000);  // then on as it comes
     CHECK(!j.restart && j.skip == 0 && j.silence == 0);
     CHECK(g.due(3'241'000, first, restart) == 9600 && restart && g.endUs() == 3'221'000);
-    j = g.captured(1'040'000, 480, 3'242'000);  // a new fill counts afresh
+    j = g.captured(1'230'000, 480, 3'242'000);  // a new fill counts afresh
     CHECK(j.skip == 480 && !j.restart && g.filling());
+    // Pepper's third H4 review: stale blocks that come now and then, with
+    // the fill going on between them (loopback stalled again), are not a
+    // clock running behind. Each one after a stall counts afresh, so blocks
+    // 400 ms apart are dropped for good and never restart.
+    uint64_t at = 3'242'000;
+    for (uint64_t k = 1; k <= 3; ++k) {
+        const uint64_t now = 3'242'000 + k * 400'000;
+        bool anyRestart = false;
+        for (; at < now; at += 5'000) {  // the fill, pumped every 5 ms
+            g.due(at, first, restart);
+            anyRestart = anyRestart || restart;
+        }
+        CHECK(!anyRestart && g.endUs() == now - 25'000);
+        j = g.captured(1'230'000 + k * 10'000, 480, now);
+        CHECK(j.skip == 480 && !j.restart && j.silence == 0 && g.filling() && g.endUs() == now - 25'000);
+    }
+    // A stall is kStallUs without a block, as for starting the fill: blocks
+    // exactly 30 ms apart count afresh each time, over 300 ms.
+    for (uint64_t k = 1; k <= 10; ++k) {
+        const uint64_t now = 4'442'000 + k * 30'000;
+        j = g.captured(1'300'000 + k * 10'000, 480, now);
+        CHECK(j.skip == 480 && !j.restart && g.filling());
+    }
+    // Then a run of them with no stall between: after 200 ms of those, a
+    // restart.
+    for (uint64_t k = 1; k <= 20; ++k) {
+        j = g.captured(1'500'000 + k * 10'000, 480, 4'742'000 + k * 10'000);
+        CHECK(j.skip == 480 && !j.restart && g.filling());
+    }
+    j = g.captured(1'710'000, 480, 4'942'001);
+    CHECK(j.restart && j.skip == 0 && !g.filling() && g.endUs() == 1'720'000);
     // A new capture that hands over nothing at all.
     g.reset(5'000'000);
     CHECK(!g.filling() && g.due(5'029'999, first, restart) == 0);
@@ -3153,6 +3188,102 @@ static void testGapFillStaleBlocks() {
     }
     std::printf("gap fill stale blocks: packets=%zu fill_frames=%llu dropped=%llu backwards=%s\n", packets.size(),
                 (unsigned long long)fillFrames, (unsigned long long)dropped, backwards ? "yes" : "no");
+}
+
+// Pepper's third H4 review: on a3f6639 the 200 ms limit on stale stamps
+// counted from the first stale block, through the time no block came at
+// all, so a second stale block 400 ms later restarted the stream and the
+// timeline went 20 ms back. Here, pumped every 5 ms like the audio thread:
+// sound, then loopback stalls and the fill runs; three stale blocks come
+// 400 ms apart with the fill going on between them; then loopback catches
+// up with three stale blocks in a row and one reaching 6 ms past the fill;
+// then sound as it comes. What is handed on never goes back, nothing
+// restarts, and the packets stay one run, 10 ms apart.
+static void testGapFillIntermittentStale() {
+    namespace ha = jlh::audio;
+    const uint64_t t0 = 4'000'000;
+    ha::Pipeline pipe;
+    std::string err;
+    CHECK(pipe.open(err));
+    pipe.setFirstSeq(0);
+    ha::GapFill g;
+    g.reset(t0);
+    bool disc = true, backwards = false;
+    uint64_t handedEnd = 0, restarts = 0, dropped = 0;
+    std::vector<std::vector<uint8_t>> packets;
+    const auto emit = [&](const uint8_t* d, size_t m) { packets.emplace_back(d, d + m); };
+    std::vector<int16_t> pcm;
+    const auto handOn = [&](size_t n, uint64_t us, int16_t v) {
+        if (handedEnd && us < handedEnd) backwards = true;
+        handedEnd = us + ha::Chunker::framesToUs(n);
+        pcm.assign(n * 2, v);
+        pipe.push(pcm.data(), n, us, disc, emit);
+        disc = false;
+    };
+    const auto block = [&](uint64_t us, uint64_t now) {
+        const auto j = g.captured(us, 480, now);
+        if (j.restart) {
+            disc = true;
+            ++restarts;
+        }
+        if (j.silence) handOn(j.silence, j.silenceUs, 0);
+        dropped += j.skip;
+        if (j.skip < 480) handOn(480 - j.skip, us + ha::Chunker::framesToUs(j.skip), 8000);
+        return j;
+    };
+    uint64_t now = t0 + 13'000;
+    const auto pumpTo = [&](uint64_t until) {
+        for (; now < until; now += 5'000) {
+            uint64_t first = 0;
+            bool restart = false;
+            const size_t n = g.due(now, first, restart);
+            if (restart) {
+                disc = true;
+                ++restarts;
+            }
+            if (n) handOn(n, first, 0);
+        }
+    };
+    block(t0, now);  // sound, then loopback stalls
+    pumpTo(t0 + 400'000);
+    CHECK(g.filling() && g.spans() == 1);
+    for (int k = 0; k < 3; ++k) {  // stale blocks 400 ms apart: 300 ms behind the fill
+        const auto j = block(g.endUs() - 300'000, now);
+        CHECK(j.skip == 480 && !j.restart && j.silence == 0 && g.filling());
+        pumpTo(now + 400'000);
+    }
+    // Loopback catches up: three blocks in a row wholly inside the fill,
+    // the last ending where it ends, then one reaching 6 ms past it.
+    for (uint64_t k = 3; k >= 1; --k) {
+        const auto j = block(g.endUs() - k * 10'000, now);
+        CHECK(j.skip == 480 && !j.restart && g.filling());
+        now += 1'000;
+    }
+    const uint64_t e = g.endUs();
+    auto j = block(e - 4'000, now);
+    CHECK(j.skip == 192 && j.silence == 0 && !j.restart && !g.filling() && g.endUs() == e + 6'000);
+    for (uint64_t k = 1; k <= 10; ++k) {  // then as it comes
+        j = block(e + 6'000 + (k - 1) * 10'000, now + k * 10'000);
+        CHECK(j.skip == 0 && j.silence == 0 && !j.restart);
+        uint64_t first = 0;
+        bool restart = false;
+        CHECK(g.due(now + k * 10'000 + 5'000, first, restart) == 0 && !g.filling());
+    }
+    CHECK(!backwards && restarts == 0 && g.spans() == 1);
+    CHECK(handedEnd == g.endUs() && handedEnd == e + 106'000);
+    CHECK(dropped == 3 * 480 + 3 * 480 + 192);
+    // All of it one run: a packet every 10 ms from t0, the restart flag on
+    // the first only.
+    CHECK((handedEnd - t0) / 10'000 == packets.size() && packets.size() > 150);
+    bool oneRun = true;
+    for (size_t k = 0; k < packets.size(); ++k) {
+        jl::audio::Mra1Packet p;
+        CHECK(jl::audio::parseMra1(packets[k].data(), packets[k].size(), p));
+        if (p.seq != 1 + uint32_t(k) || p.flags != (k == 0 ? 1 : 0) || p.captureUs != t0 + k * 10'000) oneRun = false;
+    }
+    CHECK(oneRun);
+    std::printf("gap fill intermittent stale: packets=%zu dropped=%llu restarts=%llu backwards=%s\n", packets.size(),
+                (unsigned long long)dropped, (unsigned long long)restarts, backwards ? "yes" : "no");
 }
 
 // Pepper's H4 review, item 1, end to end on a simulated clock: the device
@@ -3414,6 +3545,7 @@ int main() {
     testGapFill();
     testGapFillKeepsPackets();
     testGapFillStaleBlocks();
+    testGapFillIntermittentStale();
     testAudioRequestLog();
 #ifdef _WIN32
     testEncoderLoopback();
