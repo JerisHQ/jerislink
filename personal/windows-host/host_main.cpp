@@ -1130,13 +1130,13 @@ void audioLoop(State& st) {
             const auto& s = src.stats();
             logf("audio.levels device=\"%s\" capturing=%s frames_5s=%llu rms_dbfs=%.1f peak_dbfs=%.1f "
                  "opus_kbps=%.1f packets=%llu captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
-                 "glitches=%llu device_changes=%llu",
+                 "glitches=%llu device_changes=%llu keepalive=%s",
                  src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
                  (unsigned long long)lv.frames, lv.rmsDb, lv.peakDb,
                  pipe.takeWindowPayloadBytes() * 8.0 / 5.0 / 1000.0, (unsigned long long)(pipe.packets() - startPackets),
                  (unsigned long long)s.capturedFrames, (unsigned long long)s.silenceFrames,
                  (unsigned long long)s.silentBlocks, (unsigned long long)s.glitches,
-                 (unsigned long long)s.deviceChanges);
+                 (unsigned long long)s.deviceChanges, s.keepAlive ? "yes" : "no");
         }
         tick.wait(5);
     }
@@ -1231,7 +1231,7 @@ int runAudioProbe(int seconds) {
              "sent=%llu send_fail=%llu received=%llu bad=%llu restarts=%llu decoded_rms_dbfs=%.1f "
              "decoded_peak_dbfs=%.1f lost=%llu late=%llu underruns=%llu plc_frames=%llu decode_err=%llu "
              "encode_err=%llu buffered_ms=%.1f captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
-             "glitches=%llu device_changes=%llu no_device=%llu",
+             "glitches=%llu device_changes=%llu no_device=%llu keepalive=%s keepalive_failures=%llu",
              what, second, src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
              (unsigned long long)in.frames, in.rmsDb, in.peakDb, (unsigned long long)sent,
              (unsigned long long)sendFail, (unsigned long long)received, (unsigned long long)parseBad,
@@ -1240,7 +1240,8 @@ int runAudioProbe(int seconds) {
              (unsigned long long)j.decodeErrors, (unsigned long long)pipe.encodeErrors(), j.bufferedMs,
              (unsigned long long)s.capturedFrames, (unsigned long long)s.silenceFrames,
              (unsigned long long)s.silentBlocks, (unsigned long long)s.glitches, (unsigned long long)s.deviceChanges,
-             (unsigned long long)s.noDevice);
+             (unsigned long long)s.noDevice, s.keepAlive ? "yes" : "no",
+             (unsigned long long)s.keepAliveFailures);
     };
     for (;;) {
         const uint64_t now = jlh::audio::LoopbackSource::nowUs();

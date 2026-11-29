@@ -19,6 +19,7 @@ namespace {
 constexpr REFERENCE_TIME kBufferHns = 2'000'000;  // 200 ms in 100 ns units
 constexpr uint64_t kRetryUs = 2'000'000;            // no device / failed open: try again
 constexpr uint64_t kDefaultCheckUs = 1'000'000;     // the default device looked up again
+constexpr uint64_t kKeepRetryUs = 1'000'000;        // silent render stream that failed: try again
 // HRESULT_FROM_WIN32(ERROR_NOT_FOUND): GetDefaultAudioEndpoint with no device.
 constexpr HRESULT kNotFound = HRESULT(0x80070490);
 // PKEY_Device_FriendlyName, spelled out so no GUID library is needed.
@@ -203,6 +204,7 @@ void LoopbackSource::closeDevice() {
     release(dev_);
     keepFrames_ = 0;
     st_.keepAlive = false;
+    keepFailLogged_ = false;
     open_ = false;
 }
 
@@ -225,10 +227,17 @@ bool LoopbackSource::openKeepAlive() {
         hr = keepClient_->Start();
     }
     if (FAILED(hr)) {
-        char b[128];
-        std::snprintf(b, sizeof(b), "audio.keepalive FAIL hr=0x%08lx (loopback is silent-gapped while nothing plays)",
-                      static_cast<unsigned long>(hr));
-        log_(b);
+        ++st_.keepAliveFailures;
+        // Once per capture; the capture thread tries again every second.
+        if (!keepFailLogged_) {
+            keepFailLogged_ = true;
+            char b[160];
+            std::snprintf(b, sizeof(b),
+                          "audio.keepalive FAIL hr=0x%08lx (tried again every second; until then loopback may "
+                          "skip silence)",
+                          static_cast<unsigned long>(hr));
+            log_(b);
+        }
         release(keepRender_);
         release(keepClient_);
         keepFrames_ = 0;
@@ -352,6 +361,7 @@ bool LoopbackSource::tryOpen(uint64_t now) {
     lastFail_.clear();
     silence_.stop();
     nextDefaultCheckUs_ = now + kDefaultCheckUs;
+    nextKeepTryUs_ = now + kKeepRetryUs;
     log_("audio.capture open device=\"" + devName_ + "\" mix=" + mixText + " capture=" +
          formatText(fmt_, unsigned(kSampleRate)) + " windows_convert=" + (converted ? "yes" : "no") +
          " keepalive=" + (keep ? "yes" : "no"));
@@ -424,6 +434,14 @@ void LoopbackSource::pump(const Sink& sink) {
         }
     }
     if (open_) {
+        if (!keepClient_ && now >= nextKeepTryUs_) {
+            nextKeepTryUs_ = now + kKeepRetryUs;
+            if (openKeepAlive()) {
+                st_.keepAlive = true;
+                keepFailLogged_ = false;
+                log_("audio.keepalive open device=\"" + devName_ + "\" (on a later try)");
+            }
+        }
         topUpKeepAlive();
         const HRESULT hr = readAll(sink);
         if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {

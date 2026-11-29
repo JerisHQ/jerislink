@@ -10,9 +10,12 @@
 // Silence: loopback hands over nothing while nothing plays, so while it
 // captures, a silent render stream of its own runs on the same device
 // (written as zeros, never audible). The device's mix then always runs and
-// loopback delivers on the device's clock even in silence (flagged
-// silent), so the viewer gets one packet per 10 ms whether anything plays
-// or not.
+// loopback delivers on the device's clock even in silence (zeros, which
+// Windows may also flag silent), so the viewer gets one packet per 10 ms
+// whether anything plays or not. Opening that stream can fail for a moment
+// right after a switch (AUDCLNT_E_DEVICE_IN_USE was seen on jenny-win01
+// when the default moved while a sound played): it is tried again once a
+// second while the capture runs.
 //
 // The default device follows Windows: a device switch (Sound settings, a
 // headset plugged in), a device that goes away or is disabled, or a
@@ -64,6 +67,7 @@ public:
         uint64_t capturedFrames = 0;
         uint64_t silenceFrames = 0;  // made here while nothing could be captured
         bool keepAlive = false;      // the silent render stream runs
+        uint64_t keepAliveFailures = 0;  // tries to open it that failed
     };
 
     explicit LoopbackSource(Log log);
@@ -120,6 +124,8 @@ private:
     std::string lastFail_;
     uint64_t nextTryUs_ = 0;
     uint64_t nextDefaultCheckUs_ = 0;
+    uint64_t nextKeepTryUs_ = 0;
+    bool keepFailLogged_ = false;  // this capture's silent render stream failed and was logged
     SilenceClock silence_;
     std::vector<int16_t> buf_;
     Stats st_;

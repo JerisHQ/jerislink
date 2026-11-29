@@ -423,7 +423,10 @@ is added (`audio_core.hpp` has the layout).
 - Silence: while nothing plays, a silent stream of the host's own (zeros,
   never audible) keeps the device's mix running, so loopback keeps
   delivering and the viewer gets one packet every 10 ms whether anything
-  plays or not.
+  plays or not. Right after a switch Windows can refuse that stream for a
+  moment (`audio.keepalive FAIL hr=0x8889000a`, device in use, was seen on
+  a test PC when the default moved while a sound played); the host tries
+  again every second and logs `audio.keepalive open` when it runs.
 - Another output device: the host follows the default device. A switch in
   Sound settings, a headset plugged in, or the device going away or being
   disabled reopens the capture on the new default at once (Windows tells
@@ -455,9 +458,10 @@ Log lines: `audio.ready`, `audio.request` (start, moved, stop),
 `audio.start viewer=... gen=...`, `audio.stop reason=viewer|timeout|session`,
 `audio.capture open device="..." mix=...`,
 `audio.device_changed reason=... from="..." to="..."`, `audio.no_device`,
-`audio.capture FAIL`, and every 5 s while sound is sent an `audio.levels`
-line (device, captured level, Opus kbit/s, packets, silent blocks,
-glitches, device changes).
+`audio.capture FAIL`, `audio.keepalive FAIL|open`, and every 5 s while
+sound is sent an `audio.levels` line (device, captured level, Opus
+kbit/s, packets, silent blocks, glitches, device changes, whether the
+silent stream runs).
 
 ## Build
 
