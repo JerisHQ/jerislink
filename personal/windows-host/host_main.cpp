@@ -1188,7 +1188,9 @@ void audioLoop(State& st) {
 // (windows-client/audio_jitter.hpp), which decodes the Opus. One line a
 // second: what was captured and how loud, what was sent, received and
 // decoded, and how loud it came out. Needs no password and no elevation.
-// Exit 0 when packets went out and every one came back, parsed and decoded;
+// Exit 0 when packets went out and every one came back, parsed and decoded,
+// each packet's capture time after the last one's unless it carries the
+// restart flag (ts_back, Pepper's second H4 review: GapFill's timeline);
 // 1 otherwise; 3 when no sound path opens at all (COM, the device
 // enumerator, Opus, the sockets).
 //
@@ -1230,6 +1232,9 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
     jl::audio::JitterBuffer jb;
     jlh::audio::LevelMeter decoded;
     uint64_t sent = 0, sendFail = 0, received = 0, parseBad = 0, restarts = 0;
+    // Packets of one run (no restart flag) not after the last one in time.
+    uint64_t tsBack = 0, lastTs = 0;
+    bool haveTs = false;
     // The longest wait between two packets sent: this line's, the whole run's.
     uint64_t lastSentUs = 0, lineGapUs = 0, maxGapUs = 0;
     const jlh::audio::LoopbackSource::Sink sink = [&](const int16_t* pcm, size_t frames, uint64_t us, bool disc) {
@@ -1260,6 +1265,9 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
                 continue;
             }
             if (pkt.flags & jl::audio::kFlagRestart) ++restarts;
+            else if (haveTs && pkt.captureUs <= lastTs) ++tsBack;
+            lastTs = pkt.captureUs;
+            haveTs = true;
             jb.push(pkt, jlh::audio::LoopbackSource::nowUs());
         }
     };
@@ -1285,7 +1293,7 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
              "encode_err=%llu buffered_ms=%.1f captured_frames=%llu silence_frames=%llu silent_blocks=%llu "
              "glitches=%llu device_changes=%llu no_device=%llu keepalive=%s keepalive_failures=%llu "
              "keepalive_lost=%llu fill_frames=%llu fill_spans=%llu join_dropped=%llu send_gap_max_ms=%.1f fault=%s "
-             "fault_dropped=%llu",
+             "fault_dropped=%llu ts_back=%llu",
              what, second, src.capturing() ? src.deviceName().c_str() : "none", src.capturing() ? "yes" : "no",
              (unsigned long long)in.frames, in.rmsDb, in.peakDb, (unsigned long long)sent,
              (unsigned long long)sendFail, (unsigned long long)received, (unsigned long long)parseBad,
@@ -1297,7 +1305,8 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
              (unsigned long long)s.noDevice, s.keepAlive ? "yes" : "no",
              (unsigned long long)s.keepAliveFailures, (unsigned long long)s.keepAliveLost,
              (unsigned long long)s.fillFrames, (unsigned long long)s.fillSpans, (unsigned long long)s.joinDropped,
-             lineGapUs / 1000.0, fault ? "on" : "off", (unsigned long long)s.faultDropped);
+             lineGapUs / 1000.0, fault ? "on" : "off", (unsigned long long)s.faultDropped,
+             (unsigned long long)tsBack);
         lineGapUs = 0;
     };
     for (;;) {
@@ -1335,14 +1344,15 @@ int runAudioProbe(int seconds, int faultFrom, int faultTo) {
     const bool faultOk =
         faultFrom < 0 || (s.keepAliveLost >= 1 && keepBack && s.fillFrames > 0 && maxGapUs < 100'000);
     const bool ok = sent > 0 && sendFail == 0 && received == sent && parseBad == 0 && j.decodeErrors == 0 &&
-                    pipe.encodeErrors() == 0 && faultOk;
+                    pipe.encodeErrors() == 0 && tsBack == 0 && faultOk;
     ++second;
     line("end");
     logf("probe.audio result=%s packets=%llu expected_about=%llu send_gap_max_ms=%.1f keepalive_fault=%s "
-         "keepalive_lost=%llu keepalive_back=%s fill_frames=%llu join_dropped=%llu",
+         "keepalive_lost=%llu keepalive_back=%s fill_frames=%llu join_dropped=%llu ts_back=%llu",
          ok ? "ok" : "FAIL", (unsigned long long)sent, (unsigned long long)(uint64_t(seconds) * 100),
          maxGapUs / 1000.0, faultFrom < 0 ? "none" : faultOk ? "ok" : "FAIL", (unsigned long long)s.keepAliveLost,
-         keepBack ? "yes" : "no", (unsigned long long)s.fillFrames, (unsigned long long)s.joinDropped);
+         keepBack ? "yes" : "no", (unsigned long long)s.fillFrames, (unsigned long long)s.joinDropped,
+         (unsigned long long)tsBack);
     closesocket(rx);
     closesocket(tx);
     WSACleanup();

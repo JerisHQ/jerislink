@@ -355,13 +355,20 @@ private:
 // The timeline is the end of what was handed on (captured or filled), on
 // the capture clock (LoopbackSource::nowUs). When no captured block has
 // arrived for kStallUs, silence fills the timeline up to kLagUs before
-// now, and keeps doing so on every pump until a block arrives: the viewer
-// keeps getting one packet per 10 ms. The block that ends a fill joins the
-// filled timeline: a small gap before it is filled too, frames whose time
-// was already filled are dropped (kLagUs, more than loopback's own delay,
-// keeps that rare), and a jump of more than kJoinMaxUs either way restarts
-// the stream instead. Otherwise the packets stay one run: no restart flag,
-// so the viewer neither resyncs nor buffers again.
+// now, and keeps doing so on every pump until a block reaches past the
+// filled timeline: the viewer keeps getting one packet per 10 ms. That
+// block ends the fill and joins the timeline: a small gap before it is
+// filled too, and its frames whose time was already filled are dropped
+// (kLagUs, more than loopback's own delay, keeps that rare). A block
+// wholly inside what was filled is dropped and the fill goes on (Pepper's
+// second H4 review: ending the fill there let the next such block out as
+// it was, back in time). A jump of more than kJoinMaxUs ahead restarts the
+// stream instead of filling it; stamps that stay behind the fill for more
+// than kJoinMaxUs are a clock that disagrees, not loopback catching up, and
+// the stream restarts on them rather than drop the sound for good: the only
+// way the timeline goes back, and the restart flag says so. Otherwise the
+// packets stay one run: no restart flag, so the viewer neither resyncs nor
+// buffers again.
 class GapFill {
 public:
     static constexpr uint64_t kStallUs = 30'000;
@@ -375,6 +382,7 @@ public:
         frames_ = 0;
         lastBlockUs_ = nowUs;
         filling_ = false;
+        stale_ = false;
     }
     bool filling() const { return filling_; }
     uint64_t spans() const { return spans_; }
@@ -391,7 +399,6 @@ public:
         Join j;
         lastBlockUs_ = nowUs;
         if (filling_) {
-            filling_ = false;
             const uint64_t end = endUs();
             if (captureUs >= end) {
                 const uint64_t gap = captureUs - end;
@@ -402,18 +409,25 @@ public:
                     j.silenceUs = end;
                 }
             } else {
-                const uint64_t over = end - captureUs;
-                if (over > kJoinMaxUs) {
-                    j.restart = true;
+                const uint64_t skip = ((end - captureUs) * kSampleRate + 999'999) / 1'000'000;
+                if (skip < frames) {
+                    j.skip = size_t(skip);  // the part past the fill goes on from its end
                 } else {
-                    const uint64_t skip = (over * kSampleRate + 999'999) / 1'000'000;
-                    if (skip >= frames) {
-                        j.skip = frames;  // all of it was filled: the timeline stays
+                    // All of it was filled: dropped, the timeline stays and
+                    // the fill goes on.
+                    if (!stale_) {
+                        stale_ = true;
+                        staleSinceUs_ = nowUs;
+                    }
+                    if (nowUs <= staleSinceUs_ + kJoinMaxUs) {
+                        j.skip = frames;
                         return j;
                     }
-                    j.skip = size_t(skip);
+                    j.restart = true;
                 }
             }
+            filling_ = false;
+            stale_ = false;
         }
         anchorUs_ = captureUs;
         frames_ = frames;
@@ -448,6 +462,8 @@ private:
     uint64_t anchorUs_ = 0, frames_ = 0;  // the timeline ends frames_ after anchorUs_
     uint64_t lastBlockUs_ = 0;            // when loopback last handed over a block
     bool filling_ = false;
+    bool stale_ = false;                  // this fill has dropped a block wholly inside it,
+    uint64_t staleSinceUs_ = 0;           // the first one at this time
     uint64_t spans_ = 0;
 };
 

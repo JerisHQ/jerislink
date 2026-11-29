@@ -3032,13 +3032,14 @@ static void testGapFill() {
     CHECK(g.due(1'080'000, first, restart) == 960 && first == 1'040'000 && g.spans() == 2);
     j = g.captured(1'055'000, 480, 1'085'000);
     CHECK(j.skip == 240 && j.silence == 0 && !j.restart && g.endUs() == 1'065'000);
-    // A block wholly inside the fill is dropped; the timeline stays and no
-    // fill follows until loopback stalls again.
+    // A block wholly inside the fill is dropped; the timeline stays and the
+    // fill goes on (Pepper's second review: it used to stop here).
     CHECK(g.due(1'115'000, first, restart) == 1440 && first == 1'065'000 && g.spans() == 3);
     j = g.captured(1'070'000, 240, 1'116'000);
-    CHECK(j.skip == 240 && j.silence == 0 && !j.restart && !g.filling() && g.endUs() == 1'095'000);
-    CHECK(g.due(1'120'000, first, restart) == 0 && !g.filling());
-    CHECK(g.due(1'146'000, first, restart) == 1488 && first == 1'095'000 && g.endUs() == 1'126'000);
+    CHECK(j.skip == 240 && j.silence == 0 && !j.restart && g.filling() && g.endUs() == 1'095'000);
+    CHECK(g.due(1'120'000, first, restart) == 240 && first == 1'095'000 && g.spans() == 3);
+    CHECK(g.due(1'146'000, first, restart) == 1248 && first == 1'100'000 && g.endUs() == 1'126'000);
+    CHECK(g.spans() == 3);
     // Back more than 200 ms after the filled end: a restart, not 274 ms of silence.
     j = g.captured(1'400'000, 480, 1'400'000);
     CHECK(j.restart && j.silence == 0 && j.skip == 0 && g.endUs() == 1'410'000);
@@ -3046,13 +3047,112 @@ static void testGapFill() {
     CHECK(!j.restart && j.silence == 0 && j.skip == 0);
     // A held-up thread: the last 200 ms, ending 20 ms before now, as a restart.
     CHECK(g.due(3'000'000, first, restart) == 9600 && restart && first == 2'780'000);
-    // A stamp far behind the fill (a timestamp error): a restart too.
+    // Stamps far behind the fill are dropped too while the fill goes on;
+    // only when they stay behind for more than kJoinMaxUs (a clock that
+    // disagrees, not loopback catching up) does the stream restart on them.
     j = g.captured(1'000'000, 480, 3'001'000);
-    CHECK(j.restart && j.skip == 0 && j.silence == 0);
+    CHECK(j.skip == 480 && !j.restart && j.silence == 0 && g.filling() && g.endUs() == 2'980'000);
+    CHECK(g.due(3'100'000, first, restart) == 4800 && first == 2'980'000 && !restart);
+    j = g.captured(1'010'000, 480, 3'201'000);  // 200 ms after the first: still dropped
+    CHECK(j.skip == 480 && !j.restart && g.filling() && g.endUs() == 3'080'000);
+    j = g.captured(1'020'000, 480, 3'201'001);
+    CHECK(j.restart && j.skip == 0 && j.silence == 0 && !g.filling() && g.endUs() == 1'030'000);
+    j = g.captured(1'030'000, 480, 3'211'000);  // then on as it comes
+    CHECK(!j.restart && j.skip == 0 && j.silence == 0);
+    CHECK(g.due(3'241'000, first, restart) == 9600 && restart && g.endUs() == 3'221'000);
+    j = g.captured(1'040'000, 480, 3'242'000);  // a new fill counts afresh
+    CHECK(j.skip == 480 && !j.restart && g.filling());
     // A new capture that hands over nothing at all.
     g.reset(5'000'000);
     CHECK(!g.filling() && g.due(5'029'999, first, restart) == 0);
     CHECK(g.due(5'030'000, first, restart) == 480 && first == 5'000'000 && !restart);
+    // Its fill counts stale blocks afresh too.
+    j = g.captured(5'000'000, 240, 5'031'000);
+    CHECK(j.skip == 240 && !j.restart && g.filling() && g.endUs() == 5'010'000);
+}
+
+// Pepper's second H4 review: GapFill on 2713821 left the fill at the first
+// block wholly inside it, so the next such block went out as it was, 10 to
+// 20 ms back. Here three blocks in a row come back wholly inside the fill
+// (loopback catching up), then one reaching 6 ms past it, then sound as it
+// comes. Through GapFill as LoopbackSource does and the pipeline: what is
+// handed on never goes back, the fill goes on until a block reaches past
+// it, only that block's new part is used, and the packets stay one run,
+// 10 ms apart.
+static void testGapFillStaleBlocks() {
+    namespace ha = jlh::audio;
+    const uint64_t t0 = 2'000'000;
+    ha::Pipeline pipe;
+    std::string err;
+    CHECK(pipe.open(err));
+    pipe.setFirstSeq(0);
+    ha::GapFill g;
+    g.reset(t0);
+    bool disc = true, backwards = false;
+    uint64_t handedEnd = 0, fillFrames = 0, dropped = 0, sound = 0;
+    std::vector<std::vector<uint8_t>> packets;
+    const auto emit = [&](const uint8_t* d, size_t m) { packets.emplace_back(d, d + m); };
+    std::vector<int16_t> pcm;
+    const auto handOn = [&](size_t n, uint64_t us, int16_t v) {
+        if (handedEnd && us < handedEnd) backwards = true;
+        handedEnd = us + ha::Chunker::framesToUs(n);
+        pcm.assign(n * 2, v);
+        pipe.push(pcm.data(), n, us, disc, emit);
+        disc = false;
+    };
+    const auto block = [&](uint64_t us, uint64_t now) {
+        const auto j = g.captured(us, 480, now);
+        if (j.restart) disc = true;
+        if (j.silence) {
+            fillFrames += j.silence;
+            handOn(j.silence, j.silenceUs, 0);
+        }
+        dropped += j.skip;
+        if (j.skip < 480) {
+            sound += 480 - j.skip;
+            handOn(480 - j.skip, us + ha::Chunker::framesToUs(j.skip), 8000);
+        }
+        return j;
+    };
+    uint64_t first = 0;
+    bool restart = false;
+    const auto fill = [&](uint64_t now) {
+        const size_t n = g.due(now, first, restart);
+        if (restart) disc = true;
+        if (n) {
+            fillFrames += n;
+            handOn(n, first, 0);
+        }
+        return n;
+    };
+    block(t0, t0 + 13'000);
+    CHECK(fill(t0 + 60'000) == 1440 && first == t0 + 10'000 && g.filling() && g.endUs() == t0 + 40'000);
+    auto j = block(t0 + 10'000, t0 + 61'000);  // wholly inside
+    CHECK(j.skip == 480 && !j.restart && g.filling() && g.endUs() == t0 + 40'000);
+    j = block(t0 + 20'000, t0 + 62'000);  // wholly inside: on 2713821 this one went out
+    CHECK(j.skip == 480 && !j.restart && g.filling() && g.endUs() == t0 + 40'000);
+    j = block(t0 + 30'000, t0 + 63'000);  // ends where the fill ends: nothing new
+    CHECK(j.skip == 480 && !j.restart && g.filling() && g.endUs() == t0 + 40'000);
+    CHECK(fill(t0 + 64'000) == 192 && first == t0 + 40'000 && g.endUs() == t0 + 44'000);
+    j = block(t0 + 40'000, t0 + 65'000);  // reaches 6 ms past the fill: those 6 ms
+    CHECK(j.skip == 192 && j.silence == 0 && !j.restart && !g.filling() && g.endUs() == t0 + 50'000);
+    for (uint64_t k = 1; k <= 5; ++k) {  // then as it comes
+        j = block(t0 + 40'000 + k * 10'000, t0 + 63'000 + k * 10'000);
+        CHECK(j.skip == 0 && j.silence == 0 && !j.restart);
+        CHECK(fill(t0 + 65'000 + k * 10'000) == 0 && !g.filling());
+    }
+    CHECK(!backwards && handedEnd == t0 + 100'000 && g.endUs() == t0 + 100'000);
+    CHECK(fillFrames == 1632 && dropped == 1632 && sound == 480 + 288 + 5 * 480);
+    CHECK(g.spans() == 1);
+    // 100 ms handed on: ten packets 10 ms apart, one run.
+    CHECK(packets.size() == 10);
+    for (size_t k = 0; k < packets.size(); ++k) {
+        jl::audio::Mra1Packet p;
+        CHECK(jl::audio::parseMra1(packets[k].data(), packets[k].size(), p));
+        CHECK(p.seq == 1 + uint32_t(k) && p.flags == (k == 0 ? 1 : 0) && p.captureUs == t0 + k * 10'000);
+    }
+    std::printf("gap fill stale blocks: packets=%zu fill_frames=%llu dropped=%llu backwards=%s\n", packets.size(),
+                (unsigned long long)fillFrames, (unsigned long long)dropped, backwards ? "yes" : "no");
 }
 
 // Pepper's H4 review, item 1, end to end on a simulated clock: the device
@@ -3313,6 +3413,7 @@ int main() {
     testSilenceClock();
     testGapFill();
     testGapFillKeepsPackets();
+    testGapFillStaleBlocks();
     testAudioRequestLog();
 #ifdef _WIN32
     testEncoderLoopback();

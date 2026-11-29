@@ -436,7 +436,10 @@ is added (`audio_core.hpp` has the layout).
   per capture), 20 ms behind, so packets keep coming every 10 ms. When
   loopback delivers again its audio joins the same timeline (a short gap
   is filled, an overlap trimmed), so the viewer sees one stream with no
-  restart and does not buffer again.
+  restart and does not buffer again. Buffers stamped wholly inside the
+  silence already sent are dropped and the fill goes on until audio
+  reaches past it, so the timeline never steps back; only stamps that
+  stay behind for over 200 ms restart.
 - Another output device: the host follows the default device. A switch in
   Sound settings, a headset plugged in, or the device going away or being
   disabled reopens the capture on the new default at once (Windows tells
@@ -461,7 +464,8 @@ is added (`audio_core.hpp` has the layout).
   sent and received, the decoded level, loss, late packets, underruns,
   concealed frames, decode errors and device changes. It ends with
   `probe.audio result=ok` (exit 0: every packet sent came back, parsed and
-  decoded) or `result=FAIL` (exit 1; 3 if it could not start). It needs no
+  decoded, and `ts_back=0`: no packet without the restart flag stamped at
+  or before the one ahead of it) or `result=FAIL` (exit 1; 3 if it could not start). It needs no
   password and opens nothing on the network. `send_gap_max_ms` is the
   longest time between two packets sent.
 - `--audio-probe-keepalive-fault FROM-TO` (with `--audio-probe N`, TO at
