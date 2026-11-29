@@ -20,6 +20,7 @@
 namespace jlh {
 
 enum class CaptureMode { Auto, Dda, Gdi };
+class StopFlag;  // frame_slot.hpp
 
 struct CapturedFrame {
     const uint8_t* bgra = nullptr;  // valid until the next acquire()
@@ -43,22 +44,31 @@ public:
     // DDA only (2026-11-29): the output to duplicate. Set it before open().
     // An output the spec does not match fails open() with dda.no_output and
     // the outputs there are; Auto then uses GDI, so the host lets
-    // --capture-output go only with --capture dda.
-    void setDdaOutput(const OutputSpec& spec) { ddaOutput_ = spec; }
+    // --capture-output go only with --capture dda. The first open that finds
+    // a named output pins it: later opens take only that output
+    // (OutputChoice), until the next setDdaOutput().
+    void setDdaOutput(const OutputSpec& spec) { ddaOutput_.set(spec); }
+    // DDA (2026-11-29, review of #86): acquire() and repeat() wait for the
+    // readback of a frame by polling, and give up (return 0) once *stop is
+    // stopped. Null (the default): they poll until it is done. The capture
+    // thread sets its own flag and clears it before it ends.
+    void setStop(const StopFlag* stop) { stop_ = stop; }
     const char* backend() const;  // "dda", "gdi" or "none"
     std::string describe() const; // adapter / output, for the log
     // Where the captured monitor sits on the virtual desktop, in pixels (H2
     // places the pointer with it). Width and height follow the frames.
     DesktopRect desktopRect() const;
 
-    // 1: a new frame; 0: nothing changed within timeoutMs; -1: error (call
-    // open() again, e.g. after ACCESS_LOST or a desktop switch).
+    // 1: a new frame; 0: nothing changed within timeoutMs (or stopped, see
+    // setStop()); -1: error (call open() again, e.g. after ACCESS_LOST or a
+    // desktop switch).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,
     // from the copy capture holds (valid until the next acquire()). After
     // acquire() timed out that is the desktop as it is now. 1, or 0 when
-    // there is none (none yet, or GDI); -1: error, as acquire().
+    // there is none (none yet, or GDI) or when stopped; -1: error, as
+    // acquire().
     int repeat(CapturedFrame& out, std::string& error);
 
 private:
@@ -69,7 +79,8 @@ private:
     // uses GDI for the rest of the process.
     std::string ddaUnusable_;
     bool gdiCaptureBlt_ = true;
-    OutputSpec ddaOutput_;
+    OutputChoice ddaOutput_;
+    const StopFlag* stop_ = nullptr;
 };
 
 // Every DXGI output, adapter by adapter, in the order --capture-output

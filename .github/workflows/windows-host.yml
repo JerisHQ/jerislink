@@ -21,7 +21,7 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
-      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice / DXGI error names / reopen backoff / still-desktop repeat, MF software encoder loopback)
+      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin across removal / reorder / re-plug, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
@@ -112,6 +112,28 @@ jobs:
               if (-not $line) { throw "no bench.result line for pipeline=$p captureblt=$blt" }
               if ($line -notmatch ' sent=([0-9]+) ' -or [int]$Matches[1] -lt 1) { throw "pipeline=$p captureblt=$blt sent no frame" }
             }
+          }
+          exit 0
+      - name: Capture thread stops at once (video bench at --fps 1, one grab a second; stop() ends the pacing wait and DDA's readback wait instead of waiting for them, bench.stop stop_ms under 250; GDI always, DDA where the runner can duplicate an output)
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          foreach ($backend in @('gdi', 'dda')) {
+            $out = & $exe --capture $backend --video-bench 3 --fps 1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            $line = $out | Where-Object { $_ -match 'bench\.stop pipeline=threaded ' }
+            if ($backend -eq 'gdi' -and $code -ne 0) { throw "video bench --capture gdi --fps 1 exit $code (2 capture, 3 encoder, 4 no frame)" }
+            if (-not $line) {
+              if ($backend -eq 'gdi') { throw "no bench.stop line (gdi)" }
+              Write-Host "::notice::DDA stop not checked: this runner did not duplicate an output (exit $code)"
+              continue
+            }
+            if ($line -notmatch ' stop_ms=([0-9.]+)') { throw "no stop_ms in: $line" }
+            $ms = [double]$Matches[1]
+            if ($ms -ge 250) { throw "$backend stop() took $ms ms at --fps 1 (before the fix: up to the 1 s pacing wait)" }
+            Write-Host "OK: $backend stop() returned in $ms ms at --fps 1"
           }
           exit 0
       - uses: actions/upload-artifact@v4

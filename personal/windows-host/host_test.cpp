@@ -16,7 +16,7 @@
 #include "host_protocol.hpp"
 #include "control_read.hpp"  // r10; its Winsock headers before any windows.h
 #include "frame_slot.hpp"     // 2026-11-29: the capture pipeline's one-frame hand-off
-#include "capture_output.hpp" // 2026-11-29: --capture-output, DXGI error names, reopen backoff
+#include "capture_output.hpp" // 2026-11-29: --capture-output and its pin, DXGI error names, reopen backoff
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -3710,8 +3710,8 @@ static void testCaptureOutputSpec() {
 
     // win01 with the virtual display (c3-223414vdd): two adapters, one output each.
     std::vector<jlh::OutputEntry> outs = {
-        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080},
-        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080},
+        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0xa1b2},
+        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080, 0x1c3d4},
     };
     CHECK(jlh::matchOutput(outs, jlh::OutputSpec{}) == 0);  // no --capture-output: the first, as before
     CHECK(jlh::parseOutputSpec("1", s) && jlh::matchOutput(outs, s) == 1);
@@ -3728,12 +3728,15 @@ static void testCaptureOutputSpec() {
 
     CHECK(jlh::describeOutputs({}) == "none");
     CHECK(jlh::describeOutputs(outs) ==
-          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080; "
-          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080");
+          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2; "
+          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4");
     outs[1].attached = false;
     outs[1].left = -1920;
-    CHECK(jlh::describeOutputs(outs).find("1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" -1920,0 1920x1080 detached") !=
+    CHECK(jlh::describeOutputs(outs).find(
+              "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" -1920,0 1920x1080 luid=0x1c3d4 detached") !=
           std::string::npos);
+    CHECK(jlh::luidText(0) == "0x0" && jlh::luidText(0x1c3d4) == "0x1c3d4" &&
+          jlh::luidText(0xffffffff00000001ull) == "0xffffffff00000001");
     CHECK(jlh::outputSpecText(jlh::OutputSpec{}) == "first");
     CHECK(jlh::parseOutputSpec("3", s) && jlh::outputSpecText(s) == "index 3");
     CHECK(jlh::parseOutputSpec("display2", s) && jlh::outputSpecText(s) == "\\\\.\\DISPLAY2");
@@ -3857,6 +3860,125 @@ static void testRepeatOnNewSession() {
     CHECK(slot.stale() == 1);
 }
 
+// 2026-11-29, review of #86: --capture-output picks its output once and
+// keeps to it. Before, every reopen took the index again: with
+// --capture-output 1, once \\.\DISPLAY2 was removed \\.\DISPLAY3 took
+// index 1 and was streamed (and the pointer mapped to it). Now the output
+// found first is pinned by device name and adapter LUID, and only that one
+// is opened again: removed (none), reordered and plugged back (found where
+// it is now).
+static void testOutputPin() {
+    using E = jlh::OutputEntry;
+    const uint64_t basic = 0xa1b2, vdd = 0x1c3d4, other = 0x2e5f6;
+    const E d1{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, basic};
+    const E d2{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080, vdd};
+    const E d3{"Another virtual display", "\\\\.\\DISPLAY3", true, 1920, 0, 2560, 1440, other};
+    jlh::OutputSpec s;
+    jlh::OutputChoice c;
+    CHECK(jlh::parseOutputSpec("1", s));
+    CHECK(jlh::matchOutput({d1, d3}, s) == 1);  // the index alone: the wrong output, what reopen did before
+    c.set(s);
+    CHECK(!c.pinned() && c.pinText().empty());
+    CHECK(c.pick({d1}) == -1 && !c.pinned());  // not there yet: nothing pinned, the next open looks again
+    CHECK(c.missing({d1}) == "dda.no_output want=index 1 have=0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" "
+                             "0,0 1920x1080 luid=0xa1b2");
+    CHECK(c.pick({d1, d2}) == 1 && c.pinned());  // the first open that finds it
+    CHECK(c.pinText() == "\\\\.\\DISPLAY2 luid=0x1c3d4");
+    CHECK(c.pick({d1, d2}) == 1);  // a reopen, nothing changed
+    // Removed, and another output takes index 1: not that one.
+    CHECK(c.pick({d1, d3}) == -1);
+    CHECK(c.missing({d1, d3}) ==
+          "dda.no_output want=index 1 pinned=\\\\.\\DISPLAY2 luid=0x1c3d4 have=0=\\\\.\\DISPLAY1 \"Microsoft Basic "
+          "Render Driver\" 0,0 1920x1080 luid=0xa1b2; 1=\\\\.\\DISPLAY3 \"Another virtual display\" 1920,0 2560x1440 "
+          "luid=0x2e5f6");
+    CHECK(c.pick({d1}) == -1 && c.pick({}) == -1);
+    CHECK(c.pick({d2, d1}) == 0);      // reordered: where it is now
+    CHECK(c.pick({d1, d3, d2}) == 2);  // plugged back after another one
+    E sameNameOtherAdapter = d2;
+    sameNameOtherAdapter.adapterLuid = other;
+    CHECK(c.pick({d1, sameNameOtherAdapter}) == -1);  // the name on another adapter is another output
+    E lower = d2;
+    lower.device = "\\\\.\\display2";
+    CHECK(c.pick({d1, lower}) == 1);  // DXGI's case is not ours
+    CHECK(c.pinText() == "\\\\.\\DISPLAY2 luid=0x1c3d4");  // still the first one found
+
+    // By name: the same.
+    CHECK(jlh::parseOutputSpec("display2", s));
+    c.set(s);  // a new spec forgets the pin
+    CHECK(!c.pinned());
+    CHECK(c.pick({d2, d1}) == 0 && c.pinned());
+    CHECK(c.pick({d1, d3}) == -1);
+    CHECK(c.pick({d1, sameNameOtherAdapter}) == -1);
+    CHECK(c.pick({d3, d1, d2}) == 2);
+
+    // No --capture-output: nothing pinned, the first output on every open,
+    // as before.
+    c.set(jlh::OutputSpec{});
+    CHECK(c.pick({d1, d2}) == 0 && !c.pinned());
+    CHECK(c.pick({d3, d1}) == 0 && !c.pinned());
+    CHECK(c.pick({}) == -1 && c.missing({}) == "dda.no_output");
+}
+
+// 2026-11-29, review of #86: the capture thread's waits end at stop(). Its
+// pacing wait (StopFlag::waitUntil, one --fps interval: 1 s at --fps 1) and
+// DDA's readback (pollUntil around Map with DO_NOT_WAIT) used to be a plain
+// sleep and a blocking Map, so stop() waited for them. Each wait here would
+// last 3 s without the stop; stop() must end it within 500 ms.
+static void testCaptureStop() {
+    using SC = std::chrono::steady_clock;
+    using Ms = std::chrono::milliseconds;
+    const auto msSince = [](SC::time_point t) {
+        return std::chrono::duration_cast<Ms>(SC::now() - t).count();
+    };
+    const auto bound = 500;
+    {
+        jlh::StopFlag f;
+        CHECK(!f.stopped() && !f.waitUntil(SC::now()));  // a deadline that has passed: at once
+        bool stopped = false;
+        std::thread t([&] { stopped = f.waitUntil(SC::now() + std::chrono::seconds(3)); });
+        std::this_thread::sleep_for(Ms(50));  // waiting now
+        const auto t0 = SC::now();
+        f.stop();
+        t.join();
+        const auto took = msSince(t0);
+        CHECK(stopped && took < bound);
+        std::printf("  (pacing wait: stop() returned in %lld ms)\n", (long long)took);
+        const auto t1 = SC::now();
+        CHECK(f.stopped() && f.waitUntil(SC::now() + std::chrono::seconds(3)) && msSince(t1) < bound);
+    }
+    // A readback that does not finish: tried again until stop(), first
+    // spinning, then napping (stopped in each phase).
+    for (const auto spin : {Ms(10), Ms(3000)}) {
+        jlh::StopFlag f;
+        std::atomic<int> tries{0};
+        const auto valve = SC::now() + std::chrono::seconds(3);  // ends the poll if stop() did not
+        bool done = true;
+        std::thread t([&] {
+            done = jlh::pollUntil([&] { ++tries; return SC::now() > valve; }, &f, spin, Ms(1));
+        });
+        std::this_thread::sleep_for(Ms(60));  // past a 10 ms spin: napping; within a 3 s one: spinning
+        const auto t0 = SC::now();
+        f.stop();
+        t.join();
+        const auto took = msSince(t0);
+        CHECK(!done && took < bound && tries.load() > 1);
+        std::printf("  (readback poll, spin %lld ms: stop() returned in %lld ms after %d tries)\n",
+                    (long long)spin.count(), (long long)took, tries.load());
+    }
+    int n = 0;
+    CHECK(jlh::pollUntil([&] { return ++n == 3; }, nullptr, Ms(20), Ms(1)) && n == 3);  // ready on the third try
+    n = 0;
+    CHECK(jlh::pollUntil([&] { return ++n == 3; }, nullptr, Ms(0), Ms(1)) && n == 3);  // napping, no stop flag
+    jlh::StopFlag stopped;
+    stopped.stop();
+    n = 0;
+    CHECK(jlh::pollUntil([&] { ++n; return true; }, &stopped, Ms(20), Ms(1)) && n == 1);  // done wins: a Map that worked is used
+    n = 0;
+    const auto valve = SC::now() + std::chrono::seconds(2);  // ends the poll if the stop is not seen
+    CHECK(!jlh::pollUntil([&] { ++n; return SC::now() > valve; }, &stopped, Ms(20), Ms(1)) &&
+          n == 1);  // stopped: one try, no wait
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -3966,6 +4088,8 @@ int main() {
     testCaptureOutputSpec();
     testReopenBackoff();
     testRepeatOnNewSession();
+    testOutputPin();
+    testCaptureStop();
 #ifdef _WIN32
     testEncoderLoopback();
 #endif

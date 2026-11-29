@@ -1,5 +1,7 @@
 #include "capture.hpp"
 
+#include "frame_slot.hpp"
+
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -84,6 +86,7 @@ struct DxgiOutputs {
                 e.top = int(od.DesktopCoordinates.top);
                 e.width = int(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
                 e.height = int(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
+                e.adapterLuid = (uint64_t(uint32_t(ad.AdapterLuid.HighPart)) << 32) | ad.AdapterLuid.LowPart;
                 entries.push_back(e);
                 adapter->AddRef();
                 adapters.push_back(adapter);
@@ -167,22 +170,19 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     if (mode == CaptureMode::Auto && !ddaUnusable_.empty()) ddaError = "dda.disabled " + ddaUnusable_;
     else if (mode != CaptureMode::Gdi) {
         // 2026-11-29: every adapter's outputs, then the one --capture-output
-        // names (the first when it names none, as before).
+        // names (the first when it names none, as before); once one was
+        // found, only that one (OutputChoice).
         DxgiOutputs outs;
         ddaError = outs.enumerate();
         int pick = -1;
-        if (ddaError.empty() && (pick = matchOutput(outs.entries, ddaOutput_)) < 0) {
-            ddaError = ddaOutput_.kind == OutputSpec::Kind::First
-                           ? std::string("dda.no_output")
-                           : "dda.no_output want=" + outputSpecText(ddaOutput_) +
-                                 " have=" + describeOutputs(outs.entries);
-        }
+        if (ddaError.empty() && (pick = ddaOutput_.pick(outs.entries)) < 0) ddaError = ddaOutput_.missing(outs.entries);
         if (pick >= 0) {
             const OutputEntry& e = outs.entries[size_t(pick)];
             IDXGIAdapter1* adapter = outs.adapters[size_t(pick)];
             IDXGIOutput* output = outs.outputs[size_t(pick)];
             impl_->description = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
-                                 std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size());
+                                 std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
+                                 " luid=" + luidText(e.adapterLuid) + (ddaOutput_.pinned() ? " pinned" : "");
             impl_->left = e.left;
             impl_->top = e.top;
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
@@ -321,6 +321,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         m.h = int(td.Height);
     }
     m.ctx->CopyResource(m.staging, tex);
+    m.ctx->Flush();  // submit the copy now: repeat() polls for it instead of waiting in Map
     release(tex);
     m.staged = true;
     return repeat(out, error);
@@ -330,8 +331,17 @@ int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
     if (!impl_ || impl_->backend != CaptureMode::Dda || !impl_->staged) return 0;
     Impl& m = *impl_;
     if (!m.mapped) {
+        // 2026-11-29 (review of #86): DO_NOT_WAIT, tried again until the
+        // copy is done or the capture thread stops, never a blocking Map.
         D3D11_MAPPED_SUBRESOURCE map{};
-        const HRESULT h = m.ctx->Map(m.staging, 0, D3D11_MAP_READ, 0, &map);
+        HRESULT h = S_OK;
+        const bool done = pollUntil(
+            [&] {
+                h = m.ctx->Map(m.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+                return h != DXGI_ERROR_WAS_STILL_DRAWING;
+            },
+            stop_, std::chrono::milliseconds(20), std::chrono::milliseconds(1));
+        if (!done) return 0;  // stopped
         if (FAILED(h)) { error = hr("dda.map", h); return -1; }
         m.mapped = true;
         m.mappedBits = static_cast<const uint8_t*>(map.pData);

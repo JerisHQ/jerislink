@@ -6,8 +6,8 @@
 // frames a second, so no capture of it gets past that; a virtual display
 // (Parsec VDD, a second adapter's output \\.\DISPLAY2) is composed at about
 // 57, and duplication read it at 55 fps, 1.8 ms a frame. --capture-output
-// names the output to duplicate. Portable: host_test.cpp checks it on any
-// platform.
+// names the output to duplicate, and capture keeps to that output after
+// that (OutputChoice). Portable: host_test.cpp checks it on any platform.
 #pragma once
 
 #include <algorithm>
@@ -66,7 +66,19 @@ struct OutputEntry {
     std::string device;   // "\\.\DISPLAY1"
     bool attached = false;
     int left = 0, top = 0, width = 0, height = 0;  // DesktopCoordinates
+    uint64_t adapterLuid = 0;  // the adapter's LUID: HighPart << 32 | LowPart
 };
+
+// "0x1a2b": a LUID for the log.
+inline std::string luidText(uint64_t v) {
+    const char* digits = "0123456789abcdef";
+    std::string s;
+    do {
+        s.insert(s.begin(), digits[v & 15]);
+        v >>= 4;
+    } while (v);
+    return "0x" + s;
+}
 
 // The position in `outs` of the output `spec` names, or -1. First: the
 // first output (the first output of the first adapter that has one, as
@@ -87,7 +99,7 @@ inline int matchOutput(const std::vector<OutputEntry>& outs, const OutputSpec& s
 }
 
 // For the log and the dda.no_output error, one output after another:
-// 0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1920x1080; ...
+// 0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1920x1080 luid=0x1a2b; ...
 inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
     if (outs.empty()) return "none";
     std::string s;
@@ -95,11 +107,75 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
         const OutputEntry& o = outs[i];
         if (i) s += "; ";
         s += std::to_string(i) + "=" + o.device + " \"" + o.adapter + "\" " + std::to_string(o.left) + "," +
-             std::to_string(o.top) + " " + std::to_string(o.width) + "x" + std::to_string(o.height);
+             std::to_string(o.top) + " " + std::to_string(o.width) + "x" + std::to_string(o.height) +
+             " luid=" + luidText(o.adapterLuid);
         if (!o.attached) s += " detached";
     }
     return s;
 }
+
+// --capture-output across reopens (2026-11-29, review of #86). The output
+// it names is looked up by index or name once, on the first open that finds
+// it, and pinned: from then on capture opens only that output, known by its
+// GDI device name on an adapter with the same LUID, wherever DXGI lists it
+// now, and fails with dda.no_output while it is not there (the caller waits
+// and tries again). Before, every reopen looked the index up again: with
+// --capture-output 1, once \\.\DISPLAY2 was removed the next output
+// (\\.\DISPLAY3) took index 1 and was streamed instead, and the pointer
+// followed it. The pin lasts until set() (the host sets it once, so until
+// the host exits). Without --capture-output nothing is pinned: every open
+// takes the first output, as before. One thread at a time.
+class OutputChoice {
+public:
+    void set(const OutputSpec& spec) {
+        spec_ = spec;
+        pinned_ = false;
+        device_.clear();
+        luid_ = 0;
+    }
+    const OutputSpec& spec() const { return spec_; }
+    bool pinned() const { return pinned_; }
+
+    // The position in `outs` to open, or -1. Pins the output the spec
+    // names the first time it is there.
+    int pick(const std::vector<OutputEntry>& outs) {
+        if (!pinned_) {
+            const int i = matchOutput(outs, spec_);
+            if (i >= 0 && spec_.kind != OutputSpec::Kind::First) {
+                pinned_ = true;
+                device_ = upper(outs[size_t(i)].device);
+                luid_ = outs[size_t(i)].adapterLuid;
+            }
+            return i;
+        }
+        for (size_t i = 0; i < outs.size(); ++i)
+            if (outs[i].adapterLuid == luid_ && upper(outs[i].device) == device_) return int(i);
+        return -1;
+    }
+
+    // The error for a pick() that returned -1.
+    std::string missing(const std::vector<OutputEntry>& outs) const {
+        if (spec_.kind == OutputSpec::Kind::First) return "dda.no_output";
+        std::string s = "dda.no_output want=" + outputSpecText(spec_);
+        if (pinned_) s += " pinned=" + pinText();
+        return s + " have=" + describeOutputs(outs);
+    }
+
+    // "\\.\DISPLAY2 luid=0x1a2b", or "" while nothing is pinned.
+    std::string pinText() const { return pinned_ ? device_ + " luid=" + luidText(luid_) : std::string(); }
+
+private:
+    static std::string upper(std::string s) {
+        for (char& c : s)
+            if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+        return s;
+    }
+
+    OutputSpec spec_;
+    bool pinned_ = false;
+    std::string device_;  // upper case
+    uint64_t luid_ = 0;
+};
 
 // The DXGI and Win32 results capture meets, by name, for the log; nullptr
 // for any other.

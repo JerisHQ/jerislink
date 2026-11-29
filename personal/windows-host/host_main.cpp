@@ -1648,9 +1648,13 @@ public:
     // "dda" or "gdi": what start() opened.
     const std::string& backend() const { return backend_; }
 
-    // Ends the thread, which closes its capture. Safe to call twice.
+    // Ends the thread, which closes its capture. Safe to call twice. The
+    // thread's waits end at once (2026-11-29, review of #86): the pacing
+    // wait (up to one --fps interval) and DDA's readback poll; a grab that
+    // is running finishes first (a GDI BitBlt, or DDA's wait for a change,
+    // 100 ms at most).
     void stop() {
-        stop_ = true;
+        stop_.stop();
         if (thread_.joinable()) thread_.join();
         slot_.close();
     }
@@ -1711,7 +1715,9 @@ private:
     void run(std::promise<bool>& opened) {
         jlh::ScreenCapture& cap = *cap_;
         std::string err;
+        cap.setStop(&stop_);  // DDA's readback poll ends at stop()
         if (!cap.open(mode_, err)) {
+            cap.setStop(nullptr);
             openError_ = err;
             opened.set_value(false);
             return;
@@ -1727,9 +1733,8 @@ private:
         Grab work;
         jlh::RepeatOnNewSession repeat;
         auto next = Clock::now();
-        while (!stop_) {
-            std::this_thread::sleep_until(next);  // at once when behind
-            if (stop_) break;
+        while (!stop_.stopped()) {
+            if (stop_.waitUntil(next)) break;  // at once when behind; ends at stop()
             const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
@@ -1773,13 +1778,14 @@ private:
             if (next < now) next = now;  // behind (a grab slower than the interval, or DDA's wait): no catch-up burst
         }
         cap.close();
+        cap.setStop(nullptr);  // the caller keeps `cap`; this flag goes with the thread
         slot_.close();
     }
 
     jlh::LatestSlot<Grab> slot_;
     jlh::SessionFeed<Grab> feed_{slot_};
     std::thread thread_;
-    std::atomic<bool> stop_{false};
+    jlh::StopFlag stop_;
     jlh::ScreenCapture* cap_ = nullptr;
     jlh::CaptureMode mode_ = jlh::CaptureMode::Auto;
     std::chrono::microseconds interval_{33'333};
@@ -1977,7 +1983,12 @@ int runVideoBench(const Options& o) {
     if (pipe.backend() != backend) logf("bench.capture threaded backend=%s %s", pipe.backend().c_str(), describe.c_str());
     BenchStats threaded;
     rc = benchPhase(o, nullptr, &pipe, threaded);
+    // How long stop() waits for the capture thread (2026-11-29, review of
+    // #86): its pacing wait ends at once, so at most a grab that is running.
+    const auto stopT0 = Clock::now();
     pipe.stop();
+    logf("bench.stop pipeline=threaded backend=%s fps=%d stop_ms=%.1f", pipe.backend().c_str(), o.fps,
+         msBetween(stopT0, Clock::now()));
     if (rc) return rc;
     logBench("threaded", pipe.backend(), o.gdiCaptureBlt, threaded);
     return 0;

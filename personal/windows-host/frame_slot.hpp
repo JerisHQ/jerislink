@@ -1,5 +1,6 @@
-// JerisLink Windows host: the one-frame hand-off of the capture pipeline, and
-// the percentile the stats line and --video-bench print.
+// JerisLink Windows host: the one-frame hand-off of the capture pipeline,
+// the capture thread's stop and the waits it ends, and the percentile the
+// stats line and --video-bench print.
 //
 // The capture thread (GDI, and since 2026-11-29 DDA) puts each grab here and
 // the encode thread takes the newest one. One slot: a grab the encode thread
@@ -14,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -178,6 +180,63 @@ private:
     bool put_ = false;
     uint64_t epoch_ = 0;
 };
+
+// The capture thread's stop (2026-11-29, review of #86). Its pacing wait
+// (one --fps interval: 1 s at --fps 1) and DDA's wait for the readback of a
+// frame (pollUntil) end at stop(), so stop() does not wait for them to run
+// out. Any thread.
+class StopFlag {
+public:
+    void stop() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    bool stopped() const {
+        std::lock_guard<std::mutex> g(m_);
+        return stop_;
+    }
+
+    // Waits until `deadline` or stop(): true when stopped.
+    template <class C, class D>
+    bool waitUntil(std::chrono::time_point<C, D> deadline) const {
+        std::unique_lock<std::mutex> l(m_);
+        cv_.wait_until(l, deadline, [&] { return stop_; });
+        return stop_;
+    }
+
+private:
+    mutable std::mutex m_;
+    mutable std::condition_variable cv_;
+    bool stop_ = false;
+};
+
+// Calls ready() until it returns true (true) or `stop` is stopped (false;
+// a null `stop` never is). For `spin` after the first call it tries again at
+// once (yielding the processor), then every `nap`, each nap ended at once by
+// stop(). DDA's readback (2026-11-29, review of #86): a blocking Map waited
+// for the copy however long it took, holding stop() with it; Map with
+// DO_NOT_WAIT is tried this way instead. The spin keeps a readback that
+// takes 2 ms from waiting a whole timer tick (about 15.6 ms on Windows).
+template <class F>
+bool pollUntil(F&& ready, const StopFlag* stop, std::chrono::microseconds spin, std::chrono::microseconds nap) {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    for (;;) {
+        if (ready()) return true;
+        if (stop && stop->stopped()) return false;
+        if (Clock::now() - t0 < spin) {
+            std::this_thread::yield();
+        } else if (stop) {
+            if (stop->waitUntil(Clock::now() + nap)) return false;
+        } else {
+            std::this_thread::sleep_for(nap);
+        }
+    }
+}
 
 // Nearest-rank percentile, q in [0, 1]: the smallest value with at least
 // q of the values at or below it (q = 0.5 of {1, 2, 3, 4} is 2). Reorders
