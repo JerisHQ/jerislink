@@ -35,7 +35,9 @@ constexpr uint8_t kMr02Key = 0x01, kMr02Last = 0x02;
 // 1, and every packet of a frame carries the same time. Sent only to a
 // viewer whose VIDEO_CONFIG set caps 0x10 (kViewerCapCaptureTime): a viewer
 // that did not reads n - 20 as the payload length and would drop these
-// packets as malformed. (0x04 is the macOS host's retransmit flag.)
+// packets as malformed. (0x04 is the macOS host's retransmit flag.) The
+// host cuts stamped packets so that they stay within 1200 bytes with the
+// session's tag (packetizeMr02ToSeal).
 constexpr uint8_t kMr02CaptureTime = 0x08;
 constexpr size_t kMr02CaptureTimeBytes = 8;
 
@@ -71,6 +73,20 @@ inline std::vector<std::vector<uint8_t>> packetizeMr02(uint64_t frameId, const u
         out.push_back(std::move(p));
     }
     return out;
+}
+
+// The MR02 datagrams of one frame as the host sends them, before the
+// session's tag (tagBytes, host_auth.hpp kTagBytes) is appended to each.
+// Pepper's review of #87 r1, item 1: a stamped packet (captureUs != 0)
+// leaves room for the tag, so the sealed datagram stays within
+// packetBytes: 1192 before the tag, 1164 of payload, 1200 on the wire. A
+// plain one is cut as before, byte for byte the same (packetBytes, then
+// the tag: 1208 on the wire, as the macOS host sends).
+inline std::vector<std::vector<uint8_t>> packetizeMr02ToSeal(uint64_t frameId, const uint8_t* data, size_t n,
+                                                            bool keyFrame, size_t tagBytes, uint64_t captureUs = 0,
+                                                            size_t packetBytes = kDefaultPacketBytes) {
+    if (captureUs && packetBytes <= tagBytes) return {};
+    return packetizeMr02(frameId, data, n, keyFrame, captureUs ? packetBytes - tagBytes : packetBytes, captureUs);
 }
 
 // QueryPerformanceCounter ticks to microseconds, without the overflow of

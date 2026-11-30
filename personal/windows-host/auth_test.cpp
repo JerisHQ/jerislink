@@ -1690,6 +1690,47 @@ static SessionBroker::Admitted takeOver(SessionBroker& b, uint8_t n) {
 // Item 2: a frame goes out packet by packet, each checked against the
 // session under the broker's send gate; a takeover between two packets
 // stops the frame there.
+// Pepper's review of #87 r1, item 1: MR02 as VideoSender cuts it
+// (packetizeMr02ToSeal), measured after the session's tag. A stamped frame
+// (capture time, flag 0x08) never goes over 1200 bytes sealed; a plain one
+// is the bytes of before, 1200 + the 8-byte tag when full.
+static void testVideoSealedSize(const Vector& v) {
+    PortableTags t(v.sessionKey);
+    Bytes au(5000);
+    for (size_t i = 0; i < au.size(); ++i) au[i] = uint8_t(i * 7 + 3);
+    const uint64_t cap = 0x0102030405060708ull;
+    for (size_t n : {size_t(1), size_t(1163), size_t(1164), size_t(1165), size_t(1172), size_t(5000)}) {
+        const auto stamped = jlh::packetizeMr02ToSeal(5, au.data(), n, true, kTagBytes, cap);
+        CHECK(stamped.size() == (n + 1163) / 1164);
+        size_t payload = 0, maxSealed = 0;
+        for (const auto& p : stamped) {
+            std::vector<uint8_t> out(p.size() + kTagBytes);
+            const size_t m = t.seal(p.data(), p.size(), out.data());
+            CHECK(m == p.size() + kTagBytes);
+            CHECK(m <= jlh::kDefaultPacketBytes);
+            maxSealed = std::max(maxSealed, m);
+            CHECK((p[5] & jlh::kMr02CaptureTime) != 0);
+            const size_t len = size_t(p[18]) << 8 | p[19];
+            CHECK(len == p.size() - jlh::kMr02HeaderBytes - jlh::kMr02CaptureTimeBytes);
+            CHECK(Bytes(p.begin() + 28, p.end()) == Bytes(au.begin() + std::ptrdiff_t(payload),
+                                                         au.begin() + std::ptrdiff_t(payload + len)));
+            payload += len;
+        }
+        CHECK(payload == n);
+        // A frame of at least one full packet fills it to exactly 1200.
+        CHECK((maxSealed == jlh::kDefaultPacketBytes) == (n >= 1164));
+    }
+    // Plain (no capture time): packetizeMr02 at 1200 as before, byte for
+    // byte, so 1208 on the wire when full (the macOS host's size).
+    const auto plain = jlh::packetizeMr02ToSeal(5, au.data(), au.size(), true, kTagBytes);
+    CHECK(plain == jlh::packetizeMr02(5, au.data(), au.size(), true, jlh::kDefaultPacketBytes));
+    CHECK(plain.size() == 5 && plain.front().size() == jlh::kDefaultPacketBytes);
+    std::vector<uint8_t> out(plain.front().size() + kTagBytes);
+    CHECK(t.seal(plain.front().data(), plain.front().size(), out.data()) ==
+          jlh::kDefaultPacketBytes + kTagBytes);
+    CHECK(jlh::packetizeMr02ToSeal(5, au.data(), 10, false, 1200, cap).empty());  // no room left
+}
+
 static void testFrameSendCut() {
     SessionBroker b(portableTags(), [](const std::string&) {});
     CHECK(takeOver(b, 1).refused == SessionBroker::Refusal::None);
@@ -2635,6 +2676,7 @@ int main(int argc, char** argv) {
     testAnnouncedGeneration();
     testVoidRetiresOwner();
     testUdpChecks(vs);
+    testVideoSealedSize(vs.front());
     testFailureLog();
     testSettingsRows();
     testSecretBlob();

@@ -1541,9 +1541,11 @@ public:
                               const jlh::auth::UdpSession& sess, const in_addr& viewer, uint64_t captureUs = 0) {
         to_.sin_addr = viewer;
         // 2026-11-30: captureUs != 0 sends the frame's capture time (MR02
-        // flag 0x08), only to a viewer that asked (CaptureTimeOptIn).
+        // flag 0x08), only to a viewer that asked (CaptureTimeOptIn). Those
+        // packets leave room for the tag: at most 1200 bytes sealed (#87 r1
+        // item 1). Without it, the 1200 + 8 of before.
         const auto packets =
-            jlh::packetizeMr02(nextFrameId_++, au.data(), au.size(), key, jlh::kDefaultPacketBytes, captureUs);
+            jlh::packetizeMr02ToSeal(nextFrameId_++, au.data(), au.size(), key, jlh::auth::kTagBytes, captureUs);
         const auto r = jlh::auth::sendFrameWhileCurrent(
             broker, sess.generation, packets.size(),
             [&](size_t i) {
