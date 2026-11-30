@@ -66,7 +66,7 @@ inline std::string outputSpecText(const OutputSpec& s) {
     }
 }
 
-// "0x1a2b": a LUID for the log.
+// "0x1a2b": a LUID, or any number, in hex for the log.
 inline std::string luidText(uint64_t v) {
     const char* digits = "0123456789abcdef";
     std::string s;
@@ -81,20 +81,52 @@ inline std::string luidText(uint64_t v) {
 // path, as QueryDisplayConfig has it (2026-11-30, review of #86 r2). A GDI
 // name (\\.\DISPLAY2) names a source, and an adapter LUID an adapter; on
 // the same adapter the same source can be put on another monitor.
+//
+// The target LUID and id name the connector (the output end), not what is
+// plugged into it (review of #86 r3). Which monitor is on it is known by
+// its device path (the monitor's PnP device: its EDID manufacturer and
+// product, "PSCCDD0", and an instance that ends in the target id, UID4357)
+// or, when the path is empty, by the EDID manufacturer and product codes
+// Windows read from the monitor itself (DISPLAYCONFIG_TARGET_DEVICE_NAME
+// edidManufactureId and edidProductCodeId, valid only with
+// flags.edidIdsValid). On the same connector these tell one monitor model
+// from another as the path does; two monitors of one model on one connector
+// most likely look the same to both (neither holds a serial number). Not
+// used: connectorInstance and outputTechnology describe the
+// connector, as the target id does, and monitorFriendlyDeviceName is a name
+// (from the EDID's model name, or the driver's, or empty for a forced
+// target), not a code.
 struct DisplayTarget {
     uint64_t adapterLuid = 0;  // DISPLAYCONFIG_PATH_TARGET_INFO.adapterId
     uint32_t id = 0;           // .id: the target (connector) on that adapter
-    std::string monitor;       // DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath
+    std::string monitor;       // DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath, maybe empty
+    bool edidIds = false;           // .flags.edidIdsValid
+    uint16_t edidManufacturer = 0;  // .edidManufactureId as Windows gives it; 0 without edidIds
+    uint16_t edidProduct = 0;       // .edidProductCodeId; 0 without edidIds
 };
 
-// The same target with the same monitor on it; the device path case-blind.
+// Whether the monitor on the target is known: a device path or EDID ids.
+// A target with neither (forced, or a driver that gives no monitor) is a
+// connector with any monitor, or none, on it.
+inline bool identifiesMonitor(const DisplayTarget& t) { return !t.monitor.empty() || t.edidIds; }
+
+// The same target with the same monitor on it: the same device path
+// (case-blind) and the same EDID ids, or both without. False when either
+// target does not say which monitor is on it.
 inline bool sameTarget(const DisplayTarget& a, const DisplayTarget& b) {
-    return a.adapterLuid == b.adapterLuid && a.id == b.id && upperAscii(a.monitor) == upperAscii(b.monitor);
+    return identifiesMonitor(a) && identifiesMonitor(b) && a.adapterLuid == b.adapterLuid && a.id == b.id &&
+           upperAscii(a.monitor) == upperAscii(b.monitor) && a.edidIds == b.edidIds &&
+           a.edidManufacturer == b.edidManufacturer && a.edidProduct == b.edidProduct;
 }
 
-// 0x1c3d4:4357 monitor="\\?\DISPLAY#..."
+// 0x1c3d4:4357 monitor="\\?\DISPLAY#..." edid=0x...:0x... (the two codes as
+// Windows gives them, in hex), or with neither:
+// 0x1c3d4:4357 monitor="" edid=none target_identity=none
 inline std::string targetText(const DisplayTarget& t) {
-    return luidText(t.adapterLuid) + ":" + std::to_string(t.id) + " monitor=\"" + t.monitor + "\"";
+    std::string s = luidText(t.adapterLuid) + ":" + std::to_string(t.id) + " monitor=\"" + t.monitor + "\" edid=";
+    s += t.edidIds ? luidText(t.edidManufacturer) + ":" + luidText(t.edidProduct) : std::string("none");
+    if (!identifiesMonitor(t)) s += " target_identity=none";
+    return s;
 }
 
 // One DXGI output, in enumeration order.
@@ -146,8 +178,9 @@ inline int matchOutput(const std::vector<OutputEntry>& outs, const OutputSpec& s
 
 // For the log and the dda.no_output error, one output after another:
 // 0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1920x1080 luid=0x1a2b
-// target=0x1a2b:4352 monitor="\\?\DISPLAY#..."; ... ("target=none" when
-// shown on no monitor, one target= per monitor when cloned).
+// target=0x1a2b:4352 monitor="\\?\DISPLAY#..." edid=0x...:0x...; ...
+// ("target=none" when shown on no monitor, one target= per monitor when
+// cloned, target_identity=none after a target that names no monitor).
 inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
     if (outs.empty()) return "none";
     std::string s;
@@ -177,14 +210,16 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // The name and LUID still let through the same source put on another
 // monitor of the same adapter (2026-11-30, review of #86 r2). So the pin
 // holds the monitor too: the one target the output was shown on when it was
-// pinned (DisplayTarget: target LUID, target id, monitor device path). An
-// output is pinned only while it is shown on exactly one monitor, and opened
-// again only while it is shown on exactly that one; on none, on another, or
-// on more than one (cloned), the open fails with dda.no_output and the
-// caller waits and tries again. The pin lasts until set() (the host sets it
-// once, so until the host exits). Without --capture-output nothing is
-// pinned and nothing is checked: every open takes the first output, as
-// before. One thread at a time.
+// pinned (DisplayTarget: target LUID, target id, monitor device path, EDID
+// ids). An output is pinned only while it is shown on exactly one monitor
+// that its target identifies (identifiesMonitor(): a device path or EDID
+// ids; review of #86 r3), and opened again only while it is shown on exactly
+// that one; on none, on another, on more than one (cloned), or on a target
+// that does not say which monitor is on it, the open fails with
+// dda.no_output and the caller waits and tries again. The pin lasts until
+// set() (the host sets it once, so until the host exits). Without
+// --capture-output nothing is pinned and nothing is checked: every open
+// takes the first output, as before. One thread at a time.
 class OutputChoice {
 public:
     void set(const OutputSpec& spec) {
@@ -198,13 +233,14 @@ public:
     bool pinned() const { return pinned_; }
 
     // The position in `outs` to open, or -1. Pins the output the spec
-    // names the first time it is there on one monitor.
+    // names the first time it is there on one monitor that is known.
     int pick(const std::vector<OutputEntry>& outs) {
         if (!pinned_) {
             const int i = matchOutput(outs, spec_);
             if (i < 0 || spec_.kind == OutputSpec::Kind::First) return i;
             const OutputEntry& e = outs[size_t(i)];
-            if (e.targets.size() != 1) return -1;  // which monitor is not clear: the next open looks again
+            // Which monitor is not clear: the next open looks again.
+            if (e.targets.size() != 1 || !identifiesMonitor(e.targets[0])) return -1;
             pinned_ = true;
             device_ = upperAscii(e.device);
             luid_ = e.adapterLuid;
@@ -213,6 +249,8 @@ public:
         }
         for (size_t i = 0; i < outs.size(); ++i) {
             const OutputEntry& e = outs[i];
+            // sameTarget() is false for a target that does not say which
+            // monitor is on it, as well as for another monitor.
             if (e.adapterLuid == luid_ && upperAscii(e.device) == device_ && e.targets.size() == 1 &&
                 sameTarget(e.targets[0], target_))
                 return int(i);
@@ -221,18 +259,24 @@ public:
     }
 
     // The error for a pick() that returned -1. Before the pin, targets=N
-    // when the output the spec names is there but on N monitors, not one.
+    // when the output the spec names is there but on N monitors, not one,
+    // and targets=1 target_identity=none when on one whose target does not
+    // say which monitor it is. After it, have= shows each target as it is
+    // now (target_identity=none on such a target).
     std::string missing(const std::vector<OutputEntry>& outs) const {
         if (spec_.kind == OutputSpec::Kind::First) return "dda.no_output";
         std::string s = "dda.no_output want=" + outputSpecText(spec_);
         if (pinned_) s += " pinned=" + pinText();
-        else if (const int i = matchOutput(outs, spec_); i >= 0)
-            s += " targets=" + std::to_string(outs[size_t(i)].targets.size());
+        else if (const int i = matchOutput(outs, spec_); i >= 0) {
+            const std::vector<DisplayTarget>& t = outs[size_t(i)].targets;
+            s += " targets=" + std::to_string(t.size());
+            if (t.size() == 1 && !identifiesMonitor(t[0])) s += " target_identity=none";
+        }
         return s + " have=" + describeOutputs(outs);
     }
 
-    // \\.\DISPLAY2 luid=0x1a2b target=0x1a2b:4357 monitor="\\?\DISPLAY#...",
-    // or "" while nothing is pinned.
+    // \\.\DISPLAY2 luid=0x1a2b target=0x1a2b:4357 monitor="\\?\DISPLAY#..."
+    // edid=none, or "" while nothing is pinned.
     std::string pinText() const {
         return pinned_ ? device_ + " luid=" + luidText(luid_) + " target=" + targetText(target_) : std::string();
     }

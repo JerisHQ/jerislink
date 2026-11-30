@@ -3744,7 +3744,7 @@ static void testCaptureOutputSpec() {
     const jlh::DisplayTarget mon3{0x1c3d4, 4358,
                                   "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4358#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
     CHECK(jlh::targetText(mon2) ==
-          "0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\"");
+          "0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none");
     CHECK(jlh::sameTarget(mon2, mon2) && !jlh::sameTarget(mon2, mon3) && !jlh::sameTarget(mon1, mon2));
     jlh::DisplayTarget t = mon2;
     t.monitor = "\\\\?\\display#psccdd0#4&2c3d&0&uid4357#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}";
@@ -3758,6 +3758,48 @@ static void testCaptureOutputSpec() {
     t = mon2;
     t.monitor = "\\\\?\\DISPLAY#DEL4321#5&9f&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
     CHECK(!jlh::sameTarget(mon2, t));  // another monitor on the same connector
+
+    // 2026-11-30, review of #86 r3: the target LUID and id name a connector.
+    // Which monitor is on it is its device path or, without one, the EDID
+    // ids (manufacturer and product codes, only with edidIdsValid); with
+    // neither, any monitor could be on it.
+    const jlh::DisplayTarget bare{0x1c3d4, 4357, ""};
+    const jlh::DisplayTarget edid{0x1c3d4, 4357, "", true, 0x4263, 0xcdd0};
+    CHECK(jlh::identifiesMonitor(mon2) && jlh::identifiesMonitor(edid) && !jlh::identifiesMonitor(bare));
+    t = bare;
+    t.edidManufacturer = 0x4263;
+    t.edidProduct = 0xcdd0;
+    CHECK(!jlh::identifiesMonitor(t));  // codes without edidIdsValid are no EDID ids
+    CHECK(!jlh::sameTarget(bare, bare));  // the same connector, the monitor not known: not the same monitor
+    CHECK(!jlh::sameTarget(t, t));
+    CHECK(jlh::sameTarget(edid, edid));
+    CHECK(!jlh::sameTarget(edid, bare) && !jlh::sameTarget(bare, edid));
+    t = edid;
+    t.edidProduct = 0xcdd1;
+    CHECK(!jlh::sameTarget(edid, t));  // another model on the same connector
+    t = edid;
+    t.edidManufacturer = 0x10ac;
+    CHECK(!jlh::sameTarget(edid, t));
+    t = edid;
+    t.id = 4358;
+    CHECK(!jlh::sameTarget(edid, t));  // the same model on another connector
+    t = edid;
+    t.adapterLuid = 0x2e5f6;
+    CHECK(!jlh::sameTarget(edid, t));
+    t = edid;
+    t.monitor = mon2.monitor;
+    CHECK(!jlh::sameTarget(edid, t) && !jlh::sameTarget(t, edid));  // a path now: not what was known before
+    t.edidIds = true;
+    CHECK(jlh::sameTarget(t, t) && !jlh::sameTarget(t, mon2) && !jlh::sameTarget(mon2, t));  // both compared
+    jlh::DisplayTarget t2 = t;
+    t2.edidProduct = 0xcdd1;
+    CHECK(!jlh::sameTarget(t, t2));  // the same path, other EDID ids
+    t2 = mon2;
+    t2.edidIds = true;  // EDID ids read now (that happen to be 0:0), none before
+    CHECK(!jlh::sameTarget(mon2, t2) && !jlh::sameTarget(t2, mon2));
+    CHECK(jlh::targetText(edid) == "0x1c3d4:4357 monitor=\"\" edid=0x4263:0xcdd0");
+    CHECK(jlh::targetText(bare) == "0x1c3d4:4357 monitor=\"\" edid=none target_identity=none");
+    CHECK(jlh::targetText(t) == "0x1c3d4:4357 monitor=\"" + mon2.monitor + "\" edid=0x4263:0xcdd0");
     outs[1].attached = true;
     outs[1].left = 1920;
     outs[1].targets = {mon3};
@@ -3766,13 +3808,13 @@ static void testCaptureOutputSpec() {
     CHECK(outs[1].targets.size() == 1 && jlh::sameTarget(outs[1].targets[0], mon2));  // the old one is gone, case-blind
     CHECK(jlh::describeOutputs(outs) ==
           "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 target=0xa1b2:4352 "
-          "monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\"; "
+          "monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none; "
           "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 target=0x1c3d4:4357 "
-          "monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\"");
+          "monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none");
     jlh::attachTargets(outs, {{"\\\\.\\DISPLAY2", mon2}, {"\\\\.\\DISPLAY2", mon3}});  // cloned onto two
     CHECK(outs[0].targets.empty() && outs[1].targets.size() == 2);
     CHECK(jlh::describeOutputs(outs).find("luid=0x1c3d4 target=0x1c3d4:4357 monitor=") != std::string::npos &&
-          jlh::describeOutputs(outs).find("UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" target=0x1c3d4:4358") !=
+          jlh::describeOutputs(outs).find("UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none target=0x1c3d4:4358") !=
               std::string::npos);
     jlh::attachTargets(outs, {});  // no paths (or they could not be read)
     CHECK(outs[0].targets.empty() && outs[1].targets.empty());
@@ -3931,10 +3973,10 @@ static void testOutputPin() {
         return e;
     };
     const std::string d1Text = "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 "
-                               "target=0xa1b2:4352 monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352" + guid + "\"";
+                               "target=0xa1b2:4352 monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352" + guid + "\" edid=none";
     const std::string pin2 =
         "\\\\.\\DISPLAY2 luid=0x1c3d4 target=0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357" + guid +
-        "\"";
+        "\" edid=none";
     jlh::OutputSpec s;
     jlh::OutputChoice c;
     CHECK(jlh::parseOutputSpec("1", s));
@@ -3957,7 +3999,7 @@ static void testOutputPin() {
     CHECK(c.missing({d1, d3}) ==
           "dda.no_output want=index 1 pinned=" + pin2 + " have=" + d1Text +
               "; 1=\\\\.\\DISPLAY3 \"Another virtual display\" 1920,0 2560x1440 luid=0x2e5f6 target=0x2e5f6:4360 "
-              "monitor=\"\\\\?\\DISPLAY#XYZ0001#4&3e4f&0&UID4360" + guid + "\"");
+              "monitor=\"\\\\?\\DISPLAY#XYZ0001#4&3e4f&0&UID4360" + guid + "\" edid=none");
     CHECK(c.pick({d1}) == -1 && c.pick({}) == -1);
     CHECK(c.pick({d2, d1}) == 0);      // reordered: where it is now
     CHECK(c.pick({d1, d3, d2}) == 2);  // plugged back after another one
@@ -4000,6 +4042,56 @@ static void testOutputPin() {
     CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == 1 && c.pinned());
     CHECK(c.pick({d1, d2}) == -1 && c.pick({d1, on(d2, {m2OtherTarget})}) == 1);
 
+    // 2026-11-30, review of #86 r3: a target with an empty device path
+    // names a connector, not the monitor on it. With EDID ids those say
+    // which monitor it is; with neither, nothing is pinned or opened again
+    // (dda.no_output ... target_identity=none) and the next open looks
+    // again, as for an output on no monitor.
+    const T bare{vdd, 4357, ""};
+    const T edid{vdd, 4357, "", true, 0x4263, 0xcdd0};
+    T edidOtherModel = edid;
+    edidOtherModel.edidProduct = 0xcdd1;
+    T edidOtherMaker = edid;
+    edidOtherMaker.edidManufacturer = 0x10ac;
+    const std::string bare2 = "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 "
+                              "target=0x1c3d4:4357 monitor=\"\" edid=none target_identity=none";
+    const std::string pinEdid = "\\\\.\\DISPLAY2 luid=0x1c3d4 target=0x1c3d4:4357 monitor=\"\" edid=0x4263:0xcdd0";
+    CHECK(jlh::parseOutputSpec("1", s));
+    c.set(s);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1 && !c.pinned());  // first pin: the target names no monitor
+    CHECK(c.missing({d1, on(d2, {bare})}) ==
+          "dda.no_output want=index 1 targets=1 target_identity=none have=" + d1Text + "; " + bare2);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1 && !c.pinned());  // and on the next open: still not
+    CHECK(c.missing({d1, on(d2, {bare, bare})}).find("dda.no_output want=index 1 targets=2 have=") == 0);
+    CHECK(c.pick({d1, on(d2, {edid})}) == 1 && c.pinned());  // its EDID ids can be read: pinned then
+    CHECK(c.pinText() == pinEdid);
+    CHECK(c.pick({d1, on(d2, {edid})}) == 1);  // reopen: the same connector, the same EDID ids
+    CHECK(c.pick({on(d2, {edid}), d1}) == 0);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1);  // reopen: no identity now, any monitor could be on it
+    CHECK(c.missing({d1, on(d2, {bare})}) ==
+          "dda.no_output want=index 1 pinned=" + pinEdid + " have=" + d1Text + "; " + bare2);
+    CHECK(c.pick({d1, on(d2, {edidOtherModel})}) == -1);  // another model on that connector
+    CHECK(c.pick({d1, on(d2, {edidOtherMaker})}) == -1);
+    CHECK(c.pick({d1, on(d2, {T{vdd, 4358, "", true, 0x4263, 0xcdd0}})}) == -1);  // the same model, another connector
+    CHECK(c.pick({d1, on(d2, {m2})}) == -1);  // a path on it now, no EDID ids: not what was pinned
+    CHECK(c.pick({d1, on(d2, {edid, edid})}) == -1);
+    CHECK(c.pick({d1, on(d2, {edid})}) == 1);  // back
+    // Pinned by its path: a reopen whose target has lost it, with no EDID
+    // ids either, is refused; so is one that has the path and EDID ids now.
+    c.set(s);
+    CHECK(c.pick({d1, d2}) == 1 && c.pinned() && c.pinText() == pin2);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1);
+    CHECK(c.pick({d1, on(d2, {T{vdd, 4357, m2.monitor, true, 0x4263, 0xcdd0}})}) == -1);
+    CHECK(c.pick({d1, d2}) == 1);
+    // By name: the same.
+    CHECK(jlh::parseOutputSpec("display2", s));
+    c.set(s);
+    CHECK(c.pick({on(d2, {bare}), d1}) == -1 && !c.pinned());
+    CHECK(c.missing({on(d2, {bare}), d1}).find("dda.no_output want=\\\\.\\DISPLAY2 targets=1 target_identity=none have=") == 0);
+    CHECK(c.pick({on(d2, {edid}), d1}) == 0 && c.pinned() && c.pinText() == pinEdid);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1 && c.pick({d1, on(d2, {edidOtherModel})}) == -1);
+    CHECK(c.pick({d1, on(d2, {edid})}) == 1);
+
     // No --capture-output: nothing pinned and no monitor checked, the first
     // output on every open, as before.
     c.set(jlh::OutputSpec{});
@@ -4007,6 +4099,7 @@ static void testOutputPin() {
     CHECK(c.pick({d3, d1}) == 0 && !c.pinned());
     CHECK(c.pick({on(d1, {}), d2}) == 0 && !c.pinned());
     CHECK(c.pick({on(d1, {m1, m2}), d2}) == 0 && !c.pinned());
+    CHECK(c.pick({on(d1, {bare}), d2}) == 0 && !c.pinned());
     CHECK(c.pick({}) == -1 && c.missing({}) == "dda.no_output");
 }
 

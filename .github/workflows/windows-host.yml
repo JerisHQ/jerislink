@@ -25,7 +25,7 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
-      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin to one monitor (display-config target) across removal / reorder / re-plug / another monitor on the same source, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
+      - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin to one monitor (display-config target, known by device path or EDID ids; none pinned on a target that names no monitor) across removal / reorder / re-plug / another monitor on the same source, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
@@ -136,7 +136,7 @@ jobs:
             Write-Host "OK: $backend stop() returned in $($r.Ms) ms at --fps 1"
           }
           exit 0
-      - name: DDA output pinned to its monitor (--probe --capture dda --capture-output 0; output 0 on one monitor opens with that target= and pinned, on none or several it is refused with targets=N; skipped only when DDA cannot run on this runner)
+      - name: DDA output pinned to its monitor (--probe --capture dda --capture-output 0; output 0 on one monitor its target identifies (device path or EDID ids) opens with that target= and pinned, on none or several it is refused with targets=N, on a target naming no monitor with targets=1 target_identity=none; skipped only when DDA cannot run on this runner)
         shell: pwsh
         timeout-minutes: 2
         run: |
@@ -148,7 +148,10 @@ jobs:
           $r = Test-DdaPinProbe -ExitCode $code -Output $out
           switch ($r.Status) {
             'skip' { Write-Host "::notice::DDA pin not checked: DDA cannot run on this runner (exit $code, $($r.Reason))" }
-            'refused' { Write-Host "::notice::output 0 is on $($r.Targets) monitors here: checked that --capture-output 0 is refused (targets=$($r.Targets)), not that it opens" }
+            'refused' {
+              if ($r.Identity) { Write-Host "::notice::output 0 is on $($r.Targets) monitors here: checked that --capture-output 0 is refused (targets=$($r.Targets)), not that it opens" }
+              else { Write-Host "::notice::output 0 is on one target that names no monitor here (no device path, no EDID ids): checked that --capture-output 0 is refused (targets=1 target_identity=none), not that it opens" }
+            }
             default { Write-Host "OK: --capture-output 0 opened and pinned to $($r.Target)" }
           }
           exit 0

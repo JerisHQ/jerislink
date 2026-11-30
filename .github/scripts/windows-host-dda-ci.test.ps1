@@ -68,7 +68,8 @@ $other = @(
   'dda.disabled dda.format 87'
   'dda.no_output want=index 0 targets=0 have=0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1024x768 luid=0x69cc target=none'
   'dda.no_output want=index 1 have=0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1024x768 luid=0x69cc target=none'
-  'dda.no_output want=index 0 pinned=\\.\DISPLAY1 luid=0x69cc target=0x69cc:1 monitor="" have=none'
+  'dda.no_output want=index 0 pinned=\\.\DISPLAY1 luid=0x69cc target=0x69cc:1 monitor="" edid=0x4263:0xcdd0 have=none'
+  'dda.no_output want=index 0 targets=1 target_identity=none have=0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1024x768 luid=0x69cc target=0x69cc:1 monitor="" edid=none target_identity=none'
   'dda.no_output extra'
   'no frame in 2 s (timeout)'
   'lost dda.acquire hr=0x887a0026 (access_lost)'
@@ -126,9 +127,13 @@ Check 'dda exit 0 with no stop_ms fails' { Stop1 dda 0 @($ddaStart, (L 'bench.st
 
 # --- Get-OutputTargets.
 $basic = '0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1024x768 luid=0x69cc'
-$mon = '0x69cc:4352 monitor="\\?\DISPLAY#MSH062E#5&2cd4cbf0&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"'
-$mon2 = '0x69cc:4353 monitor="\\?\DISPLAY#MSH062E#5&2cd4cbf0&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"'
-$out2 = '1=\\.\DISPLAY2 "Virtual Display" 1024,0 1920x1080 luid=0x1c3d4 target=0x1c3d4:4357 monitor="\\?\DISPLAY#PSCCDD0#1&2&UID4357#{x}"'
+$mon = '0x69cc:4352 monitor="\\?\DISPLAY#MSH062E#5&2cd4cbf0&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}" edid=none'
+$mon2 = '0x69cc:4353 monitor="\\?\DISPLAY#MSH062E#5&2cd4cbf0&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}" edid=0x1234:0x62e'
+$out2 = '1=\\.\DISPLAY2 "Virtual Display" 1024,0 1920x1080 luid=0x1c3d4 target=0x1c3d4:4357 monitor="\\?\DISPLAY#PSCCDD0#1&2&UID4357#{x}" edid=0x4263:0xcdd0'
+# Review of #86 r3: a target with no device path, named by its EDID ids
+# only, and one that names no monitor at all.
+$edidOnly = '0x69cc:7 monitor="" edid=0x4263:0xcdd0'
+$bare = '0x69cc:7 monitor="" edid=none target_identity=none'
 function Targets([string]$rest, [int]$index = 0) {
   return (Get-OutputTargets -Line (L "probe.outputs $rest") -Index $index) -join ' | '
 }
@@ -136,9 +141,20 @@ Check 'one target' { Targets "$basic target=$mon" } "=$mon"
 Check 'target=none' { Targets "$basic target=none" } '='
 Check 'target=none, detached' { Targets "$basic target=none detached" } '='
 Check 'two targets (cloned)' { Targets "$basic target=$mon target=$mon2" } "=$mon | $mon2"
-Check 'an empty monitor path' { Targets "$basic target=0x69cc:7 monitor=`"`"" } '=0x69cc:7 monitor=""'
+Check 'an empty monitor path, EDID ids' { Targets "$basic target=$edidOnly" } "=$edidOnly"
+Check 'an empty monitor path, no EDID ids' { Targets "$basic target=$bare" } "=$bare"
+Check 'no identity, detached' { Targets "$basic target=$bare detached" } "=$bare"
+Check 'cloned, one without identity' { Targets "$basic target=$mon target=$bare" } "=$mon | $bare"
+Check 'no identity without target_identity=none fails' {
+  Targets "$basic target=0x69cc:7 monitor=`"`" edid=none" } '!output 0 target_identity= does not follow'
+Check 'target_identity=none with a path fails' { Targets "$basic target=$mon target_identity=none" } '!output 0 target_identity= does not follow'
+Check 'target_identity=none with EDID ids fails' { Targets "$basic target=$edidOnly target_identity=none" } '!output 0 target_identity= does not follow'
+Check 'a target without edid= fails' { Targets "$basic target=0x69cc:7 monitor=`"x`"" } '!output 0 has a target= field not understood'
+Check 'a half edid= fails' { Targets "$basic target=0x69cc:7 monitor=`"x`" edid=0x4263" } '!output 0 has a target= field not understood'
+Check 'one target understood, one not, fails' {
+  Targets "$basic target=$mon target=0x69cc:7 monitor=`"x`"" } '!output 0 has a target= field not understood'
 Check 'output 0 of two' { Targets "$basic target=$mon; $out2" } "=$mon"
-Check 'output 1 of two' { Targets "$basic target=$mon; $out2" 1 } '=0x1c3d4:4357 monitor="\\?\DISPLAY#PSCCDD0#1&2&UID4357#{x}"'
+Check 'output 1 of two' { Targets "$basic target=$mon; $out2" 1 } '=0x1c3d4:4357 monitor="\\?\DISPLAY#PSCCDD0#1&2&UID4357#{x}" edid=0x4263:0xcdd0'
 Check 'an output not listed fails' { Targets "$basic target=$mon" 1 } '!output 1 is not in'
 Check 'no target field fails' { Targets $basic } '!output 0 has no target= field'
 Check 'target=none and a target fails' { Targets "$basic target=none target=$mon" } '!output 0 has target=none and targets'
@@ -149,7 +165,7 @@ function Pin([int]$code, [string[]]$lines) {
   $r = Test-DdaPinProbe -ExitCode $code -Output $lines
   switch ($r.Status) {
     'pinned' { return "pinned $($r.Target)" }
-    'refused' { return "refused $($r.Targets)" }
+    'refused' { return "refused $($r.Targets)" + $(if ($r.Identity) { '' } else { ' target_identity=none' }) }
     default { return "$($r.Status) $($r.Reason)" }
   }
 }
@@ -180,6 +196,23 @@ $outs2 = L "probe.outputs $basic target=$mon target=$mon2"
 Check 'two monitors (cloned): refused with targets=2' {
   Pin 2 @($outs2, (L "probe.capture FAIL dda.no_output want=index 0 targets=2 have=$basic target=$mon target=$mon2")) } '=refused 2'
 Check 'two monitors (cloned): exit 3 fails' { Pin 3 @($outs2) } '!output 0 is on 2 monitors but the probe exit 3'
+Check 'cloned, one without identity: refused with targets=2' {
+  Pin 2 @((L "probe.outputs $basic target=$mon target=$bare"),
+    (L "probe.capture FAIL dda.no_output want=index 0 targets=2 have=$basic target=$mon target=$bare")) } '=refused 2'
+$outsE = L "probe.outputs $basic target=$edidOnly"
+$openE = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc target=$edidOnly pinned"
+Check 'EDID ids, no path: opened and pinned to it' { Pin 0 @($outsE, $openE, $ok) } "=pinned $edidOnly"
+Check 'EDID ids, no path: exit 2 fails' {
+  Pin 2 @($outsE, (L "probe.capture FAIL dda.no_output want=index 0 targets=1 have=$basic target=$edidOnly")) } '!output 0 is on one monitor'
+$outsU = L "probe.outputs $basic target=$bare"
+$failU = L "probe.capture FAIL dda.no_output want=index 0 targets=1 target_identity=none have=$basic target=$bare"
+Check 'no identity: refused with target_identity=none' { Pin 2 @($outsU, $failU) } '=refused 1 target_identity=none'
+Check 'no identity: opened fails' {
+  Pin 0 @($outsU, ($openE -replace [regex]::Escape($edidOnly), $bare), $ok) } '!output 0 is on one target that names no monitor'
+Check 'no identity: exit 2 without target_identity=none fails' {
+  Pin 2 @($outsU, (L "probe.capture FAIL dda.no_output want=index 0 targets=1 have=$basic target=$bare")) } "!no 'probe.capture FAIL dda.no_output want=index 0 targets=1 target_identity=none have='"
+Check 'no identity: exit 2 after it opened fails' { Pin 2 @($outsU, $openE, $failU) } '!output 0 is on one target that names no monitor'
+Check 'no identity: exit 3 fails' { Pin 3 @($outsU) } '!output 0 is on one target that names no monitor'
 Check 'no outputs at all: skipped' {
   Pin 2 @((L 'probe.outputs none'), (L 'probe.capture FAIL dda.no_output want=index 0 have=none')) } '=skip dda.no_output want=index 0 have=none'
 Check 'DDA unsupported: skipped' {

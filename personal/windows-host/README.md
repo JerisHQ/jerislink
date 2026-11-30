@@ -63,17 +63,22 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   adapter) or a device name (`\\.\DISPLAY2` or `DISPLAY2`, any case).
   Without it the first output is captured, as before. `--probe` lists the
   outputs (`probe.outputs 0=\\.\DISPLAY1 "adapter" 0,0 1920x1080
-  luid=0x1a2b target=0x1a2b:4352 monitor="\\?\DISPLAY#..."; ...`, the
-  adapter's LUID and, from Windows' display configuration, the monitor
-  each output is shown on: its target id and device path, `target=none`
-  for none, one `target=` each when cloned) and the `capture.open` line
-  says which one was opened (`output="\\.\DISPLAY2" index=1 outputs=2
-  luid=0x1c3d4 target=0x1c3d4:4357 monitor="..." pinned`). The output is
-  looked up once, on the first open that finds it on exactly one monitor,
-  and kept (pinned) until the host exits: every reopen after that opens
-  that output only, known by its device name on the adapter with the same
-  LUID, shown on that same monitor (target id and device path, 2026-11-30)
-  and on no other, wherever DXGI lists it then. So when the output is
+  luid=0x1a2b target=0x1a2b:4352 monitor="\\?\DISPLAY#..." edid=0x...:0x...;
+  ...`, the adapter's LUID and, from Windows' display configuration, the
+  monitor each output is shown on: its target id, device path and EDID
+  manufacturer and product ids (`edid=none` when Windows has none),
+  `target=none` for none, one `target=` each when cloned) and the
+  `capture.open` line says which one was opened (`output="\\.\DISPLAY2"
+  index=1 outputs=2 luid=0x1c3d4 target=0x1c3d4:4357 monitor="..."
+  edid=... pinned`). The target id names the connector, not the monitor
+  on it: the monitor is known by its device path or, without one, by its
+  EDID ids; a target with neither is logged with `target_identity=none`
+  (2026-11-30). The output is looked up once, on the first open that finds
+  it on exactly one monitor known that way, and kept (pinned) until the
+  host exits: every reopen after that opens that output only, known by its
+  device name on the adapter with the same LUID, shown on that same
+  monitor (target id, device path and EDID ids, 2026-11-30) and on no
+  other, wherever DXGI lists it then. So when the output is
   removed and another takes its index, or the same `\\.\DISPLAYn` comes
   back showing another monitor, nothing else is captured; the open fails
   and the host keeps trying until the pinned one is back (see How it
@@ -82,7 +87,11 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   pinned); one that is there but on no monitor or on several (cloned) is
   not pinned and fails with `want=... targets=0` or `targets=2`, as it
   does when the monitors could not be read (then the `--probe` log has
-  `probe.outputs targets FAIL display_config.query err=N`). If the output
+  `probe.outputs targets FAIL display_config.query err=N`); one on a
+  target that names no monitor (empty device path, no EDID ids) is not
+  pinned or reopened either and fails with `targets=1
+  target_identity=none`, so such an output is never captured with
+  `--capture-output`. If the output
   comes back under another device name, on another adapter LUID or on
   another monitor, restart the host. For a virtual
   display such as Parsec VDD: the display has to be plugged in by

@@ -85,7 +85,11 @@ function Test-BenchStop {
 }
 
 # The monitors output $Index is shown on, from a probe.outputs line, as
-# "0x69cc:4357 monitor=""...""" one each; none for target=none.
+# '0x69cc:4357 monitor="..." edid=none' one each, ending in
+# ' target_identity=none' when the target names no monitor (no device path,
+# no EDID ids; review of #86 r3); none for target=none. Throws on a target=
+# field it does not understand or one whose target_identity= does not
+# follow from it.
 function Get-OutputTargets {
   param(
     [Parameter(Mandatory)][string]$Line,
@@ -94,7 +98,16 @@ function Get-OutputTargets {
   if ($Line -notmatch "${LogStamp}probe\.outputs (.+)$") { throw "not a probe.outputs line: $Line" }
   $seg = @($Matches[1] -split '; (?=\d+=)' | Where-Object { $_.StartsWith("$Index=") })
   if ($seg.Count -ne 1) { throw "output $Index is not in: $Line" }
-  $targets = @([regex]::Matches($seg[0], ' target=(0x[0-9a-f]+:\d+ monitor="[^"]*")') | ForEach-Object { $_.Groups[1].Value })
+  $targets = @([regex]::Matches($seg[0],
+      ' target=(0x[0-9a-f]+:\d+ monitor="[^"]*" edid=(?:none|0x[0-9a-f]+:0x[0-9a-f]+)(?: target_identity=none)?)(?= |$)') |
+    ForEach-Object { $_.Groups[1].Value })
+  $fields = [regex]::Matches($seg[0], ' target=(?!none( |$))').Count
+  if ($fields -ne $targets.Count) { throw "output $Index has a target= field not understood: $($seg[0])" }
+  foreach ($t in $targets) {
+    if ($t.Contains(' monitor="" edid=none') -ne $t.EndsWith(' target_identity=none')) {
+      throw "output $Index target_identity= does not follow from the target: $t"
+    }
+  }
   $none = $seg[0] -match ' target=none( |$)'
   if ($none -and $targets.Count -ne 0) { throw "output $Index has target=none and targets: $($seg[0])" }
   if (-not $none -and $targets.Count -eq 0) { throw "output $Index has no target= field: $($seg[0])" }
@@ -102,10 +115,12 @@ function Get-OutputTargets {
 }
 
 # The "DDA output pinned to its monitor" step, --probe --capture dda
-# --capture-output 0: output 0 shown on one monitor opens and is pinned to
-# it; on none or several (cloned) it is refused with targets=N. Status
-# pinned (Target), refused (Targets) or skip (Reason); throws on anything
-# else.
+# --capture-output 0: output 0 shown on one monitor that its target
+# identifies (a device path or EDID ids) opens and is pinned to it; on
+# none or several (cloned) it is refused with targets=N, on one whose
+# target names no monitor with targets=1 target_identity=none. Status
+# pinned (Target), refused (Targets, Identity: $false for that last case)
+# or skip (Reason); throws on anything else.
 function Test-DdaPinProbe {
   param(
     [Parameter(Mandatory)][int]$ExitCode,
@@ -118,7 +133,8 @@ function Test-DdaPinProbe {
   if ($outs.Count -ne 1) { throw "$($outs.Count) probe.outputs lines listing outputs, want 1 (exit $ExitCode)" }
   $targets = Get-OutputTargets -Line $outs[0] -Index 0
   $opened = @($lines | Where-Object { $_ -match "${LogStamp}probe\.capture backend=" })
-  if ($targets.Count -eq 1) {
+  $unnamed = $targets.Count -eq 1 -and $targets[0].EndsWith(' target_identity=none')
+  if ($targets.Count -eq 1 -and -not $unnamed) {
     $t = $targets[0]
     if ($ExitCode -ne 0) { throw "output 0 is on one monitor ($t) but the probe exit $ExitCode, want 0" }
     if ($opened.Count -lt 1) { throw "exit 0 with no probe.capture backend= line" }
@@ -133,11 +149,13 @@ function Test-DdaPinProbe {
     }
     return @{ Status = 'pinned'; Target = $t }
   }
-  if ($ExitCode -ne 2) { throw "output 0 is on $($targets.Count) monitors but the probe exit $ExitCode, want 2 (refused)" }
-  if ($opened.Count -ne 0) { throw "output 0 is on $($targets.Count) monitors but capture opened: $($opened[0])" }
-  $want = "probe.capture FAIL dda.no_output want=index 0 targets=$($targets.Count) have="
+  $on = if ($unnamed) { "one target that names no monitor ($($targets[0]))" } else { "$($targets.Count) monitors" }
+  if ($ExitCode -ne 2) { throw "output 0 is on $on but the probe exit $ExitCode, want 2 (refused)" }
+  if ($opened.Count -ne 0) { throw "output 0 is on $on but capture opened: $($opened[0])" }
+  $why = if ($unnamed) { ' target_identity=none' } else { '' }
+  $want = "probe.capture FAIL dda.no_output want=index 0 targets=$($targets.Count)$why have="
   if (@($lines | Where-Object { $_.Contains($want) }).Count -ne 1) { throw "no '$want' line" }
-  return @{ Status = 'refused'; Targets = $targets.Count }
+  return @{ Status = 'refused'; Targets = $targets.Count; Identity = -not $unnamed }
 }
 
 Export-ModuleMember -Function Get-DdaUnsupportedReason, Test-BenchStop, Get-OutputTargets, Test-DdaPinProbe
