@@ -1,0 +1,364 @@
+// JerisLink Windows host: which DXGI output --capture dda duplicates, the
+// names of the DXGI errors capture logs, and the wait before capture opens
+// again after it failed (2026-11-29).
+//
+// On win01 (Hyper-V) the primary screen's desktop is composed at about 27
+// frames a second, so no capture of it gets past that; a virtual display
+// (Parsec VDD, a second adapter's output \\.\DISPLAY2) is composed at about
+// 57, and duplication read it at 55 fps, 1.8 ms a frame. --capture-output
+// names the output to duplicate, and capture keeps to that output, and to
+// the monitor it was shown on, after that (OutputChoice). Portable:
+// host_test.cpp checks it on any platform.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace jlh {
+
+inline std::string upperAscii(std::string s) {
+    for (char& c : s)
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    return s;
+}
+
+// --capture-output: an index into the outputs in DXGI's order (every
+// adapter's outputs, adapter by adapter), or a GDI device name.
+struct OutputSpec {
+    enum class Kind { First, Index, Name };
+    Kind kind = Kind::First;  // no --capture-output: what the host always did
+    int index = 0;            // Kind::Index
+    std::string name;         // Kind::Name, upper case: "\\.\DISPLAY2"
+};
+
+constexpr int kMaxOutputIndex = 63;
+
+// "0" to "63" (no sign, no leading zero), or "\\.\DISPLAYn" / "DISPLAYn"
+// with n from 1, any case. False for anything else.
+inline bool parseOutputSpec(const std::string& s, OutputSpec& out) {
+    auto digits = [](const std::string& d) {
+        if (d.empty() || d.size() > 3 || d[0] == '0') return false;
+        return std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    if (s == "0" || digits(s)) {
+        const int n = std::stoi(s);
+        if (n > kMaxOutputIndex) return false;
+        out = OutputSpec{OutputSpec::Kind::Index, n, {}};
+        return true;
+    }
+    std::string u = upperAscii(s);
+    const std::string prefix = "\\\\.\\";
+    if (u.compare(0, prefix.size(), prefix) == 0) u.erase(0, prefix.size());
+    if (u.compare(0, 7, "DISPLAY") != 0 || !digits(u.substr(7))) return false;
+    out = OutputSpec{OutputSpec::Kind::Name, 0, prefix + u};
+    return true;
+}
+
+// What the log says the host was asked for.
+inline std::string outputSpecText(const OutputSpec& s) {
+    switch (s.kind) {
+    case OutputSpec::Kind::Index: return "index " + std::to_string(s.index);
+    case OutputSpec::Kind::Name: return s.name;
+    default: return "first";
+    }
+}
+
+// "0x1a2b": a LUID, or any number, in hex for the log.
+inline std::string luidText(uint64_t v) {
+    const char* digits = "0123456789abcdef";
+    std::string s;
+    do {
+        s.insert(s.begin(), digits[v & 15]);
+        v >>= 4;
+    } while (v);
+    return "0x" + s;
+}
+
+// The monitor a GDI source is shown on: the target of an active display
+// path, as QueryDisplayConfig has it (2026-11-30, review of #86 r2). A GDI
+// name (\\.\DISPLAY2) names a source, and an adapter LUID an adapter; on
+// the same adapter the same source can be put on another monitor.
+//
+// The target LUID and id name the connector (the output end), not what is
+// plugged into it (review of #86 r3). The monitor on it is known only by
+// its device path, the monitor's PnP device interface (review of #86 r4):
+// "\\?\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{...}". A target with an empty path
+// names no monitor (target_identity=none) and is never pinned or opened
+// again, whatever else it has.
+//
+// The EDID manufacturer and product codes (edidManufactureId and
+// edidProductCodeId, valid only with flags.edidIdsValid) name a model, not
+// one monitor: on the same connector another monitor of that model gives
+// the same codes. They are kept and compared too, so a target whose path
+// stays while its codes change is not the same, but they never stand in
+// for the path. DISPLAYCONFIG_TARGET_DEVICE_NAME has no serial number, and
+// the ways Windows gives one (the EDID stored with the monitor's device,
+// WMI's WmiMonitorID) start from that same monitor device, so with no path
+// there is no serial either. connectorInstance and outputTechnology
+// describe the connector, as the target id does; monitorFriendlyDeviceName
+// is a display name. None of them says which monitor.
+//
+// The path itself is the model plus the connector (its instance ends in
+// the target id, UID4357), so two monitors of one model swapped on one
+// connector most likely give the same path and are taken as the same.
+struct DisplayTarget {
+    uint64_t adapterLuid = 0;  // DISPLAYCONFIG_PATH_TARGET_INFO.adapterId
+    uint32_t id = 0;           // .id: the target (connector) on that adapter
+    std::string monitor;       // DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath, maybe empty
+    bool edidIds = false;           // .flags.edidIdsValid
+    // .edidManufactureId as Windows gives it, the EDID's two bytes swapped
+    // ("MSH" is 0x3668 in the EDID, 0x6836 here); 0 without edidIds.
+    uint16_t edidManufacturer = 0;
+    uint16_t edidProduct = 0;       // .edidProductCodeId; 0 without edidIds
+};
+
+// Whether the target says which monitor is on it: a device path. Without
+// one (forced, a driver that gives no monitor device, or EDID codes only)
+// it is a connector with any monitor of that model, or any monitor, or
+// none, on it.
+inline bool identifiesMonitor(const DisplayTarget& t) { return !t.monitor.empty(); }
+
+// The same target with the same monitor on it: the same device path
+// (case-blind) and the same EDID ids, or both without. False when either
+// target has no device path.
+inline bool sameTarget(const DisplayTarget& a, const DisplayTarget& b) {
+    return identifiesMonitor(a) && identifiesMonitor(b) && a.adapterLuid == b.adapterLuid && a.id == b.id &&
+           upperAscii(a.monitor) == upperAscii(b.monitor) && a.edidIds == b.edidIds &&
+           a.edidManufacturer == b.edidManufacturer && a.edidProduct == b.edidProduct;
+}
+
+// 0x1c3d4:4357 monitor="\\?\DISPLAY#..." edid=0x...:0x... (the two codes as
+// Windows gives them, in hex; edid=none without), and with no path:
+// 0x1c3d4:4357 monitor="" edid=... target_identity=none
+inline std::string targetText(const DisplayTarget& t) {
+    std::string s = luidText(t.adapterLuid) + ":" + std::to_string(t.id) + " monitor=\"" + t.monitor + "\" edid=";
+    s += t.edidIds ? luidText(t.edidManufacturer) + ":" + luidText(t.edidProduct) : std::string("none");
+    if (!identifiesMonitor(t)) s += " target_identity=none";
+    return s;
+}
+
+// One DXGI output, in enumeration order.
+struct OutputEntry {
+    std::string adapter;  // the adapter's description
+    std::string device;   // "\\.\DISPLAY1"
+    bool attached = false;
+    int left = 0, top = 0, width = 0, height = 0;  // DesktopCoordinates
+    uint64_t adapterLuid = 0;  // the adapter's LUID: HighPart << 32 | LowPart
+    // The monitors this output's source is shown on (attachTargets()):
+    // none while it is shown on none or they could not be read, more than
+    // one when it is cloned.
+    std::vector<DisplayTarget> targets = {};
+};
+
+// One active display path: its GDI source (viewGdiDeviceName) and target.
+struct DisplayPath {
+    std::string source;  // "\\.\DISPLAY2"
+    DisplayTarget target;
+};
+
+// Gives each output the targets of the active paths whose source it is, by
+// GDI device name (one name, one source, on the whole system), case-blind.
+inline void attachTargets(std::vector<OutputEntry>& outs, const std::vector<DisplayPath>& paths) {
+    for (OutputEntry& o : outs) {
+        o.targets.clear();
+        for (const DisplayPath& p : paths)
+            if (!o.device.empty() && upperAscii(p.source) == upperAscii(o.device)) o.targets.push_back(p.target);
+    }
+}
+
+// The position in `outs` of the output `spec` names, or -1. First: the
+// first output (the first output of the first adapter that has one, as
+// before --capture-output). Name: case-blind.
+inline int matchOutput(const std::vector<OutputEntry>& outs, const OutputSpec& spec) {
+    switch (spec.kind) {
+    case OutputSpec::Kind::First: return outs.empty() ? -1 : 0;
+    case OutputSpec::Kind::Index: return spec.index >= 0 && size_t(spec.index) < outs.size() ? spec.index : -1;
+    case OutputSpec::Kind::Name: {
+        OutputSpec mine;
+        for (size_t i = 0; i < outs.size(); ++i)
+            if (parseOutputSpec(outs[i].device, mine) && mine.kind == OutputSpec::Kind::Name && mine.name == spec.name)
+                return int(i);
+        return -1;
+    }
+    }
+    return -1;
+}
+
+// For the log and the dda.no_output error, one output after another:
+// 0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1920x1080 luid=0x1a2b
+// target=0x1a2b:4352 monitor="\\?\DISPLAY#..." edid=0x...:0x...; ...
+// ("target=none" when shown on no monitor, one target= per monitor when
+// cloned, target_identity=none after a target that names no monitor).
+inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
+    if (outs.empty()) return "none";
+    std::string s;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        const OutputEntry& o = outs[i];
+        if (i) s += "; ";
+        s += std::to_string(i) + "=" + o.device + " \"" + o.adapter + "\" " + std::to_string(o.left) + "," +
+             std::to_string(o.top) + " " + std::to_string(o.width) + "x" + std::to_string(o.height) +
+             " luid=" + luidText(o.adapterLuid);
+        if (o.targets.empty()) s += " target=none";
+        for (const DisplayTarget& t : o.targets) s += " target=" + targetText(t);
+        if (!o.attached) s += " detached";
+    }
+    return s;
+}
+
+// --capture-output across reopens (2026-11-29, review of #86). The output
+// it names is looked up by index or name once, on the first open that finds
+// it, and pinned: from then on capture opens only that output, known by its
+// GDI device name on an adapter with the same LUID, wherever DXGI lists it
+// now, and fails with dda.no_output while it is not there (the caller waits
+// and tries again). Before, every reopen looked the index up again: with
+// --capture-output 1, once \\.\DISPLAY2 was removed the next output
+// (\\.\DISPLAY3) took index 1 and was streamed instead, and the pointer
+// followed it.
+//
+// The name and LUID still let through the same source put on another
+// monitor of the same adapter (2026-11-30, review of #86 r2). So the pin
+// holds the monitor too: the one target the output was shown on when it was
+// pinned (DisplayTarget: target LUID, target id, monitor device path, EDID
+// ids). An output is pinned only while it is shown on exactly one monitor
+// that its target identifies (identifiesMonitor(): a device path; reviews
+// of #86 r3 and r4), and opened again only while it is shown on exactly
+// that one; on none, on another, on more than one (cloned), or on a target
+// that does not say which monitor is on it, the open fails with
+// dda.no_output and the caller waits and tries again. The pin lasts until
+// set() (the host sets it once, so until the host exits). Without
+// --capture-output nothing is pinned and nothing is checked: every open
+// takes the first output, as before. One thread at a time.
+class OutputChoice {
+public:
+    void set(const OutputSpec& spec) {
+        spec_ = spec;
+        pinned_ = false;
+        device_.clear();
+        luid_ = 0;
+        target_ = DisplayTarget{};
+    }
+    const OutputSpec& spec() const { return spec_; }
+    bool pinned() const { return pinned_; }
+
+    // The position in `outs` to open, or -1. Pins the output the spec
+    // names the first time it is there on one monitor that is known.
+    int pick(const std::vector<OutputEntry>& outs) {
+        if (!pinned_) {
+            const int i = matchOutput(outs, spec_);
+            if (i < 0 || spec_.kind == OutputSpec::Kind::First) return i;
+            const OutputEntry& e = outs[size_t(i)];
+            // Which monitor is not clear: the next open looks again.
+            if (e.targets.size() != 1 || !identifiesMonitor(e.targets[0])) return -1;
+            pinned_ = true;
+            device_ = upperAscii(e.device);
+            luid_ = e.adapterLuid;
+            target_ = e.targets[0];
+            return i;
+        }
+        for (size_t i = 0; i < outs.size(); ++i) {
+            const OutputEntry& e = outs[i];
+            // sameTarget() is false for a target that does not say which
+            // monitor is on it, as well as for another monitor.
+            if (e.adapterLuid == luid_ && upperAscii(e.device) == device_ && e.targets.size() == 1 &&
+                sameTarget(e.targets[0], target_))
+                return int(i);
+        }
+        return -1;
+    }
+
+    // The error for a pick() that returned -1. Before the pin, targets=N
+    // when the output the spec names is there but on N monitors, not one,
+    // and targets=1 target_identity=none when on one whose target does not
+    // say which monitor it is. After it, have= shows each target as it is
+    // now (target_identity=none on such a target).
+    std::string missing(const std::vector<OutputEntry>& outs) const {
+        if (spec_.kind == OutputSpec::Kind::First) return "dda.no_output";
+        std::string s = "dda.no_output want=" + outputSpecText(spec_);
+        if (pinned_) s += " pinned=" + pinText();
+        else if (const int i = matchOutput(outs, spec_); i >= 0) {
+            const std::vector<DisplayTarget>& t = outs[size_t(i)].targets;
+            s += " targets=" + std::to_string(t.size());
+            if (t.size() == 1 && !identifiesMonitor(t[0])) s += " target_identity=none";
+        }
+        return s + " have=" + describeOutputs(outs);
+    }
+
+    // \\.\DISPLAY2 luid=0x1a2b target=0x1a2b:4357 monitor="\\?\DISPLAY#..."
+    // edid=none, or "" while nothing is pinned.
+    std::string pinText() const {
+        return pinned_ ? device_ + " luid=" + luidText(luid_) + " target=" + targetText(target_) : std::string();
+    }
+
+private:
+    OutputSpec spec_;
+    bool pinned_ = false;
+    std::string device_;  // upper case
+    uint64_t luid_ = 0;
+    DisplayTarget target_;
+};
+
+// The DXGI and Win32 results capture meets, by name, for the log; nullptr
+// for any other.
+inline const char* dxgiErrorName(uint32_t hr) {
+    switch (hr) {
+    case 0x887A0001u: return "invalid_call";
+    case 0x887A0002u: return "not_found";
+    case 0x887A0004u: return "unsupported";
+    case 0x887A0005u: return "device_removed";
+    case 0x887A0006u: return "device_hung";
+    case 0x887A0007u: return "device_reset";
+    case 0x887A0022u: return "not_currently_available";
+    case 0x887A0026u: return "access_lost";
+    case 0x887A0027u: return "wait_timeout";
+    case 0x887A0028u: return "session_disconnected";
+    case 0x80070005u: return "access_denied";
+    case 0x80070057u: return "invalid_arg";
+    case 0x8007000Eu: return "out_of_memory";
+    default: return nullptr;
+    }
+}
+
+// The wait before capture opens again after it failed to open or was lost
+// (ACCESS_LOST on a mode change or a desktop switch, the output gone, the
+// device removed): 100 ms after the first failure, doubling to at most 1 s
+// (the wait before was 1 s after a failed open and 100 ms after a loss,
+// with no limit on how often a loss could follow an open), until a frame
+// comes again. The log gets the first failure, every failure with another
+// error than the one logged last, and then the 2nd, 4th, 8th... in a row.
+// One thread only.
+class ReopenBackoff {
+public:
+    static constexpr std::chrono::milliseconds kFirst{100}, kMax{1000};
+
+    // One more failure; the wait before the next open.
+    std::chrono::milliseconds failed(const std::string& error) {
+        ++failures_;
+        logNow_ = error != logged_ || (failures_ & (failures_ - 1)) == 0;
+        if (logNow_) logged_ = error;
+        const auto wait = std::min<std::chrono::milliseconds::rep>(
+            kMax.count(), kFirst.count() << std::min<uint64_t>(failures_ - 1, 10));
+        return std::chrono::milliseconds(wait);
+    }
+
+    // Whether the failure failed() just counted goes to the log.
+    bool shouldLog() const { return logNow_; }
+    // Failures in a row.
+    uint64_t failures() const { return failures_; }
+
+    // A frame came: the next failure waits kFirst again and is logged.
+    void succeeded() {
+        failures_ = 0;
+        logged_.clear();
+        logNow_ = false;
+    }
+
+private:
+    uint64_t failures_ = 0;
+    std::string logged_;
+    bool logNow_ = false;
+};
+
+}  // namespace jlh

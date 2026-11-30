@@ -28,13 +28,15 @@ the way an older macOS host would.
 JerisLinkHost.exe --connection-settings
 JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--fps 30] [--bitrate 25] [--max-size 1920x1080]
-                  [--capture auto|dda|gdi] [--gdi-captureblt on|off]
+                  [--capture auto|dda|gdi] [--capture-output N|\\.\DISPLAYn]
+                  [--gdi-captureblt on|off]
                   [--log host.log] [--seconds N] [--snapshot frame.bmp]
                   [--no-audio]
-JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--snapshot frame.bmp]
+JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--capture-output ...]
+                  [--snapshot frame.bmp]
 JerisLinkHost.exe --video-bench N [--capture auto|dda|gdi]
-                  [--gdi-captureblt on|off] [--fps 30] [--bitrate 25]
-                  [--max-size 1920x1080]
+                  [--capture-output ...] [--gdi-captureblt on|off]
+                  [--fps 30] [--bitrate 25] [--max-size 1920x1080]
 JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
                   [--log probe.log]
 ```
@@ -55,6 +57,50 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   next start.
 - `--probe` captures one frame, encodes ten and exits: a quick check that
   capture and the encoder work on this machine. It needs no password.
+- `--capture-output N|\\.\DISPLAYn` (2026-11-29, with `--capture dda`
+  only, else exit 64) names the output Desktop Duplication captures: an
+  index into DXGI's outputs (0 to 63; every adapter's outputs, adapter by
+  adapter) or a device name (`\\.\DISPLAY2` or `DISPLAY2`, any case).
+  Without it the first output is captured, as before. `--probe` lists the
+  outputs (`probe.outputs 0=\\.\DISPLAY1 "adapter" 0,0 1920x1080
+  luid=0x1a2b target=0x1a2b:4352 monitor="\\?\DISPLAY#..." edid=0x...:0x...;
+  ...`, the adapter's LUID and, from Windows' display configuration, the
+  monitor each output is shown on: its target id, device path and EDID
+  manufacturer and product ids (`edid=none` when Windows has none),
+  `target=none` for none, one `target=` each when cloned) and the
+  `capture.open` line says which one was opened (`output="\\.\DISPLAY2"
+  index=1 outputs=2 luid=0x1c3d4 target=0x1c3d4:4357 monitor="..."
+  edid=... pinned`). The target id names the connector, not the monitor
+  on it: the monitor is known by its device path only; a target without
+  one is logged with `target_identity=none` (2026-11-30). The EDID ids
+  name a model, not one monitor, so they are compared along with the
+  path but never stand in for it. The output is looked up once, on the first open that finds
+  it on exactly one monitor known that way, and kept (pinned) until the
+  host exits: every reopen after that opens that output only, known by its
+  device name on the adapter with the same LUID, shown on that same
+  monitor (target id, device path and EDID ids, 2026-11-30) and on no
+  other, wherever DXGI lists it then. So when the output is
+  removed and another takes its index, or the same `\\.\DISPLAYn` comes
+  back showing another monitor, nothing else is captured; the open fails
+  and the host keeps trying until the pinned one is back (see How it
+  works). An output that is not there fails the open with
+  `dda.no_output want=... have=...` (`want=... pinned=... have=...` once
+  pinned); one that is there but on no monitor or on several (cloned) is
+  not pinned and fails with `want=... targets=0` or `targets=2`, as it
+  does when the monitors could not be read (then the `--probe` log has
+  `probe.outputs targets FAIL display_config.query err=N`); one on a
+  target that names no monitor (empty device path, EDID ids or not) is not
+  pinned or reopened either and fails with `targets=1
+  target_identity=none`, so such an output is never captured with
+  `--capture-output`. If the output
+  comes back under another device name, on another adapter LUID or on
+  another monitor, restart the host. For a virtual
+  display such as Parsec VDD: the display has to be plugged in by
+  something else (the host neither adds nor keeps one), and whether
+  Windows gives its target a device path has not been checked: without one
+  `--capture-output` refuses it (`target_identity=none`). The pointer
+  lands on the captured output, as it did on the first one (its desktop
+  rectangle, on the virtual desktop).
 - `--gdi-captureblt on|off` (GDI capture only): `on`, the default, is the
   BitBlt H1 to H4 always did (`SRCCOPY | CAPTUREBLT`, layered windows
   included); `off` is plain `SRCCOPY`. The `capture.open` line says which.
@@ -218,39 +264,70 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 
 ## How it works
 
-- Capture: DXGI Desktop Duplication of the first output; GDI BitBlt when
-  duplication is not available (`--capture auto`).
-- GDI pipeline (2026-11-29): with GDI (`--capture gdi`, or `auto` without
-  duplication) the grabs run on a thread of their own and the video thread
-  converts, encodes and sends the newest one. One frame sits between them:
+- Capture: DXGI Desktop Duplication of the first output, or the one
+  `--capture-output` names; GDI BitBlt when duplication is not available
+  (`--capture auto`).
+- Capture pipeline (GDI 2026-11-29, DDA later that day): the grabs run on
+  a thread of their own and the video thread converts, encodes and sends
+  the newest one. One frame sits between them:
   a grab the video thread has not taken yet is replaced by the next
   (`capture_dropped` in `stats`), never queued, so the stream never works
   through old frames. The grabs are paced to `--fps` when they are faster
   than that and run back to back when they are not. Before, one thread did
   grab, convert, encode and send one after another, so a BitBlt of 54 to
   74 ms (win01, a Hyper-V VM on the Basic Render Driver) held the stream
-  at about 10.7 fps. The capture thread opens, grabs and closes its own
-  GDI capture: a screen DC is released on the thread that got it. A
-  capture error (desktop size changed, BitBlt failed) ends the thread and
-  capture opens again, as before. Duplication (DDA) keeps the single
-  thread: it waits for the desktop to change, and its frames are not
-  copied out. When a viewer connects or takes over, the grab waiting
-  between the threads and the picture already converted are dropped, and
-  a grab that began before is thrown away when it ends: the new viewer's
-  first IDR is made from a grab that began after the takeover.
+  at about 10.7 fps. With DDA the thread waits in `AcquireNextFrame` for
+  the desktop to change (one frame interval at most, never over 100 ms)
+  and copies the frame out of the staging texture (duplication gathers
+  the changes made between two acquires into one frame). The capture thread opens, grabs and closes the capture: a
+  screen DC is released on the thread that got it, and the D3D11 device
+  stays on one thread. Stopping the capture thread (a reopen, the bench,
+  the host exiting) ends its waits at once (2026-11-29, review of #86):
+  the pacing wait (one `--fps` interval: 1 s at `--fps 1`) is a
+  condition wait that the stop wakes, and the DDA readback is a
+  `Map` with `DO_NOT_WAIT` tried again until the copy is done (spinning
+  for 20 ms, then every 1 ms) or the stop, instead of a blocking `Map`.
+  A grab that is running still ends first: a GDI BitBlt, or the DDA wait
+  for a change (100 ms at most). When a viewer connects or takes over,
+  the grab waiting between the threads and the picture already converted are
+  dropped, and a grab that began before is thrown away when it ends: the
+  new viewer's first IDR is made from a grab that began after the
+  takeover. Duplication hands out a frame only when the desktop changed,
+  so on a still desktop the DDA thread puts the frame it holds again for
+  the new session (once, when a wait begun after the takeover timed out:
+  that frame is the desktop as it is then).
+- Capture lost or not there (2026-11-29): a capture error ends the capture
+  thread (GDI: desktop size changed, BitBlt failed; DDA: access lost on a
+  mode change, a desktop switch or a secure desktop, the device removed,
+  the output gone, the pinned `--capture-output` not there or showing
+  another monitor) and capture
+  opens again after 100 ms, then 200, 400, 800 and 1000 ms between tries
+  while it keeps failing, back to 100 ms once a frame comes. Before, a
+  failed open waited 1 s and a loss 100 ms with no limit on loss after
+  loss. The video thread never waits on it for longer than 100 ms at a
+  time, so a session that ends is seen. The
+  log gets the first failure, any with another error, then the 2nd, 4th,
+  8th... in a row (`capture.open FAIL ... failures=N; retry in N ms`,
+  `capture.lost ... failures=N; reopening in N ms`), and DXGI errors by
+  name (`hr=0x887a0026 (access_lost)`). `--capture auto` falls back to
+  GDI as before when duplication cannot be opened.
 - `--video-bench N` runs the video loop's work on this PC with no viewer:
   capture, NV12, the MF encoder and the pacer's waits for the MR02 packets
-  (no socket). With GDI it runs the old serial loop for N seconds, then the
-  threaded one for N seconds, and prints a `bench.result` line for each:
-  `fps` (frames out a second), `grab_ms_*` (BitBlt), `copy_ms_avg` (out of
-  the DIB section, threaded only), `nv12_ms_avg`, `enc_ms_*`, `send_ms_avg`
+  (no socket). It runs the old serial loop for N seconds, then the
+  threaded one for N seconds, and prints a `bench.result` line for each
+  (GDI, and since 2026-11-29 DDA too):
+  `fps` (frames out a second), `grab_ms_*` (BitBlt; DDA: the acquire, its
+  wait for a change included), `copy_ms_avg` (out of the DIB section or
+  staging texture, threaded only), `nv12_ms_avg`, `enc_ms_*`, `send_ms_avg`
   (pacing), `frame_ms_*` (the video thread's own time per frame) and
   `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time from the host finishing
   one frame's paced packetization to finishing the next: a host-side
   number; the network and the viewer's receive, decode and present are not
-  in it), plus `dropped`. With DDA it runs the serial loop only. The
-  first frame of each (encoder open, IDR) is not counted. Exit 0,
-  2 capture failed, 3 encoder failed, 4 no frame in 10 s.
+  in it), plus `dropped`, and a `bench.stop` line with `stop_ms`, how
+  long stopping the capture thread took. With DDA a still desktop gives
+  few frames, and the bench counts what it gives. The first frame of each
+  (encoder open, IDR) is not counted. Exit 0, 2 capture failed, 3
+  encoder failed, 4 no frame in 10 s.
 - Colour: BGRA to NV12 on the CPU, BT.709 limited range. Larger than
   `--max-size` is point-sampled down (the software encoder is capped at
   1920x1080).
@@ -444,13 +521,14 @@ and (H4) the sound counters (`audio_requests`, `audio_ignored`, `audio_packets`,
 `audio_send_fail`, `audio_session_drops`, `audio_encode_err`, `audio_device_changes`),
 then `backend`, and (2026-11-29) where a frame's time goes, after
 `backend` so the fields before it are as they were: `pipeline`
-(`threaded` with GDI, `serial` with DDA), `capture_ms_avg` (the BitBlt;
-with DDA the acquire, its wait for a change included), `copy_ms_avg`
-(GDI's copy out of the DIB section), `nv12_ms_avg`, `send_ms_avg` (the
+(`threaded`; before 2026-11-29 later, `serial` with DDA),
+`capture_ms_avg` (the BitBlt; with DDA the acquire, its wait for a change
+included), `copy_ms_avg` (the copy out of the DIB section or the staging
+texture), `nv12_ms_avg`, `send_ms_avg` (the
 paced send), `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time between
 frames sent in that second, a host-side number) and `capture_dropped`
-(grabs replaced before the video thread took them). With GDI
-`capture_fps` counts the capture thread's grabs.
+(grabs replaced before the video thread took them). `capture_fps`
+counts the capture thread's grabs.
 
 ## Sound (H4)
 
@@ -566,12 +644,29 @@ input decoding, pointer mapping, the colour values, (H4) the sound: MRA1
 v2 against the viewer's parser, a tone in uneven blocks through the Opus
 pipeline into the viewer's jitter buffer (level and channels kept, no
 loss), the restart flag, silence, sample format conversion, the 0x45
-request and its timeout, and the silence clock, (2026-11-29) the GDI
+request and its timeout, and the silence clock, (2026-11-29) the capture
 pipeline's one-frame hand-off (`frame_slot.hpp`: newest wins, buffers
-swapped round, a producer and a consumer on two threads) and the
-percentile its stats use, and on Windows a loopback through the real MF
+swapped round, a producer and a consumer on two threads, the takeover
+rule, the still-desktop repeat for a new session, the capture thread's stop
+ending a pacing wait and a readback poll within 500 ms) and the percentile its
+stats use, `--capture-output` (`capture_output.hpp`: what it takes,
+which output it picks on a two-display list, the `dda.no_output` text,
+the pin: output removed and another in its index, reordered, plugged back,
+the same name on another adapter, (2026-11-30) the same name and adapter
+showing another monitor, on no monitor or cloned),
+the DXGI error names and the wait before capture opens again, and on
+Windows a loopback through the real MF
 encoder. It injects no input and opens no sound
 device.
+
+The `windows-host` workflow runs `--video-bench` and `--probe` with
+`--capture dda` on the GitHub runner. It skips a DDA step only when the
+host says DDA cannot run there: exit 2, capture never opened, and one
+`capture FAIL` line that is `dda.no_output` with no output at all,
+`hr=0x887a0004 (unsupported)`, or a duplicate refused with
+`access_denied` or `session_disconnected`. Any other non-zero exit fails
+the step (`.github/scripts/windows-host-dda-ci.psm1`, tested by
+`windows-host-dda-ci.test.ps1` in the same workflow).
 
 `JerisLinkHostAuthTest` (H3) checks the password exchange against
 `../protocol/auth_vectors.json`, CNG against the portable HMAC, the

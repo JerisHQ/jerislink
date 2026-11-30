@@ -1,5 +1,7 @@
 #include "capture.hpp"
 
+#include "frame_slot.hpp"
+
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -19,9 +21,12 @@ void release(T*& p) {
     if (p) { p->Release(); p = nullptr; }
 }
 
+// "dda.acquire hr=0x887a0026 (access_lost)": the name when capture_output.hpp knows it.
 std::string hr(const char* what, HRESULT h) {
-    char b[96];
-    std::snprintf(b, sizeof(b), "%s hr=0x%08lx", what, static_cast<unsigned long>(h));
+    char b[128];
+    const char* name = dxgiErrorName(static_cast<uint32_t>(h));
+    std::snprintf(b, sizeof(b), name ? "%s hr=0x%08lx (%s)" : "%s hr=0x%08lx", what, static_cast<unsigned long>(h),
+                  name);
     return b;
 }
 
@@ -44,7 +49,133 @@ std::string narrow(const wchar_t* w) {
     return s;
 }
 
+uint64_t luidOf(const LUID& l) { return (uint64_t(uint32_t(l.HighPart)) << 32) | l.LowPart; }
+
+// The active display paths (2026-11-30, review of #86 r2): each one's GDI
+// source name and its target, the monitor that source is shown on, for
+// OutputChoice. Empty and the error when any of it cannot be read: a cloned
+// source whose second path was left out would look like one on a single
+// monitor.
+std::string queryDisplayPaths(std::vector<DisplayPath>& out) {
+    out.clear();
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG r = ERROR_INSUFFICIENT_BUFFER;
+    // A display that comes between the two calls makes the buffers short.
+    for (int tries = 0; tries < 3 && r == ERROR_INSUFFICIENT_BUFFER; ++tries) {
+        UINT32 np = 0, nm = 0;
+        r = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm);
+        if (r != ERROR_SUCCESS) break;
+        if (np == 0) {
+            paths.clear();
+            break;
+        }
+        paths.resize(np);
+        modes.resize(nm ? nm : 1);
+        r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+        if (r == ERROR_SUCCESS) paths.resize(np);
+    }
+    if (r != ERROR_SUCCESS) return "display_config.query err=" + std::to_string(r);
+    for (const DISPLAYCONFIG_PATH_INFO& p : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+        sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sn.header.size = sizeof(sn);
+        sn.header.adapterId = p.sourceInfo.adapterId;
+        sn.header.id = p.sourceInfo.id;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn{};
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = p.targetInfo.adapterId;
+        tn.header.id = p.targetInfo.id;
+        if ((r = DisplayConfigGetDeviceInfo(&sn.header)) != ERROR_SUCCESS ||
+            (r = DisplayConfigGetDeviceInfo(&tn.header)) != ERROR_SUCCESS) {
+            out.clear();
+            return "display_config.name err=" + std::to_string(r);
+        }
+        DisplayPath d;
+        d.source = narrow(sn.viewGdiDeviceName);
+        d.target.adapterLuid = luidOf(p.targetInfo.adapterId);
+        d.target.id = p.targetInfo.id;
+        d.target.monitor = narrow(tn.monitorDevicePath);
+        // Set only with edidIdsValid (review of #86 r3). They name the
+        // model, not the monitor: compared along with the path, never
+        // instead of it (review of #86 r4).
+        d.target.edidIds = tn.flags.edidIdsValid != 0;
+        if (d.target.edidIds) {
+            d.target.edidManufacturer = tn.edidManufactureId;
+            d.target.edidProduct = tn.edidProductCodeId;
+        }
+        out.push_back(std::move(d));
+    }
+    return {};
+}
+
+// Every adapter's outputs, in DXGI's order (2026-11-29). Holds a reference
+// to each output and its adapter until it goes.
+struct DxgiOutputs {
+    std::vector<OutputEntry> entries;
+    std::vector<IDXGIAdapter1*> adapters;  // one per entry
+    std::vector<IDXGIOutput*> outputs;     // one per entry
+
+    DxgiOutputs() = default;
+    DxgiOutputs(const DxgiOutputs&) = delete;
+    DxgiOutputs& operator=(const DxgiOutputs&) = delete;
+    ~DxgiOutputs() {
+        for (auto*& a : adapters) release(a);
+        for (auto*& o : outputs) release(o);
+    }
+
+    // A new factory each time: one made before a display change lists the
+    // outputs as they were. Then each output's monitors (attachTargets()),
+    // read after the outputs: a change between the two is a mode change,
+    // which loses the duplication opened on them, and the reopen reads both
+    // again. Empty, or the error; displayConfigError gets the error of the
+    // monitors, whose outputs then have none.
+    std::string enumerate(std::string& displayConfigError) {
+        IDXGIFactory1* factory = nullptr;
+        const HRESULT h = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(h)) return hr("dda.factory", h);
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(a, &adapter)); ++a) {
+            DXGI_ADAPTER_DESC1 ad{};
+            adapter->GetDesc1(&ad);
+            IDXGIOutput* output = nullptr;
+            for (UINT i = 0; SUCCEEDED(adapter->EnumOutputs(i, &output)); ++i) {
+                DXGI_OUTPUT_DESC od{};
+                output->GetDesc(&od);
+                OutputEntry e;
+                e.adapter = narrow(ad.Description);
+                e.device = narrow(od.DeviceName);
+                e.attached = od.AttachedToDesktop != FALSE;
+                e.left = int(od.DesktopCoordinates.left);
+                e.top = int(od.DesktopCoordinates.top);
+                e.width = int(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
+                e.height = int(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
+                e.adapterLuid = luidOf(ad.AdapterLuid);
+                entries.push_back(e);
+                adapter->AddRef();
+                adapters.push_back(adapter);
+                outputs.push_back(output);  // this entry's reference
+                output = nullptr;
+            }
+            release(adapter);
+        }
+        release(factory);
+        std::vector<DisplayPath> paths;
+        displayConfigError = queryDisplayPaths(paths);
+        attachTargets(entries, paths);
+        return {};
+    }
+};
+
 }  // namespace
+
+bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError) {
+    DxgiOutputs d;
+    error = d.enumerate(displayConfigError);
+    out = d.entries;
+    return error.empty();
+}
 
 struct ScreenCapture::Impl {
     CaptureMode backend = CaptureMode::Auto;  // Auto = none open
@@ -56,6 +187,9 @@ struct ScreenCapture::Impl {
     ID3D11Texture2D* staging = nullptr;
     bool frameHeld = false;
     bool mapped = false;
+    bool staged = false;  // staging holds the frame acquire() last returned 1 for (repeat())
+    const uint8_t* mappedBits = nullptr;
+    size_t mappedPitch = 0;
     int w = 0, h = 0;
     int left = 0, top = 0;  // DesktopCoordinates of the output (GDI: the primary screen, 0,0)
     // GDI
@@ -103,37 +237,37 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     std::string ddaError;
     if (mode == CaptureMode::Auto && !ddaUnusable_.empty()) ddaError = "dda.disabled " + ddaUnusable_;
     else if (mode != CaptureMode::Gdi) {
-        IDXGIFactory1* factory = nullptr;
-        HRESULT h = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-        if (FAILED(h)) ddaError = hr("dda.factory", h);
-        IDXGIAdapter1* adapter = nullptr;
-        IDXGIOutput* output = nullptr;
-        for (UINT a = 0; factory && !output && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
-            if (adapter->EnumOutputs(0, &output) == DXGI_ERROR_NOT_FOUND) {
-                output = nullptr;
-                release(adapter);
-            }
+        // 2026-11-29: every adapter's outputs, then the one --capture-output
+        // names (the first when it names none, as before); once one was
+        // found, only that one, on the same monitor (OutputChoice).
+        DxgiOutputs outs;
+        std::string displayConfigError;
+        ddaError = outs.enumerate(displayConfigError);
+        int pick = -1;
+        if (ddaError.empty() && (pick = ddaOutput_.pick(outs.entries)) < 0) {
+            ddaError = ddaOutput_.missing(outs.entries);
+            if (!displayConfigError.empty()) ddaError += " " + displayConfigError;
         }
-        release(factory);
-        if (!output && ddaError.empty()) ddaError = "dda.no_output";
-        if (output) {
-            DXGI_ADAPTER_DESC1 ad{};
-            adapter->GetDesc1(&ad);
-            DXGI_OUTPUT_DESC od{};
-            output->GetDesc(&od);
-            impl_->description = "adapter=\"" + narrow(ad.Description) + "\" output=\"" + narrow(od.DeviceName) + "\"";
-            impl_->left = int(od.DesktopCoordinates.left);
-            impl_->top = int(od.DesktopCoordinates.top);
+        if (pick >= 0) {
+            const OutputEntry& e = outs.entries[size_t(pick)];
+            IDXGIAdapter1* adapter = outs.adapters[size_t(pick)];
+            IDXGIOutput* output = outs.outputs[size_t(pick)];
+            impl_->description = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
+                                 std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
+                                 " luid=" + luidText(e.adapterLuid);
+            for (const DisplayTarget& tg : e.targets) impl_->description += " target=" + targetText(tg);
+            if (ddaOutput_.pinned()) impl_->description += " pinned";
+            impl_->left = e.left;
+            impl_->top = e.top;
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-            h = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
-                                  UINT(std::size(levels)), D3D11_SDK_VERSION, &impl_->device, nullptr, &impl_->ctx);
+            HRESULT h = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                          levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &impl_->device, nullptr,
+                                          &impl_->ctx);
             IDXGIOutput1* out1 = nullptr;
             if (FAILED(h)) ddaError = hr("dda.device", h);
             else if (FAILED(h = output->QueryInterface(IID_PPV_ARGS(&out1)))) ddaError = hr("dda.output1", h);
             else if (FAILED(h = out1->DuplicateOutput(impl_->device, &impl_->dup))) ddaError = hr("dda.duplicate", h);
             release(out1);
-            release(output);
-            release(adapter);
             DXGI_OUTDUPL_DESC dd{};
             if (impl_->dup) impl_->dup->GetDesc(&dd);
             // DDA hands back the unrotated scan-out image. H1 does not rotate
@@ -222,6 +356,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     }
     if (m.mapped) { m.ctx->Unmap(m.staging, 0); m.mapped = false; }
     if (m.frameHeld) { m.dup->ReleaseFrame(); m.frameHeld = false; }
+    // Every exit below with 0 leaves the staging copy as it was (repeat()).
     DXGI_OUTDUPL_FRAME_INFO fi{};
     IDXGIResource* res = nullptr;
     HRESULT h = m.dup->AcquireNextFrame(UINT(timeoutMs), &fi, &res);
@@ -248,6 +383,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         return -1;
     }
     if (int(td.Width) != m.w || int(td.Height) != m.h) {
+        m.staged = false;
         release(m.staging);
         h = makeStaging(m.device, td.Width, td.Height, &m.staging);
         if (FAILED(h)) {
@@ -259,15 +395,36 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         m.h = int(td.Height);
     }
     m.ctx->CopyResource(m.staging, tex);
+    m.ctx->Flush();  // submit the copy now: repeat() polls for it instead of waiting in Map
     release(tex);
-    D3D11_MAPPED_SUBRESOURCE map{};
-    h = m.ctx->Map(m.staging, 0, D3D11_MAP_READ, 0, &map);
-    if (FAILED(h)) { error = hr("dda.map", h); return -1; }
-    m.mapped = true;
-    out.bgra = static_cast<const uint8_t*>(map.pData);
+    m.staged = true;
+    return repeat(out, error);
+}
+
+int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
+    if (!impl_ || impl_->backend != CaptureMode::Dda || !impl_->staged) return 0;
+    Impl& m = *impl_;
+    if (!m.mapped) {
+        // 2026-11-29 (review of #86): DO_NOT_WAIT, tried again until the
+        // copy is done or the capture thread stops, never a blocking Map.
+        D3D11_MAPPED_SUBRESOURCE map{};
+        HRESULT h = S_OK;
+        const bool done = pollUntil(
+            [&] {
+                h = m.ctx->Map(m.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+                return h != DXGI_ERROR_WAS_STILL_DRAWING;
+            },
+            stop_, std::chrono::milliseconds(20), std::chrono::milliseconds(1));
+        if (!done) return 0;  // stopped
+        if (FAILED(h)) { error = hr("dda.map", h); return -1; }
+        m.mapped = true;
+        m.mappedBits = static_cast<const uint8_t*>(map.pData);
+        m.mappedPitch = map.RowPitch;
+    }
+    out.bgra = m.mappedBits;
     out.width = m.w;
     out.height = m.h;
-    out.stride = map.RowPitch;
+    out.stride = m.mappedPitch;
     return 1;
 }
 

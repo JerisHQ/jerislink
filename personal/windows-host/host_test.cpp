@@ -6,14 +6,17 @@
 // Opus pipeline into the viewer's jitter buffer, which decodes it, and on
 // Windows a loopback: synthetic frames -> the real MF software encoder ->
 // MR02 -> jl::VideoReceiver -> an IDR access unit with SPS of the right
-// size. 2026-11-29: the GDI pipeline's one-frame hand-off (LatestSlot), its
-// takeover rule (SessionFeed) and the percentile its stats use. Nothing here injects input or opens a sound
-// device.
+// size. 2026-11-29: the capture pipeline's one-frame hand-off (LatestSlot),
+// its takeover rule (SessionFeed) and the percentile its stats use; DDA's
+// output choice (--capture-output), the DXGI error names, the wait before
+// capture opens again, and the repeat of a still desktop for a new session.
+// Nothing here injects input, captures the screen or opens a sound device.
 
 #include "color_convert.hpp"
 #include "host_protocol.hpp"
 #include "control_read.hpp"  // r10; its Winsock headers before any windows.h
-#include "frame_slot.hpp"     // 2026-11-29: the GDI pipeline's one-frame hand-off
+#include "frame_slot.hpp"     // 2026-11-29: the capture pipeline's one-frame hand-off
+#include "capture_output.hpp" // 2026-11-29: --capture-output and its pin, DXGI error names, reopen backoff
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -3683,6 +3686,493 @@ static void testPercentile() {
     CHECK(jlh::percentile(v, 0.5) == 20 && jlh::percentile(v, 0.9) == 30);
 }
 
+// 2026-11-29, --capture-output: what it takes, which output it picks, and
+// what the log and dda.no_output say.
+static void testCaptureOutputSpec() {
+    using K = jlh::OutputSpec::Kind;
+    jlh::OutputSpec s;
+    CHECK(jlh::parseOutputSpec("0", s) && s.kind == K::Index && s.index == 0);
+    CHECK(jlh::parseOutputSpec("1", s) && s.kind == K::Index && s.index == 1);
+    CHECK(jlh::parseOutputSpec("63", s) && s.kind == K::Index && s.index == 63);
+    CHECK(jlh::parseOutputSpec("\\\\.\\DISPLAY2", s) && s.kind == K::Name && s.name == "\\\\.\\DISPLAY2");
+    CHECK(jlh::parseOutputSpec("display2", s) && s.kind == K::Name && s.name == "\\\\.\\DISPLAY2");
+    CHECK(jlh::parseOutputSpec("\\\\.\\Display10", s) && s.kind == K::Name && s.name == "\\\\.\\DISPLAY10");
+    const jlh::OutputSpec before = s;
+    for (const char* bad : {"", "-1", "64", "100", "1000", "01", "00", "+1", " 1", "1 ", "1.5", "0x1", "DISPLAY",
+                            "DISPLAY0", "DISPLAY01", "DISPLAY2x", "\\\\.\\", "\\\\.\\DISPLAY", "\\\\?\\DISPLAY2",
+                            ".\\DISPLAY2", "\\\\.\\\\DISPLAY2", "MONITOR2", "DISPLAY-1", "DISPLAY1000"}) {
+        if (jlh::parseOutputSpec(bad, s)) {
+            std::printf("FAIL parseOutputSpec took [%s]\n", bad);
+            ++gFailures;
+        }
+    }
+    CHECK(s.kind == before.kind && s.name == before.name);  // a refused spec leaves it as it was
+
+    // win01 with the virtual display (c3-223414vdd): two adapters, one output each.
+    std::vector<jlh::OutputEntry> outs = {
+        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0xa1b2},
+        {"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080, 0x1c3d4},
+    };
+    CHECK(jlh::matchOutput(outs, jlh::OutputSpec{}) == 0);  // no --capture-output: the first, as before
+    CHECK(jlh::parseOutputSpec("1", s) && jlh::matchOutput(outs, s) == 1);
+    CHECK(jlh::parseOutputSpec("2", s) && jlh::matchOutput(outs, s) == -1);
+    CHECK(jlh::parseOutputSpec("display2", s) && jlh::matchOutput(outs, s) == 1);
+    CHECK(jlh::parseOutputSpec("\\\\.\\DISPLAY1", s) && jlh::matchOutput(outs, s) == 0);
+    CHECK(jlh::parseOutputSpec("DISPLAY3", s) && jlh::matchOutput(outs, s) == -1);  // the output is gone
+    CHECK(jlh::parseOutputSpec("DISPLAY1", s) && jlh::matchOutput({}, s) == -1);
+    CHECK(jlh::matchOutput({}, jlh::OutputSpec{}) == -1);
+    std::vector<jlh::OutputEntry> lower = {{"x", "\\\\.\\display7", true, 0, 0, 8, 8}};  // DXGI's own case is not ours
+    CHECK(jlh::parseOutputSpec("DISPLAY7", s) && jlh::matchOutput(lower, s) == 0);
+    std::vector<jlh::OutputEntry> odd = {{"x", "", false, 0, 0, 0, 0}, {"x", "WINDISC", true, 0, 0, 8, 8}};
+    CHECK(jlh::parseOutputSpec("DISPLAY1", s) && jlh::matchOutput(odd, s) == -1);  // names that are no DISPLAYn
+
+    CHECK(jlh::describeOutputs({}) == "none");
+    CHECK(jlh::describeOutputs(outs) ==
+          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 target=none; "
+          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 target=none");
+    outs[1].attached = false;
+    outs[1].left = -1920;
+    CHECK(jlh::describeOutputs(outs).find("1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" -1920,0 1920x1080 "
+                                          "luid=0x1c3d4 target=none detached") != std::string::npos);
+
+    // 2026-11-30, review of #86 r2: each output's monitors, from the active
+    // display paths (QueryDisplayConfig), by GDI source name.
+    const jlh::DisplayTarget mon1{0xa1b2, 4352,
+                                  "\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
+    const jlh::DisplayTarget mon2{0x1c3d4, 4357,
+                                  "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
+    const jlh::DisplayTarget mon3{0x1c3d4, 4358,
+                                  "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4358#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"};
+    CHECK(jlh::targetText(mon2) ==
+          "0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none");
+    CHECK(jlh::sameTarget(mon2, mon2) && !jlh::sameTarget(mon2, mon3) && !jlh::sameTarget(mon1, mon2));
+    jlh::DisplayTarget t = mon2;
+    t.monitor = "\\\\?\\display#psccdd0#4&2c3d&0&uid4357#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}";
+    CHECK(jlh::sameTarget(mon2, t));  // a device path is case-blind
+    t = mon2;
+    t.adapterLuid = 0x2e5f6;
+    CHECK(!jlh::sameTarget(mon2, t));  // the same target id on another adapter
+    t = mon2;
+    t.id = 4358;
+    CHECK(!jlh::sameTarget(mon2, t));  // the same monitor path on another target id
+    t = mon2;
+    t.monitor = "\\\\?\\DISPLAY#DEL4321#5&9f&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    CHECK(!jlh::sameTarget(mon2, t));  // another monitor on the same connector
+
+    // 2026-11-30, reviews of #86 r3 and r4: the target LUID and id name a
+    // connector, and the EDID manufacturer and product codes a model. Only
+    // the device path says which monitor is on it; without one, any monitor
+    // of that model, or any monitor, could be.
+    const jlh::DisplayTarget bare{0x1c3d4, 4357, ""};
+    const jlh::DisplayTarget edid{0x1c3d4, 4357, "", true, 0x6342, 0xcdd0};  // "PSC" 0xCDD0, no path
+    const jlh::DisplayTarget both{0x1c3d4, 4357, mon2.monitor, true, 0x6342, 0xcdd0};
+    CHECK(jlh::identifiesMonitor(mon2) && jlh::identifiesMonitor(both));
+    CHECK(!jlh::identifiesMonitor(bare) && !jlh::identifiesMonitor(edid));
+    t = bare;
+    t.edidManufacturer = 0x6342;
+    t.edidProduct = 0xcdd0;
+    CHECK(!jlh::identifiesMonitor(t));
+    CHECK(!jlh::sameTarget(bare, bare));  // the same connector, the monitor not known: not the same monitor
+    CHECK(!jlh::sameTarget(t, t));
+    // Another monitor of the same model on the same connector, neither with
+    // a path, gives the same codes: not the same monitor.
+    CHECK(!jlh::sameTarget(edid, edid));
+    CHECK(!jlh::sameTarget(edid, bare) && !jlh::sameTarget(bare, edid));
+    CHECK(!jlh::sameTarget(both, edid) && !jlh::sameTarget(edid, both));  // the path gone, the model the same
+    CHECK(jlh::sameTarget(both, both));
+    t = both;
+    t.edidProduct = 0xcdd1;
+    CHECK(!jlh::sameTarget(both, t));  // the same path, another model's codes
+    t = both;
+    t.edidManufacturer = 0x10ac;
+    CHECK(!jlh::sameTarget(both, t));
+    t = both;
+    t.id = 4358;
+    CHECK(!jlh::sameTarget(both, t));
+    t = both;
+    t.adapterLuid = 0x2e5f6;
+    CHECK(!jlh::sameTarget(both, t));
+    CHECK(!jlh::sameTarget(both, mon2) && !jlh::sameTarget(mon2, both));  // codes now, none before
+    t = mon2;
+    t.edidIds = true;  // codes now that happen to be 0:0
+    CHECK(!jlh::sameTarget(mon2, t) && !jlh::sameTarget(t, mon2));
+    CHECK(jlh::targetText(edid) == "0x1c3d4:4357 monitor=\"\" edid=0x6342:0xcdd0 target_identity=none");
+    CHECK(jlh::targetText(bare) == "0x1c3d4:4357 monitor=\"\" edid=none target_identity=none");
+    CHECK(jlh::targetText(both) == "0x1c3d4:4357 monitor=\"" + mon2.monitor + "\" edid=0x6342:0xcdd0");
+    outs[1].attached = true;
+    outs[1].left = 1920;
+    outs[1].targets = {mon3};
+    jlh::attachTargets(outs, {{"\\\\.\\DISPLAY1", mon1}, {"\\\\.\\display2", mon2}, {"\\\\.\\DISPLAY9", mon3}});
+    CHECK(outs[0].targets.size() == 1 && jlh::sameTarget(outs[0].targets[0], mon1));
+    CHECK(outs[1].targets.size() == 1 && jlh::sameTarget(outs[1].targets[0], mon2));  // the old one is gone, case-blind
+    CHECK(jlh::describeOutputs(outs) ==
+          "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 target=0xa1b2:4352 "
+          "monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none; "
+          "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 target=0x1c3d4:4357 "
+          "monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none");
+    jlh::attachTargets(outs, {{"\\\\.\\DISPLAY2", mon2}, {"\\\\.\\DISPLAY2", mon3}});  // cloned onto two
+    CHECK(outs[0].targets.empty() && outs[1].targets.size() == 2);
+    CHECK(jlh::describeOutputs(outs).find("luid=0x1c3d4 target=0x1c3d4:4357 monitor=") != std::string::npos &&
+          jlh::describeOutputs(outs).find("UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}\" edid=none target=0x1c3d4:4358") !=
+              std::string::npos);
+    jlh::attachTargets(outs, {});  // no paths (or they could not be read)
+    CHECK(outs[0].targets.empty() && outs[1].targets.empty());
+    jlh::attachTargets(odd, {{"", mon1}});  // an output without a name gets no path without one
+    CHECK(odd[0].targets.empty() && odd[1].targets.empty());
+    CHECK(jlh::luidText(0) == "0x0" && jlh::luidText(0x1c3d4) == "0x1c3d4" &&
+          jlh::luidText(0xffffffff00000001ull) == "0xffffffff00000001");
+    CHECK(jlh::outputSpecText(jlh::OutputSpec{}) == "first");
+    CHECK(jlh::parseOutputSpec("3", s) && jlh::outputSpecText(s) == "index 3");
+    CHECK(jlh::parseOutputSpec("display2", s) && jlh::outputSpecText(s) == "\\\\.\\DISPLAY2");
+
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0026u)) == "access_lost");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0027u)) == "wait_timeout");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0005u)) == "device_removed");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0007u)) == "device_reset");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0022u)) == "not_currently_available");
+    CHECK(std::string(jlh::dxgiErrorName(0x887A0028u)) == "session_disconnected");
+    CHECK(std::string(jlh::dxgiErrorName(0x80070005u)) == "access_denied");
+    CHECK(jlh::dxgiErrorName(0) == nullptr && jlh::dxgiErrorName(0x887A0003u) == nullptr);
+#ifdef _WIN32
+    // The names against the SDK's own values.
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_ACCESS_LOST))) == "access_lost");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_WAIT_TIMEOUT))) == "wait_timeout");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_DEVICE_REMOVED))) == "device_removed");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_DEVICE_RESET))) == "device_reset");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_DEVICE_HUNG))) == "device_hung");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_INVALID_CALL))) == "invalid_call");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_NOT_FOUND))) == "not_found");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_UNSUPPORTED))) == "unsupported");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE))) == "not_currently_available");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(DXGI_ERROR_SESSION_DISCONNECTED))) == "session_disconnected");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(E_ACCESSDENIED))) == "access_denied");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(E_INVALIDARG))) == "invalid_arg");
+    CHECK(std::string(jlh::dxgiErrorName(uint32_t(E_OUTOFMEMORY))) == "out_of_memory");
+#endif
+}
+
+// 2026-11-29: after capture failed to open or was lost, the wait before it
+// opens again (100 ms doubling to 1 s, back to 100 ms once a frame came),
+// and which failures reach the log.
+static void testReopenBackoff() {
+    using Ms = std::chrono::milliseconds;
+    jlh::ReopenBackoff b;
+    const long long want[] = {100, 200, 400, 800, 1000, 1000, 1000};
+    std::vector<uint64_t> logged;
+    for (int i = 0; i < 7; ++i) {
+        CHECK(b.failed("dda.no_output") == Ms(want[i]));
+        if (b.shouldLog()) logged.push_back(b.failures());
+    }
+    for (int i = 7; i < 70; ++i) {
+        CHECK(b.failed("dda.no_output") == Ms(1000));  // never longer: the output may come back any time
+        if (b.shouldLog()) logged.push_back(b.failures());
+    }
+    CHECK((logged == std::vector<uint64_t>{1, 2, 4, 8, 16, 32, 64}));
+    CHECK(b.failed("dda.duplicate hr=0x80070005 (access_denied)") == Ms(1000) && b.shouldLog());  // another error
+    CHECK(b.failed("dda.duplicate hr=0x80070005 (access_denied)") == Ms(1000) && !b.shouldLog());
+    CHECK(b.failures() == 72);
+    b.succeeded();
+    CHECK(b.failures() == 0);
+    CHECK(b.failed("dda.acquire hr=0x887a0026 (access_lost)") == Ms(100) && b.shouldLog());
+    CHECK(b.failed("dda.acquire hr=0x887a0026 (access_lost)") == Ms(200) && b.shouldLog());
+    b.succeeded();
+    CHECK(b.failed("dda.acquire hr=0x887a0026 (access_lost)") == Ms(100) && b.shouldLog());  // logged again after a frame
+    for (int i = 0; i < 100000; ++i) b.failed("x");  // no overflow in the doubling
+    CHECK(b.failed("x") == Ms(1000));
+}
+
+// 2026-11-29, DDA on the capture thread: duplication hands out a frame only
+// when the desktop changed. A new session on a still desktop gets the frame
+// the capture holds, put again under the new epoch, as the capture thread
+// does it (epoch() before the acquire; acquire times out; RepeatOnNewSession
+// says whether to put the held frame). A grab put under the epoch is not
+// repeated; a repeat begun before a takeover is stale and is asked again.
+static void testRepeatOnNewSession() {
+    using Ms = std::chrono::milliseconds;
+    using SC = std::chrono::steady_clock;
+    jlh::LatestSlot<std::vector<int>> slot;
+    jlh::SessionFeed<std::vector<int>> feed(slot);
+    jlh::RepeatOnNewSession rep;
+    std::vector<int> held{1}, work, picture;  // `held`: what duplication handed out last
+    // One pass of the capture thread with a desktop that does not change
+    // (acquire times out), or with a new frame `changed`.
+    auto pass = [&](int changed) {
+        const uint64_t e = slot.epoch();
+        bool put = false;
+        if (changed) {
+            held.assign(1, changed);
+            put = true;
+        } else if (rep.wanted(e)) {
+            put = true;
+        }
+        if (put) {
+            work = held;
+            slot.put(work, e);
+            rep.put(e);
+        }
+        return put;
+    };
+    CHECK(rep.wanted(slot.epoch()));  // nothing put yet
+    CHECK(pass(1));                   // the first frame after open
+    CHECK(feed.take(picture, SC::now()) && picture == std::vector<int>{1});
+    CHECK(!pass(0) && !pass(0));  // still desktop, same session: nothing again
+    CHECK(!feed.take(picture, SC::now()));
+
+    feed.newSession();  // a takeover; the desktop stays still
+    CHECK(!feed.picture());
+    CHECK(pass(0));  // the held frame, under the new epoch
+    CHECK(feed.take(picture, SC::now() + Ms(100)) && picture == std::vector<int>{1} && feed.picture());
+    CHECK(!pass(0));  // once only
+
+    // A takeover between the epoch read and the put: the repeat is stale,
+    // and the next pass repeats under the newer epoch.
+    {
+        const uint64_t e = slot.epoch();
+        feed.newSession();
+        work = held;
+        slot.put(work, e);  // stale: dropped
+        rep.put(e);
+    }
+    CHECK(!feed.take(picture, SC::now() + Ms(20)) && !feed.picture());
+    CHECK(pass(0));
+    CHECK(feed.take(picture, SC::now() + Ms(100)) && picture == std::vector<int>{1} && feed.picture());
+
+    // A change after the takeover: that frame, no repeat needed after it.
+    feed.newSession();
+    CHECK(pass(2) && !pass(0));
+    CHECK(feed.take(picture, SC::now() + Ms(100)) && picture == std::vector<int>{2} && feed.picture());
+    CHECK(slot.stale() == 1);
+}
+
+// 2026-11-29, review of #86: --capture-output picks its output once and
+// keeps to it. Before, every reopen took the index again: with
+// --capture-output 1, once \\.\DISPLAY2 was removed \\.\DISPLAY3 took
+// index 1 and was streamed (and the pointer mapped to it). Now the output
+// found first is pinned by device name and adapter LUID, and only that one
+// is opened again: removed (none), reordered and plugged back (found where
+// it is now). 2026-11-30, review of #86 r2: and only while it is shown on
+// the same monitor (target LUID, target id, monitor device path) as when it
+// was pinned: the same name on the same adapter on another target or
+// another monitor is refused, so are no monitor and two (cloned).
+static void testOutputPin() {
+    using E = jlh::OutputEntry;
+    using T = jlh::DisplayTarget;
+    const uint64_t basic = 0xa1b2, vdd = 0x1c3d4, other = 0x2e5f6;
+    const std::string guid = "#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    const T m1{basic, 4352, "\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352" + guid};
+    const T m2{vdd, 4357, "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357" + guid};
+    const T m3{other, 4360, "\\\\?\\DISPLAY#XYZ0001#4&3e4f&0&UID4360" + guid};
+    const T m2OtherTarget{vdd, 4358, "\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4358" + guid};  // same adapter
+    const T m2OtherMonitor{vdd, 4357, "\\\\?\\DISPLAY#DEL4321#5&9f&0&UID4357" + guid};   // same connector
+    const E d1{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, basic, {m1}};
+    const E d2{"Microsoft Basic Render Driver", "\\\\.\\DISPLAY2", true, 1920, 0, 1920, 1080, vdd, {m2}};
+    const E d3{"Another virtual display", "\\\\.\\DISPLAY3", true, 1920, 0, 2560, 1440, other, {m3}};
+    auto on = [](E e, std::vector<T> targets) {
+        e.targets = std::move(targets);
+        return e;
+    };
+    const std::string d1Text = "0=\\\\.\\DISPLAY1 \"Microsoft Basic Render Driver\" 0,0 1920x1080 luid=0xa1b2 "
+                               "target=0xa1b2:4352 monitor=\"\\\\?\\DISPLAY#MSH062E#5&1a2b&0&UID4352" + guid + "\" edid=none";
+    const std::string pin2 =
+        "\\\\.\\DISPLAY2 luid=0x1c3d4 target=0x1c3d4:4357 monitor=\"\\\\?\\DISPLAY#PSCCDD0#4&2c3d&0&UID4357" + guid +
+        "\" edid=none";
+    jlh::OutputSpec s;
+    jlh::OutputChoice c;
+    CHECK(jlh::parseOutputSpec("1", s));
+    CHECK(jlh::matchOutput({d1, d3}, s) == 1);  // the index alone: the wrong output, what reopen did before
+    c.set(s);
+    CHECK(!c.pinned() && c.pinText().empty());
+    CHECK(c.pick({d1}) == -1 && !c.pinned());  // not there yet: nothing pinned, the next open looks again
+    CHECK(c.missing({d1}) == "dda.no_output want=index 1 have=" + d1Text);
+    // There, but on no monitor, or on two: which monitor is not clear, so
+    // nothing is pinned and the next open looks again.
+    CHECK(c.pick({d1, on(d2, {})}) == -1 && !c.pinned());
+    CHECK(c.missing({d1, on(d2, {})}).find("dda.no_output want=index 1 targets=0 have=") == 0);
+    CHECK(c.pick({d1, on(d2, {m2, m2OtherTarget})}) == -1 && !c.pinned());
+    CHECK(c.missing({d1, on(d2, {m2, m2OtherTarget})}).find("dda.no_output want=index 1 targets=2 have=") == 0);
+    CHECK(c.pick({d1, d2}) == 1 && c.pinned());  // the first open that finds it on one monitor
+    CHECK(c.pinText() == pin2);
+    CHECK(c.pick({d1, d2}) == 1);  // a reopen, nothing changed
+    // Removed, and another output takes index 1: not that one.
+    CHECK(c.pick({d1, d3}) == -1);
+    CHECK(c.missing({d1, d3}) ==
+          "dda.no_output want=index 1 pinned=" + pin2 + " have=" + d1Text +
+              "; 1=\\\\.\\DISPLAY3 \"Another virtual display\" 1920,0 2560x1440 luid=0x2e5f6 target=0x2e5f6:4360 "
+              "monitor=\"\\\\?\\DISPLAY#XYZ0001#4&3e4f&0&UID4360" + guid + "\" edid=none");
+    CHECK(c.pick({d1}) == -1 && c.pick({}) == -1);
+    CHECK(c.pick({d2, d1}) == 0);      // reordered: where it is now
+    CHECK(c.pick({d1, d3, d2}) == 2);  // plugged back after another one
+    E sameNameOtherAdapter = d2;
+    sameNameOtherAdapter.adapterLuid = other;
+    CHECK(c.pick({d1, sameNameOtherAdapter}) == -1);  // the name on another adapter is another output
+    // The same GDI name on the same adapter, put on another monitor: not
+    // the output that was pinned.
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == -1);   // another target (connector) of that adapter
+    CHECK(c.pick({d1, on(d2, {m2OtherMonitor})}) == -1);  // another monitor on the same target
+    CHECK(c.pick({d1, on(d2, {m3})}) == -1);              // a target of another adapter
+    CHECK(c.pick({d1, on(d2, {T{vdd, 4358, m2.monitor}})}) == -1);  // its monitor path on another target id
+    CHECK(c.pick({d1, on(d2, {T{other, 4357, m2.monitor}})}) == -1);  // ... on another adapter
+    CHECK(c.pick({d1, on(d2, {})}) == -1);                // on no monitor (or the monitors could not be read)
+    CHECK(c.pick({d1, on(d2, {m2, m2OtherTarget})}) == -1);  // cloned onto a second one: not clear
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget, m2})}) == -1);
+    CHECK(c.missing({d1, on(d2, {m2OtherTarget})}).find("dda.no_output want=index 1 pinned=" + pin2 + " have=") == 0);
+    CHECK(c.pick({d1, d2}) == 1);  // back on its monitor
+    E lower = d2;
+    lower.device = "\\\\.\\display2";
+    lower.targets[0].monitor = "\\\\?\\display#psccdd0#4&2c3d&0&uid4357" + guid;
+    CHECK(c.pick({d1, lower}) == 1);  // DXGI's and the device path's case are not ours
+    CHECK(c.pinText() == pin2);       // still the first one found
+
+    // By name: the same.
+    CHECK(jlh::parseOutputSpec("display2", s));
+    c.set(s);  // a new spec forgets the pin
+    CHECK(!c.pinned() && c.pinText().empty());
+    CHECK(c.pick({on(d2, {m2, m2OtherTarget}), d1}) == -1 && !c.pinned());
+    CHECK(c.missing({on(d2, {}), d1}).find("dda.no_output want=\\\\.\\DISPLAY2 targets=0 have=") == 0);
+    CHECK(c.pick({d2, d1}) == 0 && c.pinned());
+    CHECK(c.pick({d1, d3}) == -1);
+    CHECK(c.pick({d1, sameNameOtherAdapter}) == -1);
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == -1);
+    CHECK(c.pick({d1, on(d2, {m2OtherMonitor})}) == -1);
+    CHECK(c.pick({d3, d1, d2}) == 2);
+
+    // Pinned on another monitor: m2OtherTarget is now the one.
+    c.set(s);
+    CHECK(c.pick({d1, on(d2, {m2OtherTarget})}) == 1 && c.pinned());
+    CHECK(c.pick({d1, d2}) == -1 && c.pick({d1, on(d2, {m2OtherTarget})}) == 1);
+
+    // 2026-11-30, reviews of #86 r3 and r4: a target with an empty device
+    // path names a connector, not the monitor on it, and its EDID codes
+    // name only a model: another monitor of that model could be there. So
+    // with no path nothing is pinned or opened again (dda.no_output ...
+    // target_identity=none) and the next open looks again, as for an
+    // output on no monitor.
+    const T bare{vdd, 4357, ""};
+    const T edid{vdd, 4357, "", true, 0x6342, 0xcdd0};  // "PSC" 0xCDD0, no path
+    const T both{vdd, 4357, m2.monitor, true, 0x6342, 0xcdd0};
+    T bothOtherModel = both;
+    bothOtherModel.edidProduct = 0xcdd1;
+    T bothOtherMaker = both;
+    bothOtherMaker.edidManufacturer = 0x10ac;
+    const std::string out2 = "1=\\\\.\\DISPLAY2 \"Microsoft Basic Render Driver\" 1920,0 1920x1080 luid=0x1c3d4 ";
+    const std::string bare2 = out2 + "target=0x1c3d4:4357 monitor=\"\" edid=none target_identity=none";
+    const std::string edid2 = out2 + "target=0x1c3d4:4357 monitor=\"\" edid=0x6342:0xcdd0 target_identity=none";
+    CHECK(jlh::parseOutputSpec("1", s));
+    c.set(s);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1 && !c.pinned());  // first pin: no path, no codes
+    CHECK(c.missing({d1, on(d2, {bare})}) ==
+          "dda.no_output want=index 1 targets=1 target_identity=none have=" + d1Text + "; " + bare2);
+    CHECK(c.pick({d1, on(d2, {edid})}) == -1 && !c.pinned());  // first pin: no path, a model's codes
+    CHECK(c.missing({d1, on(d2, {edid})}) ==
+          "dda.no_output want=index 1 targets=1 target_identity=none have=" + d1Text + "; " + edid2);
+    CHECK(c.pick({d1, on(d2, {edid})}) == -1 && !c.pinned());  // and on the next open: still not
+    CHECK(c.missing({d1, on(d2, {edid, edid})}).find("dda.no_output want=index 1 targets=2 have=") == 0);
+    CHECK(c.pick({d1, on(d2, {both})}) == 1 && c.pinned());  // its path can be read: pinned then
+    CHECK(c.pinText() == "\\\\.\\DISPLAY2 luid=0x1c3d4 target=0x1c3d4:4357 monitor=\"" + m2.monitor +
+                             "\" edid=0x6342:0xcdd0");
+    CHECK(c.pick({d1, on(d2, {both})}) == 1);  // reopen: the same path and codes
+    CHECK(c.pick({on(d2, {both}), d1}) == 0);
+    // Reopen after another monitor of the same model was put on that
+    // connector, with no path: the same codes, refused.
+    CHECK(c.pick({d1, on(d2, {edid})}) == -1);
+    CHECK(c.missing({d1, on(d2, {edid})}) ==
+          "dda.no_output want=index 1 pinned=" + c.pinText() + " have=" + d1Text + "; " + edid2);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1);
+    CHECK(c.pick({d1, on(d2, {bothOtherModel})}) == -1);  // the same path, another model's codes
+    CHECK(c.pick({d1, on(d2, {bothOtherMaker})}) == -1);
+    CHECK(c.pick({d1, on(d2, {T{vdd, 4358, m2OtherTarget.monitor, true, 0x6342, 0xcdd0}})}) == -1);  // another connector
+    CHECK(c.pick({d1, on(d2, {m2})}) == -1);  // the path, no codes now: not what was pinned
+    CHECK(c.pick({d1, on(d2, {both, both})}) == -1);
+    CHECK(c.pick({d1, on(d2, {both})}) == 1);  // back
+    // Pinned by its path alone: a reopen whose target has lost the path,
+    // with or without the codes, is refused; so is one with codes now.
+    c.set(s);
+    CHECK(c.pick({d1, d2}) == 1 && c.pinned() && c.pinText() == pin2);
+    CHECK(c.pick({d1, on(d2, {bare})}) == -1);
+    CHECK(c.pick({d1, on(d2, {edid})}) == -1);
+    CHECK(c.pick({d1, on(d2, {both})}) == -1);
+    CHECK(c.pick({d1, d2}) == 1);
+    // By name: the same.
+    CHECK(jlh::parseOutputSpec("display2", s));
+    c.set(s);
+    CHECK(c.pick({on(d2, {bare}), d1}) == -1 && !c.pinned());
+    CHECK(c.pick({on(d2, {edid}), d1}) == -1 && !c.pinned());
+    CHECK(c.missing({on(d2, {edid}), d1}).find("dda.no_output want=\\\\.\\DISPLAY2 targets=1 target_identity=none have=") == 0);
+    CHECK(c.pick({on(d2, {both}), d1}) == 0 && c.pinned());
+    CHECK(c.pick({d1, on(d2, {edid})}) == -1 && c.pick({d1, on(d2, {bothOtherModel})}) == -1);
+    CHECK(c.pick({d1, on(d2, {both})}) == 1);
+
+    // No --capture-output: nothing pinned and no monitor checked, the first
+    // output on every open, as before.
+    c.set(jlh::OutputSpec{});
+    CHECK(c.pick({d1, d2}) == 0 && !c.pinned());
+    CHECK(c.pick({d3, d1}) == 0 && !c.pinned());
+    CHECK(c.pick({on(d1, {}), d2}) == 0 && !c.pinned());
+    CHECK(c.pick({on(d1, {m1, m2}), d2}) == 0 && !c.pinned());
+    CHECK(c.pick({on(d1, {bare}), d2}) == 0 && !c.pinned());
+    CHECK(c.pick({}) == -1 && c.missing({}) == "dda.no_output");
+}
+
+// 2026-11-29, review of #86: the capture thread's waits end at stop(). Its
+// pacing wait (StopFlag::waitUntil, one --fps interval: 1 s at --fps 1) and
+// DDA's readback (pollUntil around Map with DO_NOT_WAIT) used to be a plain
+// sleep and a blocking Map, so stop() waited for them. Each wait here would
+// last 3 s without the stop; stop() must end it within 500 ms.
+static void testCaptureStop() {
+    using SC = std::chrono::steady_clock;
+    using Ms = std::chrono::milliseconds;
+    const auto msSince = [](SC::time_point t) {
+        return std::chrono::duration_cast<Ms>(SC::now() - t).count();
+    };
+    const auto bound = 500;
+    {
+        jlh::StopFlag f;
+        CHECK(!f.stopped() && !f.waitUntil(SC::now()));  // a deadline that has passed: at once
+        bool stopped = false;
+        std::thread t([&] { stopped = f.waitUntil(SC::now() + std::chrono::seconds(3)); });
+        std::this_thread::sleep_for(Ms(50));  // waiting now
+        const auto t0 = SC::now();
+        f.stop();
+        t.join();
+        const auto took = msSince(t0);
+        CHECK(stopped && took < bound);
+        std::printf("  (pacing wait: stop() returned in %lld ms)\n", (long long)took);
+        const auto t1 = SC::now();
+        CHECK(f.stopped() && f.waitUntil(SC::now() + std::chrono::seconds(3)) && msSince(t1) < bound);
+    }
+    // A readback that does not finish: tried again until stop(), first
+    // spinning, then napping (stopped in each phase).
+    for (const auto spin : {Ms(10), Ms(3000)}) {
+        jlh::StopFlag f;
+        std::atomic<int> tries{0};
+        const auto valve = SC::now() + std::chrono::seconds(3);  // ends the poll if stop() did not
+        bool done = true;
+        std::thread t([&] {
+            done = jlh::pollUntil([&] { ++tries; return SC::now() > valve; }, &f, spin, Ms(1));
+        });
+        std::this_thread::sleep_for(Ms(60));  // past a 10 ms spin: napping; within a 3 s one: spinning
+        const auto t0 = SC::now();
+        f.stop();
+        t.join();
+        const auto took = msSince(t0);
+        CHECK(!done && took < bound && tries.load() > 1);
+        std::printf("  (readback poll, spin %lld ms: stop() returned in %lld ms after %d tries)\n",
+                    (long long)spin.count(), (long long)took, tries.load());
+    }
+    int n = 0;
+    CHECK(jlh::pollUntil([&] { return ++n == 3; }, nullptr, Ms(20), Ms(1)) && n == 3);  // ready on the third try
+    n = 0;
+    CHECK(jlh::pollUntil([&] { return ++n == 3; }, nullptr, Ms(0), Ms(1)) && n == 3);  // napping, no stop flag
+    jlh::StopFlag stopped;
+    stopped.stop();
+    n = 0;
+    CHECK(jlh::pollUntil([&] { ++n; return true; }, &stopped, Ms(20), Ms(1)) && n == 1);  // done wins: a Map that worked is used
+    n = 0;
+    const auto valve = SC::now() + std::chrono::seconds(2);  // ends the poll if the stop is not seen
+    CHECK(!jlh::pollUntil([&] { ++n; return SC::now() > valve; }, &stopped, Ms(20), Ms(1)) &&
+          n == 1);  // stopped: one try, no wait
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -3789,6 +4279,11 @@ int main() {
     testLatestSlot();
     testSessionFeedTakeover();
     testPercentile();
+    testCaptureOutputSpec();
+    testReopenBackoff();
+    testRepeatOnNewSession();
+    testOutputPin();
+    testCaptureStop();
 #ifdef _WIN32
     testEncoderLoopback();
 #endif

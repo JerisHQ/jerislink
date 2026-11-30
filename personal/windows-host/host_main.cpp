@@ -26,19 +26,24 @@
 // it all off.
 // No clipboard, files, NACK or ABR yet.
 // GDI pipeline (2026-11-29): with GDI capture the grabs run on their own
-// thread and the encode thread takes the newest one (GdiCaptureThread);
+// thread and the encode thread takes the newest one (CaptureThread);
 // --gdi-captureblt off leaves CAPTUREBLT out of the BitBlt; --video-bench N
 // times capture, conversion, encode and pacing on this PC with nothing sent.
-// DDA is unchanged.
+// DDA output (2026-11-29, later): --capture-output with --capture dda names
+// the output to duplicate (a virtual display, say); DDA runs on the same
+// capture thread and hand-off as GDI; after capture fails to open or is lost
+// it opens again after 100 ms, doubling to 1 s while it keeps failing.
 //
 //   JerisLinkHost.exe [--bind <tailnet ip>] [--fps 30] [--bitrate 25]
 //                     [--max-size 1920x1080] [--capture auto|dda|gdi]
-//                     [--gdi-captureblt on|off]
+//                     [--capture-output N|\\.\DISPLAYn] [--gdi-captureblt on|off]
 //                     [--log file] [--seconds N] [--snapshot file.bmp]
 //                     [--no-audio]
 //   JerisLinkHost.exe --connection-settings
-//   JerisLinkHost.exe --probe [--capture ...] [--snapshot file.bmp]
-//   JerisLinkHost.exe --video-bench N [--capture ...] [--gdi-captureblt on|off]
+//   JerisLinkHost.exe --probe [--capture ...] [--capture-output ...]
+//                     [--snapshot file.bmp]
+//   JerisLinkHost.exe --video-bench N [--capture ...] [--capture-output ...]
+//                     [--gdi-captureblt on|off]
 //                     [--fps 30] [--bitrate 25] [--max-size 1920x1080]
 //   JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
 //                     [--log file]
@@ -136,6 +141,7 @@ struct Options {
     int maxW = 1920, maxH = 1080;
     int seconds = 0;
     jlh::CaptureMode capture = jlh::CaptureMode::Auto;
+    jlh::OutputSpec captureOutput;  // --capture-output (with --capture dda only)
     bool gdiCaptureBlt = true;  // --gdi-captureblt on|off
     int videoBenchSeconds = 0;  // --video-bench N
     bool audio = true;          // H4: --no-audio turns it off
@@ -226,6 +232,12 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
             else if (v == "dda") o.capture = jlh::CaptureMode::Dda;
             else if (v == "gdi") o.capture = jlh::CaptureMode::Gdi;
             else { err = "bad --capture"; return false; }
+        } else if (k == "--capture-output") {
+            if (!val(v)) return false;
+            if (!jlh::parseOutputSpec(v, o.captureOutput)) {
+                err = "--capture-output takes an output index (0 to 63) or a device name (\\\\.\\DISPLAY2)";
+                return false;
+            }
         } else if (k == "--gdi-captureblt") {
             if (!val(v)) return false;
             if (v == "on") o.gdiCaptureBlt = true;
@@ -253,6 +265,12 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     }
     if (o.audioFaultTo > 0 && (o.audioProbeSeconds == 0 || o.audioFaultTo > o.audioProbeSeconds)) {
         err = "--audio-probe-keepalive-fault goes only with --audio-probe N, TO at most N";
+        return false;
+    }
+    // Auto would capture the primary screen with GDI when the output cannot
+    // be duplicated, and GDI captures nothing else: not the screen asked for.
+    if (o.captureOutput.kind != jlh::OutputSpec::Kind::First && o.capture != jlh::CaptureMode::Dda) {
+        err = "--capture-output goes only with --capture dda";
         return false;
     }
     if (o.probe || o.connectionSettings || o.audioProbeSeconds > 0 || o.videoBenchSeconds > 0) return true;
@@ -1390,8 +1408,19 @@ int runProbe(const Options& o) {
     int failures = 0;
     jlh::ScreenCapture cap;
     cap.setGdiCaptureBlt(o.gdiCaptureBlt);
+    cap.setDdaOutput(o.captureOutput);
     std::string err;
     jlh::CapturedFrame f;
+    if (o.capture != jlh::CaptureMode::Gdi) {
+        // 2026-11-29: what --capture-output can name, by index and device
+        // name, and (2026-11-30) the monitors each one is shown on.
+        std::vector<jlh::OutputEntry> outs;
+        std::string displayConfigErr;
+        if (jlh::listDxgiOutputs(outs, err, displayConfigErr))
+            logf("probe.outputs %s", jlh::describeOutputs(outs).c_str());
+        else logf("probe.outputs FAIL %s", err.c_str());
+        if (!displayConfigErr.empty()) logf("probe.outputs targets FAIL %s", displayConfigErr.c_str());
+    }
     if (!cap.open(o.capture, err)) {
         logf("probe.capture FAIL %s", err.c_str());
         return 2;
@@ -1546,16 +1575,16 @@ private:
     int lastError_ = 0;
 };
 
-// ------------------------------------------------------------- GDI pipeline
+// ------------------------------------------------------------- capture pipeline
 
 double msBetween(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-// One GDI grab, copied out of the DIB section so the next BitBlt can start
-// while the encode thread converts this one. Rows are packed (stride is
-// width * 4).
-struct GdiGrab {
+// One grab, copied out of the DIB section (GDI) or the mapped staging
+// texture (DDA) so the next grab can start while the encode thread converts
+// this one. Rows are packed (stride is width * 4).
+struct Grab {
     std::vector<uint8_t> bgra;
     int width = 0, height = 0;
     jlh::DesktopRect desktop{};
@@ -1570,34 +1599,43 @@ struct GdiGrab {
     }
 };
 
-// GDI capture on its own thread (2026-11-29). The video loop used to grab,
+// Capture on its own thread. GDI (2026-11-29): the video loop used to grab,
 // convert, encode and send one frame after another, so where BitBlt alone
 // takes 54-74 ms (win01: Hyper-V, Basic Render Driver) the stream ran at
 // about 10.7 fps. Here the grabs run on this thread, paced to --fps when
 // they are faster than that and back to back when they are not, and the
 // encode thread takes the newest one from a one-frame LatestSlot: a grab it
-// has not taken yet is replaced by the next (counted), never queued. The
-// thread opens, grabs and closes its own ScreenCapture, as a GDI DC belongs
-// to the thread that got it. DDA keeps the serial loop.
-class GdiCaptureThread {
+// has not taken yet is replaced by the next (counted), never queued. DDA
+// (2026-11-29, later): the same, so a duplicated output (a virtual display
+// whose desktop is composed at about 57 fps on win01) goes through the same
+// hand-off and takeover rule; the thread waits in AcquireNextFrame for a
+// change instead of grabbing on every pass, and on a new session with a
+// still desktop puts the frame it holds again (RepeatOnNewSession). The
+// thread opens, grabs and closes the caller's ScreenCapture: a GDI DC
+// belongs to the thread that got it, and so does the D3D11 device here.
+class CaptureThread {
 public:
     struct Counters {
         uint64_t grabs = 0, dropped = 0;
         double grabMs = 0, copyMs = 0;  // sums over `grabs`
     };
 
-    GdiCaptureThread() = default;
-    GdiCaptureThread(const GdiCaptureThread&) = delete;
-    GdiCaptureThread& operator=(const GdiCaptureThread&) = delete;
-    ~GdiCaptureThread() { stop(); }
+    CaptureThread() = default;
+    CaptureThread(const CaptureThread&) = delete;
+    CaptureThread& operator=(const CaptureThread&) = delete;
+    ~CaptureThread() { stop(); }
 
-    // Opens GDI capture on the new thread and returns once that has opened
-    // (true, `describe` for the log) or failed (false, `error`, the thread
-    // gone). keepSamples: every grab's time is kept for takeGrabSamples()
-    // (--video-bench only; the stream keeps sums).
-    bool start(int fps, bool captureBlt, bool keepSamples, std::string& describe, std::string& error) {
+    // Opens `cap` with `mode` on the new thread and returns once that has
+    // opened (true, `describe` for the log, backend()) or failed (false,
+    // `error`, the thread gone). `cap` is the thread's until stop(), which
+    // closes it; the caller keeps the object, so DDA's unusable mark (Auto
+    // then opens GDI) outlives the thread. keepSamples: every grab's time is
+    // kept for takeGrabSamples() (--video-bench only; the stream keeps sums).
+    bool start(jlh::ScreenCapture& cap, jlh::CaptureMode mode, int fps, bool keepSamples, std::string& describe,
+               std::string& error) {
+        cap_ = &cap;
+        mode_ = mode;
         interval_ = std::chrono::microseconds(1'000'000 / std::max(1, fps));
-        captureBlt_ = captureBlt;
         keepSamples_ = keepSamples;
         std::promise<bool> opened;
         std::future<bool> ok = opened.get_future();
@@ -1611,9 +1649,16 @@ public:
         return true;
     }
 
-    // Ends the thread, which closes its capture. Safe to call twice.
+    // "dda" or "gdi": what start() opened.
+    const std::string& backend() const { return backend_; }
+
+    // Ends the thread, which closes its capture. Safe to call twice. The
+    // thread's waits end at once (2026-11-29, review of #86): the pacing
+    // wait (up to one --fps interval) and DDA's readback poll; a grab that
+    // is running finishes first (a GDI BitBlt, or DDA's wait for a change,
+    // 100 ms at most).
     void stop() {
-        stop_ = true;
+        stop_.stop();
         if (thread_.joinable()) thread_.join();
         slot_.close();
     }
@@ -1622,10 +1667,10 @@ public:
     // (the buffer `g` held goes back to the capture thread). False when
     // none came before `deadline` or the thread has ended (lost() says why).
     // take(), newSession() and hasPicture(): the encode thread only.
-    bool take(GdiGrab& g, Clock::time_point deadline) { return feed_.take(g, deadline); }
+    bool take(Grab& g, Clock::time_point deadline) { return feed_.take(g, deadline); }
 
     // A new viewer session (a new AUTH, a takeover): a grab begun before
-    // this call, still in BitBlt or waiting in the slot, is never handed out,
+    // this call, still running or waiting in the slot, is never handed out,
     // and hasPicture() is false until take() returns a grab begun after it.
     void newSession() { feed_.newSession(); }
 
@@ -1633,8 +1678,10 @@ public:
     // encode thread encode the picture it converted from it.
     bool hasPicture() const { return feed_.picture(); }
 
-    // True once the thread ended on a capture error (desktop size changed,
-    // BitBlt failed): the caller stops this one and opens capture again.
+    // True once the thread ended on a capture error (GDI: desktop size
+    // changed, BitBlt failed; DDA: access lost on a mode change or a desktop
+    // switch, the device removed): the caller stops this one and opens
+    // capture again.
     bool lost(std::string& error) {
         std::lock_guard<std::mutex> l(m_);
         if (!lost_) return false;
@@ -1660,7 +1707,8 @@ public:
         return c;
     }
 
-    // keepSamples: each grab's BitBlt time since the last call, in ms.
+    // keepSamples: each grab's time since the last call, in ms (GDI: the
+    // BitBlt; DDA: the acquire, its wait for a change included).
     void takeGrabSamples(std::vector<double>& out) {
         std::lock_guard<std::mutex> l(m_);
         out.swap(grabSamples_);
@@ -1669,25 +1717,36 @@ public:
 
 private:
     void run(std::promise<bool>& opened) {
-        jlh::ScreenCapture cap;
-        cap.setGdiCaptureBlt(captureBlt_);
+        jlh::ScreenCapture& cap = *cap_;
         std::string err;
-        if (!cap.open(jlh::CaptureMode::Gdi, err)) {
+        cap.setStop(&stop_);  // DDA's readback poll ends at stop()
+        if (!cap.open(mode_, err)) {
+            cap.setStop(nullptr);
             openError_ = err;
             opened.set_value(false);
             return;
         }
         openDescribe_ = cap.describe();
+        backend_ = cap.backend();
+        const bool dda = backend_ == "dda";
+        // DDA waits in AcquireNextFrame for a change, one interval at most and
+        // never over 100 ms, so stop() and a new session are seen soon. GDI
+        // has no change signal: every pass grabs.
+        const int waitMs = dda ? int(std::clamp<int64_t>(interval_.count() / 1000, 1, 100)) : 0;
         opened.set_value(true);
-        GdiGrab work;
+        Grab work;
+        jlh::RepeatOnNewSession repeat;
         auto next = Clock::now();
-        while (!stop_) {
-            std::this_thread::sleep_until(next);  // at once when behind
-            if (stop_) break;
+        while (!stop_.stopped()) {
+            if (stop_.waitUntil(next)) break;  // at once when behind; ends at stop()
             const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
-            const int r = cap.acquire(0, f, err);
+            int r = cap.acquire(waitMs, f, err);
+            // DDA, nothing changed since the last frame, and none put under
+            // this epoch (a new session on a still desktop): that frame is
+            // the desktop now.
+            if (r == 0 && dda && repeat.wanted(epoch)) r = cap.repeat(f, err);
             const auto t1 = Clock::now();
             if (r < 0) {
                 std::lock_guard<std::mutex> l(m_);
@@ -1716,22 +1775,26 @@ private:
                     if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
                 }
                 slot_.put(work, epoch);
+                repeat.put(epoch);
             }
             next += interval_;
             const auto now = Clock::now();
-            if (next < now) next = now;  // behind (a grab slower than the interval): no catch-up burst
+            if (next < now) next = now;  // behind (a grab slower than the interval, or DDA's wait): no catch-up burst
         }
         cap.close();
+        cap.setStop(nullptr);  // the caller keeps `cap`; this flag goes with the thread
         slot_.close();
     }
 
-    jlh::LatestSlot<GdiGrab> slot_;
-    jlh::SessionFeed<GdiGrab> feed_{slot_};
+    jlh::LatestSlot<Grab> slot_;
+    jlh::SessionFeed<Grab> feed_{slot_};
     std::thread thread_;
-    std::atomic<bool> stop_{false};
+    jlh::StopFlag stop_;
+    jlh::ScreenCapture* cap_ = nullptr;
+    jlh::CaptureMode mode_ = jlh::CaptureMode::Auto;
     std::chrono::microseconds interval_{33'333};
-    bool captureBlt_ = true, keepSamples_ = false;
-    std::string openDescribe_, openError_;  // written before `opened` is set
+    bool keepSamples_ = false;
+    std::string openDescribe_, openError_, backend_;  // written before `opened` is set
     std::mutex m_;
     bool lost_ = false;
     std::string lostError_;
@@ -1746,11 +1809,11 @@ private:
 // --video-bench N (2026-11-29): the video loop's own work on this PC, N
 // seconds per pipeline, with nothing on the network: capture, NV12, the MF
 // encoder and the pacer's waits for the MR02 packets (the same token bucket
-// as VideoSender, no socket). With GDI it runs the serial loop the host had
-// before (grab, convert, encode, pace, one after another) and then the
-// threaded one, one bench.result line each; with DDA only the serial one,
-// which DDA keeps. The first frame of each (encoder open, IDR) is not
-// counted. Exit 0, 2 capture failed, 3 encoder failed, 4 no frame in 10 s.
+// as VideoSender, no socket). It runs the serial loop the host had before
+// (grab, convert, encode, pace, one after another) and then the threaded
+// one, one bench.result line each: with GDI, and since 2026-11-29 with DDA
+// too. The first frame of each (encoder open, IDR) is not counted. Exit 0,
+// 2 capture failed, 3 encoder failed, 4 no frame in 10 s.
 struct BenchStats {
     std::vector<double> grab, copy, nv12, enc, send, work, gap;
     uint64_t grabs = 0, dropped = 0, sent = 0;
@@ -1765,14 +1828,14 @@ double meanOf(const std::vector<double>& v) {
 }
 
 // One pipeline: the serial loop on `cap`, or the encode side of the threaded
-// one taking from `gdi`.
-int benchPhase(const Options& o, jlh::ScreenCapture* cap, GdiCaptureThread* gdi, BenchStats& s) {
+// one taking from `pipe`.
+int benchPhase(const Options& o, jlh::ScreenCapture* cap, CaptureThread* pipe, BenchStats& s) {
     const auto interval = std::chrono::microseconds(1'000'000 / o.fps);
     const auto length = std::chrono::seconds(o.videoBenchSeconds);
     jlh::MfH264Encoder enc;
     jlh::Pacer pacer(o.bitrateMbps);
     std::vector<uint8_t> nv12, au;
-    GdiGrab grab;
+    Grab grab;
     std::string err;
     uint64_t frameId = 1, frameIndex = 0;
     bool needKey = true, warm = false;
@@ -1787,10 +1850,10 @@ int benchPhase(const Options& o, jlh::ScreenCapture* cap, GdiCaptureThread* gdi,
         }
         jlh::CapturedFrame f;
         double grabMs = 0;
-        if (gdi) {
-            if (!gdi->take(grab, now0 + interval)) {
+        if (pipe) {
+            if (!pipe->take(grab, now0 + interval)) {
                 std::string lost;
-                if (gdi->lost(lost)) {
+                if (pipe->lost(lost)) {
                     logf("bench.capture FAIL lost %s", lost.c_str());
                     return 2;
                 }
@@ -1840,7 +1903,7 @@ int benchPhase(const Options& o, jlh::ScreenCapture* cap, GdiCaptureThread* gdi,
             return 3;
         }
         const auto ts = Clock::now();
-        nextTick = te + interval;  // as the stream: the next grab one interval after this encode started
+        nextTick = te + interval;  // as the serial stream did: the next grab one interval after this encode started
         if (au.empty()) continue;
         if (key) needKey = false;
         else if (needKey) continue;
@@ -1858,10 +1921,10 @@ int benchPhase(const Options& o, jlh::ScreenCapture* cap, GdiCaptureThread* gdi,
             // The first frame opened the encoder: timing starts after it.
             warm = true;
             start = prevSend = td;
-            if (gdi) {
-                gdi->takeCounters();
+            if (pipe) {
+                pipe->takeCounters();
                 std::vector<double> drop;
-                gdi->takeGrabSamples(drop);
+                pipe->takeGrabSamples(drop);
             }
             continue;
         }
@@ -1874,11 +1937,11 @@ int benchPhase(const Options& o, jlh::ScreenCapture* cap, GdiCaptureThread* gdi,
         prevSend = td;
     }
     s.seconds = msBetween(start, Clock::now()) / 1000.0;
-    if (gdi) {
-        const auto c = gdi->takeCounters();
+    if (pipe) {
+        const auto c = pipe->takeCounters();
         s.grabs = c.grabs;
         s.dropped = c.dropped;
-        gdi->takeGrabSamples(s.grab);
+        pipe->takeGrabSamples(s.grab);
         if (c.grabs) s.copy.assign(1, c.copyMs / double(c.grabs));  // the mean only
     }
     return 0;
@@ -1901,6 +1964,7 @@ void logBench(const char* pipeline, const std::string& backend, bool captureBlt,
 int runVideoBench(const Options& o) {
     jlh::ScreenCapture cap;
     cap.setGdiCaptureBlt(o.gdiCaptureBlt);
+    cap.setDdaOutput(o.captureOutput);
     std::string err;
     if (!cap.open(o.capture, err)) {
         logf("bench.capture FAIL %s", err.c_str());
@@ -1914,21 +1978,23 @@ int runVideoBench(const Options& o) {
     cap.close();  // on this thread, where it was opened
     if (rc) return rc;
     logBench("serial", backend, o.gdiCaptureBlt, serial);
-    if (backend != "gdi") {
-        logf("bench.skip pipeline=threaded reason=backend_%s (only GDI runs threaded)", backend.c_str());
-        return 0;
-    }
-    GdiCaptureThread gdi;
+    CaptureThread pipe;
     std::string describe;
-    if (!gdi.start(o.fps, o.gdiCaptureBlt, true, describe, err)) {
+    if (!pipe.start(cap, o.capture, o.fps, true, describe, err)) {
         logf("bench.capture FAIL %s", err.c_str());
         return 2;
     }
+    if (pipe.backend() != backend) logf("bench.capture threaded backend=%s %s", pipe.backend().c_str(), describe.c_str());
     BenchStats threaded;
-    rc = benchPhase(o, nullptr, &gdi, threaded);
-    gdi.stop();
+    rc = benchPhase(o, nullptr, &pipe, threaded);
+    // How long stop() waits for the capture thread (2026-11-29, review of
+    // #86): its pacing wait ends at once, so at most a grab that is running.
+    const auto stopT0 = Clock::now();
+    pipe.stop();
+    logf("bench.stop pipeline=threaded backend=%s fps=%d stop_ms=%.1f", pipe.backend().c_str(), o.fps,
+         msBetween(stopT0, Clock::now()));
     if (rc) return rc;
-    logBench("threaded", backend, o.gdiCaptureBlt, threaded);
+    logBench("threaded", pipe.backend(), o.gdiCaptureBlt, threaded);
     return 0;
 }
 
@@ -1937,32 +2003,38 @@ int runVideoBench(const Options& o) {
 void videoLoop(State& st) {
     const Options& o = st.opt;
     VideoSender sender(st);
-    jlh::ScreenCapture cap;
     jlh::MfH264Encoder enc;
     std::string err;
     std::vector<uint8_t> nv12, au;
     int srcW = 0, srcH = 0;
-    bool haveFrame = false, streaming = false, needKey = true, snapshotDone = o.snapshotPath.empty();
+    bool streaming = false, needKey = true, snapshotDone = o.snapshotPath.empty();
     int encodedBitrate = 0;
     const auto interval = std::chrono::microseconds(1'000'000 / o.fps);
-    auto nextTick = Clock::now();
     auto lastSend = Clock::now() - std::chrono::hours(1), lastKey = lastSend;
     auto statsAt = Clock::now() + std::chrono::seconds(1);
     auto streamStart = Clock::now();
-    uint64_t frameIndex = 0, nCaptured = 0, nEncoded = 0, nKeys = 0, nPackets = 0, nConverted = 0;
+    uint64_t frameIndex = 0, nEncoded = 0, nKeys = 0, nPackets = 0, nConverted = 0;
     uint64_t sendFailTotal = 0;
     double encMsSum = 0;
     jlh::DesktopRect desktop{};
     SessionView sv;
     uint64_t streamGen = 0, nSessionDrops = 0;
-    // GDI pipeline (2026-11-29): with GDI the grabs run on `gdi` and this
-    // thread converts, encodes and sends the newest; `cap` stays closed.
-    std::unique_ptr<GdiCaptureThread> gdi;
-    GdiGrab grab;
+    // Capture pipeline (GDI 2026-11-29, DDA 2026-11-29 later): the grabs run
+    // on `pipe` and this thread converts, encodes and sends the newest.
+    // `cap` is lent to each capture thread, which opens and closes it.
+    // After capture failed to open or was lost, `reopen` says when to try
+    // again; this thread keeps waking every 100 ms at most meanwhile, so a
+    // session that ends or a stop is seen.
+    jlh::ScreenCapture cap;
     cap.setGdiCaptureBlt(o.gdiCaptureBlt);
+    cap.setDdaOutput(o.captureOutput);
+    std::unique_ptr<CaptureThread> pipe;
+    Grab grab;
+    jlh::ReopenBackoff reopen;
+    auto reopenAt = Clock::now();
     // Per stats line: where a frame's time goes, and the gaps between sent
     // frames (the jitter the viewer sees).
-    double capMsSum = 0, nv12MsSum = 0, sendMsSum = 0;
+    double nv12MsSum = 0, sendMsSum = 0;
     std::vector<double> gaps;
     std::optional<Clock::time_point> prevSend;
 
@@ -1976,13 +2048,13 @@ void videoLoop(State& st) {
             if (streaming) {
                 logf("stream.idle reason=no_session");
                 streaming = false;
-                if (gdi) {
-                    gdi->stop();
-                    gdi.reset();
+                if (pipe) {
+                    pipe->stop();
+                    pipe.reset();
                 }
-                cap.close();
                 enc.close();
-                haveFrame = false;
+                reopen = jlh::ReopenBackoff{};  // the next session opens capture at once
+                reopenAt = Clock::now();
             }
             Sleep(100);
             continue;
@@ -1996,79 +2068,60 @@ void videoLoop(State& st) {
             }
             streaming = true;
             needKey = true;
-            if (gdi) {
-                // GDI: the new viewer's first IDR is encoded from a grab
-                // begun after this point, never from one begun before (still
-                // in BitBlt or waiting in the slot) nor from the picture
+            if (pipe) {
+                // The new viewer's first IDR is encoded from a grab begun
+                // after this point, never from one begun before (still
+                // running or waiting in the slot) nor from the picture
                 // converted for the session before.
-                gdi->newSession();
+                pipe->newSession();
             }
             streamGen = sv.s->generation;
             logf("stream.start viewer=%s:%u gen=%llu udp=%s", sv.s->peerIp.c_str(), unsigned(kVideoPort),
                  (unsigned long long)streamGen, sv.s->tags ? "tagged" : "no_taggers");
         }
-        if (!gdi && std::strcmp(cap.backend(), "none") == 0) {
-            if (!cap.open(o.capture, err)) {
-                logf("capture.open FAIL %s; retry in 1 s", err.c_str());
-                Sleep(1000);
+        if (!pipe) {
+            const auto now0 = Clock::now();
+            if (now0 < reopenAt) {
+                std::this_thread::sleep_for(std::min<Clock::duration>(reopenAt - now0, std::chrono::milliseconds(100)));
                 continue;
             }
-            if (std::strcmp(cap.backend(), "gdi") == 0) {
-                // GDI (--capture gdi, or Auto without DDA): the grabs move to
-                // their own thread. This GDI capture only said which backend
-                // Auto got; it closes here, on the thread that opened it.
-                const std::string describe = cap.describe();
-                cap.close();
-                auto t = std::make_unique<GdiCaptureThread>();
-                std::string unused;
-                if (!t->start(o.fps, o.gdiCaptureBlt, false, unused, err)) {
-                    logf("capture.open FAIL %s; retry in 1 s", err.c_str());
-                    Sleep(1000);
-                    continue;
-                }
-                gdi = std::move(t);
-                logf("capture.open backend=gdi %s pipeline=threaded", describe.c_str());
-            } else {
-                logf("capture.open backend=%s %s", cap.backend(), cap.describe().c_str());
+            auto t = std::make_unique<CaptureThread>();
+            std::string describe;
+            if (!t->start(cap, o.capture, o.fps, false, describe, err)) {
+                const auto wait = reopen.failed(err);
+                reopenAt = Clock::now() + wait;
+                if (reopen.shouldLog())
+                    logf("capture.open FAIL %s failures=%llu; retry in %lld ms", err.c_str(),
+                         (unsigned long long)reopen.failures(), (long long)wait.count());
+                continue;
             }
+            pipe = std::move(t);
+            logf("capture.open backend=%s %s pipeline=threaded", pipe->backend().c_str(), describe.c_str());
             needKey = true;
         }
 
-        // DDA: cap the rate (wait for the next tick), then take the newest
-        // desktop image (duplication accumulates changes) or wait for one.
-        // GDI: the newest grab from the capture thread, or wait for one.
+        // The newest grab from the capture thread, or wait for one.
         jlh::CapturedFrame f;
         int r = 0;
-        if (gdi) {
-            if (gdi->take(grab, Clock::now() + interval)) {
-                r = 1;
-                f = grab.frame();
-            } else {
-                std::string lost;
-                if (gdi->lost(lost)) {
-                    logf("capture.lost %s; reopening", lost.c_str());
-                    gdi->stop();
-                    gdi.reset();
-                    Sleep(100);
-                    continue;
-                }
-            }
+        if (pipe->take(grab, Clock::now() + interval)) {
+            r = 1;
+            f = grab.frame();
+            reopen.succeeded();
         } else {
-            const auto now0 = Clock::now();
-            if (now0 < nextTick) std::this_thread::sleep_until(nextTick);
-            const auto a0 = Clock::now();
-            r = cap.acquire(int(std::max<int64_t>(1, interval.count() / 1000)), f, err);
-            if (r < 0) {
-                logf("capture.lost %s; reopening", err.c_str());
-                cap.close();
-                Sleep(100);
+            std::string lost;
+            if (pipe->lost(lost)) {
+                pipe->stop();
+                pipe.reset();
+                const auto wait = reopen.failed(lost);
+                reopenAt = Clock::now() + wait;
+                if (reopen.shouldLog())
+                    logf("capture.lost %s failures=%llu; reopening in %lld ms", lost.c_str(),
+                         (unsigned long long)reopen.failures(), (long long)wait.count());
                 continue;
             }
-            if (r == 1) capMsSum += msBetween(a0, Clock::now());
         }
         if (r == 1) {
-            if (!gdi) ++nCaptured;  // GDI: the capture thread counts its grabs
-            const jlh::DesktopRect dr = gdi ? grab.desktop : cap.desktopRect();
+            const jlh::DesktopRect dr = grab.desktop;
             if (dr.left != desktop.left || dr.top != desktop.top || dr.width != desktop.width ||
                 dr.height != desktop.height) {
                 desktop = dr;
@@ -2087,7 +2140,6 @@ void videoLoop(State& st) {
             jlh::bgraToNv12(f.bgra, f.width, f.height, f.stride, nv12.data(), w, h);
             nv12MsSum += msBetween(c0, Clock::now());
             ++nConverted;
-            haveFrame = true;
             st.streamW = w;
             st.streamH = h;
             if (!snapshotDone && Clock::now() - streamStart > std::chrono::seconds(10)) {
@@ -2096,7 +2148,7 @@ void videoLoop(State& st) {
                      writeBmp(o.snapshotPath, f) ? "written" : "FAILED", f.width, f.height);
             }
         }
-        if (gdi ? !gdi->hasPicture() : !haveFrame) continue;  // GDI: a picture of this session
+        if (!pipe->hasPicture()) continue;  // a picture of this session
         const auto now = Clock::now();
         const bool keyAsked = st.keyframeRequested.load() && now - lastKey >= std::chrono::milliseconds(kKeyframeMinGapMs);
         const bool stale = now - lastSend >= std::chrono::milliseconds(kStaticRefreshMs);
@@ -2129,7 +2181,6 @@ void videoLoop(State& st) {
             continue;
         }
         encMsSum += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        nextTick = t0 + interval;
         if (au.empty()) continue;
         if (key) { ++nKeys; lastKey = Clock::now(); needKey = false; }
         else if (needKey) continue;  // nothing but a keyframe may start a stream
@@ -2159,19 +2210,14 @@ void videoLoop(State& st) {
             statsAt = Clock::now() + std::chrono::seconds(1);
             const uint64_t sendFail = sender.takeFailed();
             sendFailTotal += sendFail;
-            // 2026-11-29: the GDI pipeline's numbers, after backend= so the
-            // fields before it read as they did. capture_ms is the BitBlt
+            // 2026-11-29: the capture pipeline's numbers, after backend= so
+            // the fields before it read as they did. capture_ms is the BitBlt
             // (GDI) or the acquire, its wait for a new frame included (DDA);
-            // copy_ms is GDI's copy out of the DIB section.
-            double capMs = nCaptured ? capMsSum / double(nCaptured) : 0.0, copyMs = 0;
-            uint64_t capDropped = 0;
-            if (gdi) {
-                const auto c = gdi->takeCounters();
-                nCaptured = c.grabs;
-                capMs = c.grabs ? c.grabMs / double(c.grabs) : 0.0;
-                copyMs = c.grabs ? c.copyMs / double(c.grabs) : 0.0;
-                capDropped = c.dropped;
-            }
+            // copy_ms is the copy out of the DIB section or staging texture.
+            const auto c = pipe->takeCounters();
+            const uint64_t nCaptured = c.grabs, capDropped = c.dropped;
+            const double capMs = c.grabs ? c.grabMs / double(c.grabs) : 0.0;
+            const double copyMs = c.grabs ? c.copyMs / double(c.grabs) : 0.0;
             const double gapMax = gaps.empty() ? 0.0 : *std::max_element(gaps.begin(), gaps.end());
             const double gapP50 = jlh::percentile(gaps, 0.5), gapP90 = jlh::percentile(gaps, 0.9);
             logf("stats size=%dx%d source=%dx%d capture_fps=%.1f sent_fps=%.1f mbps=%.2f keyframes=%llu "
@@ -2215,18 +2261,17 @@ void videoLoop(State& st) {
                  (unsigned long long)st.audioRequests.load(), (unsigned long long)st.audioIgnored.load(),
                  (unsigned long long)st.audioPackets.load(), (unsigned long long)st.audioSendFail.load(),
                  (unsigned long long)st.audioSessionDrops.load(), (unsigned long long)st.audioEncodeErr.load(),
-                 (unsigned long long)st.audioDeviceChanges.load(), gdi ? "gdi" : cap.backend(),
-                 gdi ? "threaded" : "serial", capMs, copyMs, nConverted ? nv12MsSum / double(nConverted) : 0.0,
+                 (unsigned long long)st.audioDeviceChanges.load(), pipe->backend().c_str(),
+                 "threaded", capMs, copyMs, nConverted ? nv12MsSum / double(nConverted) : 0.0,
                  nEncoded ? sendMsSum / double(nEncoded) : 0.0, gapP50, gapP90, gapMax,
                  (unsigned long long)capDropped);
-            nCaptured = nEncoded = nKeys = nPackets = nConverted = 0;
-            encMsSum = capMsSum = nv12MsSum = sendMsSum = 0;
+            nEncoded = nKeys = nPackets = nConverted = 0;
+            encMsSum = nv12MsSum = sendMsSum = 0;
             gaps.clear();
         }
     }
-    if (gdi) gdi->stop();
+    if (pipe) pipe->stop();
     enc.close();
-    cap.close();
 }
 
 SOCKET listenOn(const in_addr& addr, uint16_t port, int type) {
@@ -2277,11 +2322,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "JerisLinkHost: %s\n", err.c_str());
         std::fprintf(stderr,
                      "usage: JerisLinkHost [--bind <tailnet ip>] [--fps N] [--bitrate Mbps] [--max-size WxH] "
-                     "[--capture auto|dda|gdi] [--gdi-captureblt on|off] [--log file] [--seconds N] "
+                     "[--capture auto|dda|gdi] [--capture-output N|\\\\.\\DISPLAYn] [--gdi-captureblt on|off] [--log file] [--seconds N] "
                      "[--snapshot file.bmp] [--no-audio]\n"
                      "       JerisLinkHost --connection-settings\n"
-                     "       JerisLinkHost --probe [--capture ...] [--snapshot file.bmp]\n"
-                     "       JerisLinkHost --video-bench N [--capture ...] [--gdi-captureblt on|off] [--fps N] [--bitrate Mbps] "
+                     "       JerisLinkHost --probe [--capture ...] [--capture-output ...] [--snapshot file.bmp]\n"
+                     "       JerisLinkHost --video-bench N [--capture ...] [--capture-output ...] [--gdi-captureblt on|off] [--fps N] [--bitrate Mbps] "
                      "[--max-size WxH]\n"
                      "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n");
         return 64;
