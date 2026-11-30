@@ -97,8 +97,9 @@ std::string queryDisplayPaths(std::vector<DisplayPath>& out) {
         d.target.adapterLuid = luidOf(p.targetInfo.adapterId);
         d.target.id = p.targetInfo.id;
         d.target.monitor = narrow(tn.monitorDevicePath);
-        // Set only with edidIdsValid (review of #86 r3): when the path is
-        // empty, these say which monitor is on the target.
+        // Set only with edidIdsValid (review of #86 r3). They name the
+        // model, not the monitor: compared along with the path, never
+        // instead of it (review of #86 r4).
         d.target.edidIds = tn.flags.edidIdsValid != 0;
         if (d.target.edidIds) {
             d.target.edidManufacturer = tn.edidManufactureId;

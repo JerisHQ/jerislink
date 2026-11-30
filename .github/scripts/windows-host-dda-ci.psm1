@@ -87,9 +87,9 @@ function Test-BenchStop {
 # The monitors output $Index is shown on, from a probe.outputs line, as
 # '0x69cc:4357 monitor="..." edid=none' one each, ending in
 # ' target_identity=none' when the target names no monitor (no device path,
-# no EDID ids; review of #86 r3); none for target=none. Throws on a target=
-# field it does not understand or one whose target_identity= does not
-# follow from it.
+# whatever its EDID ids; reviews of #86 r3 and r4); none for target=none.
+# Throws on a target= field it does not understand or one whose
+# target_identity= does not follow from it.
 function Get-OutputTargets {
   param(
     [Parameter(Mandatory)][string]$Line,
@@ -104,7 +104,7 @@ function Get-OutputTargets {
   $fields = [regex]::Matches($seg[0], ' target=(?!none( |$))').Count
   if ($fields -ne $targets.Count) { throw "output $Index has a target= field not understood: $($seg[0])" }
   foreach ($t in $targets) {
-    if ($t.Contains(' monitor="" edid=none') -ne $t.EndsWith(' target_identity=none')) {
+    if ($t.Contains(' monitor="" ') -ne $t.EndsWith(' target_identity=none')) {
       throw "output $Index target_identity= does not follow from the target: $t"
     }
   }
@@ -116,7 +116,7 @@ function Get-OutputTargets {
 
 # The "DDA output pinned to its monitor" step, --probe --capture dda
 # --capture-output 0: output 0 shown on one monitor that its target
-# identifies (a device path or EDID ids) opens and is pinned to it; on
+# identifies (a device path) opens and is pinned to it; on
 # none or several (cloned) it is refused with targets=N, on one whose
 # target names no monitor with targets=1 target_identity=none. Status
 # pinned (Target), refused (Targets, Identity: $false for that last case)

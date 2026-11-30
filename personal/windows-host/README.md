@@ -71,9 +71,10 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   `capture.open` line says which one was opened (`output="\\.\DISPLAY2"
   index=1 outputs=2 luid=0x1c3d4 target=0x1c3d4:4357 monitor="..."
   edid=... pinned`). The target id names the connector, not the monitor
-  on it: the monitor is known by its device path or, without one, by its
-  EDID ids; a target with neither is logged with `target_identity=none`
-  (2026-11-30). The output is looked up once, on the first open that finds
+  on it: the monitor is known by its device path only; a target without
+  one is logged with `target_identity=none` (2026-11-30). The EDID ids
+  name a model, not one monitor, so they are compared along with the
+  path but never stand in for it. The output is looked up once, on the first open that finds
   it on exactly one monitor known that way, and kept (pinned) until the
   host exits: every reopen after that opens that output only, known by its
   device name on the adapter with the same LUID, shown on that same
@@ -88,14 +89,16 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   not pinned and fails with `want=... targets=0` or `targets=2`, as it
   does when the monitors could not be read (then the `--probe` log has
   `probe.outputs targets FAIL display_config.query err=N`); one on a
-  target that names no monitor (empty device path, no EDID ids) is not
+  target that names no monitor (empty device path, EDID ids or not) is not
   pinned or reopened either and fails with `targets=1
   target_identity=none`, so such an output is never captured with
   `--capture-output`. If the output
   comes back under another device name, on another adapter LUID or on
   another monitor, restart the host. For a virtual
   display such as Parsec VDD: the display has to be plugged in by
-  something else (the host neither adds nor keeps one). The pointer
+  something else (the host neither adds nor keeps one), and whether
+  Windows gives its target a device path has not been checked: without one
+  `--capture-output` refuses it (`target_identity=none`). The pointer
   lands on the captured output, as it did on the first one (its desktop
   rectangle, on the virtual desktop).
 - `--gdi-captureblt on|off` (GDI capture only): `on`, the default, is the

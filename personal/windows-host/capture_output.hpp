@@ -83,36 +83,47 @@ inline std::string luidText(uint64_t v) {
 // the same adapter the same source can be put on another monitor.
 //
 // The target LUID and id name the connector (the output end), not what is
-// plugged into it (review of #86 r3). Which monitor is on it is known by
-// its device path (the monitor's PnP device: its EDID manufacturer and
-// product, "PSCCDD0", and an instance that ends in the target id, UID4357)
-// or, when the path is empty, by the EDID manufacturer and product codes
-// Windows read from the monitor itself (DISPLAYCONFIG_TARGET_DEVICE_NAME
-// edidManufactureId and edidProductCodeId, valid only with
-// flags.edidIdsValid). On the same connector these tell one monitor model
-// from another as the path does; two monitors of one model on one connector
-// most likely look the same to both (neither holds a serial number). Not
-// used: connectorInstance and outputTechnology describe the
-// connector, as the target id does, and monitorFriendlyDeviceName is a name
-// (from the EDID's model name, or the driver's, or empty for a forced
-// target), not a code.
+// plugged into it (review of #86 r3). The monitor on it is known only by
+// its device path, the monitor's PnP device interface (review of #86 r4):
+// "\\?\DISPLAY#PSCCDD0#4&2c3d&0&UID4357#{...}". A target with an empty path
+// names no monitor (target_identity=none) and is never pinned or opened
+// again, whatever else it has.
+//
+// The EDID manufacturer and product codes (edidManufactureId and
+// edidProductCodeId, valid only with flags.edidIdsValid) name a model, not
+// one monitor: on the same connector another monitor of that model gives
+// the same codes. They are kept and compared too, so a target whose path
+// stays while its codes change is not the same, but they never stand in
+// for the path. DISPLAYCONFIG_TARGET_DEVICE_NAME has no serial number, and
+// the ways Windows gives one (the EDID stored with the monitor's device,
+// WMI's WmiMonitorID) start from that same monitor device, so with no path
+// there is no serial either. connectorInstance and outputTechnology
+// describe the connector, as the target id does; monitorFriendlyDeviceName
+// is a display name. None of them says which monitor.
+//
+// The path itself is the model plus the connector (its instance ends in
+// the target id, UID4357), so two monitors of one model swapped on one
+// connector most likely give the same path and are taken as the same.
 struct DisplayTarget {
     uint64_t adapterLuid = 0;  // DISPLAYCONFIG_PATH_TARGET_INFO.adapterId
     uint32_t id = 0;           // .id: the target (connector) on that adapter
     std::string monitor;       // DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath, maybe empty
     bool edidIds = false;           // .flags.edidIdsValid
-    uint16_t edidManufacturer = 0;  // .edidManufactureId as Windows gives it; 0 without edidIds
+    // .edidManufactureId as Windows gives it, the EDID's two bytes swapped
+    // ("MSH" is 0x3668 in the EDID, 0x6836 here); 0 without edidIds.
+    uint16_t edidManufacturer = 0;
     uint16_t edidProduct = 0;       // .edidProductCodeId; 0 without edidIds
 };
 
-// Whether the monitor on the target is known: a device path or EDID ids.
-// A target with neither (forced, or a driver that gives no monitor) is a
-// connector with any monitor, or none, on it.
-inline bool identifiesMonitor(const DisplayTarget& t) { return !t.monitor.empty() || t.edidIds; }
+// Whether the target says which monitor is on it: a device path. Without
+// one (forced, a driver that gives no monitor device, or EDID codes only)
+// it is a connector with any monitor of that model, or any monitor, or
+// none, on it.
+inline bool identifiesMonitor(const DisplayTarget& t) { return !t.monitor.empty(); }
 
 // The same target with the same monitor on it: the same device path
 // (case-blind) and the same EDID ids, or both without. False when either
-// target does not say which monitor is on it.
+// target has no device path.
 inline bool sameTarget(const DisplayTarget& a, const DisplayTarget& b) {
     return identifiesMonitor(a) && identifiesMonitor(b) && a.adapterLuid == b.adapterLuid && a.id == b.id &&
            upperAscii(a.monitor) == upperAscii(b.monitor) && a.edidIds == b.edidIds &&
@@ -120,8 +131,8 @@ inline bool sameTarget(const DisplayTarget& a, const DisplayTarget& b) {
 }
 
 // 0x1c3d4:4357 monitor="\\?\DISPLAY#..." edid=0x...:0x... (the two codes as
-// Windows gives them, in hex), or with neither:
-// 0x1c3d4:4357 monitor="" edid=none target_identity=none
+// Windows gives them, in hex; edid=none without), and with no path:
+// 0x1c3d4:4357 monitor="" edid=... target_identity=none
 inline std::string targetText(const DisplayTarget& t) {
     std::string s = luidText(t.adapterLuid) + ":" + std::to_string(t.id) + " monitor=\"" + t.monitor + "\" edid=";
     s += t.edidIds ? luidText(t.edidManufacturer) + ":" + luidText(t.edidProduct) : std::string("none");
@@ -212,8 +223,8 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // holds the monitor too: the one target the output was shown on when it was
 // pinned (DisplayTarget: target LUID, target id, monitor device path, EDID
 // ids). An output is pinned only while it is shown on exactly one monitor
-// that its target identifies (identifiesMonitor(): a device path or EDID
-// ids; review of #86 r3), and opened again only while it is shown on exactly
+// that its target identifies (identifiesMonitor(): a device path; reviews
+// of #86 r3 and r4), and opened again only while it is shown on exactly
 // that one; on none, on another, on more than one (cloned), or on a target
 // that does not say which monitor is on it, the open fails with
 // dda.no_output and the caller waits and tries again. The pin lasts until
