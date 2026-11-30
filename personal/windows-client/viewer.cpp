@@ -38,6 +38,7 @@
 #include "mouse_buttons.hpp"
 #include "video_worker.hpp"
 #include "audio_player.hpp"
+#include "av_sync.hpp"
 #include "ui_theme.hpp"
 #include "ui_overlay.hpp"
 #include "file_panel.hpp"
@@ -6673,8 +6674,13 @@ static int appMain(int argc, char** argv) {
         rcfg.nack = nackEnabled;
         if (gConnectionInfo.rttMs > 0) rcfg.defaultRttMs = gConnectionInfo.rttMs;
         jl::ReceiverHooks hooks;
+        // A/V sync (2026-11-30): the receiver names a frame's capture time
+        // (MR02 flag 0x08) right before submitting it; it rides with the
+        // frame to the decode thread.
+        uint64_t submitCaptureUs = 0;
+        hooks.captureTime = [&submitCaptureUs](uint64_t, uint64_t captureUs) { submitCaptureUs = captureUs; };
         hooks.submit = [&](uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) {
-            videoWorker.pushFrame(fid, frame, discontinuity, keyFrame);
+            videoWorker.pushFrame(fid, frame, discontinuity, keyFrame, std::exchange(submitCaptureUs, 0));
         };
         hooks.resetForNewStream = [&] { videoWorker.pushReset(); };
         hooks.requestKeyframe = [] { if (gMouseMoveUdp) gMouseMoveUdp->requestKeyframe(); };
@@ -6691,6 +6697,16 @@ static int appMain(int argc, char** argv) {
         auto lastPing = start - std::chrono::seconds(1);
         auto lastAudioRequest = start;
         auto lastAudioStats = start;
+        // A/V sync (2026-11-30, av_sync.hpp): every 250 ms the decode and
+        // playout samples go to the controller; every 2 s it may move the
+        // extra audio delay. --av-sync off: measured and logged only.
+        jl::avsync::Controller avSync(o.avSync == "on");
+        auto lastAvSync = start;
+        std::vector<int64_t> avSyncSamples;
+        const jl::audio::AudioPlayer* avSyncPlayer = nullptr;  // the player the delay was last set on
+        bool avSyncMeasuredOnce = false;
+        uint64_t prevCaptureTimed = 0;
+        logLine("av_sync=" + o.avSync + " max_extra_ms=150 window_ms=2000 deadband_ms=15");
         uint64_t lastAudioPayloadBytes = 0;
         auto lastStats = start;
         bool gotAny = false;
@@ -6988,9 +7004,43 @@ static int appMain(int argc, char** argv) {
                    << " last_reopen=\"" << a.lastReopenReason << "\""
                    << " muted=" << (a.muted ? "yes" : "no")
                    << " volume=" << a.volumePercent
-                   << " session_volume=" << (a.sessionVolume ? "yes" : "no");
+                   << " session_volume=" << (a.sessionVolume ? "yes" : "no")
+                   << " sync_ms=" << a.jb.syncMs << " sync_pending_ms=" << a.jb.syncPendingMs
+                   << " sync_frames_added=" << a.jb.syncFramesAdded
+                   << " sync_frames_removed=" << a.jb.syncFramesRemoved;
                 logLine(as.str());
                 lastAudioStats = now;
+            }
+            if (now - lastAvSync >= std::chrono::milliseconds(250)) {
+                lastAvSync = now;
+                avSyncSamples.clear();
+                videoWorker.takeSyncSamples(avSyncSamples);  // drained even without audio
+                if (audio) {
+                    if (audio.get() != avSyncPlayer) {
+                        // A new player (start, renegotiation) starts with no delay.
+                        avSyncPlayer = audio.get();
+                        audio->setSyncDelayMs(avSync.extraMs());
+                    }
+                    avSync.noteVideo(avSyncSamples);
+                    avSyncSamples.clear();
+                    audio->takeSyncSamples(avSyncSamples);
+                    avSync.noteAudio(avSyncSamples);
+                }
+                bool windowDone = false;
+                const auto w = avSync.update(msSince(now), windowDone);
+                if (windowDone && w.changed && audio) audio->setSyncDelayMs(w.extraMs);
+                if (windowDone && (w.changed || (w.measured && !avSyncMeasuredOnce))) {
+                    avSyncMeasuredOnce = true;
+                    std::ostringstream vs;
+                    vs << std::fixed << std::setprecision(1)
+                       << "av_sync." << (w.changed ? "change" : "first")
+                       << " skew_ms=" << w.skewMs
+                       << " video_ms=" << w.videoMs << " audio_ms=" << w.audioMs  // clock offset included
+                       << " extra_ms=" << w.extraMs
+                       << " video_samples=" << w.video << " audio_samples=" << w.audio
+                       << " apply=" << (avSync.applying() ? "on" : "off");
+                    logLine(vs.str());
+                }
             }
             if (abrEnabled && now - lastReport >= std::chrono::milliseconds(250)) {
                 const auto& st = receiver.stats();
@@ -7085,7 +7135,11 @@ static int appMain(int argc, char** argv) {
                      << " input_queue_ms_max=" << jl::receiverPercentile(gInputQueueWindowMs, 100)
                      << " input_events=" << gInputQueueWindowMs.size()
                      << " input_delivery_ms_max=" << gInputDeliveryWindowMaxMs
-                     << " loop_modal_ms=" << gModal.takeWindowMs();
+                     << " loop_modal_ms=" << gModal.takeWindowMs()
+                     << " capture_timed_frames=" << (st.framesCaptureTimed - prevCaptureTimed)
+                     << " av_sync_skew_ms=" << avSync.lastSkewMs()
+                     << " av_sync_extra_ms=" << avSync.extraMs();
+                prevCaptureTimed = st.framesCaptureTimed;
                 logLine(line.str());
                 gInputDeliveryWindowMaxMs = 0.0;
                 decodeWindowMs.clear();
@@ -7326,6 +7380,15 @@ static int appMain(int argc, char** argv) {
                 << " audio_decode_errors=" << audioStats.jb.decodeErrors
                 << " audio_drift_inserted=" << audioStats.jb.driftInserted
                 << " audio_drift_dropped=" << audioStats.jb.driftDropped
+                << " audio_sync_ms=" << audioStats.jb.syncMs
+                << " audio_sync_frames_added=" << audioStats.jb.syncFramesAdded
+                << " audio_sync_frames_removed=" << audioStats.jb.syncFramesRemoved
+                << " av_sync=" << o.avSync
+                << " av_sync_windows_measured=" << avSync.measured()
+                << " av_sync_changes=" << avSync.changes()
+                << " av_sync_extra_ms=" << avSync.extraMs()
+                << " av_sync_last_skew_ms=" << avSync.lastSkewMs()
+                << " frames_capture_timed=" << rst.framesCaptureTimed
                 << " audio_lost=" << audioStats.jb.lost
                 << " audio_late=" << audioStats.jb.late
                 << " audio_duplicates=" << audioStats.jb.duplicates

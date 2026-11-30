@@ -654,6 +654,35 @@ static void testBroker() {
     CHECK(replacedLine && policyLine && blockedLine);
 }
 
+// 2026-11-30 (MR02 capture time): the generation a control connection
+// announces. After a takeover the old connection has none, so its late
+// VIDEO_CONFIG cannot speak for the next viewer; another channel, an
+// unknown token and a voided connection have none either.
+static void testAnnouncedGeneration() {
+    SessionBroker b(portableTags(), [](const std::string&) {});
+    const auto pol = b.policyGeneration();
+    const auto noClose = [](CloseReason) {};
+    CHECK(!b.announcedGeneration(1));
+    auto a = b.admit("100.64.0.1", Channel::Control, keyOf(1), sidOf(1), std::nullopt, false, pol, noClose);
+    CHECK(a.refused == SessionBroker::Refusal::None);
+    CHECK(b.announcedGeneration(a.token) == std::optional<uint64_t>(1));
+    auto clip = b.admit("100.64.0.1", Channel::Clipboard, std::nullopt, std::nullopt, sidOf(1), false, pol, noClose);
+    CHECK(clip.refused == SessionBroker::Refusal::None && !b.announcedGeneration(clip.token));
+    auto bb = b.admit("100.64.0.2", Channel::Control, keyOf(2), sidOf(2), std::nullopt, false, pol, noClose);
+    CHECK(bb.refused == SessionBroker::Refusal::None);
+    CHECK(!b.announcedGeneration(a.token));  // voided by the takeover, still open
+    CHECK(b.announcedGeneration(bb.token) == std::optional<uint64_t>(2));
+    CHECK(!b.announcedGeneration(bb.token + 1000));
+    b.flushClosesForTest();
+    b.end(a.token);
+    b.end(clip.token);
+    CHECK(b.announcedGeneration(bb.token) == std::optional<uint64_t>(2));
+    b.voidAll(CloseReason::Policy, true);
+    CHECK(!b.announcedGeneration(bb.token));
+    b.flushClosesForTest();
+    b.end(bb.token);
+}
+
 // The Mac r11 whileLive rule, for input (host_main.cpp wires it the same
 // way): a void (a takeover, a password or whitelist change, a block) runs
 // SessionBroker::onVoid before it returns, which retires the input owner
@@ -2603,6 +2632,7 @@ int main(int argc, char** argv) {
     testGuardGlobalAndLists();
     testGuardUnpersisted();
     testBroker();
+    testAnnouncedGeneration();
     testVoidRetiresOwner();
     testUdpChecks(vs);
     testFailureLog();

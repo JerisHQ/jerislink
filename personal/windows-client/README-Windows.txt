@@ -89,6 +89,12 @@ Jerislink.exe --bind-ip <local-tailscale-ipv4> --source-ip <mac-tailscale-ipv4>
 Jerislink.exe --codec h264 --bitrate-mbps 25
 Jerislink.exe --codec hevc --bitrate-mbps 18
 Jerislink.exe --codec auto --bitrate-mbps 0
+Jerislink.exe --av-sync off
+
+--av-sync (default on): a Windows host that stamps its video with the capture
+time lets the viewer delay the sound by 0 to 150 ms so it lines up with the
+picture. Off only measures and logs it. The macOS host sends no capture time,
+so with it nothing changes.
 
 Send to JerisLink (Windows -> Mac)
 ----------------------------------
@@ -124,4 +130,6 @@ debug-only diagnostics: with CPU decoding, the first frame is also saved as
 
 Status
 ------
-Pre-1.0 private build. MR02 transport remains frozen for regression compatibility.
+Pre-1.0 private build. MR02 transport remains frozen for regression compatibility;
+its one extension, the capture time (flag 0x08), is sent only to a viewer that
+asks for it.

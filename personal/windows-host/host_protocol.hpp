@@ -27,33 +27,116 @@ namespace jlh {
 constexpr size_t kMr02HeaderBytes = 20;
 constexpr size_t kDefaultPacketBytes = 1200;  // the macOS host's default
 constexpr uint8_t kMr02Key = 0x01, kMr02Last = 0x02;
+// 2026-11-30, MR02 capture time: flag 0x08 says 8 more header bytes follow
+// the usual 20, the frame's capture time on the host, in microseconds of
+// the host's QueryPerformanceCounter clock, big-endian u64: the clock MRA1
+// audio stamps its capture times with (audio_wasapi.cpp), so the viewer can
+// line the two up. `len` stays the payload length, the version byte stays
+// 1, and every packet of a frame carries the same time. Sent only to a
+// viewer whose VIDEO_CONFIG set caps 0x10 (kViewerCapCaptureTime): a viewer
+// that did not reads n - 20 as the payload length and would drop these
+// packets as malformed. (0x04 is the macOS host's retransmit flag.)
+constexpr uint8_t kMr02CaptureTime = 0x08;
+constexpr size_t kMr02CaptureTimeBytes = 8;
 
 // Splits one Annex B access unit into MR02 datagrams. packetBytes is the
-// whole datagram (header included), as on the macOS host.
+// whole datagram (header included), as on the macOS host. captureUs: 0
+// sends the 20-byte header of before; anything else the 28-byte one with
+// flag 0x08 (above), in the same packetBytes.
 inline std::vector<std::vector<uint8_t>> packetizeMr02(uint64_t frameId, const uint8_t* data, size_t n, bool keyFrame,
-                                                     size_t packetBytes = kDefaultPacketBytes) {
+                                                     size_t packetBytes = kDefaultPacketBytes,
+                                                     uint64_t captureUs = 0) {
     std::vector<std::vector<uint8_t>> out;
-    if (packetBytes <= kMr02HeaderBytes || n == 0) return out;
-    const size_t cap = packetBytes - kMr02HeaderBytes;
+    const size_t header = kMr02HeaderBytes + (captureUs ? kMr02CaptureTimeBytes : 0);
+    if (packetBytes <= header || n == 0) return out;
+    const size_t cap = packetBytes - header;
     const size_t count = (n + cap - 1) / cap;
     if (count > 0xFFFF) return out;  // larger than the format can carry
     out.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const size_t off = i * cap;
         const size_t len = std::min(cap, n - off);
-        std::vector<uint8_t> p(kMr02HeaderBytes + len);
+        std::vector<uint8_t> p(header + len);
         p[0] = 'M'; p[1] = 'R'; p[2] = '0'; p[3] = '2';
         p[4] = 1;
-        p[5] = uint8_t((keyFrame ? kMr02Key : 0) | (i + 1 == count ? kMr02Last : 0));
+        p[5] = uint8_t((keyFrame ? kMr02Key : 0) | (i + 1 == count ? kMr02Last : 0) |
+                       (captureUs ? kMr02CaptureTime : 0));
         for (int b = 0; b < 8; ++b) p[6 + b] = uint8_t(frameId >> (56 - 8 * b));
         p[14] = uint8_t(i >> 8); p[15] = uint8_t(i);
         p[16] = uint8_t(count >> 8); p[17] = uint8_t(count);
         p[18] = uint8_t(len >> 8); p[19] = uint8_t(len);
-        std::memcpy(p.data() + kMr02HeaderBytes, data + off, len);
+        if (captureUs)
+            for (int b = 0; b < 8; ++b) p[kMr02HeaderBytes + b] = uint8_t(captureUs >> (56 - 8 * b));
+        std::memcpy(p.data() + header, data + off, len);
         out.push_back(std::move(p));
     }
     return out;
 }
+
+// QueryPerformanceCounter ticks to microseconds, without the overflow of
+// ticks * 1'000'000 (the formula of the audio clock, LoopbackSource::nowUs).
+inline uint64_t qpcTicksToUs(uint64_t ticks, uint64_t freq) {
+    if (freq == 0) return 0;
+    return ticks / freq * 1'000'000 + ticks % freq * 1'000'000 / freq;
+}
+
+// The capture time of each picture given to the encoder, by its sample
+// time, until the encoder hands that picture back (take). The MF encoder
+// runs one in, one out in low-latency mode; a held frame or a skipped one
+// still finds its own time, or none (0), never a neighbour's.
+class CaptureTimeQueue {
+public:
+    static constexpr size_t kMax = 16;
+    void push(int64_t sampleTime, uint64_t captureUs) {
+        if (q_.size() == kMax) q_.erase(q_.begin());
+        q_.push_back({sampleTime, captureUs});
+    }
+    // The time pushed for sampleTime (0: none), forgetting it and every
+    // older entry.
+    uint64_t take(int64_t sampleTime) {
+        uint64_t us = 0;
+        size_t drop = 0;
+        for (size_t i = 0; i < q_.size(); ++i) {
+            if (q_[i].first > sampleTime) break;
+            if (q_[i].first == sampleTime) us = q_[i].second;
+            drop = i + 1;
+        }
+        q_.erase(q_.begin(), q_.begin() + std::ptrdiff_t(drop));
+        return us;
+    }
+    void clear() { q_.clear(); }
+    size_t size() const { return q_.size(); }
+
+private:
+    std::vector<std::pair<int64_t, uint64_t>> q_;
+};
+
+// Whether the viewer of a session reads MR02 capture times (VIDEO_CONFIG
+// caps 0x10). The control thread notes it for the session generation its
+// connection announces (SessionBroker::announcedGeneration, read under the
+// lock a takeover moves it under); the encode thread asks per frame for the
+// session it sends to. A note for an older generation never replaces a
+// newer one, so a VIDEO_CONFIG that raced a takeover cannot speak for the
+// next viewer, which gets plain MR02 until its own VIDEO_CONFIG says
+// otherwise.
+class CaptureTimeOptIn {
+public:
+    void note(uint64_t generation, bool reads) {
+        std::lock_guard<std::mutex> g(m_);
+        if (generation < generation_) return;
+        generation_ = generation;
+        reads_ = reads;
+    }
+    bool reads(uint64_t generation) const {
+        std::lock_guard<std::mutex> g(m_);
+        return reads_ && generation_ == generation;
+    }
+
+private:
+    mutable std::mutex m_;
+    uint64_t generation_ = 0;
+    bool reads_ = false;
+};
 
 // Token bucket in front of the video socket (the macOS host's UDPPacing):
 // rate = min(400, max(40, 4 x bitrate)) Mbit/s, 32 KB burst.
@@ -216,6 +299,12 @@ inline const char* slotRefusalName(ConnectionSlots::Taken t) {
 // close the connection, or a read-only view never reconnects).
 constexpr uint8_t kViewerCapHostInfo = 0x08;
 constexpr uint8_t kAckExtHostInfo = 0x01;  // ACK payload [10]: one MRC1 0x06 HOST_INFO follows
+// 2026-11-30: caps 0x10 says "this viewer reads MR02 capture times" (flag
+// 0x08, kMr02CaptureTime). Only then, and only on an accepted VIDEO_CONFIG,
+// does this host stamp the video it sends that viewer's session; the ACK
+// and HOST_INFO are unchanged (the flag on each packet is the answer). The
+// macOS host ignores the bit and never stamps.
+constexpr uint8_t kViewerCapCaptureTime = 0x10;
 // H4: ACK flag 0x80, as the macOS host sets it: this host sends MRA1 audio
 // when the viewer asks with MRM1 0x45. Only on an accepted VIDEO_CONFIG,
 // and not with --no-audio.
@@ -224,6 +313,7 @@ struct VideoConfigDecision {
     std::vector<uint8_t> ack;  // the 0x41 payload: 10 bytes, 11 when HOST_INFO follows
     bool accepted = false;
     bool hostInfo = false;     // the viewer asked for HOST_INFO (caps 0x08)
+    bool captureTime = false;  // accepted, and the viewer reads MR02 capture times (caps 0x10)
     int bitrateMbps = 25;
     bool bitrateChanged = false;
 };
@@ -255,6 +345,7 @@ inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int cur
     if (audio) flags |= kAckFlagAudio;
     ack(0, flags, selected, sized ? width : 0, sized ? height : 0);
     d.accepted = true;
+    d.captureTime = (caps & kViewerCapCaptureTime) != 0;
     d.bitrateMbps = selected;
     return d;
 }

@@ -35,6 +35,17 @@
 // The target itself adds (packet length - 5 ms) of slack, so 10 ms Opus
 // packets get 5 ms more buffer than 5 ms PCM (see desiredTargetMs).
 //
+// A/V sync (2026-11-30): setSyncDelayMs adds an extra delay on top of the
+// jitter target, so audio is heard later by that much and lines up with
+// video that arrives later than it (av_sync.hpp decides how much). While
+// prebuffering, the prebuffer simply waits for target + delay. Otherwise
+// the change is made up a few frames per packet (one per 120 frames: 4 per
+// 10 ms Opus packet, about 8 ms a second, the drift stretch but faster),
+// counted exactly in frames, and the drift set point moves with what has
+// been made up so far. pull() with a clock notes when the first frame of
+// each packet will be heard, against its host capture time (takeSyncSamples),
+// only while no change is being made up.
+//
 // Output gaps: while the player has no open device (startup, a default
 // output switch, a device that went away) nothing pulls, so the buffer would
 // fill to target + 30 ms and then drop one packet per arrival as "overflow".
@@ -159,11 +170,15 @@ struct JitterStats {
     uint64_t decodeErrors = 0;
     uint64_t driftInserted = 0;  // packets stretched by one frame (buffer below target)
     uint64_t driftDropped = 0;   // packets shrunk by one frame (buffer above target)
+    uint64_t syncFramesAdded = 0;    // A/V sync: frames stretched in to delay audio
+    uint64_t syncFramesRemoved = 0;  // A/V sync: frames shrunk out to undo a delay
     uint64_t framesPlayed = 0;
     uint64_t framesSilence = 0;  // prebuffer, underrun and PCM loss frames
     double targetMs = 0;
     double jitterMs = 0;
     double bufferedMs = 0;
+    double syncMs = 0;         // A/V sync delay asked for (setSyncDelayMs)
+    double syncPendingMs = 0;  // of the last change, not made up yet (+ to add, - to remove)
 };
 
 class JitterBuffer {
@@ -179,6 +194,11 @@ public:
     static constexpr int kDriftWindowFrames = kSampleRate;
     static constexpr double kDriftLowMs = 3.0;
     static constexpr double kDriftHighMs = 5.0;
+    // A/V sync: the most extra delay, and frames per packet frame count made
+    // up per packet while a change is pending (480 / 120 = 4).
+    static constexpr double kMaxSyncMs = 150.0;
+    static constexpr int kSyncStepDivisor = 120;
+    static constexpr size_t kMaxSyncSamples = 4096;
 
     JitterBuffer() = default;
     ~JitterBuffer() {
@@ -203,13 +223,37 @@ public:
         cur_.clear();
         curPos_ = 0;
         curSilent_ = false;
-        trimTo(targetMs_, stats_.idleDrops);
+        trimTo(targetMs_ + syncMs_, stats_.idleDrops);
         prebuffering_ = true;
         steadyFrames_ = 0;
+        syncDebtFrames_ = 0;
         resetDrift();
         if (dec_) opus_decoder_ctl(dec_, OPUS_RESET_STATE);
     }
     bool outputActive() const { return outputActive_; }
+
+    // A/V sync (see the top): the extra delay, 0 to kMaxSyncMs.
+    void setSyncDelayMs(double ms) {
+        ms = std::clamp(ms, 0.0, kMaxSyncMs);
+        const double delta = ms - syncMs_;
+        syncMs_ = ms;
+        syncSamples_.clear();  // taken under the old delay
+        if (!started_ || prebuffering_) {
+            syncDebtFrames_ = 0;  // the prebuffer waits for target + delay
+            return;
+        }
+        syncDebtFrames_ += std::llround(delta * kSampleRate / 1000.0);
+    }
+    double syncDelayMs() const { return syncMs_; }
+    // Playing, and no sync change being made up: what pull() notes now is
+    // what the listener hears with this delay.
+    bool syncSettled() const { return started_ && !prebuffering_ && syncDebtFrames_ == 0; }
+    // Per packet that started playing while settled: when its first frame
+    // is heard (viewer clock, us) minus its host capture time (us).
+    void takeSyncSamples(std::vector<int64_t>& out) {
+        out.insert(out.end(), syncSamples_.begin(), syncSamples_.end());
+        syncSamples_.clear();
+    }
 
     // arrivalUs: viewer monotonic clock at receive time.
     void push(const Mra1Packet& pkt, uint64_t arrivalUs) {
@@ -239,6 +283,7 @@ public:
         if (packets_.count(ext)) { ++stats_.duplicates; return; }
         Stored s;
         s.frames = pkt.frames;
+        s.captureUs = pkt.captureUs;
         s.data.assign(pkt.payload, pkt.payload + pkt.payloadBytes);
         bufferedFrames_ += pkt.frames;
         packetFrames_ = pkt.frames;
@@ -247,12 +292,15 @@ public:
     }
 
     // Fills `frames` interleaved stereo frames; always writes all of them.
-    void pull(int16_t* out, size_t frames) {
+    // nowUs (A/V sync, optional): the viewer clock now, and aheadUs how long
+    // until the first of these frames is heard (the device queue and its
+    // latency); with them, pull notes a sync sample per packet it starts.
+    void pull(int16_t* out, size_t frames, uint64_t nowUs = 0, double aheadUs = 0) {
         size_t done = 0;
         const double before = bufferedMs();
         while (done < frames) {
             if (prebuffering_) {
-                if (started_ && bufferedMs() >= targetMs_) {
+                if (started_ && bufferedMs() >= targetMs_ + syncMs_) {
                     prebuffering_ = false;
                     driftSetMs_ = targetMs_;
                 } else {
@@ -261,14 +309,20 @@ public:
                 }
             }
             if (cur_.empty() || curPos_ >= cur_.size() / kChannels) {
+                const bool settled = syncSettled();
                 if (!loadNext()) {
                     // Buffer ran dry: count it, grow the target, prebuffer again.
                     ++stats_.underruns;
                     targetMs_ = std::min(kMaxTargetMs, targetMs_ + kUnderrunStepMs);
                     steadyFrames_ = 0;
                     prebuffering_ = true;
+                    syncDebtFrames_ = 0;
                     resetDrift();
                     continue;
+                }
+                if (nowUs && settled && curCaptureUs_ && syncSamples_.size() < kMaxSyncSamples) {
+                    const double heardUs = double(nowUs) + aheadUs + double(done) * 1e6 / kSampleRate;
+                    syncSamples_.push_back(int64_t(std::llround(heardUs)) - int64_t(curCaptureUs_));
                 }
             }
             const size_t avail = cur_.size() / kChannels - curPos_;
@@ -295,6 +349,8 @@ public:
         s.targetMs = targetMs_;
         s.jitterMs = jitterUs_ / 1000.0;
         s.bufferedMs = bufferedMs();
+        s.syncMs = syncMs_;
+        s.syncPendingMs = double(syncDebtFrames_) * 1000.0 / kSampleRate;
         return s;
     }
     bool prebuffering() const { return prebuffering_; }
@@ -303,6 +359,7 @@ public:
 private:
     struct Stored {
         uint16_t frames = 0;
+        uint64_t captureUs = 0;
         std::vector<uint8_t> data;
     };
 
@@ -317,6 +374,8 @@ private:
         started_ = true;
         prebuffering_ = true;
         havePrev_ = false;
+        syncDebtFrames_ = 0;
+        syncSamples_.clear();
         resetDrift();
         if (dec_) opus_decoder_ctl(dec_, OPUS_RESET_STATE);
     }
@@ -374,10 +433,12 @@ private:
         cur_.clear();
         curPos_ = 0;
         curSilent_ = false;
+        curCaptureUs_ = 0;
         if (packets_.empty()) return false;
         auto it = packets_.begin();
         if (it->first == next_) {
             bufferedFrames_ -= std::min<uint64_t>(bufferedFrames_, it->second.frames);
+            curCaptureUs_ = it->second.captureUs;
             if (codec_ == kVersionOpus) {
                 if (!decodeOpus(&it->second, it->second.frames, false)) {
                     ++stats_.decodeErrors;
@@ -422,12 +483,29 @@ private:
     }
 
     // Stretches or shrinks the packet just loaded by one frame while drift
-    // control says so. Linear interpolation, end points kept.
+    // control says so. Linear interpolation, end points kept. A/V sync: a
+    // pending delay change goes first, up to one frame per kSyncStepDivisor
+    // (the drift step waits until it is made up).
     void applyDrift() {
-        if (driftMode_ == 0 || curSilent_) return;
+        if (curSilent_) return;
         const size_t f = cur_.size() / kChannels;
         if (f < 8) return;
-        const size_t g = driftMode_ > 0 ? f + 1 : f - 1;
+        int64_t delta = 0;
+        if (syncDebtFrames_ != 0) {
+            const int64_t step = std::max<int64_t>(1, int64_t(f) / kSyncStepDivisor);
+            delta = std::clamp<int64_t>(syncDebtFrames_, -step, step);
+            syncDebtFrames_ -= delta;
+            if (delta > 0) stats_.syncFramesAdded += uint64_t(delta);
+            else stats_.syncFramesRemoved += uint64_t(-delta);
+            // Made up: the next drift window starts from the new depth.
+            if (syncDebtFrames_ == 0) resetDrift();
+        } else {
+            delta = driftMode_;
+            if (delta > 0) ++stats_.driftInserted;
+            else if (delta < 0) ++stats_.driftDropped;
+        }
+        if (delta == 0) return;
+        const size_t g = size_t(int64_t(f) + delta);
         std::vector<int16_t> o(g * kChannels);
         const double step = double(f - 1) / double(g - 1);
         for (size_t j = 0; j < g; ++j) {
@@ -441,7 +519,6 @@ private:
             }
         }
         cur_.swap(o);
-        if (driftMode_ > 0) ++stats_.driftInserted; else ++stats_.driftDropped;
     }
 
     // Stretching also starts when the window's lowest margin (depth minus the
@@ -461,12 +538,14 @@ private:
         driftSumMs_ = 0;
         driftFrames_ = 0;
         driftSetMs_ = std::max(driftSetMs_, targetMs_);
+        // A/V sync: the delay made up so far sits on top of the set point.
+        const double set = driftSetMs_ + appliedSyncMs();
         // The lowest depth before a pull includes the packet being played,
         // so the real margin is that minus one packet.
         const double margin = driftMinMs_ - double(packetFrames_) / (kSampleRate / 1000.0);
-        if (avg < driftSetMs_ - kDriftLowMs || margin < kDriftLowMs) driftMode_ = 1;
-        else if (avg > driftSetMs_ + kDriftHighMs && driftMinMs_ > driftSetMs_) driftMode_ = -1;
-        else if ((driftMode_ > 0 && avg >= driftSetMs_) || (driftMode_ < 0 && avg <= driftSetMs_)) driftMode_ = 0;
+        if (avg < set - kDriftLowMs || margin < kDriftLowMs) driftMode_ = 1;
+        else if (avg > set + kDriftHighMs && driftMinMs_ > set) driftMode_ = -1;
+        else if ((driftMode_ > 0 && avg >= set) || (driftMode_ < 0 && avg <= set)) driftMode_ = 0;
     }
 
     void resetDrift() {
@@ -476,9 +555,13 @@ private:
     }
 
     void trimOverflow() {
-        if (outputActive_) trimTo(targetMs_ + kOverflowSlackMs, stats_.overflowDrops);
-        else trimTo(targetMs_, stats_.idleDrops);
+        if (outputActive_) trimTo(targetMs_ + appliedSyncMs() + kOverflowSlackMs, stats_.overflowDrops);
+        else trimTo(targetMs_ + syncMs_, stats_.idleDrops);
     }
+
+    // The sync delay the buffer holds now: asked for, less what is not yet
+    // made up.
+    double appliedSyncMs() const { return syncMs_ - double(syncDebtFrames_) * 1000.0 / kSampleRate; }
 
     // Drops the oldest buffered audio until at most `limitMs` is left.
     void trimTo(double limitMs, uint64_t& counter) {
@@ -518,6 +601,7 @@ private:
     std::vector<int16_t> cur_;
     size_t curPos_ = 0;
     bool curSilent_ = false;
+    uint64_t curCaptureUs_ = 0;    // host capture time of the packet in cur_ (0: concealed)
     uint64_t bufferedFrames_ = 0;  // frames in packets_ (not yet loaded)
     uint32_t base_ = 0;
     int64_t next_ = 0;             // next packet index to load
@@ -538,6 +622,9 @@ private:
     double driftMinMs_ = 0;
     int driftFrames_ = 0;
     double driftSetMs_ = kInitialTargetMs;  // drift control set point (see the top of the file)
+    double syncMs_ = 0;                     // A/V sync delay asked for
+    int64_t syncDebtFrames_ = 0;            // of it, frames still to add (+) or remove (-)
+    std::vector<int64_t> syncSamples_;      // takeSyncSamples
     OpusDecoder* dec_ = nullptr;
     JitterStats stats_;
 };

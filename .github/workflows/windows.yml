@@ -219,6 +219,10 @@ jobs:
         run: cmake --build build --config Release --target JerislinkAudioTest
       - name: Audio jitter test (MRA1 v1/v2 parse, Opus round trip, PLC, FEC, drift control, A1 vs A2 link simulation)
         run: build\Release\JerislinkAudioTest.exe
+      - name: Build A/V sync test
+        run: cmake --build build --config Release --target JerislinkAvSyncTest
+      - name: A/V sync test (median, 2 s window, video late, deadband, 0-150 ms limits, apply off, clock offset cancels)
+        run: build\Release\JerislinkAvSyncTest.exe
       - name: Saved settings drive a launch without connection arguments
         shell: pwsh
         run: |

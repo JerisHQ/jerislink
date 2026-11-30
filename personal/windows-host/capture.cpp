@@ -49,6 +49,22 @@ std::string narrow(const wchar_t* w) {
     return s;
 }
 
+// QueryPerformanceCounter in microseconds (CapturedFrame::captureUs): the
+// clock of MRA1 audio's capture times (LoopbackSource::nowUs).
+uint64_t qpcFrequency() {
+    static const uint64_t freq = [] {
+        LARGE_INTEGER f{};
+        return QueryPerformanceFrequency(&f) ? uint64_t(f.QuadPart) : uint64_t(0);
+    }();
+    return freq;
+}
+
+uint64_t qpcTicks() {
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return uint64_t(c.QuadPart);
+}
+
 uint64_t luidOf(const LUID& l) { return (uint64_t(uint32_t(l.HighPart)) << 32) | l.LowPart; }
 
 // The active display paths (2026-11-30, review of #86 r2): each one's GDI
@@ -343,15 +359,19 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
             error = "gdi.size_changed";
             return -1;
         }
+        const uint64_t before = qpcTicks();
         if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, 0, 0, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
             error = "gdi.bitblt failed err=" + std::to_string(GetLastError());
             return -1;
         }
         GdiFlush();
+        const uint64_t after = qpcTicks();
         out.bgra = static_cast<const uint8_t*>(m.bits);
         out.width = m.w;
         out.height = m.h;
         out.stride = size_t(m.w) * 4;
+        // The middle of the copy: BitBlt reads the screen somewhere in it.
+        out.captureUs = qpcTicksToUs(before + (after - before) / 2, qpcFrequency());
         return 1;
     }
     if (m.mapped) { m.ctx->Unmap(m.staging, 0); m.mapped = false; }
@@ -398,7 +418,12 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     m.ctx->Flush();  // submit the copy now: repeat() polls for it instead of waiting in Map
     release(tex);
     m.staged = true;
-    return repeat(out, error);
+    // LastPresentTime is a QueryPerformanceCounter value: when this
+    // picture was put on the screen.
+    const uint64_t presentUs = qpcTicksToUs(uint64_t(fi.LastPresentTime.QuadPart), qpcFrequency());
+    const int r = repeat(out, error);
+    if (r == 1) out.captureUs = presentUs;
+    return r;
 }
 
 int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
@@ -425,6 +450,7 @@ int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
     out.width = m.w;
     out.height = m.h;
     out.stride = m.mappedPitch;
+    out.captureUs = 0;  // an old picture again; acquire() sets it for a new one
     return 1;
 }
 

@@ -44,6 +44,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #pragma comment(lib, "avrt.lib")
 
@@ -196,6 +197,18 @@ public:
         volumeDirty_ = true;
     }
     int volumePercent() const { return volumePct_; }
+
+    // A/V sync (2026-11-30, av_sync.hpp): the extra audio delay, and the
+    // samples of when each packet is heard against its host capture time
+    // (JitterBuffer::setSyncDelayMs / takeSyncSamples).
+    void setSyncDelayMs(double ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        jb_.setSyncDelayMs(ms);
+    }
+    void takeSyncSamples(std::vector<int64_t>& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        jb_.takeSyncSamples(out);
+    }
 
     PlayerStats stats() {
         PlayerStats s;
@@ -457,8 +470,13 @@ private:
             hr = render_client_->GetBuffer(room, &data);
             if (FAILED(hr)) { ++deviceErrors_; return "get buffer " + hex(hr); }
             {
+                // A/V sync: these frames are heard after what the device
+                // still holds and its stream latency.
+                const double aheadUs =
+                    double(padding + deviceLatencyFrames_.load()) * 1e6 / double(kSampleRate);
+                const uint64_t pullUs = nowUs();
                 std::lock_guard<std::mutex> lk(mu_);
-                jb_.pull(reinterpret_cast<int16_t*>(data), room);
+                jb_.pull(reinterpret_cast<int16_t*>(data), room, pullUs, aheadUs);
             }
             hr = render_client_->ReleaseBuffer(room, muted_ ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
             if (FAILED(hr)) { ++deviceErrors_; return "release buffer " + hex(hr); }

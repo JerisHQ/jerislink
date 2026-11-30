@@ -7,11 +7,13 @@
 // 3. Opus (MRA1 v2): encode/decode round trip, PLC and in-band FEC under
 //    loss, codec switch.
 // 4. Drift control: a slow or fast host clock keeps the depth steady.
+// 4b. A/V sync delay: prebuffer, exact catch-up, playout samples.
 // 5. Simulation: A1 (5 ms PCM, no drift control) vs A2 (10 ms Opus, drift
 //    control) over links with jitter, loss, 20 ms capture bursts and clock
 //    drift, pulled in 10 ms device periods.
 #include "audio_jitter.hpp"
 #include "audio_volume.hpp"
+#include "av_sync.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -541,6 +543,87 @@ static void testDriftControl() {
     }
 }
 
+// A/V sync (2026-11-30): the extra delay. Before play it raises the
+// prebuffer; during play it is made up exactly, 4 frames per 10 ms packet,
+// with no playout samples while that runs; afterwards the samples (when each
+// packet is heard, minus its capture time) are later by the delay. Going
+// back to 0 removes the same frames.
+static void testSyncDelay() {
+    {
+        JitterBuffer jb;
+        jb.setSyncDelayMs(500);
+        CHECK(jb.syncDelayMs() == JitterBuffer::kMaxSyncMs);
+        jb.setSyncDelayMs(-5);
+        CHECK(jb.syncDelayMs() == 0);
+        jb.setSyncDelayMs(30);
+        for (uint32_t i = 0; i < 9; ++i) push(jb, pkt(i, int16_t(i + 1)), i * 5000);
+        CHECK(pull5(jb) == 0);  // 45 ms < 20 ms target + 30 ms delay
+        push(jb, pkt(9, 10), 45000);
+        CHECK(pull5(jb) == 1);
+        CHECK(jb.syncSettled() && jb.stats().syncFramesAdded == 0);
+    }
+    const auto& packets = opusEncode(musicSignal(kSampleRate), 128000, 0);
+    JitterBuffer jb;
+    std::vector<int16_t> block(size_t(kOpusFramesPerPacket) * kChannels);
+    uint32_t seq = 0;
+    const uint64_t offset = 7000000000ull;  // the viewer's clock is not the host's
+    const auto run = [&](int n) {
+        for (int k = 0; k < n; ++k, ++seq) {
+            const uint64_t at = offset + uint64_t(seq) * 10000;
+            push(jb, opusPkt(seq, packets[seq % packets.size()]), at);
+            if (seq >= 3) jb.pull(block.data(), kOpusFramesPerPacket, at, 4000.0);
+        }
+    };
+    run(2000);  // 20 s: drift control has brought the depth to its set point
+    std::vector<int64_t> before;
+    jb.takeSyncSamples(before);
+    before.clear();
+    const auto stW = jb.stats();
+    run(200);
+    jb.takeSyncSamples(before);
+    CHECK(before.size() >= 150);
+    const double d0 = jl::avsync::medianUs(before) / 1000.0;
+
+    jb.setSyncDelayMs(20);
+    CHECK(!jb.syncSettled());
+    CHECK(std::fabs(jb.stats().syncPendingMs - 20.0) < 0.1);
+    run(100);  // 960 frames at 4 a packet take 240 packets
+    std::vector<int64_t> during;
+    jb.takeSyncSamples(during);
+    CHECK(during.empty());
+    run(300);
+    auto st = jb.stats();
+    CHECK(st.syncFramesAdded == 960 && st.syncFramesRemoved == 0);
+    CHECK(st.syncPendingMs == 0 && jb.syncSettled());
+    std::vector<int64_t> after;
+    jb.takeSyncSamples(after);
+    CHECK(after.size() >= 50);
+    const double d1 = jl::avsync::medianUs(after) / 1000.0;
+    std::printf("sync delay 20 ms: heard-minus-capture median %.1f -> %.1f ms, depth %.1f ms\n", d0 - 7000000.0,
+                d1 - 7000000.0, st.bufferedMs);
+    CHECK(std::fabs((d1 - d0) - 20.0) <= 1.0);
+
+    jb.setSyncDelayMs(0);
+    run(400);
+    st = jb.stats();
+    CHECK(st.syncFramesRemoved == 960 && st.syncPendingMs == 0);
+    after.clear();
+    jb.takeSyncSamples(after);
+    CHECK(after.size() >= 50);
+    const double d2 = jl::avsync::medianUs(after) / 1000.0;
+    CHECK(std::fabs(d2 - d0) <= 1.0);
+    CHECK(st.underruns == 0 && st.overflowDrops == 0);
+    // Drift control never fought the delay: its set point moved with it.
+    CHECK(st.driftInserted == stW.driftInserted && st.driftDropped == stW.driftDropped);
+
+    // A delay change while prebuffering owes nothing: the prebuffer waits.
+    jb.setOutputActive(false);
+    jb.setOutputActive(true);
+    CHECK(jb.prebuffering());
+    jb.setSyncDelayMs(40);
+    CHECK(jb.stats().syncPendingMs == 0);
+}
+
 // ---------------------------------------------------------------- simulation
 
 // A1: 5 ms PCM packets, no drift control. A2: 10 ms Opus packets, drift control.
@@ -691,6 +774,7 @@ int main() {
     testCodecSwitch();
     testOpusOutputGap();
     testDriftControl();
+    testSyncDelay();
     testSimulation();
     testVolumeSettings();
     if (gFailures) {

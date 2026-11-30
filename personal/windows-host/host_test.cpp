@@ -67,6 +67,7 @@ struct Collected {
     std::vector<std::vector<uint8_t>> frames;
     std::vector<uint64_t> ids;
     std::vector<bool> keys;
+    std::vector<uint64_t> captureUs;  // hooks.captureTime, per submitted frame
     int keyframeRequests = 0;
 };
 
@@ -77,6 +78,7 @@ static jl::VideoReceiver makeReceiver(Collected& c) {
         c.frames.push_back(f);
         c.keys.push_back(key);
     };
+    h.captureTime = [&c](uint64_t, uint64_t us) { c.captureUs.push_back(us); };
     h.resetForNewStream = [] {};
     h.requestKeyframe = [&c] { ++c.keyframeRequests; };
     h.sendNack = [](uint64_t, const std::vector<jl::NackRange>&) {};
@@ -320,6 +322,133 @@ static void testHostInfo() {
     const uint8_t tiny[8] = {'M', 'R', 'C', '1', 1, 0x06, 0, 7};
     const uint8_t huge[8] = {'M', 'R', 'C', '1', 1, 0x06, 0x02, 0x01};
     CHECK(!jl::hostinfo::isFramePrefix(tiny, 8) && !jl::hostinfo::isFramePrefix(huge, 8));
+}
+
+// 2026-11-30, MR02 capture time (flag 0x08): the 28-byte header with the
+// same big-endian time on every packet of a frame, payloads of 1172 in the
+// same 1200-byte datagram, and the viewer's receiver hands the time back
+// with the frame. captureUs 0 is the MR02 of before, byte for byte. A
+// viewer that reads a 20-byte header drops a stamped packet as malformed.
+static void testCaptureTimePackets() {
+    std::vector<uint8_t> au(3000);
+    for (size_t i = 0; i < au.size(); ++i) au[i] = uint8_t(i * 13 + 1);
+    const uint64_t cap = 0x0102030405060708ull;
+    const auto packets = jlh::packetizeMr02(9, au.data(), au.size(), true, 1200, cap);
+    CHECK(packets.size() == 3);  // 1172 + 1172 + 656
+    size_t total = 0;
+    for (size_t i = 0; i < packets.size(); ++i) {
+        const auto& p = packets[i];
+        CHECK(p.size() <= 1200 && p.size() > 28);
+        CHECK(p[4] == 1);
+        CHECK((p[5] & jlh::kMr02CaptureTime) != 0 && (p[5] & jlh::kMr02Key) != 0);
+        CHECK(((p[5] & jlh::kMr02Last) != 0) == (i + 1 == packets.size()));
+        const size_t len = (size_t(p[18]) << 8) | p[19];
+        CHECK(len == p.size() - 28);
+        for (int b = 0; b < 8; ++b) CHECK(p[20 + size_t(b)] == uint8_t(b + 1));
+        if (total + len <= au.size()) CHECK(std::memcmp(p.data() + 28, au.data() + total, len) == 0);
+        total += len;
+    }
+    CHECK(total == au.size());
+    CHECK(packets.size() == 3 && packets[0].size() == 1200 && packets[2].size() == 28 + 656);
+    CHECK(jlh::packetizeMr02(9, au.data(), au.size(), true, 1200, 0) ==
+          jlh::packetizeMr02(9, au.data(), au.size(), true, 1200));
+    CHECK(jlh::packetizeMr02(9, au.data(), 10, false, 28, cap).empty());  // no room for a payload
+    CHECK(jlh::packetizeMr02(9, au.data(), 10, false, 29, cap).size() == 10);
+
+    // Through the viewer's receiver, packets reversed, then a plain frame.
+    Collected c;
+    auto rx = makeReceiver(c);
+    rx.start();
+    for (size_t i = packets.size(); i-- > 0;) rx.onPacket(packets[i].data(), packets[i].size(), 1.0, 0);
+    const auto plain = jlh::packetizeMr02(10, au.data(), 100, false);
+    CHECK(plain.size() == 1 && plain[0].size() == 120 && (plain[0][5] & jlh::kMr02CaptureTime) == 0);
+    rx.onPacket(plain[0].data(), plain[0].size(), 17.0, 0);
+    CHECK(rx.stats().bad == 0);
+    CHECK(c.frames.size() == 2 && c.captureUs.size() == 2);
+    if (c.frames.size() == 2 && c.captureUs.size() == 2) {
+        CHECK(c.frames[0] == au && c.ids[0] == 9 && c.captureUs[0] == cap);
+        CHECK(c.ids[1] == 10 && c.captureUs[1] == 0);
+    }
+    CHECK(rx.stats().framesCaptureTimed == 1);
+    // The same bytes read with a 20-byte header (a viewer that never asked):
+    // len != n - 20, dropped as malformed, never taken as payload.
+    auto asOld = packets[0];
+    asOld[5] = uint8_t(asOld[5] & ~jlh::kMr02CaptureTime);
+    Collected c2;
+    auto rx2 = makeReceiver(c2);
+    rx2.start();
+    rx2.onPacket(asOld.data(), asOld.size(), 1.0, 0);
+    CHECK(rx2.stats().bad == 1 && c2.frames.empty());
+}
+
+// Caps 0x10 asks for capture times; only an accepted VIDEO_CONFIG grants
+// it, and the ACK bytes do not change.
+static void testCaptureTimeConfig() {
+    const uint8_t plain[6] = {1, 0, 0x05, 0, 0, 0};
+    const uint8_t asks[6] = {1, 0, 0x15, 0, 0, 0};
+    const auto d0 = jlh::decideVideoConfig(plain, 6, 25, 1920, 1080, true);
+    const auto d1 = jlh::decideVideoConfig(asks, 6, 25, 1920, 1080, true);
+    CHECK(d0.accepted && !d0.captureTime);
+    CHECK(d1.accepted && d1.captureTime && !d1.hostInfo);
+    CHECK(d1.ack == d0.ack && d1.ack.size() == 10);
+    const uint8_t withInfo[6] = {1, 0, 0x1D, 0, 0, 0};
+    const auto d2 = jlh::decideVideoConfig(withInfo, 6, 25, 1920, 1080);
+    CHECK(d2.accepted && d2.captureTime && d2.hostInfo && d2.ack.size() == 11);
+    const uint8_t refused[6] = {1, 3, 0x11, 0, 0, 0};
+    CHECK(!jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).captureTime);
+    CHECK(!jlh::decideVideoConfig(asks, 5, 25, 1920, 1080).captureTime);  // malformed
+}
+
+// The opt-in follows the session generation: a takeover (admission of the
+// next generation) turns it off, and a VIDEO_CONFIG of the old viewer that
+// raced the takeover cannot turn it on for the new one.
+static void testCaptureTimeOptIn() {
+    jlh::CaptureTimeOptIn opt;
+    CHECK(!opt.reads(0) && !opt.reads(1));
+    opt.note(1, false);
+    CHECK(!opt.reads(1));
+    opt.note(1, true);
+    CHECK(opt.reads(1) && !opt.reads(2));
+    opt.note(2, false);  // next viewer admitted
+    CHECK(!opt.reads(1) && !opt.reads(2));
+    opt.note(1, true);   // the old viewer's late VIDEO_CONFIG
+    CHECK(!opt.reads(1) && !opt.reads(2));
+    opt.note(2, true);
+    CHECK(opt.reads(2) && !opt.reads(3));
+}
+
+// Encoder output back to its picture's capture time by sample time.
+static void testCaptureTimeQueue() {
+    jlh::CaptureTimeQueue q;
+    q.push(0, 100);
+    q.push(166666, 200);
+    q.push(333333, 0);  // an old picture encoded again: no time
+    q.push(500000, 400);
+    CHECK(q.take(166666) == 200);  // and forgets 0
+    CHECK(q.size() == 2);
+    CHECK(q.take(250000) == 0);    // never pushed: none, not a neighbour's
+    CHECK(q.size() == 2);
+    CHECK(q.take(333333) == 0);
+    CHECK(q.take(500000) == 400 && q.size() == 0);
+    for (int i = 0; i < 40; ++i) q.push(i, uint64_t(i + 1));
+    CHECK(q.size() == jlh::CaptureTimeQueue::kMax);
+    CHECK(q.take(3) == 0);  // pushed out by the cap
+    CHECK(q.take(39) == 40 && q.size() == 0);
+    q.push(1, 1);
+    q.clear();
+    CHECK(q.size() == 0 && q.take(1) == 0);
+}
+
+// QPC ticks to us: the audio clock's formula, no overflow after weeks.
+static void testQpcTicksToUs() {
+    CHECK(jlh::qpcTicksToUs(0, 10000000) == 0);
+    CHECK(jlh::qpcTicksToUs(10000000, 10000000) == 1000000);
+    CHECK(jlh::qpcTicksToUs(15, 10000000) == 1);
+    CHECK(jlh::qpcTicksToUs(123456789, 10000000) == 123456789 / 10);  // WASAPI's 100 ns QPC position / 10
+    CHECK(jlh::qpcTicksToUs(3000001, 3000000) == 1000000);
+    CHECK(jlh::qpcTicksToUs(5, 0) == 0);
+    const uint64_t days30 = 30ull * 86400;
+    CHECK(jlh::qpcTicksToUs(days30 * 10000000, 10000000) == days30 * 1000000);  // ticks * 1e6 would overflow
 }
 
 // Pepper's H2 review, item 1: HOST_INFO goes only to a viewer that asks for
@@ -4233,6 +4362,11 @@ static void testEncoderLoopback() {
 
 int main() {
     testPacketizeRoundTrip();
+    testCaptureTimePackets();
+    testCaptureTimeConfig();
+    testCaptureTimeOptIn();
+    testCaptureTimeQueue();
+    testQpcTicksToUs();
     testPacer();
     testControlFrames();
     testConnectionSlots();

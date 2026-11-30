@@ -107,6 +107,9 @@ int main() {
         CHECK(resolveLaunch({"--audio", "loud"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
         CHECK(resolveLaunch({}, typicalSaved(), "", tailnet).options.audio == "on");
         CHECK(resolveLaunch({"--audio", "off"}, typicalSaved(), "", tailnet).options.audio == "off");
+        CHECK(resolveLaunch({"--av-sync", "auto"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
+        CHECK(resolveLaunch({}, typicalSaved(), "", tailnet).options.avSync == "on");
+        CHECK(resolveLaunch({"--av-sync", "off"}, typicalSaved(), "", tailnet).options.avSync == "off");
         CHECK(resolveLaunch({"--port", "abc"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
         CHECK(resolveLaunch({"--source-ip"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
         CHECK(resolveLaunch({"--bogus", "1"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);

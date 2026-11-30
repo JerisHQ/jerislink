@@ -35,8 +35,12 @@ public:
     // nv12: width*height*3/2 bytes. Returns false on an encoder error; an
     // empty `out` with true means the encoder held the frame (not expected
     // in low-latency mode). A keyframe output always carries SPS/PPS.
+    // outputTime100ns (2026-11-30, optional): the sample time of the
+    // picture `out` holds (the newest, should the encoder hand back two),
+    // so the caller finds that picture's capture time; -1 when `out` is
+    // empty or the encoder gave none.
     bool encode(const uint8_t* nv12, int64_t timestamp100ns, bool forceKeyframe, std::vector<uint8_t>& out,
-                bool& keyFrame, std::string& error);
+                bool& keyFrame, std::string& error, int64_t* outputTime100ns = nullptr);
 
 private:
     struct Impl;

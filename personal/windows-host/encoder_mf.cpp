@@ -171,9 +171,11 @@ bool MfH264Encoder::open(const EncoderConfig& cfg, std::string& error) {
 }
 
 bool MfH264Encoder::encode(const uint8_t* nv12, int64_t ts, bool forceKeyframe, std::vector<uint8_t>& outBytes,
-                           bool& keyFrame, std::string& error) {
+                           bool& keyFrame, std::string& error, int64_t* outputTime100ns) {
     outBytes.clear();
     keyFrame = false;
+    if (outputTime100ns) *outputTime100ns = -1;
+    int64_t outTime = -1;
     if (!isOpen()) { error = "encoder.not_open"; return false; }
     if (forceKeyframe) setU32(impl_->api, CODECAPI_AVEncVideoForceKeyFrame, 1);
 
@@ -247,6 +249,8 @@ bool MfH264Encoder::encode(const uint8_t* nv12, int64_t ts, bool forceKeyframe, 
         }
         IMFSample* got = od.pSample;
         if (!got) break;  // success without a sample: nothing more this frame
+        LONGLONG sampleTime = 0;
+        if (SUCCEEDED(got->GetSampleTime(&sampleTime))) outTime = int64_t(sampleTime);
         IMFMediaBuffer* contiguous = nullptr;
         h = got->ConvertToContiguousBuffer(&contiguous);
         if (SUCCEEDED(h)) {
@@ -263,6 +267,7 @@ bool MfH264Encoder::encode(const uint8_t* nv12, int64_t ts, bool forceKeyframe, 
         if (FAILED(h)) { error = hr("encoder.out_read", h); return false; }
     }
     if (outBytes.empty()) return true;
+    if (outputTime100ns) *outputTime100ns = outTime;
     const auto types = annexBNalTypes(outBytes.data(), outBytes.size());
     for (int t : types)
         if (t == 5) keyFrame = true;

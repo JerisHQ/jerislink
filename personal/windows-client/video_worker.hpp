@@ -85,8 +85,10 @@ public:
         thread_ = std::thread([this] { run(); });
     }
 
-    // Main thread. Never waits for the decoder.
-    void pushFrame(uint64_t fid, std::vector<uint8_t> frame, bool discontinuity, bool keyFrame) {
+    // Main thread. Never waits for the decoder. captureUs (2026-11-30): the
+    // frame's host capture time (MR02 flag 0x08), 0 when it has none.
+    void pushFrame(uint64_t fid, std::vector<uint8_t> frame, bool discontinuity, bool keyFrame,
+                   uint64_t captureUs = 0) {
         bool request = false;
         std::string note;
         {
@@ -127,6 +129,7 @@ public:
                 c.fid = fid;
                 c.disc = discontinuity;
                 c.key = keyFrame;
+                c.captureUs = captureUs;
                 c.queued = std::chrono::steady_clock::now();
                 queuedBytes_ += frame.size();
                 c.data = std::move(frame);
@@ -208,12 +211,21 @@ public:
     uint64_t overflows() const { std::lock_guard<std::mutex> lk(mu_); return overflows_; }
     uint64_t overflowDrops() const { std::lock_guard<std::mutex> lk(mu_); return overflowDrops_; }
     uint64_t framesSubmitted() const { return submitted_.load(); }
+    // A/V sync (2026-11-30, av_sync.hpp): per decoded frame with a capture
+    // time, the viewer's steady clock in microseconds when its decode
+    // returned minus that host capture time. Since the last take.
+    void takeSyncSamples(std::vector<int64_t>& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        out.insert(out.end(), syncUs_.begin(), syncUs_.end());
+        syncUs_.clear();
+    }
 
 private:
     struct Cmd {
         enum Kind { Frame, Reset } kind = Frame;
         uint64_t fid = 0;
         bool disc = false, key = false;
+        uint64_t captureUs = 0;
         std::vector<uint8_t> data;
         std::chrono::steady_clock::time_point queued{};
     };
@@ -264,6 +276,11 @@ private:
                     std::lock_guard<std::mutex> lk(mu_);
                     record(decodeMs_, std::chrono::duration<float, std::milli>(t1 - t0).count());
                     record(queueWaitMs_, std::chrono::duration<float, std::milli>(t0 - c.queued).count());
+                    if (c.captureUs && syncUs_.size() < (1u << 12)) {
+                        const int64_t doneUs =
+                            std::chrono::duration_cast<std::chrono::microseconds>(t1.time_since_epoch()).count();
+                        syncUs_.push_back(doneUs - int64_t(c.captureUs));
+                    }
                 }
                 batch.clear();
                 if (repaint_.exchange(false)) sink_.repaint();
@@ -321,6 +338,7 @@ private:
     uint64_t dropsSinceRequest_ = 0;
     uint64_t overflows_ = 0, overflowDrops_ = 0;
     std::vector<float> decodeMs_, queueWaitMs_;
+    std::vector<int64_t> syncUs_;  // takeSyncSamples
     std::string error_;
     std::atomic<bool> repaint_{false};
     std::atomic<bool> failed_{false};
