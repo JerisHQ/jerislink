@@ -108,6 +108,14 @@ public:
         return w;
     }
 
+    // Drops the samples taken so far and starts a new window at the next
+    // update. The extra delay stays: the caller gives it to the new player.
+    void restart() {
+        video_.clear();
+        audio_.clear();
+        windowStartMs_ = -1;
+    }
+
     double extraMs() const { return extraMs_; }
     double lastSkewMs() const { return lastSkewMs_; }
     bool applying() const { return apply_; }
@@ -129,6 +137,52 @@ private:
     double extraMs_ = 0;
     double lastSkewMs_ = 0;
     uint64_t measured_ = 0, changes_ = 0;
+};
+
+// The viewer's side (viewer.cpp): one controller, at most one audio player
+// at a time. Pepper's review of #87 r1, item 2: the player is known only by
+// its start and stop, never by its address (a player stopped and started
+// again can get the same address back from the allocator, and a new one
+// starts with no delay while the controller still held the old one, so the
+// next window would add the same skew again). On both, the samples of
+// before go and a new window starts; a new player is given the
+// controller's delay at once, so the two never differ.
+// Player: setSyncDelayMs(double), takeSyncSamples(std::vector<int64_t>&).
+template <class Player>
+class PlayerSync {
+public:
+    explicit PlayerSync(Controller& c) : c_(c) {}
+
+    void playerStarted(Player& p) {
+        c_.restart();
+        p_ = &p;
+        p_->setSyncDelayMs(c_.extraMs());
+    }
+    void playerStopped() {
+        c_.restart();
+        p_ = nullptr;
+    }
+    bool hasPlayer() const { return p_ != nullptr; }
+
+    // Every 250 ms or so, with the video samples taken since the last call
+    // (they count only while a player runs). Sets the player's delay when
+    // the window moved it.
+    Controller::Window tick(double nowMs, const std::vector<int64_t>& video, bool& done) {
+        if (p_) {
+            c_.noteVideo(video);
+            audio_.clear();
+            p_->takeSyncSamples(audio_);
+            c_.noteAudio(audio_);
+        }
+        const auto w = c_.update(nowMs, done);
+        if (done && w.changed && p_) p_->setSyncDelayMs(w.extraMs);
+        return w;
+    }
+
+private:
+    Controller& c_;
+    Player* p_ = nullptr;
+    std::vector<int64_t> audio_;
 };
 
 }  // namespace jl::avsync

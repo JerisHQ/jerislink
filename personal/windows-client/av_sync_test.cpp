@@ -10,6 +10,12 @@
 // 6. Apply off (--av-sync off): skew measured and reported, delay stays 0.
 // 7. The clock offset between the machines cancels (same skew with any
 //    offset added to both sides).
+// 8. PlayerSync (#87 r1 item 2): a player stopped and started again at the
+//    same address gets the controller's delay at once, and the next window
+//    does not add the same skew again.
+// 9. PlayerSync: a stop mid-window drops the old player's samples (nothing
+//    is measured without a player); a new player at another address starts
+//    a full window of its own samples only.
 #include "av_sync.hpp"
 
 #include <cmath>
@@ -168,6 +174,113 @@ static void testOffsetCancels() {
     }
 }
 
+// A player as the viewer drives it: the delay set on it, and audio that
+// comes out baseUs + that delay after its capture.
+struct FakePlayer {
+    double delayMs = 0;
+    int64_t baseUs = 0;
+    int setCalls = 0;
+    void setSyncDelayMs(double ms) {
+        delayMs = ms;
+        ++setCalls;
+    }
+    void takeSyncSamples(std::vector<int64_t>& out) {
+        const auto s = samples(25, baseUs + int64_t(std::llround(delayMs * 1000)));
+        out.insert(out.end(), s.begin(), s.end());
+    }
+};
+
+// 250 ms ticks with video videoUs late until a window is done.
+static Controller::Window runWindow(PlayerSync<FakePlayer>& s, double& nowMs, int64_t videoUs, int* ticks = nullptr) {
+    Controller::Window w;
+    bool done = false;
+    int n = 0;
+    while (!done && n < 20) {
+        w = s.tick(nowMs, samples(15, videoUs), done);
+        nowMs += 250;
+        ++n;
+    }
+    CHECK(done);
+    if (ticks) *ticks = n;
+    return w;
+}
+
+static void testPlayerRestartSameAddress() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    FakePlayer p;  // one object for both players: the allocator gave the address back
+    double now = 0;
+    s.playerStarted(p);
+    CHECK(s.hasPlayer());
+    CHECK(p.delayMs == 0 && p.setCalls == 1);
+    // Video 80 ms later than audio: the delay goes to 80 on the player.
+    Controller::Window w = runWindow(s, now, 80000);
+    CHECK(w.measured && w.changed);
+    CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80));
+    w = runWindow(s, now, 80000);
+    CHECK(w.measured && !w.changed);
+    // Stopped and started again: a new player, same address, no delay yet.
+    s.playerStopped();
+    CHECK(!s.hasPlayer());
+    p = FakePlayer{};
+    s.playerStarted(p);
+    CHECK(near(p.delayMs, 80));  // the controller's delay, at once
+    CHECK(near(c.extraMs(), 80));
+    w = runWindow(s, now, 80000);
+    CHECK(w.measured && !w.changed);  // not 80 + 80 (clamped to 150)
+    CHECK(near(w.skewMs, 0));
+    CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80));
+    CHECK(c.changes() == 1);
+    // And again, twice in a row: still 80.
+    for (int i = 0; i < 2; ++i) {
+        s.playerStopped();
+        p = FakePlayer{};
+        s.playerStarted(p);
+        w = runWindow(s, now, 80000);
+        CHECK(w.measured && !w.changed);
+    }
+    CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80) && c.changes() == 1);
+}
+
+static void testPlayerStopMidWindow() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    double now = 0;
+    bool done = false;
+    {
+        FakePlayer a;
+        a.baseUs = -300000;  // its audio would read as 300 ms ahead of video
+        s.playerStarted(a);
+        for (int i = 0; i < 6; ++i) {
+            s.tick(now, samples(15, 0), done);
+            CHECK(!done);
+            now += 250;
+        }
+        s.playerStopped();
+    }
+    // No player for 3 s: video samples are not kept, nothing is measured,
+    // and the old player's samples do not finish a window.
+    for (int i = 0; i < 12; ++i) {
+        const Controller::Window w = s.tick(now, samples(15, 0), done);
+        CHECK(!w.measured && !w.changed);
+        now += 250;
+    }
+    CHECK(c.extraMs() == 0 && c.measured() == 0);
+    // A new player at another address: a full window of its own samples.
+    FakePlayer b;
+    b.baseUs = -40000;  // audio 40 ms ahead of video
+    s.playerStarted(b);
+    CHECK(b.delayMs == 0 && b.setCalls == 1);
+    int ticks = 0;
+    const Controller::Window w = runWindow(s, now, 0, &ticks);
+    CHECK(ticks == 9);  // 0 to 2000 ms after the start
+    CHECK(w.video == 9 * 15 && w.audio == 9 * 25);
+    CHECK(w.measured && w.changed);
+    CHECK(near(w.skewMs, 40));
+    CHECK(near(c.extraMs(), 40) && near(b.delayMs, 40));
+    CHECK(b.setCalls == 2);
+}
+
 int main() {
     testMedian();
     testWindowTiming();
@@ -176,6 +289,8 @@ int main() {
     testLimits();
     testApplyOff();
     testOffsetCancels();
+    testPlayerRestartSameAddress();
+    testPlayerStopMidWindow();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

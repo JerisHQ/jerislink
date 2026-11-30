@@ -6578,6 +6578,13 @@ static int appMain(int argc, char** argv) {
         // r3 (item 2): also in a read-only view (udp_plan.hpp).
         jl::viewer::UdpPlan mrm1Plan = jl::viewer::udpPlan(o.controlEnabled, o.mouseMoveTransport, hostSupportsNack,
                                                            o.audio == "on", hostSupportsAudio);
+        // A/V sync (2026-11-30, av_sync.hpp): every 250 ms the decode and
+        // playout samples go to the controller; every 2 s it may move the
+        // extra audio delay. --av-sync off: measured and logged only. The
+        // player is told apart by its start and stop below, not its address
+        // (#87 r1 item 2).
+        jl::avsync::Controller avSync(o.avSync == "on");
+        jl::avsync::PlayerSync<jl::audio::AudioPlayer> avSyncLink(avSync);
         // r4 (item 2): also run by a read-only view that negotiates later.
         auto startAudio = [&] {
             if (audio || !mrm1Plan.audio || !mouseMoveUdp) return;
@@ -6588,6 +6595,7 @@ static int appMain(int argc, char** argv) {
                 ensureAudioVolumeLoaded();
                 audio->setVolumePercent(gAudioVolumePct);
                 gAudio = audio.get();
+                avSyncLink.playerStarted(*audio);  // starts with the controller's delay
                 mouseMoveUdp->sendAudioRequest(true, audio->port());
             } else {
                 logLine("audio.start_failed reason=" + audioErr);
@@ -6600,6 +6608,7 @@ static int appMain(int argc, char** argv) {
             if (mouseMoveUdp) mouseMoveUdp->sendAudioRequest(false, 0);
             audio->stop();
             gAudio = nullptr;
+            avSyncLink.playerStopped();
             audio.reset();
             logLine("audio.stopped reason=host_audio_off");
         };
@@ -6697,13 +6706,8 @@ static int appMain(int argc, char** argv) {
         auto lastPing = start - std::chrono::seconds(1);
         auto lastAudioRequest = start;
         auto lastAudioStats = start;
-        // A/V sync (2026-11-30, av_sync.hpp): every 250 ms the decode and
-        // playout samples go to the controller; every 2 s it may move the
-        // extra audio delay. --av-sync off: measured and logged only.
-        jl::avsync::Controller avSync(o.avSync == "on");
         auto lastAvSync = start;
         std::vector<int64_t> avSyncSamples;
-        const jl::audio::AudioPlayer* avSyncPlayer = nullptr;  // the player the delay was last set on
         bool avSyncMeasuredOnce = false;
         uint64_t prevCaptureTimed = 0;
         logLine("av_sync=" + o.avSync + " max_extra_ms=150 window_ms=2000 deadband_ms=15");
@@ -7015,20 +7019,8 @@ static int appMain(int argc, char** argv) {
                 lastAvSync = now;
                 avSyncSamples.clear();
                 videoWorker.takeSyncSamples(avSyncSamples);  // drained even without audio
-                if (audio) {
-                    if (audio.get() != avSyncPlayer) {
-                        // A new player (start, renegotiation) starts with no delay.
-                        avSyncPlayer = audio.get();
-                        audio->setSyncDelayMs(avSync.extraMs());
-                    }
-                    avSync.noteVideo(avSyncSamples);
-                    avSyncSamples.clear();
-                    audio->takeSyncSamples(avSyncSamples);
-                    avSync.noteAudio(avSyncSamples);
-                }
                 bool windowDone = false;
-                const auto w = avSync.update(msSince(now), windowDone);
-                if (windowDone && w.changed && audio) audio->setSyncDelayMs(w.extraMs);
+                const auto w = avSyncLink.tick(msSince(now), avSyncSamples, windowDone);
                 if (windowDone && (w.changed || (w.measured && !avSyncMeasuredOnce))) {
                     avSyncMeasuredOnce = true;
                     std::ostringstream vs;
@@ -7239,6 +7231,7 @@ static int appMain(int argc, char** argv) {
             audio->stop();
             audioStats = audio->stats();
             gAudio = nullptr;
+            avSyncLink.playerStopped();
         }
         std::ostringstream summary;
         summary << "SUMMARY packets=" << packets

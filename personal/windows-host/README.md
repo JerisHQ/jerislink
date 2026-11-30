@@ -259,7 +259,7 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 | --- | --- | --- |
 | 38400 | TCP on the bind address | MRC1 control: AUTH, transition probe, ping, video config, input, HOST_INFO |
 | 38412 | UDP on the bind address | MRM1: keyframe request, ping, pointer moves; cursor shape back (tagged) |
-| 38402 | UDP to the session viewer | MR02 video, 1200-byte packets plus the 8-byte tag (capture time inside them for a viewer that asks: see below) |
+| 38402 | UDP to the session viewer | MR02 video, 1200-byte packets plus the 8-byte tag; a viewer that asks gets the capture time in them, cut to 1200 with the tag (see below) |
 | the viewer's (MRM1 0x45) | UDP to the session viewer, from the video socket | H4: MRA1 v2 Opus sound, one packet per 10 ms plus the 8-byte tag |
 
 ## How it works
@@ -348,9 +348,11 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   [20..27]: the frame's capture time, big-endian u64, in microseconds of
   the host's QueryPerformanceCounter (the clock of MRA1 capture times,
   `qpcTicksToUs`). The payload starts at byte 28. `len` is still the
-  payload length, the version byte stays 1, a packet is still at most
-  1200 bytes (1172 of payload), and every packet of a frame carries the
-  same time. The VIDEO_CONFIG ACK and HOST_INFO are unchanged.
+  payload length, the version byte stays 1, and every packet of a frame
+  carries the same time. A stamped packet leaves room for the session's
+  8-byte tag: at most 1192 bytes (1164 of payload) before it, 1200 on the
+  wire. A plain one is cut as before, 1200 bytes plus the tag (the macOS
+  host's size). The VIDEO_CONFIG ACK and HOST_INFO are unchanged.
 - The time: DDA, the frame's `LastPresentTime` (when the picture was put
   on the screen); GDI, the middle of the BitBlt. A picture sent again (the
   once-a-second refresh of a static screen, a keyframe of the same
@@ -375,7 +377,10 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   by that much more or less, within 0 to 150 ms. Only the sound is ever
   delayed, so input latency stays the same. A skew over 1 s is ignored.
   `--av-sync off` measures and logs, and changes nothing. The display's own
-  delay and the speaker's are not in either sample.
+  delay and the speaker's are not in either sample. When the sound player
+  stops or starts (a renegotiation), the samples of the window go and a
+  new window starts; a new player gets the delay the controller holds at
+  once, so the two never differ.
 - Log: `video.config ... capture_time=on|off`; `stats` adds
   `capture_timed` (frames sent with a time) and `capture_to_send_ms_avg`
   (age of the capture time when the frame's packets went out). The viewer
