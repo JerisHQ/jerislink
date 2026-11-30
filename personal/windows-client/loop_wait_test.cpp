@@ -8,12 +8,14 @@
 //    spurious wake; a datagram left unread re-signals the event.
 // 4. Null handles are skipped and results map back to the right source.
 // 5. video_worker.hpp: a stalled decoder does not block the main loop;
-//    order, overflow -> keyframe, failure, latency wait, clean stop.
+//    order, overflow -> keyframe, failure, latency wait, clean stop; A/V
+//    sync samples of frames queued before a player restart are not counted.
 // 6. present_scheduler.hpp: max frame latency 2 vs 1 under a jittery
 //    50 fps arrival pattern (busy drops before/after, added queue time),
 //    and a hidden window holds the newest frame without busy drops.
 // 7. loop_accounting.hpp: input age splits into loop wait and delivery
 //    delay; time in a Windows modal loop is not a loop stall (before/after).
+#include "av_sync.hpp"
 #include "loop_accounting.hpp"
 #include "loop_wait.hpp"
 #include "present_scheduler.hpp"
@@ -346,6 +348,60 @@ static void testWorkerOrder() {
     w.stopAndWait();  // second stop is a no-op
     CHECK(sink.joined() == "R F1dk:3 F2:4 R F9dk:5 finish");
     CHECK(sink.finishes == 1);
+}
+
+// A/V sync, Pepper's review of #87 r2 (a): a frame keeps the sampling
+// generation it was queued in (av_sync.hpp PlayerSync). With the decoder
+// stuck on frame 1, frames 2-6 are queued for the first player, 7-8 with
+// no player and 9-11 for the next one: the player stops and starts while
+// they wait. Once decoded, only 9-11 count in the new player's window
+// (frame 12 has no capture time).
+struct SyncTestPlayer {  // a PlayerSync player without audio
+    uint64_t gen = 0;
+    double delayMs = 0;
+    void setSyncDelayMs(double ms) { delayMs = ms; }
+    void setSyncGeneration(uint64_t g) { gen = g; }
+    void takeSyncSamples(std::vector<int64_t>&) {}
+    uint64_t deviceOpens() const { return 0; }
+};
+
+static void testWorkerSyncGeneration() {
+    FakeSink sink;
+    sink.stallFid = 1;
+    sink.release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    VideoWorker w(sink, VideoWorkerConfig{}, nullptr, nullptr);
+    jl::avsync::Controller c;
+    jl::avsync::PlayerSync<SyncTestPlayer> s(c);
+    SyncTestPlayer a, b;
+    s.playerStarted(a);
+    w.start();
+    const auto push = [&](uint64_t fid, uint64_t captureUs) {
+        w.pushFrame(fid, bytes(10), fid == 1, fid == 1, captureUs, s.generation());
+    };
+    push(1, 1000);
+    CHECK(WaitForSingleObject(sink.entered, 2000) == WAIT_OBJECT_0);  // decoding frame 1
+    for (uint64_t f = 2; f <= 6; ++f) push(f, 1000);
+    s.playerStopped();
+    for (uint64_t f = 7; f <= 8; ++f) push(f, 1000);
+    s.playerStarted(b);
+    CHECK(b.gen == s.generation() && a.gen != b.gen);
+    for (uint64_t f = 9; f <= 11; ++f) push(f, 1000);
+    push(12, 0);
+    CHECK(w.queuedFrames() == 11);
+    SetEvent(sink.release);
+    w.stopAndWait();
+    CHECK(w.framesSubmitted() == 12);
+    bool done = false;
+    s.tick(0, w, done);  // the window starts; the samples are taken
+    CHECK(!done);
+    const auto win = s.tick(2000, w, done);
+    std::printf("worker: sync samples counted after a player restart: %u of 11 timed frames\n",
+                unsigned(win.video));
+    CHECK(done && win.video == 3);
+    std::vector<int64_t> left;
+    w.takeSyncSamples(left, s.generation());
+    CHECK(left.empty());
+    CloseHandle(sink.release);
 }
 
 // A stall far past the queue cap: the queue is dropped, a keyframe is
@@ -927,6 +983,7 @@ int main() {
     testTimerResolution();
     testWorkerInputNotBlockedByDecode();
     testWorkerOrder();
+    testWorkerSyncGeneration();
     testWorkerOverflowToKeyframe();
     testWorkerFailure();
     testWorkerPresentWaitAndRepaint();

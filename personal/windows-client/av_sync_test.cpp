@@ -16,6 +16,14 @@
 // 9. PlayerSync: a stop mid-window drops the old player's samples (nothing
 //    is measured without a player); a new player at another address starts
 //    a full window of its own samples only.
+// 10. (#87 r2 a) Frames still queued for decode when the player stops and
+//     starts again (and frames queued with no player) are not counted in the
+//     new player's window.
+// 11. (#87 r2 b) A stream reset that keeps the same player drops the old
+//     stream's samples on both sides (in the window, queued, buffered); the
+//     window starts again and the delay is not corrected twice.
+// 12. (#87 r2) An audio device reopen starts a new generation at the next
+//     tick: a new window without the old device's audio.
 #include "av_sync.hpp"
 
 #include <cmath>
@@ -174,29 +182,68 @@ static void testOffsetCancels() {
     }
 }
 
-// A player as the viewer drives it: the delay set on it, and audio that
-// comes out baseUs + that delay after its capture.
+// A sample on its way, with the sampling generation it was stamped with.
+struct Stamped {
+    uint64_t gen;
+    int64_t us;
+};
+// What VideoWorker and JitterBuffer do with them: only those of the
+// generation asked for are counted; the others go with them.
+static void takeCurrent(std::vector<Stamped>& q, uint64_t gen, std::vector<int64_t>& out) {
+    for (const auto& s : q) {
+        if (s.gen == gen) out.push_back(s.us);
+    }
+    q.clear();
+}
+
+// The decode queue: a frame keeps the generation it was queued in
+// (VideoWorker::pushFrame); its sample comes out when it is decoded.
+struct FakeVideo {
+    std::vector<Stamped> q;
+    void queue(uint64_t gen, const std::vector<int64_t>& us) {
+        for (int64_t v : us) q.push_back({gen, v});
+    }
+    void takeSyncSamples(std::vector<int64_t>& out, uint64_t gen) { takeCurrent(q, gen, out); }
+};
+
+// A player as the viewer drives it: the delay set on it, audio that comes
+// out baseUs + that delay after its capture (25 packets a take), and
+// packets already received that keep the generation they arrived in
+// (JitterBuffer).
 struct FakePlayer {
     double delayMs = 0;
     int64_t baseUs = 0;
     int setCalls = 0;
+    uint64_t gen = 0;
+    uint64_t opens = 0;
+    std::vector<Stamped> buffered;
     void setSyncDelayMs(double ms) {
         delayMs = ms;
         ++setCalls;
     }
+    void setSyncGeneration(uint64_t g) { gen = g; }
+    uint64_t deviceOpens() const { return opens; }
+    // Packets arriving now, heard at the next take.
+    void arrive(const std::vector<int64_t>& us) {
+        for (int64_t v : us) buffered.push_back({gen, v});
+    }
     void takeSyncSamples(std::vector<int64_t>& out) {
+        takeCurrent(buffered, gen, out);
         const auto s = samples(25, baseUs + int64_t(std::llround(delayMs * 1000)));
         out.insert(out.end(), s.begin(), s.end());
     }
 };
 
-// 250 ms ticks with video videoUs late until a window is done.
-static Controller::Window runWindow(PlayerSync<FakePlayer>& s, double& nowMs, int64_t videoUs, int* ticks = nullptr) {
+// 250 ms ticks until a window is done; each queues 15 frames videoUs late
+// (in the generation current then, as the viewer's submit hook does).
+static Controller::Window runWindow(PlayerSync<FakePlayer>& s, FakeVideo& v, double& nowMs, int64_t videoUs,
+                                    int* ticks = nullptr) {
     Controller::Window w;
     bool done = false;
     int n = 0;
     while (!done && n < 20) {
-        w = s.tick(nowMs, samples(15, videoUs), done);
+        v.queue(s.generation(), samples(15, videoUs));
+        w = s.tick(nowMs, v, done);
         nowMs += 250;
         ++n;
     }
@@ -208,16 +255,17 @@ static Controller::Window runWindow(PlayerSync<FakePlayer>& s, double& nowMs, in
 static void testPlayerRestartSameAddress() {
     Controller c;
     PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
     FakePlayer p;  // one object for both players: the allocator gave the address back
     double now = 0;
     s.playerStarted(p);
     CHECK(s.hasPlayer());
     CHECK(p.delayMs == 0 && p.setCalls == 1);
     // Video 80 ms later than audio: the delay goes to 80 on the player.
-    Controller::Window w = runWindow(s, now, 80000);
+    Controller::Window w = runWindow(s, v, now, 80000);
     CHECK(w.measured && w.changed);
     CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80));
-    w = runWindow(s, now, 80000);
+    w = runWindow(s, v, now, 80000);
     CHECK(w.measured && !w.changed);
     // Stopped and started again: a new player, same address, no delay yet.
     s.playerStopped();
@@ -226,7 +274,7 @@ static void testPlayerRestartSameAddress() {
     s.playerStarted(p);
     CHECK(near(p.delayMs, 80));  // the controller's delay, at once
     CHECK(near(c.extraMs(), 80));
-    w = runWindow(s, now, 80000);
+    w = runWindow(s, v, now, 80000);
     CHECK(w.measured && !w.changed);  // not 80 + 80 (clamped to 150)
     CHECK(near(w.skewMs, 0));
     CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80));
@@ -236,7 +284,7 @@ static void testPlayerRestartSameAddress() {
         s.playerStopped();
         p = FakePlayer{};
         s.playerStarted(p);
-        w = runWindow(s, now, 80000);
+        w = runWindow(s, v, now, 80000);
         CHECK(w.measured && !w.changed);
     }
     CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80) && c.changes() == 1);
@@ -245,6 +293,7 @@ static void testPlayerRestartSameAddress() {
 static void testPlayerStopMidWindow() {
     Controller c;
     PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
     double now = 0;
     bool done = false;
     {
@@ -252,7 +301,8 @@ static void testPlayerStopMidWindow() {
         a.baseUs = -300000;  // its audio would read as 300 ms ahead of video
         s.playerStarted(a);
         for (int i = 0; i < 6; ++i) {
-            s.tick(now, samples(15, 0), done);
+            v.queue(s.generation(), samples(15, 0));
+            s.tick(now, v, done);
             CHECK(!done);
             now += 250;
         }
@@ -261,10 +311,12 @@ static void testPlayerStopMidWindow() {
     // No player for 3 s: video samples are not kept, nothing is measured,
     // and the old player's samples do not finish a window.
     for (int i = 0; i < 12; ++i) {
-        const Controller::Window w = s.tick(now, samples(15, 0), done);
+        v.queue(s.generation(), samples(15, 0));
+        const Controller::Window w = s.tick(now, v, done);
         CHECK(!w.measured && !w.changed);
         now += 250;
     }
+    CHECK(v.q.empty());  // taken all the same
     CHECK(c.extraMs() == 0 && c.measured() == 0);
     // A new player at another address: a full window of its own samples.
     FakePlayer b;
@@ -272,13 +324,115 @@ static void testPlayerStopMidWindow() {
     s.playerStarted(b);
     CHECK(b.delayMs == 0 && b.setCalls == 1);
     int ticks = 0;
-    const Controller::Window w = runWindow(s, now, 0, &ticks);
+    const Controller::Window w = runWindow(s, v, now, 0, &ticks);
     CHECK(ticks == 9);  // 0 to 2000 ms after the start
     CHECK(w.video == 9 * 15 && w.audio == 9 * 25);
     CHECK(w.measured && w.changed);
     CHECK(near(w.skewMs, 40));
     CHECK(near(c.extraMs(), 40) && near(b.delayMs, 40));
     CHECK(b.setCalls == 2);
+}
+
+// Pepper's review of #87 r2 (a): video frames still queued for decode when
+// the player stops and starts again. A decoder stall left 120 frames in the
+// queue (480 ms late by the time they decode), and 30 more were queued
+// while there was no player; they decode after the new player started.
+static void testQueuedVideoAcrossPlayerRestart() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
+    FakePlayer p;
+    double now = 0;
+    s.playerStarted(p);
+    Controller::Window w = runWindow(s, v, now, 80000);
+    CHECK(w.measured && w.changed && near(c.extraMs(), 80));
+    v.queue(s.generation(), samples(120, 480000));
+    s.playerStopped();
+    v.queue(s.generation(), samples(30, 480000));
+    p = FakePlayer{};
+    s.playerStarted(p);
+    CHECK(near(p.delayMs, 80));
+    CHECK(v.q.size() == 150);  // still queued
+    // The stall clears: the old frames come out at the first take, and the
+    // window holds only frames queued after the start.
+    int ticks = 0;
+    w = runWindow(s, v, now, 80000, &ticks);
+    CHECK(ticks == 9);
+    CHECK(w.video == 9 * 15 && w.audio == 9 * 25);
+    CHECK(w.measured && !w.changed && near(w.skewMs, 0));
+    CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80) && c.changes() == 1);
+}
+
+// Pepper's review of #87 r2 (b): a reconnect that keeps the same player,
+// i.e. a stream reset mid-window. The old stream's samples already in the
+// window, its frames still queued and its audio still buffered are all
+// dropped (on both sides); the window starts again at the reset with the
+// new stream's samples only, so the delay is not corrected again.
+static void testStreamResetSamePlayer() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
+    FakePlayer p;
+    double now = 0;
+    bool done = false;
+    s.playerStarted(p);
+    Controller::Window w = runWindow(s, v, now, 80000);
+    CHECK(w.changed && near(c.extraMs(), 80) && near(p.delayMs, 80));
+    const int setCalls = p.setCalls;
+    // The old stream goes bad: video 380 ms late for 5 ticks of the window.
+    for (int i = 0; i < 5; ++i) {
+        v.queue(s.generation(), samples(15, 380000));
+        s.tick(now, v, done);
+        CHECK(!done);
+        now += 250;
+    }
+    // Still on their way at the reset: old frames and old audio.
+    v.queue(s.generation(), samples(60, 380000));
+    p.arrive(samples(100, -300000));
+    const uint64_t g = s.generation();
+    s.streamReset();
+    CHECK(s.hasPlayer() && s.generation() != g && p.gen == s.generation());
+    int ticks = 0;
+    w = runWindow(s, v, now, 80000, &ticks);
+    CHECK(ticks == 9);  // a full window from the reset
+    CHECK(w.video == 9 * 15 && w.audio == 9 * 25);
+    CHECK(w.measured && !w.changed && near(w.skewMs, 0));
+    CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80));
+    CHECK(p.setCalls == setCalls && c.changes() == 1);
+}
+
+// #87 r2: the player opens its audio device again (a default output switch,
+// a new output latency). The next tick starts a new generation: the window
+// starts again, and audio heard on the old device and frames queued before
+// the tick saw the reopen are not counted.
+static void testDeviceReopen() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
+    FakePlayer p;
+    double now = 0;
+    bool done = false;
+    s.playerStarted(p);
+    for (int i = 0; i < 5; ++i) {
+        v.queue(s.generation(), samples(15, 0));
+        s.tick(now, v, done);
+        CHECK(!done);
+        now += 250;
+    }
+    p.arrive(samples(100, 200000));  // heard on the old device, not taken yet
+    ++p.opens;
+    p.baseUs = -40000;  // the new device: audio 40 ms ahead of video
+    const uint64_t g = s.generation();
+    int ticks = 0;
+    Controller::Window w = runWindow(s, v, now, 0, &ticks);
+    CHECK(s.generation() == g + 1 && p.gen == s.generation());
+    CHECK(ticks == 9);
+    CHECK(w.video == 8 * 15 && w.audio == 9 * 25);  // the first tick's frames were queued before it
+    CHECK(w.measured && w.changed && near(w.skewMs, 40));
+    CHECK(near(c.extraMs(), 40) && near(p.delayMs, 40));
+    // No reopen: the same generation.
+    w = runWindow(s, v, now, 0);
+    CHECK(w.measured && !w.changed && s.generation() == g + 1);
 }
 
 int main() {
@@ -291,6 +445,9 @@ int main() {
     testOffsetCancels();
     testPlayerRestartSameAddress();
     testPlayerStopMidWindow();
+    testQueuedVideoAcrossPlayerRestart();
+    testStreamResetSamePlayer();
+    testDeviceReopen();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

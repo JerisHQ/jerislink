@@ -209,6 +209,14 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         jb_.takeSyncSamples(out);
     }
+    // The sampling generation (av_sync.hpp PlayerSync, #87 r2).
+    void setSyncGeneration(uint64_t gen) {
+        std::lock_guard<std::mutex> lk(mu_);
+        jb_.setSyncGeneration(gen);
+    }
+    // Device opens so far: each one is a new output latency, so PlayerSync
+    // starts a new sampling generation when this moves.
+    uint64_t deviceOpens() const { return deviceOpens_.load(); }
 
     PlayerStats stats() {
         PlayerStats s;

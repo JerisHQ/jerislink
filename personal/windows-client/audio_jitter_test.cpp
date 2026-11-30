@@ -7,7 +7,8 @@
 // 3. Opus (MRA1 v2): encode/decode round trip, PLC and in-band FEC under
 //    loss, codec switch.
 // 4. Drift control: a slow or fast host clock keeps the depth steady.
-// 4b. A/V sync delay: prebuffer, exact catch-up, playout samples.
+// 4b. A/V sync delay: prebuffer, exact catch-up, playout samples; samples
+//     only for packets of the current sampling generation (#87 r2).
 // 5. Simulation: A1 (5 ms PCM, no drift control) vs A2 (10 ms Opus, drift
 //    control) over links with jitter, loss, 20 ms capture bursts and clock
 //    drift, pulled in 10 ms device periods.
@@ -624,6 +625,43 @@ static void testSyncDelay() {
     CHECK(jb.stats().syncPendingMs == 0);
 }
 
+// A/V sync, Pepper's review of #87 r2: the sampling generation. A packet
+// keeps the generation it arrived in. After setSyncGeneration the packets
+// still buffered from before (a reconnect, a player or device change) give
+// no samples when heard, the samples not yet taken go, and packets that
+// arrive after it give samples as usual.
+static void testSyncGeneration() {
+    JitterBuffer jb;
+    std::vector<int16_t> block(size_t(kFramesPerPacket) * kChannels);
+    const uint64_t nowBase = 9000000;  // the viewer's clock
+    int pulls = 0;
+    // Pull i hears packet i + 1 (capture (i + 1) * 5 ms): its sample is
+    // nowBase + i * 5 ms - (i + 1) * 5 ms = nowBase - 5 ms.
+    const auto pull = [&] {
+        jb.pull(block.data(), kFramesPerPacket, nowBase + uint64_t(pulls) * 5000, 0.0);
+        ++pulls;
+    };
+    jb.setSyncGeneration(1);
+    for (uint32_t i = 1; i <= 8; ++i) push(jb, pkt(i, int16_t(i)), uint64_t(i) * 5000);
+    pull();
+    pull();  // packets 1 and 2 heard: two samples, not taken
+    jb.setSyncGeneration(2);  // packets 3..8 are still buffered
+    for (uint32_t i = 9; i <= 12; ++i) push(jb, pkt(i, int16_t(i)), uint64_t(i) * 5000);
+    for (int i = 0; i < 10; ++i) pull();  // packets 3..12
+    const auto st = jb.stats();
+    CHECK(st.underruns == 0 && st.lost == 0 && st.framesPlayed == uint64_t(12 * kFramesPerPacket));
+    std::vector<int64_t> s;
+    jb.takeSyncSamples(s);
+    CHECK(s.size() == 4);  // packets 9..12 only
+    for (int64_t v : s) CHECK(v == int64_t(nowBase) - 5000);
+    // The same generation again changes nothing for new packets.
+    for (uint32_t i = 13; i <= 16; ++i) push(jb, pkt(i, int16_t(i)), uint64_t(i) * 5000);
+    for (int i = 0; i < 4; ++i) pull();
+    s.clear();
+    jb.takeSyncSamples(s);
+    CHECK(s.size() == 4);
+}
+
 // ---------------------------------------------------------------- simulation
 
 // A1: 5 ms PCM packets, no drift control. A2: 10 ms Opus packets, drift control.
@@ -775,6 +813,7 @@ int main() {
     testOpusOutputGap();
     testDriftControl();
     testSyncDelay();
+    testSyncGeneration();
     testSimulation();
     testVolumeSettings();
     if (gFailures) {

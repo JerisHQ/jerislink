@@ -249,9 +249,18 @@ public:
     // what the listener hears with this delay.
     bool syncSettled() const { return started_ && !prebuffering_ && syncDebtFrames_ == 0; }
     // Per packet that started playing while settled: when its first frame
-    // is heard (viewer clock, us) minus its host capture time (us).
+    // is heard (viewer clock, us) minus its host capture time (us). Only
+    // packets that arrived in the current sampling generation count.
     void takeSyncSamples(std::vector<int64_t>& out) {
         out.insert(out.end(), syncSamples_.begin(), syncSamples_.end());
+        syncSamples_.clear();
+    }
+    // The sampling generation (av_sync.hpp PlayerSync, Pepper's review of
+    // #87 r2). Each packet keeps the one it arrived in; packets still
+    // buffered from before a new one give no samples, and the samples
+    // taken so far go.
+    void setSyncGeneration(uint64_t gen) {
+        syncGen_ = gen;
         syncSamples_.clear();
     }
 
@@ -284,6 +293,7 @@ public:
         Stored s;
         s.frames = pkt.frames;
         s.captureUs = pkt.captureUs;
+        s.syncGen = syncGen_;
         s.data.assign(pkt.payload, pkt.payload + pkt.payloadBytes);
         bufferedFrames_ += pkt.frames;
         packetFrames_ = pkt.frames;
@@ -320,7 +330,8 @@ public:
                     resetDrift();
                     continue;
                 }
-                if (nowUs && settled && curCaptureUs_ && syncSamples_.size() < kMaxSyncSamples) {
+                if (nowUs && settled && curCaptureUs_ && curSyncGen_ == syncGen_ &&
+                    syncSamples_.size() < kMaxSyncSamples) {
                     const double heardUs = double(nowUs) + aheadUs + double(done) * 1e6 / kSampleRate;
                     syncSamples_.push_back(int64_t(std::llround(heardUs)) - int64_t(curCaptureUs_));
                 }
@@ -360,6 +371,7 @@ private:
     struct Stored {
         uint16_t frames = 0;
         uint64_t captureUs = 0;
+        uint64_t syncGen = 0;  // the sampling generation it arrived in
         std::vector<uint8_t> data;
     };
 
@@ -439,6 +451,7 @@ private:
         if (it->first == next_) {
             bufferedFrames_ -= std::min<uint64_t>(bufferedFrames_, it->second.frames);
             curCaptureUs_ = it->second.captureUs;
+            curSyncGen_ = it->second.syncGen;
             if (codec_ == kVersionOpus) {
                 if (!decodeOpus(&it->second, it->second.frames, false)) {
                     ++stats_.decodeErrors;
@@ -625,6 +638,8 @@ private:
     double syncMs_ = 0;                     // A/V sync delay asked for
     int64_t syncDebtFrames_ = 0;            // of it, frames still to add (+) or remove (-)
     std::vector<int64_t> syncSamples_;      // takeSyncSamples
+    uint64_t syncGen_ = 0;                  // the current sampling generation
+    uint64_t curSyncGen_ = 0;               // the one the packet in cur_ arrived in
     OpusDecoder* dec_ = nullptr;
     JitterStats stats_;
 };

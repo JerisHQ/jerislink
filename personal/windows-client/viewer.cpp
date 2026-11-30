@@ -6582,7 +6582,9 @@ static int appMain(int argc, char** argv) {
         // playout samples go to the controller; every 2 s it may move the
         // extra audio delay. --av-sync off: measured and logged only. The
         // player is told apart by its start and stop below, not its address
-        // (#87 r1 item 2).
+        // (#87 r1 item 2). Its start and stop, a stream reset and an audio
+        // device reopen start a new sampling generation: samples of frames
+        // and packets from before are not counted (#87 r2).
         jl::avsync::Controller avSync(o.avSync == "on");
         jl::avsync::PlayerSync<jl::audio::AudioPlayer> avSyncLink(avSync);
         // r4 (item 2): also run by a read-only view that negotiates later.
@@ -6685,13 +6687,19 @@ static int appMain(int argc, char** argv) {
         jl::ReceiverHooks hooks;
         // A/V sync (2026-11-30): the receiver names a frame's capture time
         // (MR02 flag 0x08) right before submitting it; it rides with the
-        // frame to the decode thread.
+        // frame to the decode thread, with the sampling generation it was
+        // queued in. A stream reset (a reconnect, a new encoder) starts a
+        // new generation, also when the audio player stays (#87 r2).
         uint64_t submitCaptureUs = 0;
         hooks.captureTime = [&submitCaptureUs](uint64_t, uint64_t captureUs) { submitCaptureUs = captureUs; };
         hooks.submit = [&](uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) {
-            videoWorker.pushFrame(fid, frame, discontinuity, keyFrame, std::exchange(submitCaptureUs, 0));
+            videoWorker.pushFrame(fid, frame, discontinuity, keyFrame, std::exchange(submitCaptureUs, 0),
+                                  avSyncLink.generation());
         };
-        hooks.resetForNewStream = [&] { videoWorker.pushReset(); };
+        hooks.resetForNewStream = [&] {
+            videoWorker.pushReset();
+            avSyncLink.streamReset();
+        };
         hooks.requestKeyframe = [] { if (gMouseMoveUdp) gMouseMoveUdp->requestKeyframe(); };
         hooks.sendNack = [](uint64_t fid, const std::vector<jl::NackRange>& ranges) {
             if (gMouseMoveUdp) gMouseMoveUdp->sendNack(fid, ranges);
@@ -6707,7 +6715,6 @@ static int appMain(int argc, char** argv) {
         auto lastAudioRequest = start;
         auto lastAudioStats = start;
         auto lastAvSync = start;
-        std::vector<int64_t> avSyncSamples;
         bool avSyncMeasuredOnce = false;
         uint64_t prevCaptureTimed = 0;
         logLine("av_sync=" + o.avSync + " max_extra_ms=150 window_ms=2000 deadband_ms=15");
@@ -7017,10 +7024,8 @@ static int appMain(int argc, char** argv) {
             }
             if (now - lastAvSync >= std::chrono::milliseconds(250)) {
                 lastAvSync = now;
-                avSyncSamples.clear();
-                videoWorker.takeSyncSamples(avSyncSamples);  // drained even without audio
                 bool windowDone = false;
-                const auto w = avSyncLink.tick(msSince(now), avSyncSamples, windowDone);
+                const auto w = avSyncLink.tick(msSince(now), videoWorker, windowDone);
                 if (windowDone && (w.changed || (w.measured && !avSyncMeasuredOnce))) {
                     avSyncMeasuredOnce = true;
                     std::ostringstream vs;

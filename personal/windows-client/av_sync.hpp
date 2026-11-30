@@ -11,6 +11,7 @@
 //          latency included), minus its capture time
 //          (JitterBuffer::takeSyncSamples, only while no delay change is
 //          being made up).
+// Only samples of the current sampling generation count (PlayerSync below).
 // Both carry the same unknown offset between the two machines' clocks, so
 // it cancels in skew = median(video) - median(audio): positive when the
 // picture comes out later than the sound captured at the same moment.
@@ -144,32 +145,53 @@ private:
 // its start and stop, never by its address (a player stopped and started
 // again can get the same address back from the allocator, and a new one
 // starts with no delay while the controller still held the old one, so the
-// next window would add the same skew again). On both, the samples of
-// before go and a new window starts; a new player is given the
+// next window would add the same skew again). A new player is given the
 // controller's delay at once, so the two never differ.
-// Player: setSyncDelayMs(double), takeSyncSamples(std::vector<int64_t>&).
+//
+// Pepper's review of #87 r2: a sampling generation. A new one starts when
+// the player starts or stops, when the video stream is reset (a reconnect
+// that keeps the same player) and when the player opens its audio device
+// again (a new output latency); with it the controller starts a new window.
+// Each video frame keeps the generation it was queued for decode in
+// (VideoWorker), each audio packet the one it arrived in (JitterBuffer),
+// and only samples of the current generation are counted. Without it,
+// frames still queued in the decode thread at a player start or stop, and
+// audio and video of the stream before a reset, were measured in the new
+// window and moved the delay by a skew that was not the new one's.
+// Player: setSyncDelayMs(double), setSyncGeneration(uint64_t),
+//         takeSyncSamples(std::vector<int64_t>&), uint64_t deviceOpens().
+// Video:  takeSyncSamples(std::vector<int64_t>&, uint64_t generation): the
+//         samples of that generation since the last take; the rest go.
 template <class Player>
 class PlayerSync {
 public:
     explicit PlayerSync(Controller& c) : c_(c) {}
 
     void playerStarted(Player& p) {
-        c_.restart();
         p_ = &p;
+        newGeneration();
         p_->setSyncDelayMs(c_.extraMs());
     }
     void playerStopped() {
-        c_.restart();
         p_ = nullptr;
+        newGeneration();
     }
+    // The video stream started again (the receiver's stream reset).
+    void streamReset() { newGeneration(); }
     bool hasPlayer() const { return p_ != nullptr; }
+    // Stamped on each video frame as it is queued for decode.
+    uint64_t generation() const { return gen_; }
 
-    // Every 250 ms or so, with the video samples taken since the last call
-    // (they count only while a player runs). Sets the player's delay when
-    // the window moved it.
-    Controller::Window tick(double nowMs, const std::vector<int64_t>& video, bool& done) {
+    // Every 250 ms or so. Takes the video samples (always, so they do not
+    // pile up; they count only while a player runs) and the player's, and
+    // sets the player's delay when the window moved it.
+    template <class Video>
+    Controller::Window tick(double nowMs, Video& video, bool& done) {
+        if (p_ && p_->deviceOpens() != opens_) newGeneration();
+        video_.clear();
+        video.takeSyncSamples(video_, gen_);
         if (p_) {
-            c_.noteVideo(video);
+            c_.noteVideo(video_);
             audio_.clear();
             p_->takeSyncSamples(audio_);
             c_.noteAudio(audio_);
@@ -180,9 +202,19 @@ public:
     }
 
 private:
+    void newGeneration() {
+        ++gen_;
+        c_.restart();
+        if (!p_) return;
+        p_->setSyncGeneration(gen_);
+        opens_ = p_->deviceOpens();
+    }
+
     Controller& c_;
     Player* p_ = nullptr;
-    std::vector<int64_t> audio_;
+    uint64_t gen_ = 0;
+    uint64_t opens_ = 0;  // the player's device opens at the last generation
+    std::vector<int64_t> video_, audio_;
 };
 
 }  // namespace jl::avsync
