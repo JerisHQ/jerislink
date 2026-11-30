@@ -378,12 +378,17 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   delayed, so input latency stays the same. A skew over 1 s is ignored.
   `--av-sync off` measures and logs, and changes nothing. The display's own
   delay and the speaker's are not in either sample. When the sound player
-  stops or starts (a renegotiation), the video stream is reset (a
-  reconnect, also one that keeps the player) or the player opens its
-  sound device again, a new sampling generation and a new window start:
-  frames still queued for decode and sound packets still buffered from
-  before are not counted. A new player gets the delay the controller
-  holds at once, so the two never differ.
+  stops or starts (a renegotiation), the video stream is reset, the
+  media session changes (every control AUTH, a reconnect that keeps the
+  player included, also when the new stream's frame IDs carry on from the
+  old one's) or the player opens its sound device again, a new sampling
+  generation and a new window start: frames still queued for decode and
+  sound packets still buffered from before are not counted. The player
+  hands back its device opens with each take of sound samples, under the
+  same lock; a take that comes with a new count is not counted, and a
+  delay is set only while the device is still the one its window was
+  measured on. A new player gets the delay the controller holds at once,
+  so the two never differ.
 - Log: `video.config ... capture_time=on|off`; `stats` adds
   `capture_timed` (frames sent with a time) and `capture_to_send_ms_avg`
   (age of the capture time when the frame's packets went out). The viewer

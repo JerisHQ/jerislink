@@ -109,6 +109,13 @@ public:
         return w;
     }
 
+    // Takes back the change the last window made (`before` is the delay
+    // it had): the player could not be given it (PlayerSync::tick).
+    void undoChange(double before) {
+        extraMs_ = before;
+        if (changes_) --changes_;
+    }
+
     // Drops the samples taken so far and starts a new window at the next
     // update. The extra delay stays: the caller gives it to the new player.
     void restart() {
@@ -158,8 +165,30 @@ private:
 // frames still queued in the decode thread at a player start or stop, and
 // audio and video of the stream before a reset, were measured in the new
 // window and moved the delay by a skew that was not the new one's.
-// Player: setSyncDelayMs(double), setSyncGeneration(uint64_t),
-//         takeSyncSamples(std::vector<int64_t>&), uint64_t deviceOpens().
+//
+// Pepper's review of #87 r3:
+// 1. The device count comes with the samples. The player hands back its
+//    device opens with each take and each new generation, read under the
+//    lock its samples are taken under and its device count moves under;
+//    when a take's count is not the generation's, none of that take's
+//    samples count (some were heard on the new device) and a new
+//    generation starts. Reading the count first and taking after let a
+//    reopen in between put the new device's samples in the old window.
+//    The delay a window moved is set under the same check: when the device
+//    opened again after the window's last take, the player keeps its delay,
+//    the controller takes the change back and a new generation starts, so
+//    a delay is only ever set from and for one device's window.
+// 2. The media session. tick() is given the session the viewer is in (a
+//    new one at every control AUTH; the host starts its new stream at the
+//    same moment) and starts a new generation when it moved, before taking
+//    anything. A reconnect whose frame IDs carry on from the old stream's
+//    never makes the receiver reset, so streamReset() alone missed it.
+// Player: setSyncDelayMs(double): always (a new player),
+//         bool setSyncDelayMs(double, uint64_t opens): only while its
+//         device opens are still `opens` (read under the same lock),
+//         uint64_t setSyncGeneration(uint64_t): its device opens,
+//         uint64_t takeSyncSamples(std::vector<int64_t>&): its device
+//         opens, with the samples (both read under one lock).
 // Video:  takeSyncSamples(std::vector<int64_t>&, uint64_t generation): the
 //         samples of that generation since the last take; the rest go.
 template <class Player>
@@ -182,38 +211,55 @@ public:
     // Stamped on each video frame as it is queued for decode.
     uint64_t generation() const { return gen_; }
 
-    // Every 250 ms or so. Takes the video samples (always, so they do not
-    // pile up; they count only while a player runs) and the player's, and
-    // sets the player's delay when the window moved it.
+    // Every 250 ms or so, with the media session the viewer is in. Takes
+    // the video samples (always, so they do not pile up; they count only
+    // while a player runs) and the player's, and sets the player's delay
+    // when the window moved it. A window is only ever made of samples of
+    // one generation, so of one session and one audio device.
     template <class Video>
-    Controller::Window tick(double nowMs, Video& video, bool& done) {
-        if (p_ && p_->deviceOpens() != opens_) newGeneration();
+    Controller::Window tick(double nowMs, uint64_t session, Video& video, bool& done) {
+        mediaSession(session);
         video_.clear();
         video.takeSyncSamples(video_, gen_);
         if (p_) {
-            c_.noteVideo(video_);
             audio_.clear();
-            p_->takeSyncSamples(audio_);
-            c_.noteAudio(audio_);
+            if (p_->takeSyncSamples(audio_) == opens_) {
+                c_.noteVideo(video_);
+                c_.noteAudio(audio_);
+            } else {
+                newGeneration();  // the device opened again: this take counts for nothing
+            }
         }
-        const auto w = c_.update(nowMs, done);
-        if (done && w.changed && p_) p_->setSyncDelayMs(w.extraMs);
+        const double before = c_.extraMs();
+        auto w = c_.update(nowMs, done);
+        if (done && w.changed && p_ && !p_->setSyncDelayMs(w.extraMs, opens_)) {
+            // The device opened again after the window's last take: the
+            // window was the old device's, its change is not the new one's.
+            c_.undoChange(before);
+            w.changed = false;
+            w.extraMs = before;
+            newGeneration();
+        }
         return w;
     }
 
 private:
+    void mediaSession(uint64_t session) {
+        if (session == session_) return;
+        session_ = session;
+        newGeneration();
+    }
     void newGeneration() {
         ++gen_;
         c_.restart();
-        if (!p_) return;
-        p_->setSyncGeneration(gen_);
-        opens_ = p_->deviceOpens();
+        if (p_) opens_ = p_->setSyncGeneration(gen_);
     }
 
     Controller& c_;
     Player* p_ = nullptr;
     uint64_t gen_ = 0;
-    uint64_t opens_ = 0;  // the player's device opens at the last generation
+    uint64_t opens_ = 0;    // the player's device opens when the generation started
+    uint64_t session_ = 0;  // the media session tick() was last given
     std::vector<int64_t> video_, audio_;
 };
 

@@ -6582,9 +6582,10 @@ static int appMain(int argc, char** argv) {
         // playout samples go to the controller; every 2 s it may move the
         // extra audio delay. --av-sync off: measured and logged only. The
         // player is told apart by its start and stop below, not its address
-        // (#87 r1 item 2). Its start and stop, a stream reset and an audio
-        // device reopen start a new sampling generation: samples of frames
-        // and packets from before are not counted (#87 r2).
+        // (#87 r1 item 2). Its start and stop, a stream reset, a new media
+        // session (a control AUTH, #87 r3) and an audio device reopen start
+        // a new sampling generation: samples of frames and packets from
+        // before are not counted (#87 r2).
         jl::avsync::Controller avSync(o.avSync == "on");
         jl::avsync::PlayerSync<jl::audio::AudioPlayer> avSyncLink(avSync);
         // r4 (item 2): also run by a read-only view that negotiates later.
@@ -6688,8 +6689,10 @@ static int appMain(int argc, char** argv) {
         // A/V sync (2026-11-30): the receiver names a frame's capture time
         // (MR02 flag 0x08) right before submitting it; it rides with the
         // frame to the decode thread, with the sampling generation it was
-        // queued in. A stream reset (a reconnect, a new encoder) starts a
-        // new generation, also when the audio player stays (#87 r2).
+        // queued in. A stream reset (a new encoder) starts a new
+        // generation, also when the audio player stays (#87 r2); a
+        // reconnect does at the next sync tick even when the frame IDs
+        // carry on and the receiver never resets (#87 r3).
         uint64_t submitCaptureUs = 0;
         hooks.captureTime = [&submitCaptureUs](uint64_t, uint64_t captureUs) { submitCaptureUs = captureUs; };
         hooks.submit = [&](uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) {
@@ -7025,7 +7028,12 @@ static int appMain(int argc, char** argv) {
             if (now - lastAvSync >= std::chrono::milliseconds(250)) {
                 lastAvSync = now;
                 bool windowDone = false;
-                const auto w = avSyncLink.tick(msSince(now), videoWorker, windowDone);
+                // The media session (#87 r3 item 2): the UDP session moves
+                // on with every control AUTH (conn_auth.hpp publishes its
+                // key, or open), and the host starts its new stream (new
+                // IDR, frame IDs carrying on) at that AUTH too. A new one
+                // starts a new sampling generation, whatever the frame IDs.
+                const auto w = avSyncLink.tick(msSince(now), jl::udptag::generation(), videoWorker, windowDone);
                 if (windowDone && (w.changed || (w.measured && !avSyncMeasuredOnce))) {
                     avSyncMeasuredOnce = true;
                     std::ostringstream vs;

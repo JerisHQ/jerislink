@@ -360,9 +360,15 @@ struct SyncTestPlayer {  // a PlayerSync player without audio
     uint64_t gen = 0;
     double delayMs = 0;
     void setSyncDelayMs(double ms) { delayMs = ms; }
-    void setSyncGeneration(uint64_t g) { gen = g; }
-    void takeSyncSamples(std::vector<int64_t>&) {}
-    uint64_t deviceOpens() const { return 0; }
+    bool setSyncDelayMs(double ms, uint64_t) {
+        delayMs = ms;
+        return true;
+    }
+    uint64_t setSyncGeneration(uint64_t g) {
+        gen = g;
+        return 0;
+    }
+    uint64_t takeSyncSamples(std::vector<int64_t>&) { return 0; }
 };
 
 static void testWorkerSyncGeneration() {
@@ -373,6 +379,8 @@ static void testWorkerSyncGeneration() {
     jl::avsync::Controller c;
     jl::avsync::PlayerSync<SyncTestPlayer> s(c);
     SyncTestPlayer a, b;
+    bool done = false;
+    s.tick(0, 1, w, done);  // media session 1, which every frame below is in
     s.playerStarted(a);
     w.start();
     const auto push = [&](uint64_t fid, uint64_t captureUs) {
@@ -391,10 +399,9 @@ static void testWorkerSyncGeneration() {
     SetEvent(sink.release);
     w.stopAndWait();
     CHECK(w.framesSubmitted() == 12);
-    bool done = false;
-    s.tick(0, w, done);  // the window starts; the samples are taken
+    s.tick(0, 1, w, done);  // the window starts; the samples are taken
     CHECK(!done);
-    const auto win = s.tick(2000, w, done);
+    const auto win = s.tick(2000, 1, w, done);
     std::printf("worker: sync samples counted after a player restart: %u of 11 timed frames\n",
                 unsigned(win.video));
     CHECK(done && win.video == 3);

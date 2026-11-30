@@ -205,18 +205,30 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         jb_.setSyncDelayMs(ms);
     }
-    void takeSyncSamples(std::vector<int64_t>& out) {
+    // The delay a window measured on device `opens` moved: set only when
+    // the device has not opened again since (#87 r3 item 1). False: not set.
+    bool setSyncDelayMs(double ms, uint64_t opens) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (deviceOpens_.load() != opens) return false;
+        jb_.setSyncDelayMs(ms);
+        return true;
+    }
+    // Both return the device opens so far (each a new output latency), read
+    // under the lock the samples are taken under and the count moves under
+    // (#87 r3 item 1): the samples taken since a generation started were
+    // all heard on one device when the count a take returns is still the
+    // one the generation started with.
+    uint64_t takeSyncSamples(std::vector<int64_t>& out) {
         std::lock_guard<std::mutex> lk(mu_);
         jb_.takeSyncSamples(out);
+        return deviceOpens_.load();
     }
     // The sampling generation (av_sync.hpp PlayerSync, #87 r2).
-    void setSyncGeneration(uint64_t gen) {
+    uint64_t setSyncGeneration(uint64_t gen) {
         std::lock_guard<std::mutex> lk(mu_);
         jb_.setSyncGeneration(gen);
+        return deviceOpens_.load();
     }
-    // Device opens so far: each one is a new output latency, so PlayerSync
-    // starts a new sampling generation when this moves.
-    uint64_t deviceOpens() const { return deviceOpens_.load(); }
 
     PlayerStats stats() {
         PlayerStats s;
@@ -318,10 +330,12 @@ private:
             openFailures = 0;
             lastFailure.clear();
             retryMs = kRetryFirstMs;
-            ++deviceOpens_;
             deviceOk_ = true;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                // Under mu_, before the new device's first pull (#87 r3
+                // item 1, takeSyncSamples).
+                ++deviceOpens_;
                 jb_.setOutputActive(true);
             }
             log_("audio: device open buffer_frames=" + std::to_string(deviceBufferFrames_.load()) +
