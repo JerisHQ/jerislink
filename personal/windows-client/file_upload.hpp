@@ -277,9 +277,10 @@ inline HostWords hostWords(bool windowsHost) {
 }
 
 // F5b: a Finder "Send to JerisLink" push coming into this PC (on a Windows
-// host, Explorer's Send to).
+// host, Explorer's Send to; "from Windows" there, so 120 files of GBs still
+// fit the chip on one line).
 inline std::string chipTextReceive(uint64_t files, uint64_t done, uint64_t total, bool windowsHost = false) {
-    return "\xE2\x86\x93 " + plural(files, "file", "files") + " from the " + hostWords(windowsHost).name +
+    return "\xE2\x86\x93 " + plural(files, "file", "files") + (windowsHost ? " from Windows" : " from the Mac") +
            " \xC2\xB7 " + formatPair(done, total);
 }
 
@@ -289,7 +290,7 @@ inline std::string receivedText(uint64_t files) {
 
 // Cmd+V with copied files while a transfer runs: nothing is pasted on the Mac.
 inline std::string pasteBusy(bool windowsHost = false) {
-    return std::string("A transfer is already running. Wait or cancel it in Files, then press ") +
+    return std::string("A transfer is running. Wait or cancel it in Files, then press ") +
            hostWords(windowsHost).pasteKey + " again.";
 }
 

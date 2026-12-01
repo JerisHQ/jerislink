@@ -167,7 +167,7 @@ void busy() {
         auto r = g.filter({D(kWin), D(V), U(V), U(kWin)}, 500, yes, no);
         expect(r.startUpload, "refusal does not stick after focus loss");
     }
-    expect(pasteBusy() == "A transfer is already running. Wait or cancel it in Files, then press Cmd+V again.",
+    expect(pasteBusy() == "A transfer is running. Wait or cancel it in Files, then press Cmd+V again.",
            "text: busy notice");
 }
 
@@ -395,7 +395,7 @@ void windowsHostCtrlV() {
         expect(g.pasteModifier() == kWin, "switch: back to Cmd+V for a Mac host");
     }
     // Texts for a Windows host.
-    expect(pasteBusy(true) == "A transfer is already running. Wait or cancel it in Files, then press Ctrl+V again.",
+    expect(pasteBusy(true) == "A transfer is running. Wait or cancel it in Files, then press Ctrl+V again.",
            "winhost text: busy notice");
     expect(pastedText(3, true) == "Pasted 3 files on the Windows PC", "winhost text: pasted chip");
     expect(pasteReadyText(true) == "Ready, press Ctrl+V again", "winhost text: ready chip");
@@ -403,7 +403,7 @@ void windowsHostCtrlV() {
     expect(pastedText(1) == "Pasted 1 file on the Mac" && pasteReadyText() == "Ready, press Cmd+V again" &&
                pasteFailedText() == "Paste to the Mac failed",
            "machost text: chips unchanged");
-    expect(chipTextReceive(20, 5000000, 70000000, true) == "\xE2\x86\x93 20 files from the Windows PC \xC2\xB7 5 / 70 MB",
+    expect(chipTextReceive(20, 5000000, 70000000, true) == "\xE2\x86\x93 20 files from Windows \xC2\xB7 5 / 70 MB",
            "winhost text: Send to push chip");
     expect(confirmBody(2, 1200000000, 4000000000ull, true) ==
                "2 file(s) are still transferring (1.2 GB of 4.0 GB). If you disconnect now, the transfer "

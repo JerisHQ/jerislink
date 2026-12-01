@@ -7968,6 +7968,8 @@ static int runUiSnapshot(const std::wstring& dir, const std::wstring& accentName
         }
         chipFits(ChipMode::Notice, fu::receiveFailedText(true), "win_notice_push_failed");
         chipFits(ChipMode::Notice, fu::pullFailedText(true), "win_notice_pull_failed");
+        // The busy notice is shared with a Mac host (Cmd+V).
+        chipFits(ChipMode::Notice, fu::pasteBusy(false), "notice_busy");
         ReleaseDC(gFilePanel, pdc);
     }
     std::wcout << L"file_panel text_fits=" << panelTextFits << L"\n";
