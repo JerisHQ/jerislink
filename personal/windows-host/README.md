@@ -707,7 +707,8 @@ text or file names.
   `%LOCALAPPDATA%\JerisLinkHost\incoming\t<id>-<tick>\files` and the
   clipboard gets them as a file copy (CF_HDROP, "Preferred DropEffect"
   copy), so Ctrl+V in Explorer pastes them. The last paste stays until the
-  next one; staging older than a day goes when the host first stages.
+  next one; staging this host made (see the ledger below) older than a
+  day goes when the host first stages.
 - Viewer to host, send (a drop on the viewer, or Send to on the viewer
   PC): the files stage in `Downloads\JerisLink\.jlstaging` (hidden, the
   same volume) and move into `Downloads\JerisLink`, `name (2).ext` on a
@@ -725,17 +726,51 @@ text or file names.
   said `push_service`, one push at a time, and the client shows a dialog
   only when nothing was sent. Plain files only: a folder or a link is
   refused.
-- Every file action runs through one user context
-  (`host_user_context.hpp`) and the no-follow primitives in
-  `host_fs_win.cpp`: below the user's folder, each name is opened relative
-  to an open folder handle with FILE_OPEN_REPARSE_POINT, so a junction,
-  symlink or mount point is refused or deleted as itself, never followed.
-  Names from the viewer go through the viewer's own rules
-  (`../windows-client/file_path_safety.hpp`: no `..`, no absolute path or
-  drive, no `\`, no `:` so no alternate data stream, no CON, NUL, COM1
-  and the rest). Nothing is written over an existing name: files are
-  created new and renames never replace. Every landed file gets Mark of
-  the Web (`Zone.Identifier`, ZoneId=3).
+- Every file action runs with the user's own unelevated rights, through
+  one user context (`host_user_context.hpp`): the host impersonates a
+  token it makes from its own, admin groups deny-only, no privilege but
+  SeChangeNotifyPrivilege, Medium integrity, the user as owner. Opening,
+  making, renaming and deleting files is then checked against the user's
+  rights below the folder it starts from too, and what lands belongs to
+  the user. If that token cannot be made or entered, the file action
+  fails; it never runs with the host's own rights.
+  `files.user_context token=linked|own|none` at start says which: linked
+  (elevated through UAC), own (not split: the built-in Administrator or
+  UAC off, the host's token is the user's), none (file actions refused).
+- No-follow primitives (`host_fs_win.cpp`): below the user's folder, each
+  name is opened relative to an open folder handle with
+  FILE_OPEN_REPARSE_POINT, so a junction, symlink or mount point is
+  refused or deleted as itself, never followed. A full path the user chose
+  (an Explorer copy, a Send to item) is walked the same way from its drive
+  or share root: a reparse point anywhere on the way is refused (a
+  OneDrive placeholder folder too), and an announced file is served only
+  if it opens, that way, as the same file. Names from the viewer go
+  through the viewer's own rules (`../windows-client/file_path_safety.hpp`:
+  no `..`, no absolute path or drive, no `\`, no `:` so no alternate data
+  stream, no CON, NUL, COM1 and the rest). Nothing is written over an
+  existing name: files are created new and renames never replace. Every
+  landed file gets Mark of the Web (`Zone.Identifier`, ZoneId=3).
+- Staging is held open while in use with no delete sharing, so nothing
+  can rename it away and put another folder under its name, and it is
+  removed only through that handle (cancel, failure, the paste before the
+  kept one). Each staging folder the host makes goes into a ledger next to
+  it (`.jlledger`, hidden: name, volume, file id, time). When the host
+  first stages, it removes only what the ledger lists that still opens,
+  without following a link, as the very folder recorded (same volume and
+  file id), is older than a day and is not the kept paste; a line whose
+  name is gone or is now another folder or a link is dropped and the
+  folder left alone. A folder the ledger does not list is never removed.
+- The clipboard is opened with the host's own message-only window
+  (class `JerisLinkHostClipboard`, on one thread), so after
+  EmptyClipboard the host's window owns what it writes.
+- The Send to pipe checks both ends. The host makes the pipe owned by
+  Administrators and takes a request only when the client is in the
+  host's session (as Windows reports it for the pipe, and in the client's
+  token) and its token's user is the host's user; anything else gets
+  `not_trusted` and `sendto.refused reason=client`. `--send-to` talks only
+  to a pipe in its own session, owned by Administrators or SYSTEM (an
+  unelevated program cannot make that, so not one that took the name
+  first) whose server process runs this very exe.
 
 Limits in H5:
 
@@ -743,18 +778,14 @@ Limits in H5:
   Windows host is a viewer change that waits for approval; until then a
   file paste from the viewer PC into Explorer does not start from Ctrl+V.
   Text, sends and the host's own copies and Send to need no viewer change.
-- Until H7 the host runs elevated in the user's session. Files it writes
-  belong to the elevated token's owner (Administrators); the user keeps
-  full access through the folder's inherited permissions. Reads for an
-  announce or Send to use the host's token after an access check with the
-  user's own (unelevated) token: what the user may not read is refused
-  (`files.user_context token=linked|own|none` at start says which token
-  that check uses).
+- Until H7 the host runs elevated in the user's session, started by hand.
+  The user-rights token is made by the host, not taken from Windows (a
+  process without SeTcbPrivilege gets the linked token only for
+  identification). With the built-in Administrator (own) the user's
+  rights are the admin rights.
 - No NOTICE paste_busy: the host does not hold Ctrl+V in Explorer while a
   transfer runs (the macOS host does for Cmd+V in Finder).
 - Send to is a console program: a console window may flash briefly.
-- The clipboard is opened without an owner window (OpenClipboard(NULL)),
-  retried when another program holds it.
 
 `stats.files` (once a second, only when a count moved): clipboard
 sessions, text sent and received, file sessions and refusals, uploads and
@@ -762,8 +793,10 @@ failures, bytes in, announces, pulls, pushes, bytes out, Send to requests.
 Other lines: `clipboard.session=open|closed`, `clipboard.tx|rx bytes=...`,
 `file.session=open|closed|refused`, `file.upload=accepted|done|failed|
 cancelled|rejected`, `file.announce`, `file.pull`, `file.push`,
-`file.push_route`, `file.stage`, `file.reveal`, `sendto.pipe=on|off`,
-`sendto.request items=... result=...`.
+`file.push_route`, `file.stage` (`swept where=... removed=... dropped=...
+failed=...`, `refused reason=user_may_not_write`, `cleanup_failed`),
+`file.ledger`, `file.reveal`, `sendto.pipe=on|off`, `sendto.request
+items=... result=...`, `sendto.refused reason=client`.
 
 ## Build
 
@@ -790,7 +823,21 @@ Explorer copy, no write or rename over an existing name, a paste and two
 sends (`r (2).txt`), Mark of the Web, a junction planted as the send
 staging refused, a file swapped after the copy not served, Send to items
 (a folder, a junction, a relative or missing path refused), and BCrypt
-SHA-256. The portable part builds and runs on Linux:
+SHA-256. With the user's rights (a filtered token stands in for an
+unelevated user): a send into a folder only administrators may add to is
+refused and what lands belongs to the user; staging cannot be renamed
+away while held and goes through its handle; the ledger sweep removes
+only its own folder, leaving one put under the name, a junction, a forged
+line and a folder it never recorded; a junction anywhere on a copied path
+or Send to item is refused, also when swapped in after the copy; a file
+only administrators may read is refused; the Send to pipe answers only a
+client it trusts and the client refuses a pipe the user owns. The
+clipboard owner window is checked without touching the clipboard. By
+hand: `--clipboard` checks the real clipboard (it puts the text back),
+`--keep` leaves the test folder, `--pipe-raw <pipe> <path>` and
+`--ask-host <pipe> <path>` send one request (from another session, the
+running host must answer `not_trusted`). The portable part builds and
+runs on Linux:
 
 ```
 c++ -std=c++20 -o host_file_test host_file_test.cpp && ./host_file_test

@@ -7,7 +7,11 @@
 //   - A paste from the viewer lands in %LOCALAPPDATA%\JerisLinkHost\incoming
 //     \t<id>-<tick>\files and the clipboard gets those paths (CF_HDROP,
 //     "Preferred DropEffect" copy), so Explorer pastes them. The last paste
-//     stays until the next one; staging older than a day goes at start.
+//     stays until the next one.
+//   - Staging is removed only through the handle the host made it with
+//     (cancel, failure, the paste before the kept one), and at start only
+//     what the ledger (.jlledger, next to the staging) says this host made,
+//     still the same folder (volume and file id), older than a day.
 //   - A send from the viewer (drop, Send to on the viewer PC) stages in
 //     Downloads\JerisLink\.jlstaging (hidden, same volume) and moves into
 //     Downloads\JerisLink, "name (2).ext" on a clash, then Explorer opens it.
@@ -15,7 +19,11 @@
 //     following any reparse point, each item read later only if it is still
 //     the same file (volume, file id, size).
 //   - Send to on this PC: "JerisLinkHost.exe --send-to <items>" asks the
-//     running host over a named pipe, and the host pushes the files.
+//     running host over a named pipe, and the host pushes the files. The
+//     host takes a request only from its own user in its own session
+//     (clientIsUser); the client talks only to a pipe owned by
+//     Administrators whose server, in this session, runs this exe
+//     (serverIsHost).
 //
 // Names a peer sends are checked with jl::file::path::validate (shared with
 // the viewer). Logs carry no names.
@@ -41,6 +49,11 @@ files::DigestFactory sha256();
 // ---- clipboard (the session's desktop)
 
 namespace clip {
+// Every call here runs on one thread of the host that owns a message-only
+// window, and opens the clipboard with that window: after EmptyClipboard
+// the clipboard's owner is the host's window, never NULL.
+// The window (nullptr when it could not be made: every call then fails).
+HWND ownerWindow();
 // CF_UNICODETEXT as UTF-8; nullopt when there is none or it is not valid
 // UTF-16. No line-end conversion (as the viewer).
 std::optional<std::string> readText();
@@ -61,9 +74,11 @@ public:
     void rememberSend(uint32_t transfer, const std::wstring& folder);
     // The folder of `transfer`'s send (known = true), else the last one.
     std::optional<std::wstring> sendFolder(uint32_t transfer, bool& known);
-    // The kept paste becomes `name`; returns the one before (to remove).
-    std::wstring keepPaste(const std::wstring& name);
-    std::wstring keptPaste();
+    // The kept paste becomes `top`, its staging folder as the host made and
+    // holds it open; returns the one before, to remove through its handle.
+    fsw::Handle keepPaste(fsw::Handle top);
+    // `id` is the kept paste's staging folder (a sweep leaves it alone).
+    bool isKept(const fsw::FileId& id);
     void noteOwnWrite(DWORD sequence) { ownWrite_ = sequence; }
     bool ownWrite(DWORD sequence) const { return sequence != 0 && ownWrite_.load() == sequence; }
     // True once per key ("incoming", "send"): sweep old staging then.
@@ -74,7 +89,8 @@ private:
     std::map<uint32_t, std::wstring> sends_;
     std::vector<uint32_t> order_;
     std::optional<std::wstring> last_;
-    std::wstring kept_;
+    fsw::Handle kept_;
+    fsw::FileId keptId_;
     std::atomic<DWORD> ownWrite_{0};
     std::vector<std::string> swept_;
 };
@@ -90,6 +106,9 @@ struct DiskConfig {
     std::function<DWORD(const std::vector<std::wstring>&)> setClipboardFiles;
     // Opens a folder for the user (default Explorer, on its own thread).
     std::function<void(const std::wstring&)> openFolder;
+    // Unix seconds for the ledger and its sweep (default the system clock;
+    // tests move it on).
+    std::function<int64_t()> now;
 };
 
 // The disk side of uploads, one per file session.
@@ -114,7 +133,17 @@ public:
         if (log_) log_(s);
     }
 
+    // The ledger in `base` gets the staging folder `name` (file id `id`)
+    // this host just made there.
+    bool record(HANDLE base, const std::wstring& name, const fsw::FileId& id);
+    int64_t now() const;
+
 private:
+    // Once per run and purpose: removes what the ledger in `base` lists that
+    // is still the folder recorded (same volume and file id, opened without
+    // following a link), older than a day and not the kept paste; drops
+    // lines for names that are gone or now another folder (those are left
+    // alone).
     void sweep(HANDLE base, const char* key);
     UserContext& ctx_;
     Memory& mem_;
@@ -147,6 +176,18 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items);
 jl::sendto::Reply pipeReply(files::PushReply r);
 // \\.\pipe\JerisLinkHost.SendTo.<user sid>.<session>
 std::wstring hostPipeName();
+// The host's pipe server, for each client once its request is read: the
+// client's session (as Windows reports it for the pipe, and its token's)
+// is the host's, and its token's user is the host's user. The pipe is
+// made owned by Administrators (ServerOptions::owner "BA").
+bool clientIsUser(HANDLE pipe);
+// The "--send-to" client, before it sends anything: the server is in this
+// session, the pipe is owned by Administrators or SYSTEM (an unelevated
+// program cannot make that, so not a squatter that took the name first),
+// and the server process runs this very exe.
+bool serverIsHost(HANDLE pipe);
+// One request to the host at `name` (serverIsHost first: NotTrusted).
+jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstring>& items, DWORD timeoutMs);
 // "JerisLinkHost.exe --send-to <items>": asks the running host, shows a
 // dialog when nothing was sent, returns the exit code (send_to.hpp).
 int runSendTo(const jl::sendto::Args& args);

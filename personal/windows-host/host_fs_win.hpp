@@ -3,13 +3,17 @@
 // H5: file primitives for the Windows host that never follow a link.
 //
 // The host runs with admin rights in the user's session (until H7), and the
-// folders it writes into (LocalAppData, Downloads) are writable by every
-// program the user runs. So below the user's own folder, which is opened by
+// folders it reads and writes (LocalAppData, Downloads, what the user copies
+// or sends) are writable by every program the user runs. So every call here
+// runs inside UserContext::run (host_user_context.hpp: the user's own
+// unelevated rights), and below the user's own folder, which is opened by
 // path (the user may have moved Downloads; that is their choice), every name
 // is reached one component at a time through NtCreateFile relative to an
 // open folder handle, with FILE_OPEN_REPARSE_POINT: a junction, symlink or
 // mount point planted under a name is opened as itself and refused, never
 // walked through, and nothing can be swapped in between a check and a use.
+// A full path the user chose (an Explorer copy, a Send to item) is walked
+// the same way from its drive or share root (openPath).
 //
 //   - Names are single components (validName): no '\\' or '/', no ':' (so
 //     never an alternate data stream), no "." or "..", no control or
@@ -18,7 +22,8 @@
 //     never reads them as devices anyway.
 //   - Nothing is ever written over an existing name: files are created with
 //     FILE_CREATE, renames never replace (ReplaceIfExists = FALSE).
-//   - removeTree deletes a reparse point as itself, never what it points to.
+//   - removeTree and removeOpen delete a reparse point as itself, never what
+//     it points to.
 
 #include <windows.h>
 
@@ -74,13 +79,22 @@ Handle openRoot(const std::wstring& path);
 
 enum class Make { Open, Create, OpenOrCreate };
 // The folder `name` in `parent`. A reparse point under the name is refused
-// (kRefusedLink), so is a file. Create fails on any existing name.
-Handle dir(HANDLE parent, const std::wstring& name, Make how, bool hidden = false);
+// (kRefusedLink), so is a file. Create fails on any existing name. `extra`
+// is added to the folder's access (DELETE for a folder later deleted
+// through its own handle, removeOpen). Without FILE_SHARE_DELETE in `share`
+// nobody else can rename or delete the folder while the handle is open.
+Handle dir(HANDLE parent, const std::wstring& name, Make how, bool hidden = false, ACCESS_MASK extra = 0,
+           DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
 
 // A new file `name` in `parent` (FILE_CREATE: an existing name, a link
 // included, fails with kNameCollision), open for writing and for its own
 // rename, others may only read it.
 Handle newFile(HANDLE parent, const std::wstring& name);
+
+// The plain file `name` in `parent`, made when missing, with `access`;
+// others may only read it while it is open. A reparse point under the name
+// is refused (kRefusedLink), so is a folder.
+Handle openFile(HANDLE parent, const std::wstring& name, ACCESS_MASK access, bool hidden = false);
 
 // The name itself (file, folder or reparse point, never what a link points
 // to), with `access`.
@@ -92,11 +106,21 @@ Handle openName(HANDLE parent, const std::wstring& name, ACCESS_MASK access,
 Handle reopen(HANDLE h, ACCESS_MASK access,
               DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
 
-// A full path the user chose (an Explorer copy, a Send to item): the folders
-// on the way are followed, the last name is opened as itself. Long paths are
-// fine ("\\?\" is added).
+// A full path the user chose (an Explorer copy, a Send to item), walked from
+// its drive or share root one name at a time, each opened relative to the
+// folder before it with FILE_OPEN_REPARSE_POINT: a link, junction, mount
+// point or any other reparse point on the way is refused (kRefusedLink),
+// never followed. The last name is opened as itself with `access` (the
+// caller decides about a reparse point there). Taken: "C:\a\b",
+// "\\server\share\a" and both with "\\?\" ("\\?\C:\a" and
+// "\\?\UNC\server\share\a"); refused (kBadName): device and volume paths,
+// relative paths, ".", ".." and empty names.
 Handle openPath(const std::wstring& path, ACCESS_MASK access,
                 DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+// How openPath splits `path`: the root it opens by path ("\\?\C:\" or
+// "\\?\UNC\server\share\") and the names below it (at least one). False
+// when openPath refuses the path.
+bool splitPath(const std::wstring& path, std::wstring& root, std::vector<std::wstring>& names);
 
 // Renames the open `h` to `name` in the folder `newParent` (same volume),
 // never over an existing name (kNameCollision).
@@ -105,6 +129,12 @@ bool renameTo(HANDLE h, HANDLE newParent, const std::wstring& name);
 // Deletes `name` in `parent` and, for a real folder, everything in it. A
 // reparse point is deleted as itself. True when the name is gone.
 bool removeTree(HANDLE parent, const std::wstring& name);
+// Deletes the object `h` is open on and, for a real folder, everything in
+// it, each child opened relative to `h`: nothing above it is looked up by
+// name again. `h` needs DELETE, FILE_LIST_DIRECTORY, FILE_TRAVERSE,
+// FILE_READ_ATTRIBUTES and FILE_WRITE_ATTRIBUTES (dir(..., DELETE) has
+// them). True when it is gone.
+bool removeOpen(HANDLE h);
 
 struct Child {
     std::wstring name;

@@ -65,8 +65,12 @@ target_link_libraries(JerisLinkHostAuthTest PRIVATE ${JERISLINK_HOST_LIBS})
 # against an in-memory disk, then the real disk in a fresh folder under
 # %TEMP%: junctions refused or skipped, never walked through; nothing
 # written over an existing name; "name (2).ext" on a clash; a swapped file
-# not served; Mark of the Web on landed files. The clipboard and Explorer
-# are injected: the real clipboard is never touched.
+# not served; Mark of the Web on landed files. With the user's rights (a
+# filtered token): a folder only administrators may write into is refused,
+# staging is removed only through its own handle and the ledger, a junction
+# anywhere on a copied path is refused, the Send to pipe checks both ends.
+# The clipboard and Explorer are injected: the real clipboard is touched
+# only by "--clipboard", run by hand.
 add_executable(JerisLinkHostFileTest host_file_test.cpp ${JERISLINK_HOST_H5_SOURCES})
 target_compile_definitions(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_DEFS})
 target_link_libraries(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_LIBS})

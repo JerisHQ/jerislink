@@ -2,6 +2,7 @@
 
 #include "../windows-client/file_path_safety.hpp"
 
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
 #include <shellapi.h>
@@ -9,6 +10,8 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cstring>
+#include <exception>
 #include <thread>
 
 namespace jlh::fileswin {
@@ -69,12 +72,88 @@ namespace clip {
 
 namespace {
 
+constexpr UINT kRunOnOwner = WM_APP + 1;
+
+LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == kRunOnOwner) {
+        (*reinterpret_cast<const std::function<void()>*>(lp))();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// The clipboard owner: a message-only window on a thread of its own that
+// pumps messages for the whole run. Windows sends the owner
+// WM_DESTROYCLIPBOARD and, for delayed formats, WM_RENDERFORMAT; the host
+// renders nothing late (every SetClipboardData has its data), so the
+// default handling is right. Every clipboard call is sent to this thread.
+class Owner {
+public:
+    static Owner& get() {
+        static Owner* o = new Owner();   // never destroyed: the thread runs until the process ends
+        return *o;
+    }
+    HWND hwnd() const { return hwnd_; }
+    // Runs `f` on the owner thread (now, when called there). False when
+    // there is no owner window.
+    bool run(const std::function<void()>& f) {
+        if (!hwnd_) return false;
+        if (GetCurrentThreadId() == thread_) {
+            f();
+            return true;
+        }
+        SendMessageW(hwnd_, kRunOnOwner, 0, reinterpret_cast<LPARAM>(&f));
+        return true;
+    }
+
+private:
+    Owner() {
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ready) return;
+        std::thread([this, ready] {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = ownerProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"JerisLinkHostClipboard";
+            RegisterClassExW(&wc);
+            HWND w = CreateWindowExW(0, wc.lpszClassName, L"JerisLink Host clipboard", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                     nullptr, wc.hInstance, nullptr);
+            thread_ = GetCurrentThreadId();
+            hwnd_ = w;
+            SetEvent(ready);
+            if (!w) return;
+            MSG m;
+            while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }).detach();
+        WaitForSingleObject(ready, INFINITE);
+        CloseHandle(ready);
+    }
+
+    HWND hwnd_ = nullptr;
+    DWORD thread_ = 0;
+};
+
+// Runs on the owner thread: the clipboard opened with the owner window.
 bool openClipboard() {
+    const HWND owner = Owner::get().hwnd();
+    if (!owner) return false;
     for (int attempt = 0; attempt < 5; ++attempt) {
-        if (OpenClipboard(nullptr)) return true;
+        if (OpenClipboard(owner)) return true;
         Sleep(10);
     }
     return false;
+}
+
+template <typename T>
+T onOwner(T fail, const std::function<T()>& f) {
+    T out = fail;
+    const std::function<void()> call = [&] { out = f(); };
+    Owner::get().run(call);
+    return out;
 }
 
 HGLOBAL globalCopy(const void* p, size_t n) {
@@ -92,41 +171,48 @@ HGLOBAL globalCopy(const void* p, size_t n) {
 
 }  // namespace
 
+HWND ownerWindow() { return Owner::get().hwnd(); }
+
 std::optional<std::string> readText() {
-    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !openClipboard()) return std::nullopt;
-    std::wstring text;
-    bool got = false;
-    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-        if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
-            const SIZE_T cap = GlobalSize(h) / sizeof(wchar_t);
-            size_t n = 0;
-            while (n < cap && p[n]) ++n;
-            text.assign(p, n);
-            GlobalUnlock(h);
-            got = true;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::nullopt;
+    return onOwner<std::optional<std::string>>(std::nullopt, [] () -> std::optional<std::string> {
+        if (!openClipboard()) return std::nullopt;
+        std::wstring text;
+        bool got = false;
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+                const SIZE_T cap = GlobalSize(h) / sizeof(wchar_t);
+                size_t n = 0;
+                while (n < cap && p[n]) ++n;
+                text.assign(p, n);
+                GlobalUnlock(h);
+                got = true;
+            }
         }
-    }
-    CloseClipboard();
-    if (!got) return std::nullopt;
-    if (text.empty()) return std::string();
-    std::string utf8 = fsw::narrow(text);
-    if (utf8.empty()) return std::nullopt;   // unpaired surrogate
-    return utf8;
+        CloseClipboard();
+        if (!got) return std::nullopt;
+        if (text.empty()) return std::string();
+        std::string utf8 = fsw::narrow(text);
+        if (utf8.empty()) return std::nullopt;   // unpaired surrogate
+        return utf8;
+    });
 }
 
 bool writeText(const std::string& utf8) {
     const std::wstring text = fsw::widen(utf8);
     if (text.empty() && !utf8.empty()) return false;
-    if (!openClipboard()) return false;
-    bool ok = false;
-    if (EmptyClipboard()) {
-        if (HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t))) {
-            ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
-            if (!ok) GlobalFree(h);
+    return onOwner<bool>(false, [&] {
+        if (!openClipboard()) return false;
+        bool ok = false;
+        if (EmptyClipboard()) {
+            if (HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t))) {
+                ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
+                if (!ok) GlobalFree(h);
+            }
         }
-    }
-    CloseClipboard();
-    return ok;
+        CloseClipboard();
+        return ok;
+    });
 }
 
 DWORD sequence() { return GetClipboardSequenceNumber(); }
@@ -134,25 +220,28 @@ DWORD sequence() { return GetClipboardSequenceNumber(); }
 bool hasFiles() { return IsClipboardFormatAvailable(CF_HDROP) != 0; }
 
 std::vector<std::wstring> readFiles() {
-    std::vector<std::wstring> out;
-    if (!hasFiles() || !openClipboard()) return out;
-    if (HANDLE h = GetClipboardData(CF_HDROP)) {
-        if (auto drop = static_cast<HDROP>(GlobalLock(h))) {
-            const UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            for (UINT i = 0; i < n && i <= wire::kMaxEntries; ++i) {
-                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
-                if (len == 0) continue;
-                std::wstring p(size_t(len) + 1, L'\0');
-                if (DragQueryFileW(drop, i, p.data(), len + 1) == len) {
-                    p.resize(len);
-                    out.push_back(std::move(p));
+    if (!hasFiles()) return {};
+    return onOwner<std::vector<std::wstring>>({}, [] {
+        std::vector<std::wstring> out;
+        if (!openClipboard()) return out;
+        if (HANDLE h = GetClipboardData(CF_HDROP)) {
+            if (auto drop = static_cast<HDROP>(GlobalLock(h))) {
+                const UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < n && i <= wire::kMaxEntries; ++i) {
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring p(size_t(len) + 1, L'\0');
+                    if (DragQueryFileW(drop, i, p.data(), len + 1) == len) {
+                        p.resize(len);
+                        out.push_back(std::move(p));
+                    }
                 }
+                GlobalUnlock(h);
             }
-            GlobalUnlock(h);
         }
-    }
-    CloseClipboard();
-    return out;
+        CloseClipboard();
+        return out;
+    });
 }
 
 bool writeFiles(const std::vector<std::wstring>& paths) {
@@ -170,21 +259,23 @@ bool writeFiles(const std::vector<std::wstring>& paths) {
     }
     static const UINT effectFormat = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
     const DWORD effect = DROPEFFECT_COPY;
-    if (!openClipboard()) return false;
-    bool ok = false;
-    if (EmptyClipboard()) {
-        if (HGLOBAL h = globalCopy(buf.data(), buf.size())) {
-            ok = SetClipboardData(CF_HDROP, h) != nullptr;
-            if (!ok) GlobalFree(h);
-        }
-        if (ok && effectFormat) {
-            if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
-                if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
+    return onOwner<bool>(false, [&] {
+        if (!openClipboard()) return false;
+        bool ok = false;
+        if (EmptyClipboard()) {
+            if (HGLOBAL h = globalCopy(buf.data(), buf.size())) {
+                ok = SetClipboardData(CF_HDROP, h) != nullptr;
+                if (!ok) GlobalFree(h);
+            }
+            if (ok && effectFormat) {
+                if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
+                    if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
+                }
             }
         }
-    }
-    CloseClipboard();
-    return ok;
+        CloseClipboard();
+        return ok;
+    });
 }
 
 }  // namespace clip
@@ -210,16 +301,19 @@ std::optional<std::wstring> Memory::sendFolder(uint32_t transfer, bool& known) {
     return last_;
 }
 
-std::wstring Memory::keepPaste(const std::wstring& name) {
+fsw::Handle Memory::keepPaste(fsw::Handle top) {
+    fsw::FileId id;
+    if (top && !fsw::fileIdOf(top.get(), id)) id = fsw::FileId();
     std::lock_guard<std::mutex> g(m_);
-    std::wstring before = kept_;
-    kept_ = name;
+    fsw::Handle before = std::move(kept_);
+    kept_ = std::move(top);
+    keptId_ = id;
     return before;
 }
 
-std::wstring Memory::keptPaste() {
+bool Memory::isKept(const fsw::FileId& id) {
     std::lock_guard<std::mutex> g(m_);
-    return kept_;
+    return kept_ && fsw::sameId(keptId_, id.volume, id.id);
 }
 
 bool Memory::firstSweep(const char* key) {
@@ -264,15 +358,131 @@ void openInExplorer(const std::wstring& folder) {
     }).detach();
 }
 
+// The staging ledger (.jlledger in the folder staging goes in): one line
+// per staging folder this host made, "<name>\t<volume>\t<file id>\t<made>"
+// (hex, hex, Unix seconds). It lives where the user's programs can write,
+// so it is only a list of candidates: the sweep removes a listed name only
+// when it is still the very folder recorded (same volume and file id,
+// opened without following a link) and does it with the user's rights, so
+// an edited ledger can at most make the host remove, as the user, a folder
+// the user could remove anyway.
+const wchar_t kLedgerName[] = L".jlledger";
+constexpr size_t kMaxLedgerBytes = 4u << 20;
+// While a staging folder is in use it is held open without
+// FILE_SHARE_DELETE: nobody else can rename or delete it, so the handle the
+// host removes it through is the folder it made, still at its name.
+constexpr DWORD kHoldShare = FILE_SHARE_READ | FILE_SHARE_WRITE;
+constexpr long kSharingViolation = long(0xC0000043);
+constexpr long kNotADirectory = long(0xC0000103);
+
+struct LedgerLine {
+    std::wstring name;
+    fsw::FileId id;
+    int64_t made = 0;
+};
+
+std::string hexOf(const uint8_t* p, size_t n) {
+    static const char digits[] = "0123456789abcdef";
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+        s += digits[p[i] >> 4];
+        s += digits[p[i] & 15];
+    }
+    return s;
+}
+
+bool fromHex(const std::string& s, uint8_t* out, size_t n) {
+    if (s.size() != n * 2) return false;
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const int hi = nibble(s[2 * i]), lo = nibble(s[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = uint8_t(hi << 4 | lo);
+    }
+    return true;
+}
+
+std::string ledgerText(const LedgerLine& l) {
+    uint8_t vol[8];
+    for (int i = 0; i < 8; ++i) vol[i] = uint8_t(l.id.volume >> (56 - 8 * i));
+    return fsw::narrow(l.name) + "\t" + hexOf(vol, 8) + "\t" + hexOf(l.id.id, 16) + "\t" + std::to_string(l.made) + "\n";
+}
+
+// Lines that do not parse (one cut short by a crash, an edit) are left out.
+std::vector<LedgerLine> parseLedger(const std::string& text) {
+    std::vector<LedgerLine> out;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        std::vector<std::string> f;
+        for (size_t s = 0;;) {
+            const size_t t = line.find('\t', s);
+            f.push_back(line.substr(s, t == std::string::npos ? std::string::npos : t - s));
+            if (t == std::string::npos) break;
+            s = t + 1;
+        }
+        if (f.size() != 4 || f[3].empty() || f[3].size() > 18) continue;
+        LedgerLine l;
+        l.name = fsw::widen(f[0]);
+        uint8_t vol[8];
+        if (l.name.empty() || !fsw::validName(l.name) || !fromHex(f[1], vol, 8) || !fromHex(f[2], l.id.id, 16)) continue;
+        bool digits = true;
+        for (char c : f[3]) {
+            if (c < '0' || c > '9') digits = false;
+            else l.made = l.made * 10 + (c - '0');
+        }
+        if (!digits) continue;
+        for (int i = 0; i < 8; ++i) l.id.volume = (l.id.volume << 8) | vol[i];
+        out.push_back(std::move(l));
+    }
+    return out;
+}
+
+// The ledger in `base`, made when missing; a few tries while another
+// transfer of this host has it open.
+fsw::Handle openLedger(HANDLE base, ACCESS_MASK access) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        fsw::Handle h = fsw::openFile(base, kLedgerName, access, true);
+        if (h || fsw::lastStatus() != kSharingViolation) return h;
+        Sleep(10);
+    }
+    return {};
+}
+
+bool writeAll(HANDLE h, const std::string& s) {
+    size_t at = 0;
+    while (at < s.size()) {
+        DWORD wrote = 0;
+        const DWORD step = DWORD(std::min<size_t>(s.size() - at, 1u << 20));
+        if (!WriteFile(h, s.data() + at, step, &wrote, nullptr) || wrote == 0) return false;
+        at += wrote;
+    }
+    return true;
+}
+
+int64_t systemNow() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    return fsw::unixTime((int64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+}
+
 class WinStaging final : public files::Staging {
 public:
-    WinStaging(Disk& disk, uint32_t transfer, fsw::Handle base, fsw::Handle send, std::wstring name,
-               fsw::Handle parts, fsw::Handle filesDir)
+    // `top` is the staging folder t<id>-<tick>, held (kHoldShare) with
+    // DELETE until it is removed or kept; `parts` and `filesDir` are in it.
+    WinStaging(Disk& disk, uint32_t transfer, fsw::Handle top, fsw::Handle send, fsw::Handle parts,
+               fsw::Handle filesDir)
         : disk_(disk),
           transfer_(transfer),
-          base_(std::move(base)),
+          top_(std::move(top)),
           send_(std::move(send)),
-          name_(std::move(name)),
           parts_(std::move(parts)),
           files_(std::move(filesDir)) {}
     ~WinStaging() override {
@@ -280,6 +490,7 @@ public:
     }
 
     HANDLE filesHandle() const { return files_.get(); }
+    bool ready() const { return top_ && parts_ && files_; }
 
     bool openPart(uint32_t index) override {
         bool ok = false;
@@ -333,19 +544,17 @@ public:
     }
 
     bool landPaste(const std::vector<std::string>& tops) override {
-        bool ok = false;
-        disk_.ctx().run([&] {
-            const std::wstring at = fsw::pathOf(files_.get());
-            if (at.empty()) return;
-            std::vector<std::wstring> paths;
-            for (const std::string& t : tops) paths.push_back(at + L"\\" + fsw::widen(t));
-            const auto& set = disk_.config().setClipboardFiles;
-            const DWORD seq = set ? set(paths) : (clip::writeFiles(paths) ? clip::sequence() : 0);
-            if (seq == 0) return;
-            disk_.memory().noteOwnWrite(seq);
-            ok = true;
-        });
-        return ok;
+        std::wstring at;
+        disk_.ctx().run([&] { at = fsw::pathOf(files_.get()); });
+        if (at.empty()) return false;
+        std::vector<std::wstring> paths;
+        for (const std::string& t : tops) paths.push_back(at + L"\\" + fsw::widen(t));
+        // The clipboard is the session's, written by the owner thread (clip).
+        const auto& set = disk_.config().setClipboardFiles;
+        const DWORD seq = set ? set(paths) : (clip::writeFiles(paths) ? clip::sequence() : 0);
+        if (seq == 0) return false;
+        disk_.memory().noteOwnWrite(seq);
+        return true;
     }
 
     size_t landSend(const std::vector<std::string>& tops, size_t& renamed, const std::function<bool()>& live) override {
@@ -390,32 +599,38 @@ public:
 
     void keep() override {
         settled_ = true;
-        disk_.ctx().run([&] {
+        const bool ran = disk_.ctx().run([&] {
             part_.reset();
             parts_.reset();
             files_.reset();
-            const std::wstring before = disk_.memory().keepPaste(name_);
-            if (!before.empty() && before != name_) fsw::removeTree(base_.get(), before);
+            // The paste before this one, through the handle it was made with.
+            fsw::Handle before = disk_.memory().keepPaste(std::move(top_));
+            if (before && !fsw::removeOpen(before.get()))
+                disk_.log(fmt("file.stage=cleanup_failed transfer=%u step=previous status=0x%08lx", transfer_,
+                              (unsigned long)fsw::lastStatus()));
         });
+        if (!ran) disk_.log(fmt("file.stage=cleanup_failed transfer=%u step=user_context", transfer_));
     }
 
     void discard() override {
         settled_ = true;
-        disk_.ctx().run([&] {
+        const bool ran = disk_.ctx().run([&] {
             part_.reset();
             parts_.reset();
             files_.reset();
-            if (!fsw::removeTree(base_.get(), name_))
+            // Through the handle it was made with: never a name looked up again.
+            if (!top_ || !fsw::removeOpen(top_.get()))
                 disk_.log(fmt("file.stage=cleanup_failed transfer=%u status=0x%08lx", transfer_,
                               (unsigned long)fsw::lastStatus()));
+            top_.reset();
         });
+        if (!ran) disk_.log(fmt("file.stage=cleanup_failed transfer=%u step=user_context", transfer_));
     }
 
 private:
     Disk& disk_;
     uint32_t transfer_;
-    fsw::Handle base_, send_;
-    std::wstring name_;
+    fsw::Handle top_, send_;
     fsw::Handle parts_, files_, part_;
     bool settled_ = false;
     bool motwLogged_ = false;
@@ -484,22 +699,72 @@ fsw::Handle Disk::base(uint8_t purpose, fsw::Handle* sendFolder) {
     return inc;
 }
 
+int64_t Disk::now() const { return cfg_.now ? cfg_.now() : systemNow(); }
+
+bool Disk::record(HANDLE baseDir, const std::wstring& name, const fsw::FileId& id) {
+    fsw::Handle ledger = openLedger(baseDir, FILE_APPEND_DATA);
+    if (!ledger) return false;
+    LedgerLine l;
+    l.name = name;
+    l.id = id;
+    l.made = now();
+    return writeAll(ledger.get(), ledgerText(l));
+}
+
 void Disk::sweep(HANDLE baseDir, const char* key) {
     if (!mem_.firstSweep(key)) return;
-    std::vector<fsw::Child> kids;
-    if (!fsw::list(baseDir, kids)) return;
-    FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    const int64_t now = fsw::unixTime((int64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
-    const std::wstring kept = mem_.keptPaste();
-    size_t removed = 0;
-    for (const fsw::Child& c : kids) {
-        // Only this host's staging names: t<id>-<tick>.
-        if (c.name.size() < 3 || c.name[0] != L't' || c.name.find(L'-') == std::wstring::npos || c.name == kept) continue;
-        if (now - c.created < kStaleSeconds) continue;
-        if (fsw::removeTree(baseDir, c.name)) ++removed;
+    fsw::Handle ledger = openLedger(baseDir, GENERIC_READ | GENERIC_WRITE);
+    const auto size = ledger ? fsw::sizeOf(ledger.get()) : std::nullopt;
+    if (!ledger || !size || *size > kMaxLedgerBytes) {
+        log(fmt("file.ledger=unreadable where=%s status=0x%08lx", key, (unsigned long)fsw::lastStatus()));
+        return;
     }
-    if (removed) log(fmt("file.stage=swept where=%s removed=%zu", key, removed));
+    std::string text(size_t(*size), '\0');
+    DWORD got = 0;
+    if (!text.empty() && (!ReadFile(ledger.get(), text.data(), DWORD(text.size()), &got, nullptr) || got != text.size())) {
+        log(fmt("file.ledger=unreadable where=%s", key));
+        return;
+    }
+    const int64_t t = now();
+    std::string keepText;
+    size_t removed = 0, dropped = 0, failed = 0;
+    for (const LedgerLine& l : parseLedger(text)) {
+        // The name as itself (a link there is refused), held so nobody can
+        // swap it between the check and the removal.
+        fsw::Handle h = fsw::dir(baseDir, l.name, fsw::Make::Open, false, DELETE, kHoldShare);
+        fsw::FileId id;
+        if (!h) {
+            const long st = fsw::lastStatus();
+            if (st == fsw::kNameNotFound || st == fsw::kRefusedLink || st == kNotADirectory) {
+                ++dropped;   // gone, or not a folder of ours there now: left alone
+            } else {
+                keepText += ledgerText(l);   // in use or not openable now: next time
+            }
+            continue;
+        }
+        if (!fsw::fileIdOf(h.get(), id) || !fsw::sameId(id, l.id.volume, l.id.id)) {
+            ++dropped;   // another folder under the name: not this host's, left alone
+            continue;
+        }
+        if (t - l.made < kStaleSeconds || mem_.isKept(id)) {
+            keepText += ledgerText(l);
+            continue;
+        }
+        if (fsw::removeOpen(h.get())) {
+            ++removed;
+        } else {
+            ++failed;
+            keepText += ledgerText(l);
+        }
+    }
+    if (keepText != text) {
+        LARGE_INTEGER zero{};
+        if (!SetFilePointerEx(ledger.get(), zero, nullptr, FILE_BEGIN) || !writeAll(ledger.get(), keepText) ||
+            !SetEndOfFile(ledger.get()))
+            log(fmt("file.ledger=write_failed where=%s", key));
+    }
+    if (removed || dropped || failed)
+        log(fmt("file.stage=swept where=%s removed=%zu dropped=%zu failed=%zu", key, removed, dropped, failed));
 }
 
 std::optional<uint64_t> Disk::freeBytes(uint8_t purpose) {
@@ -515,7 +780,7 @@ std::unique_ptr<files::Staging> Disk::begin(uint32_t transfer, uint8_t purpose,
                                             const std::vector<files::UploadEntry>& entries, uint8_t& status) {
     std::unique_ptr<files::Staging> out;
     status = wire::status::kFailed;
-    ctx_.run([&] {
+    const bool ran = ctx_.run([&] {
         fsw::Handle send;
         fsw::Handle b = base(purpose, purpose == wire::purpose::kSend ? &send : nullptr);
         if (!b) {
@@ -527,35 +792,41 @@ std::unique_ptr<files::Staging> Disk::begin(uint32_t transfer, uint8_t purpose,
         const ULONGLONG tick = GetTickCount64();
         for (int attempt = 0; attempt < 8 && !top; ++attempt) {
             name = L"t" + std::to_wstring(transfer) + L"-" + std::to_wstring(tick + ULONGLONG(attempt));
-            top = fsw::dir(b.get(), name, fsw::Make::Create);
+            top = fsw::dir(b.get(), name, fsw::Make::Create, false, DELETE, kHoldShare);
             if (!top && fsw::lastStatus() != fsw::kNameCollision) break;
         }
         if (!top) {
             log(fmt("file.stage=failed transfer=%u step=create status=0x%08lx", transfer, (unsigned long)fsw::lastStatus()));
             return;
         }
+        // In the ledger before anything goes in, or not at all: what the
+        // ledger does not list is never swept.
+        fsw::FileId id;
+        if (!fsw::fileIdOf(top.get(), id) || !record(b.get(), name, id)) {
+            log(fmt("file.ledger=failed transfer=%u status=0x%08lx", transfer, (unsigned long)fsw::lastStatus()));
+            fsw::removeOpen(top.get());
+            return;
+        }
         fsw::Handle parts = fsw::dir(top.get(), L"parts", fsw::Make::Create);
-        fsw::Handle filesDir = fsw::dir(top.get(), L"files", fsw::Make::Create);
-        top.reset();
-        auto stg = std::make_unique<WinStaging>(*this, transfer, std::move(b), std::move(send), name,
-                                                std::move(parts), std::move(filesDir));
-        bool made = true;
+        fsw::Handle filesDir = parts ? fsw::dir(top.get(), L"files", fsw::Make::Create) : fsw::Handle();
+        auto stg = std::make_unique<WinStaging>(*this, transfer, std::move(top), std::move(send), std::move(parts),
+                                                std::move(filesDir));
+        bool made = stg->ready();
         // Folder entries now (as the Mac), so empty folders arrive too.
         for (const files::UploadEntry& e : entries) {
+            if (!made) break;
             if (e.kind != wire::kind::kDir) continue;
             const auto parts2 = components(e.path);
-            if (!folders(stg->filesHandle(), parts2, parts2.size())) {
-                made = false;
-                break;
-            }
+            made = bool(folders(stg->filesHandle(), parts2, parts2.size()));
         }
-        if (!made || !stg->filesHandle()) {
+        if (!made) {
             log(fmt("file.stage=failed transfer=%u step=folders status=0x%08lx", transfer, (unsigned long)fsw::lastStatus()));
             stg->discard();
             return;
         }
         out = std::move(stg);
     });
+    if (!ran) log(fmt("file.stage=failed transfer=%u step=user_context", transfer));
     return out;
 }
 
@@ -706,7 +977,7 @@ constexpr DWORD kShareReaders = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_
 
 files::Manifest buildManifest(UserContext& ctx, const std::vector<std::wstring>& paths) {
     files::Manifest out;
-    ctx.run([&] {
+    const bool ran = ctx.run([&] {
         ManifestWalk walk(ctx);
         for (const std::wstring& full : paths) {
             const std::wstring leaf = leafOf(full);
@@ -723,6 +994,7 @@ files::Manifest buildManifest(UserContext& ctx, const std::vector<std::wstring>&
         out = std::move(walk.m);
         if (out.items.empty()) out.refused = out.skipped > 0 ? "only_links" : "empty";
     });
+    if (!ran) out.refused = "unreadable";   // never read as the host itself
     if (out.refused) out.items.clear();
     return out;
 }
@@ -753,7 +1025,7 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items) {
         out.refused = checked;
         return out;
     }
-    ctx.run([&] {
+    const bool ran = ctx.run([&] {
         for (const std::wstring& full : items) {
             fsw::Handle h = fsw::openPath(full, GENERIC_READ, kShareReaders);
             const std::wstring leaf = leafOf(full);
@@ -775,6 +1047,10 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items) {
             out.files.push_back(std::move(f));
         }
     });
+    if (!ran) {   // never read as the host itself
+        out.refused = jl::sendto::Reply::Failed;
+        out.files.clear();
+    }
     return out;
 }
 
@@ -792,17 +1068,32 @@ jl::sendto::Reply pipeReply(files::PushReply r) {
 
 namespace {
 
-std::wstring sessionSid() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
-    fsw::Handle hold(token);
+// TOKEN_USER of a token, as raw bytes ({} when it cannot be read).
+std::vector<uint8_t> tokenUser(HANDLE token) {
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     if (size == 0) return {};
     std::vector<uint8_t> buf(size);
     if (!GetTokenInformation(token, TokenUser, buf.data(), size, &size)) return {};
+    return buf;
+}
+
+PSID userSid(std::vector<uint8_t>& user) {
+    return user.empty() ? nullptr : reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+}
+
+std::vector<uint8_t> processUser() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
+    fsw::Handle hold(token);
+    return tokenUser(token);
+}
+
+std::wstring sessionSid() {
+    auto user = processUser();
+    const PSID sid = userSid(user);
     LPWSTR text = nullptr;
-    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &text) || !text) return {};
+    if (!sid || !ConvertSidToStringSidW(sid, &text) || !text) return {};
     std::wstring s = text;
     LocalFree(text);
     return s;
@@ -816,37 +1107,10 @@ std::wstring imagePath(HANDLE process) {
     return p;
 }
 
-std::wstring tokenSid(HANDLE process) {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
-    fsw::Handle hold(token);
-    DWORD size = 0;
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-    if (size == 0) return {};
-    std::vector<uint8_t> buf(size);
-    if (!GetTokenInformation(token, TokenUser, buf.data(), size, &size)) return {};
-    LPWSTR text = nullptr;
-    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &text) || !text) return {};
-    std::wstring s = text;
-    LocalFree(text);
+DWORD mySession() {
+    DWORD s = DWORD(-1);
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &s)) return DWORD(-1);
     return s;
-}
-
-// The pipe's server is JerisLink Host for this user in this session: the
-// same session, and its token user is ours, or (an elevated host's token
-// cannot be read from an unelevated client) it runs our very exe.
-bool hostIsTrusted(HANDLE pipe) {
-    ULONG pid = 0;
-    if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0) return false;
-    DWORD theirs = 0, mine = 0;
-    if (!ProcessIdToSessionId(pid, &theirs) || !ProcessIdToSessionId(GetCurrentProcessId(), &mine) || theirs != mine)
-        return false;
-    fsw::Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-    if (!proc) return false;
-    const std::wstring sid = tokenSid(proc.get());
-    if (!sid.empty()) return sid == sessionSid();
-    const std::wstring a = imagePath(proc.get()), b = imagePath(GetCurrentProcess());
-    return !a.empty() && CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) == CSTR_EQUAL;
 }
 
 DWORD leftMs(ULONGLONG deadline) {
@@ -864,6 +1128,73 @@ bool waitIo(HANDLE h, OVERLAPPED& ov, BOOL issued, DWORD ms, DWORD& bytes) {
         return false;
     }
     return GetOverlappedResult(h, &ov, &bytes, FALSE) != 0;
+}
+
+// Dialog text on this PC (send_to.hpp's is the viewer's).
+const wchar_t* hostMessage(jl::sendto::Reply r) {
+    using R = jl::sendto::Reply;
+    switch (r) {
+    case R::NotConnected:
+        return L"JerisLink Host is not running, or no viewer is connected. Connect from the viewer, then try again.";
+    case R::Busy: return L"A transfer is already running. Wait for it to finish, then try again.";
+    case R::HostOld: return L"The connected viewer can't receive files from this PC. Update JerisLink on the viewer.";
+    case R::Connecting: return L"JerisLink is still connecting. Try again in a moment.";
+    case R::BadRequest:
+        return L"JerisLink couldn't read the selected items. Send to takes files you can open (not folders or links).";
+    case R::NothingSelected: return L"Select files first, then right-click › Send to › JerisLink.";
+    case R::TooMany: return L"Too many items. Send at most 1,000 at a time.";
+    case R::NotTrusted:
+        return L"JerisLink couldn't reach JerisLink Host safely. Restart JerisLink Host, then try again.";
+    default: return L"Sending to the viewer failed. Try again.";
+    }
+}
+
+
+}  // namespace
+
+bool clientIsUser(HANDLE pipe) {
+    const DWORD session = mySession();
+    ULONG clientSession = ULONG(-1);
+    if (session == DWORD(-1) || !GetNamedPipeClientSessionId(pipe, &clientSession) || clientSession != session)
+        return false;
+    // The client's own token (identification level: it connects with
+    // SECURITY_IDENTIFICATION; anonymous cannot be opened and is refused).
+    if (!ImpersonateNamedPipeClient(pipe)) return false;
+    HANDLE token = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
+    if (!RevertToSelf()) std::terminate();   // never go on as the client
+    if (!opened) return false;
+    fsw::Handle hold(token);
+    DWORD tokenSession = DWORD(-1), got = 0;
+    if (!GetTokenInformation(token, TokenSessionId, &tokenSession, sizeof(tokenSession), &got) || tokenSession != session)
+        return false;
+    auto theirs = tokenUser(token);
+    auto mine = processUser();
+    const PSID a = userSid(theirs), b = userSid(mine);
+    return a && b && EqualSid(a, b);
+}
+
+bool serverIsHost(HANDLE pipe) {
+    const DWORD session = mySession();
+    ULONG serverSession = ULONG(-1);
+    if (session == DWORD(-1) || !GetNamedPipeServerSessionId(pipe, &serverSession) || serverSession != session)
+        return false;
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) !=
+            ERROR_SUCCESS ||
+        !sd)
+        return false;
+    const bool adminOwned =
+        owner && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid));
+    LocalFree(sd);
+    if (!adminOwned) return false;
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0) return false;
+    fsw::Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!proc) return false;
+    const std::wstring a = imagePath(proc.get()), b = imagePath(GetCurrentProcess());
+    return !a.empty() && CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) == CSTR_EQUAL;
 }
 
 jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstring>& items, DWORD timeoutMs) {
@@ -889,7 +1220,7 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
         if (!WaitNamedPipeW(name.c_str(), std::min<DWORD>(left, 2000)) && GetLastError() == ERROR_FILE_NOT_FOUND)
             return R::NotConnected;
     }
-    if (!hostIsTrusted(pipe.get())) return R::NotTrusted;
+    if (!serverIsHost(pipe.get())) return R::NotTrusted;
     DWORD mode = PIPE_READMODE_MESSAGE;
     if (!SetNamedPipeHandleState(pipe.get(), &mode, nullptr, nullptr)) return R::Failed;
     fsw::Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -907,27 +1238,6 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
     if (!jl::sendto::decodeReply(buf, bytes, reply)) return R::Failed;
     return reply;
 }
-
-// Dialog text on this PC (send_to.hpp's is the viewer's).
-const wchar_t* hostMessage(jl::sendto::Reply r) {
-    using R = jl::sendto::Reply;
-    switch (r) {
-    case R::NotConnected:
-        return L"JerisLink Host is not running, or no viewer is connected. Connect from the viewer, then try again.";
-    case R::Busy: return L"A transfer is already running. Wait for it to finish, then try again.";
-    case R::HostOld: return L"The connected viewer can't receive files from this PC. Update JerisLink on the viewer.";
-    case R::Connecting: return L"JerisLink is still connecting. Try again in a moment.";
-    case R::BadRequest:
-        return L"JerisLink couldn't read the selected items. Send to takes files you can open (not folders or links).";
-    case R::NothingSelected: return L"Select files first, then right-click › Send to › JerisLink.";
-    case R::TooMany: return L"Too many items. Send at most 1,000 at a time.";
-    case R::NotTrusted:
-        return L"JerisLink couldn't reach JerisLink Host safely. Restart JerisLink Host, then try again.";
-    default: return L"Sending to the viewer failed. Try again.";
-    }
-}
-
-}  // namespace
 
 std::wstring hostPipeName() {
     const std::wstring sid = sessionSid();

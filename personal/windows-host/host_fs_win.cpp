@@ -122,13 +122,13 @@ Handle openRoot(const std::wstring& path) {
     return h;
 }
 
-Handle dir(HANDLE parent, const std::wstring& name, Make how, bool hidden) {
+Handle dir(HANDLE parent, const std::wstring& name, Make how, bool hidden, ACCESS_MASK extra, DWORD share) {
     if (!validName(name)) {
         gStatus = kBadName;
         return {};
     }
     const ULONG disposition = how == Make::Open ? kFileOpen : how == Make::Create ? kFileCreate : kFileOpenIf;
-    Handle h = ntOpen(parent, name, kDirAccess, hidden ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL, kShareAll,
+    Handle h = ntOpen(parent, name, kDirAccess | extra, hidden ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL, share,
                       disposition, kDirectoryFile);
     if (!h) return {};
     if (isReparse(h.get())) {
@@ -156,6 +156,22 @@ Handle newFile(HANDLE parent, const std::wstring& name) {
                   kFileCreate, kNonDirectoryFile);
 }
 
+Handle openFile(HANDLE parent, const std::wstring& name, ACCESS_MASK access, bool hidden) {
+    if (!validName(name)) {
+        gStatus = kBadName;
+        return {};
+    }
+    Handle h = ntOpen(parent, name, access | FILE_READ_ATTRIBUTES, hidden ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ, kFileOpenIf, kNonDirectoryFile);
+    if (!h) return {};
+    if (isReparse(h.get())) {
+        gStatus = kRefusedLink;
+        return {};
+    }
+    gStatus = 0;
+    return h;
+}
+
 Handle openName(HANDLE parent, const std::wstring& name, ACCESS_MASK access, DWORD share) {
     if (!validName(name)) {
         gStatus = kBadName;
@@ -168,17 +184,100 @@ Handle reopen(HANDLE h, ACCESS_MASK access, DWORD share) {
     return ntOpen(h, std::wstring(), access, 0, share, kFileOpen, 0);
 }
 
+namespace {
+
+bool isDriveLetter(wchar_t c) { return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z'); }
+
+}  // namespace
+
+bool splitPath(const std::wstring& path, std::wstring& root, std::vector<std::wstring>& names) {
+    root.clear();
+    names.clear();
+    if (path.empty() || path.size() > 32767) return false;
+    std::wstring p = path;
+    for (wchar_t& c : p) {
+        if (c == L'/') c = L'\\';
+    }
+    bool unc = false;
+    std::wstring rest;
+    if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        unc = true;
+        rest = p.substr(8);
+    } else if (p.rfind(L"\\\\?\\", 0) == 0) {
+        rest = p.substr(4);   // must be a drive below ("\\?\GLOBALROOT", "\\?\Volume{...}" are not)
+    } else if (p.rfind(L"\\\\", 0) == 0) {
+        unc = true;   // "\\.\..." gets the server name "." below: refused
+        rest = p.substr(2);
+    } else {
+        rest = p;
+    }
+    std::vector<std::wstring> parts;
+    size_t at = 0;
+    for (;;) {
+        const size_t cut = rest.find(L'\\', at);
+        parts.push_back(rest.substr(at, cut == std::wstring::npos ? std::wstring::npos : cut - at));
+        if (cut == std::wstring::npos) break;
+        at = cut + 1;
+    }
+    if (parts.size() > 1 && parts.back().empty()) parts.pop_back();   // one trailing '\'
+    size_t first = 0;
+    if (unc) {
+        if (parts.size() < 2 || !validName(parts[0]) || !validName(parts[1])) return false;   // "." and "?" too
+        root = L"\\\\?\\UNC\\" + parts[0] + L"\\" + parts[1] + L"\\";
+        first = 2;
+    } else {
+        if (parts.empty() || parts[0].size() != 2 || !isDriveLetter(parts[0][0]) || parts[0][1] != L':') return false;
+        root = L"\\\\?\\" + parts[0] + L"\\";
+        first = 1;
+    }
+    for (size_t i = first; i < parts.size(); ++i) {
+        if (!validName(parts[i])) {
+            root.clear();
+            names.clear();
+            return false;
+        }
+        names.push_back(parts[i]);
+    }
+    if (names.empty()) {
+        root.clear();
+        return false;
+    }
+    return true;
+}
+
 Handle openPath(const std::wstring& path, ACCESS_MASK access, DWORD share) {
-    if (path.empty()) {
+    std::wstring rootPath;
+    std::vector<std::wstring> names;
+    if (!splitPath(path, rootPath, names)) {
         gStatus = kBadName;
         return {};
     }
-    Handle h(CreateFileW(longPath(path).c_str(), access | SYNCHRONIZE, share, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (!h) {
+    // The drive or share root by path (a drive letter is the caller's own
+    // name for a volume), then every name relative to the folder before it.
+    // Folders on the way are opened for their attributes only, not
+    // FILE_TRAVERSE: as with a path open, passing through needs no traverse
+    // right (SeChangeNotifyPrivilege, which the user's token keeps).
+    Handle cur(CreateFileW(rootPath.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!cur) {
         noteWin32();
         return {};
     }
+    if (!isDirectory(cur.get())) {
+        gStatus = long(0xC0000103);   // STATUS_NOT_A_DIRECTORY
+        return {};
+    }
+    for (size_t i = 0; i + 1 < names.size(); ++i) {
+        Handle next = ntOpen(cur.get(), names[i], FILE_READ_ATTRIBUTES, 0, kShareAll, kFileOpen, kDirectoryFile);
+        if (!next) return {};
+        if (isReparse(next.get())) {
+            gStatus = kRefusedLink;
+            return {};
+        }
+        cur = std::move(next);
+    }
+    Handle h = ntOpen(cur.get(), names.back(), access, 0, share, kFileOpen, 0);
+    if (!h) return {};
     gStatus = 0;
     return h;
 }
@@ -252,6 +351,21 @@ bool removeAt(HANDLE parent, const std::wstring& name, int depth) {
 }  // namespace
 
 bool removeTree(HANDLE parent, const std::wstring& name) { return removeAt(parent, name, 0); }
+
+bool removeOpen(HANDLE h) {
+    if (!h) {
+        gStatus = long(0xC0000008);   // STATUS_INVALID_HANDLE
+        return false;
+    }
+    if (isDirectory(h) && !isReparse(h)) {
+        std::vector<Child> kids;
+        if (!list(h, kids)) return false;
+        bool all = true;
+        for (const Child& k : kids) all = removeAt(h, k.name, 1) && all;
+        if (!all) return false;
+    }
+    return markDeleted(h);
+}
 
 bool list(HANDLE dirHandle, std::vector<Child>& out) {
     // FILE_FULL_DIR_INFO (every file system has it), declared here.

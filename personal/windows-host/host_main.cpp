@@ -3037,8 +3037,9 @@ int main(int argc, char** argv) {
     st.guard = &guard;
     st.mrm1BadTag = &mrm1BadTag;
     st.sendDrops = &sendDrops;
-    // H5: every file action goes through the user's context (until H7 the
-    // host's own token, after a may() check for the logged-on user).
+    // H5: every file action runs inside the user's context: the user's own
+    // unelevated rights (host_user_context.hpp); until H7 made from the
+    // host's token for the logged-on user.
     static jlh::SelfContext user;
     static jlh::fileswin::Memory fileMemory;
     static jlh::files::Shared files;
@@ -3049,10 +3050,23 @@ int main(int argc, char** argv) {
     st.pushBroker = &pushBroker;
     logf("files.user_context token=%s", user.tokenKind());
     // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
+    // The pipe is owned by Administrators (the client checks that), and a
+    // request is taken only from this user in this session.
     static jl::sendto::Server sendToServer;
-    const bool sendToOn =
-        sendToServer.start(jlh::fileswin::hostPipeName(),
-                           [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); });
+    jl::sendto::ServerOptions sendToOptions;
+    sendToOptions.owner = L"BA";
+    sendToOptions.trustClient = [](HANDLE pipe) {
+        const bool ok = jlh::fileswin::clientIsUser(pipe);
+        if (!ok) {
+            ULONG session = ULONG(-1);
+            GetNamedPipeClientSessionId(pipe, &session);
+            logf("sendto.refused reason=client session=%ld", session == ULONG(-1) ? -1l : long(session));
+        }
+        return ok;
+    };
+    const bool sendToOn = sendToServer.start(
+        jlh::fileswin::hostPipeName(),
+        [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); }, std::move(sendToOptions));
     logf("sendto.pipe=%s err=%lu", sendToOn ? "on" : "off", sendToOn ? 0ul : (unsigned long)sendToServer.error());
     SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 
