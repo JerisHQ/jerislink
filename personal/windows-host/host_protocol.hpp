@@ -195,6 +195,7 @@ constexpr uint8_t kMsgPing = 0x01, kMsgPong = 0x02;
 constexpr size_t kPingPayloadBytes = 4;     // ControlChannel::ping(); the Mac host ignores other sizes
 constexpr uint8_t kMsgAuthResponse = 0x03, kMsgAuthResult = 0x04;
 constexpr uint8_t kMsgClipboardHello = 0x30;
+constexpr uint8_t kMsgClipboardText = 0x31;  // H5: UTF-8 text, both ways (clipboard connection)
 constexpr uint8_t kMsgVideoConfig = 0x40, kMsgVideoConfigAck = 0x41;
 constexpr uint8_t kMsgFileHello = 0x50;
 constexpr uint8_t kMsgHostInfo = 0x06;      // H2, host -> viewer (windows-client/host_info.hpp)
@@ -853,8 +854,9 @@ constexpr int64_t kLivenessTimeoutMs = 5'000;
 //   host, or the other way round, is not supported (one with the early
 //   8-byte 0x27, 8f8a33b, and one with the 10-byte 0x27 drop each other's
 //   POINTER_SYNC as malformed).
-// - A connection's first frame FILE_HELLO is a file panel's: refused
-//   (heard()).
+// - Clipboard and file connections (0x30, 0x50 first) are served apart
+//   from InputClaims since H5 (host_main.cpp serveSideChannel); a control
+//   connection never takes either (channelAllows).
 // - A 0.4.x viewer run with --mouse-move-transport tcp sends its moves as
 //   MRC1 0x24 on its control connection (r12); they go in like any other
 //   input frame of the owner.
@@ -914,7 +916,6 @@ public:
     }
 
     struct Heard {
-        bool refuse = false;    // a FILE_HELLO first: no file transfer here; close the connection
         bool liveness = false;  // a liveness ping: valid, and not o's first frame
         bool armed = false;     // its first one: o is armed from now on
         bool silenced = false;  // o lost ownership for going quiet: close it, no pong
@@ -930,7 +931,6 @@ public:
         if (!it->second) {
             // A first-frame ping (every viewer's start-up ping) arms nothing.
             it->second = true;
-            r.refuse = h.type == kMsgFileHello;
             return r;
         }
         if (!isValidPing(h)) return r;

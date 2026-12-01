@@ -711,6 +711,22 @@ public:
         return true;
     }
 
+    // H5 (Mac sessionRevoked on every turn of a clipboard or file session):
+    // the checks of admitMessage with no message in hand, so nothing is
+    // sent, served or written once the policy moved, the connection was
+    // voided or its peer is refused. False: stop serving.
+    bool stillAdmitted(const ConnLife& life, const char* kind) {
+        if (env_.refreshPolicy) env_.refreshPolicy();
+        if (life.revoked()) return false;
+        if (peerRefused()) {
+            reject("Control reject peer=" + ip_ + " reason=peer_refused session=" + kind + " on " + env_.endpoint +
+                   "; open connection closed");
+            resetPeer();
+            return false;
+        }
+        return true;
+    }
+
     // r10 (Mac sendChecked): the one way a frame reaches an admitted
     // viewer. The connection's epoch and this peer's block are asked right
     // before the frame and after every wait for room. A refusal resets the

@@ -1,4 +1,4 @@
-# JerisLink Windows host (H1 to H4, dev only)
+# JerisLink Windows host (H1 to H5, dev only)
 
 Phase H1 of the Windows host design (2026-11-27): capture the screen, encode
 H.264 with the Media Foundation software encoder and send it as MR02 to one
@@ -17,10 +17,14 @@ Phase H4: the sound. What Windows plays goes to the viewer as Opus, the
 way the macOS host sends it, and keeps going when the output device
 changes or there is none (see Sound below).
 
-Not in H1 to H4: secure desktop (UAC prompts, lock screen, sign-in screen),
-clipboard, files, NACK/retransmit, ABR, HEVC, hardware encoders,
-service/installer. The viewer's requests for those are refused or ignored
-the way an older macOS host would.
+Phase H5: the clipboard (text both ways) and files: a paste or a send from
+the viewer, a copy in Explorer pasted on the viewer PC, and Explorer's Send
+to (see Clipboard and files below).
+
+Not in H1 to H5: secure desktop (UAC prompts, lock screen, sign-in screen),
+NACK/retransmit, ABR, HEVC, hardware encoders, service/installer. The
+viewer's requests for those are refused or ignored the way an older macOS
+host would.
 
 ## Running (H4)
 
@@ -689,6 +693,78 @@ whether the silent stream runs, how often it was lost or failed to open,
 silence filled while loopback was quiet and captured frames dropped as
 already filled).
 
+## Clipboard and files (H5)
+
+The host answers the viewer's clipboard connection (first frame 0x30) and
+file connection (first frame 0x50) the way the macOS host does, on the
+existing wire: no new message or cap. Logs carry sizes and counts, never
+text or file names.
+
+- Text, both ways: CLIPBOARD_TEXT (0x31), UTF-8, at most 60 KiB, no
+  line-end conversion. Text the viewer sent is not sent back, and the text
+  already on the clipboard when the viewer connects is not sent.
+- Viewer to host, paste: the files stage in
+  `%LOCALAPPDATA%\JerisLinkHost\incoming\t<id>-<tick>\files` and the
+  clipboard gets them as a file copy (CF_HDROP, "Preferred DropEffect"
+  copy), so Ctrl+V in Explorer pastes them. The last paste stays until the
+  next one; staging older than a day goes when the host first stages.
+- Viewer to host, send (a drop on the viewer, or Send to on the viewer
+  PC): the files stage in `Downloads\JerisLink\.jlstaging` (hidden, the
+  same volume) and move into `Downloads\JerisLink`, `name (2).ext` on a
+  clash, then Explorer opens the folder. REVEAL opens it again.
+- Host to viewer, Explorer copy: copying files in Explorer announces them
+  (OFFER purpose=announce and one ENTRY per item, no data). Bytes move
+  only when the viewer PC pastes, read in order with a SHA-256 per file.
+  A file is served only if it is still the file that was copied (volume,
+  file id, size); links and junctions in a copy are skipped, never walked.
+- Host to viewer, Send to: `JerisLinkHost.exe --install-send-to` (once,
+  as the user) puts "JerisLink" in Explorer's Send to menu. Send to starts
+  `JerisLinkHost.exe --send-to <files>` (not elevated), which asks the
+  running host over `\\.\pipe\JerisLinkHost.SendTo.<user SID>.<session>`;
+  the host pushes the files to the newest live viewer whose file session
+  said `push_service`, one push at a time, and the client shows a dialog
+  only when nothing was sent. Plain files only: a folder or a link is
+  refused.
+- Every file action runs through one user context
+  (`host_user_context.hpp`) and the no-follow primitives in
+  `host_fs_win.cpp`: below the user's folder, each name is opened relative
+  to an open folder handle with FILE_OPEN_REPARSE_POINT, so a junction,
+  symlink or mount point is refused or deleted as itself, never followed.
+  Names from the viewer go through the viewer's own rules
+  (`../windows-client/file_path_safety.hpp`: no `..`, no absolute path or
+  drive, no `\`, no `:` so no alternate data stream, no CON, NUL, COM1
+  and the rest). Nothing is written over an existing name: files are
+  created new and renames never replace. Every landed file gets Mark of
+  the Web (`Zone.Identifier`, ZoneId=3).
+
+Limits in H5:
+
+- The viewer starts a file paste on its Mac shortcut. Taking Ctrl+V for a
+  Windows host is a viewer change that waits for approval; until then a
+  file paste from the viewer PC into Explorer does not start from Ctrl+V.
+  Text, sends and the host's own copies and Send to need no viewer change.
+- Until H7 the host runs elevated in the user's session. Files it writes
+  belong to the elevated token's owner (Administrators); the user keeps
+  full access through the folder's inherited permissions. Reads for an
+  announce or Send to use the host's token after an access check with the
+  user's own (unelevated) token: what the user may not read is refused
+  (`files.user_context token=linked|own|none` at start says which token
+  that check uses).
+- No NOTICE paste_busy: the host does not hold Ctrl+V in Explorer while a
+  transfer runs (the macOS host does for Cmd+V in Finder).
+- Send to is a console program: a console window may flash briefly.
+- The clipboard is opened without an owner window (OpenClipboard(NULL)),
+  retried when another program holds it.
+
+`stats.files` (once a second, only when a count moved): clipboard
+sessions, text sent and received, file sessions and refusals, uploads and
+failures, bytes in, announces, pulls, pushes, bytes out, Send to requests.
+Other lines: `clipboard.session=open|closed`, `clipboard.tx|rx bytes=...`,
+`file.session=open|closed|refused`, `file.upload=accepted|done|failed|
+cancelled|rejected`, `file.announce`, `file.pull`, `file.push`,
+`file.push_route`, `file.stage`, `file.reveal`, `sendto.pipe=on|off`,
+`sendto.request items=... result=...`.
+
 ## Build
 
 ```
@@ -696,11 +772,29 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 build\Release\JerisLinkHostTest.exe
 build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
+build\Release\JerisLinkHostFileTest.exe
 build\Release\JerisLinkHost.exe --audio-probe 3
 ```
 
 The build compiles the vendored libopus (`../third_party/opus`) the same
 way the viewer does.
+
+`JerisLinkHostFileTest` (H5) runs the upload receiver (paste and send,
+bad names, folded duplicates, wrong hash, cancel, a takeover at landing),
+the announcer (in-order reads, a gap, a file that grew or is gone) and
+the Send to broker and sender (no viewer, old viewer, busy, takeover,
+timeout) against an in-memory disk. On Windows it then works in a fresh
+folder under `%TEMP%` with the clipboard and Explorer injected: names the
+rules refuse, a junction refused by the primitives and skipped by an
+Explorer copy, no write or rename over an existing name, a paste and two
+sends (`r (2).txt`), Mark of the Web, a junction planted as the send
+staging refused, a file swapped after the copy not served, Send to items
+(a folder, a junction, a relative or missing path refused), and BCrypt
+SHA-256. The portable part builds and runs on Linux:
+
+```
+c++ -std=c++20 -o host_file_test host_file_test.cpp && ./host_file_test
+```
 
 `JerisLinkHostTest` checks the wire formats against the viewer's own
 parsers (`../windows-client/video_receiver.hpp`, `h264_nal_summary.hpp`,

@@ -1175,7 +1175,6 @@ struct OwnerHost {
     std::vector<std::string> ups;  // r12: each button up the owner sent, where it went in: "Bu0@1000,2000"
 
     std::map<Owner, uint32_t> ips;  // r11: each connection's peer address
-    size_t fileRefused = 0;          // r11: connections closed at a FILE_HELLO first frame
     size_t armedOnes = 0;            // r11: liveness pings that armed a connection (heard)
     Owner open(uint32_t ip = kViewerIp) {
         const Owner o = claims.open();
@@ -1268,11 +1267,6 @@ struct OwnerHost {
             // valid ping after it is a liveness ping. VIDEO_CONFIG arms
             // nothing (r10 did).
             const auto hd = claims.heard(o, *h, now);
-            if (hd.refuse) {  // serveControl closes it
-                ++fileRefused;
-                close(o);
-                return;
-            }
             if (hd.armed) ++armedOnes;
             if (hd.silenced) {  // a ping from a silenced owner: closed, no pong
                 ++closedSilenced;
@@ -2299,13 +2293,13 @@ static void testLegacyUdpOff() {
         // No other socket either, on its address or another one.
         CHECK(h.pointerTo(kOther, 3000, 3000) == Udp::LegacyOff);
         CHECK(h.pointerTo(kOld, 3000, 3000, kViewerIp + 1) == Udp::LegacyOff && h.px == -1);
-        // Its clipboard connection and a refused file connection change
-        // nothing.
+        // Its clipboard and file connections change nothing (H5: the host
+        // serves both apart from InputClaims; here only their first frames).
         const auto C = h.open();
         h.tcp(C, clipboardHelloFrame());
         const auto F = h.open();
         h.tcp(F, jlh::mrc1Frame(jlh::kMsgFileHello, std::vector<uint8_t>{}));
-        CHECK(h.fileRefused == 1 && h.claims.owner() == A);
+        CHECK(h.claims.owner() == A);
         CHECK(h.pointerTo(kOld, 3100, 3100) == Udp::LegacyOff && h.px == -1 && h.cursorNowhere());
         // 0.4.x is never armed: it keeps the r8 rules.
         h.now = 60'000;
