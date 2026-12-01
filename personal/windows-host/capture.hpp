@@ -26,6 +26,11 @@ struct CapturedFrame {
     const uint8_t* bgra = nullptr;  // valid until the next acquire()
     int width = 0, height = 0;
     size_t stride = 0;
+    // 2026-11-30: when the pixels were captured, in host QPC microseconds
+    // (the clock MRA1 audio timestamps use; qpcTicksToUs). DDA: the frame's
+    // LastPresentTime; GDI: the middle of the BitBlt. 0 when unknown, and
+    // from repeat(): those pixels are an old picture again.
+    uint64_t captureUs = 0;
 };
 
 class ScreenCapture {

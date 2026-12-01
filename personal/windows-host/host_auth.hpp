@@ -1257,6 +1257,22 @@ public:
         return false;
     }
 
+    // 2026-11-30 (MR02 capture time): the generation of the session this
+    // control connection announces, read under the lock a takeover moves
+    // the session under, so it is never the next viewer's. Nothing when the
+    // connection is not a live control connection with a session key (it was
+    // voided, or it is another channel) or no session is announced.
+    std::optional<uint64_t> announcedGeneration(uint64_t token) {
+        std::lock_guard<std::mutex> g(m_);
+        if (!announced_) return std::nullopt;
+        for (const auto& e : entries_)
+            if (e.token == token) {
+                if (e.channel != Channel::Control || e.epoch != epoch_ || !e.sessionKey) return std::nullopt;
+                return announced_->generation;
+            }
+        return std::nullopt;
+    }
+
     // r9: the AUTH_OK of an admitted control AUTH did not go out: its
     // connection ends and its id stops counting.
     void abandon(uint64_t token) {

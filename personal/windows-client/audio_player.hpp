@@ -26,6 +26,7 @@
 
 #include "audio_jitter.hpp"
 #include "audio_volume.hpp"
+#include "av_sync.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -44,6 +45,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #pragma comment(lib, "avrt.lib")
 
@@ -197,6 +199,53 @@ public:
     }
     int volumePercent() const { return volumePct_; }
 
+    // A/V sync (2026-11-30, av_sync.hpp): the extra audio delay, and the
+    // samples of when each packet is heard against its host capture time
+    // (JitterBuffer::setSyncDelayMs / takeSyncSamples).
+    void setSyncDelayMs(double ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        jb_.setSyncDelayMs(ms);
+    }
+    // The delay a window measured on device `opens` in media session
+    // `session` moved: set only when the device has not opened again since
+    // (#87 r3 item 1) and the session has not moved on (#87 r4), both read
+    // under the lock the delay is set under. PlayerSync calls this with the
+    // session held (#87 r5, udptag::SessionRead::hold): no AUTH lands
+    // between the read and the write. Lock order: the session's publish
+    // lock, then mu_; nothing under mu_ takes the publish lock. False: not
+    // set.
+    template <class Session>
+    bool setSyncDelayMs(double ms, uint64_t opens, uint64_t session, Session& current) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!jl::avsync::SyncStamp{deviceOpens_.load(), current()}.same(opens, session)) return false;
+        jb_.setSyncDelayMs(ms);
+        return true;
+    }
+    // The samples, with the device opens so far (each a new output latency)
+    // and the media session, read under the lock the samples are taken
+    // under, the count moves under (#87 r3 item 1) and every packet is
+    // buffered under (#87 r4). With a session key the net thread lets a
+    // new session's packet in only after it read the new session
+    // (udptag::View; before that its tag does not verify), so when the
+    // session read here is still the generation's, no packet of a newer
+    // one has been buffered. (Without a key, IP only, the first packets of
+    // a new stream can come before the AUTH is read; nothing marks them.)
+    // When the count is still the generation's, the samples since it
+    // started were all heard on one device.
+    template <class Session>
+    jl::avsync::SyncStamp takeSyncSamples(std::vector<int64_t>& out, Session& current) {
+        std::lock_guard<std::mutex> lk(mu_);
+        jb_.takeSyncSamples(out);
+        return {deviceOpens_.load(), current()};
+    }
+    // The sampling generation (av_sync.hpp PlayerSync, #87 r2); returns
+    // the device opens, read under the same lock.
+    uint64_t setSyncGeneration(uint64_t gen) {
+        std::lock_guard<std::mutex> lk(mu_);
+        jb_.setSyncGeneration(gen);
+        return deviceOpens_.load();
+    }
+
     PlayerStats stats() {
         PlayerStats s;
         {
@@ -297,10 +346,12 @@ private:
             openFailures = 0;
             lastFailure.clear();
             retryMs = kRetryFirstMs;
-            ++deviceOpens_;
             deviceOk_ = true;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                // Under mu_, before the new device's first pull (#87 r3
+                // item 1, takeSyncSamples).
+                ++deviceOpens_;
                 jb_.setOutputActive(true);
             }
             log_("audio: device open buffer_frames=" + std::to_string(deviceBufferFrames_.load()) +
@@ -457,8 +508,13 @@ private:
             hr = render_client_->GetBuffer(room, &data);
             if (FAILED(hr)) { ++deviceErrors_; return "get buffer " + hex(hr); }
             {
+                // A/V sync: these frames are heard after what the device
+                // still holds and its stream latency.
+                const double aheadUs =
+                    double(padding + deviceLatencyFrames_.load()) * 1e6 / double(kSampleRate);
+                const uint64_t pullUs = nowUs();
                 std::lock_guard<std::mutex> lk(mu_);
-                jb_.pull(reinterpret_cast<int16_t*>(data), room);
+                jb_.pull(reinterpret_cast<int16_t*>(data), room, pullUs, aheadUs);
             }
             hr = render_client_->ReleaseBuffer(room, muted_ ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
             if (FAILED(hr)) { ++deviceErrors_; return "release buffer " + hex(hr); }

@@ -36,6 +36,11 @@ inline constexpr uint16_t kPointerSyncBytes = 10;
 // bit kAckExtHostInfo: one HOST_INFO frame follows the ACK.
 inline constexpr uint8_t kViewerCapHostInfo = 0x08;
 inline constexpr uint8_t kAckExtHostInfo = 0x01;
+// 2026-11-30: VIDEO_CONFIG caps bit "this viewer reads MR02 capture times"
+// (flag 0x08 on the video packets, video_receiver.hpp). A Windows host
+// with the feature stamps the video of the session that asked; the macOS
+// host and older Windows hosts ignore the bit and send plain MR02.
+inline constexpr uint8_t kViewerCapCaptureTime = 0x10;
 
 struct Info {
     uint8_t format = 0;

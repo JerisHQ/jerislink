@@ -119,6 +119,9 @@ add_executable(JerislinkMouseButtonsTest mouse_buttons_test.cpp)
 add_executable(JerislinkAudioTest audio_jitter_test.cpp)
 target_link_libraries(JerislinkAudioTest PRIVATE opus)
 
+# Console unit test for the A/V sync controller (av_sync.hpp).
+add_executable(JerislinkAvSyncTest av_sync_test.cpp)
+
 # Console unit test for the in-session overlay maths (ui_overlay.hpp).
 add_executable(JerislinkOverlayTest ui_overlay_test.cpp)
 

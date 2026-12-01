@@ -1,6 +1,7 @@
 // Console unit test for video_receiver.hpp (no Win32).
 // 1. Small scripted cases: strict without NACK, single hole, tail loss,
-//    whole-frame loss, deadline miss, NACK message layout.
+//    whole-frame loss, deadline miss, NACK message layout, MR02 capture
+//    time (flag 0x08, 28-byte header).
 // 2. Loss simulation: a modelled host (encoder, 150 ms keyframe gate, frame
 //    cache 250 ms / 4 MiB / 32 frames, 20% retransmit budget, D2-B) talks to
 //    the real VideoReceiver over a lossy link. Each scenario runs once with
@@ -77,6 +78,61 @@ static ReceiverConfig nackConfig() {
     c.strict = true;
     c.nack = true;
     return c;
+}
+
+// MR02 capture time (2026-11-30): flag 0x08, then 8 bytes of capture time
+// after the 20-byte header; len is still the payload length.
+static std::vector<uint8_t> stamped(uint64_t fid, uint16_t idx, uint16_t cnt, bool key, uint64_t captureUs) {
+    auto p = packet(fid, idx, cnt, key);
+    p[5] = uint8_t(p[5] | kMr02CaptureTimeFlag);
+    std::vector<uint8_t> t(8);
+    for (int i = 0; i < 8; ++i) t[size_t(i)] = uint8_t(captureUs >> (56 - 8 * i));
+    p.insert(p.begin() + 20, t.begin(), t.end());
+    return p;
+}
+
+static void testCaptureTime() {
+    for (int mode = 0; mode < 2; ++mode) {
+        Recorder rec;
+        std::vector<std::pair<uint64_t, uint64_t>> times;
+        ReceiverHooks h = rec.hooks();
+        h.captureTime = [&times](uint64_t fid, uint64_t us) { times.push_back({fid, us}); };
+        VideoReceiver r(mode ? nackConfig() : ReceiverConfig{}, h);
+        r.start();
+        for (uint16_t i = 0; i < 3; ++i) {
+            auto p = stamped(1, i, 3, true, 1000001);
+            r.onPacket(p.data(), p.size(), 0, 0);
+        }
+        feed(r, 2, 2, false, 16);  // no capture time
+        for (uint16_t i = 2; i-- > 0;) {  // reversed
+            auto p = stamped(3, i, 2, false, 1033334);
+            r.onPacket(p.data(), p.size(), 33, 0);
+        }
+        CHECK(r.stats().bad == 0);
+        CHECK(rec.subs.size() == 3 && times.size() == 3);
+        if (times.size() == 3) {
+            CHECK(times[0] == std::make_pair(uint64_t(1), uint64_t(1000001)));
+            CHECK(times[1] == std::make_pair(uint64_t(2), uint64_t(0)));
+            CHECK(times[2] == std::make_pair(uint64_t(3), uint64_t(1033334)));
+        }
+        CHECK(r.stats().framesCaptureTimed == 2);
+        // With the flag, len is checked against n - 28.
+        auto bad = stamped(4, 0, 1, false, 5);
+        bad[19] = uint8_t(bad[19] + 8);  // n - 20: a parser that ignored the flag
+        r.onPacket(bad.data(), bad.size(), 50, 0);
+        std::vector<uint8_t> cut(bad.begin(), bad.begin() + 27);  // shorter than the 28-byte header
+        cut[18] = 0;
+        cut[19] = 0;
+        r.onPacket(cut.data(), cut.size(), 50, 0);
+        CHECK(r.stats().bad == 2);
+        // What a viewer that knows only the 20-byte header makes of a stamped
+        // packet: a length mismatch, dropped, nothing submitted.
+        auto asOld = stamped(4, 0, 1, false, 5);
+        asOld[5] = uint8_t(asOld[5] & ~kMr02CaptureTimeFlag);
+        r.onPacket(asOld.data(), asOld.size(), 50, 0);
+        CHECK(r.stats().bad == 3);
+        CHECK(rec.subs.size() == 3);
+    }
 }
 
 static void testStrictWithoutNack() {
@@ -1781,6 +1837,7 @@ static void testPresentLoopOldVsNew() {
 
 int main() {
     testStrictWithoutNack();
+    testCaptureTime();
     testSingleHoleRepaired();
     testTailLossAndWholeFrame();
     testDeadlineMiss();

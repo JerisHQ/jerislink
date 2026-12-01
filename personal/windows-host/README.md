@@ -259,7 +259,7 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 | --- | --- | --- |
 | 38400 | TCP on the bind address | MRC1 control: AUTH, transition probe, ping, video config, input, HOST_INFO |
 | 38412 | UDP on the bind address | MRM1: keyframe request, ping, pointer moves; cursor shape back (tagged) |
-| 38402 | UDP to the session viewer | MR02 video, 1200-byte packets plus the 8-byte tag |
+| 38402 | UDP to the session viewer | MR02 video, 1200-byte packets plus the 8-byte tag; a viewer that asks gets the capture time in them, cut to 1200 with the tag (see below) |
 | the viewer's (MRM1 0x45) | UDP to the session viewer, from the video socket | H4: MRA1 v2 Opus sound, one packet per 10 ms plus the 8-byte tag |
 
 ## How it works
@@ -335,6 +335,71 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
   fps, SPS/PPS on every IDR. Keyframe requests (MRM1 0x40) force an IDR.
 - Send: MR02 packets paced at min(400, max(40, 4 x bitrate)) Mbit/s.
 - A static screen is re-sent once a second so a late viewer gets a picture.
+
+## Capture time for A/V sync (2026-11-30)
+
+The picture and the sound reach the viewer by different paths and with
+different buffering, so the viewer could not tell how far apart they
+come out. A viewer that asks now gets each frame's capture time, on the
+clock the host stamps MRA1 sound with, and lines the sound up with it.
+
+- Wire (MR02, opt-in): a viewer that sets VIDEO_CONFIG caps 0x10 gets
+  flag 0x08 in byte 5 of each MR02 packet and 8 more header bytes at
+  [20..27]: the frame's capture time, big-endian u64, in microseconds of
+  the host's QueryPerformanceCounter (the clock of MRA1 capture times,
+  `qpcTicksToUs`). The payload starts at byte 28. `len` is still the
+  payload length, the version byte stays 1, and every packet of a frame
+  carries the same time. A stamped packet leaves room for the session's
+  8-byte tag: at most 1192 bytes (1164 of payload) before it, 1200 on the
+  wire. A plain one is cut as before, 1200 bytes plus the tag (the macOS
+  host's size). The VIDEO_CONFIG ACK and HOST_INFO are unchanged.
+- The time: DDA, the frame's `LastPresentTime` (when the picture was put
+  on the screen); GDI, the middle of the BitBlt. A picture sent again (the
+  once-a-second refresh of a static screen, a keyframe of the same
+  picture) and a frame with no known time go out with the 20-byte header
+  of before. The encoder hands frames back by sample time, so each one
+  gets its own capture time or none, never a neighbour's.
+- Who gets it: only the session whose own VIDEO_CONFIG asked. The host
+  notes the answer for the session generation that control connection
+  announces, so after a takeover the new viewer gets plain MR02 until its
+  own VIDEO_CONFIG asks.
+- Older viewers (0.4.x, the Store build) never set caps 0x10 and get the
+  same bytes as before. A viewer that got flag 0x08 without knowing it
+  would read the payload length as n - 20, find it differs from `len` and
+  drop the packet as malformed (`video_receiver_test` checks this): that
+  is why it is opt-in. The macOS host ignores the bit and sends no time;
+  the viewer then measures nothing and changes nothing.
+- Viewer (`windows-client/av_sync.hpp`): per frame, when its decode
+  returned minus its capture time; per sound packet, when its first sample
+  is heard minus its capture time (both on the viewer's steady clock, so
+  the offset between the two machines' clocks cancels). Every 2 s the skew
+  is median(video) - median(sound); outside +-15 ms the sound is delayed
+  by that much more or less, within 0 to 150 ms. Only the sound is ever
+  delayed, so input latency stays the same. A skew over 1 s is ignored.
+  `--av-sync off` measures and logs, and changes nothing. The display's own
+  delay and the speaker's are not in either sample. When the sound player
+  stops or starts (a renegotiation), the video stream is reset, the
+  media session changes (every control AUTH, a reconnect that keeps the
+  player included, also when the new stream's frame IDs carry on from the
+  old one's) or the player opens its sound device again, a new sampling
+  generation and a new window start: frames still queued for decode and
+  sound packets still buffered from before are not counted. The player
+  hands back its device opens and the media session with each take of
+  sound samples, read under the same lock; a take that comes with a new
+  count or session is not counted, and a delay is set only while the
+  device and the session are both still the ones its window was measured
+  in. The check and the write run with the media session held: the sync
+  tick takes the lock every AUTH publishes the session under, then the
+  player's lock, so no AUTH lands between them (one that completes
+  meanwhile waits and lands after, and the next tick starts a new
+  window). A new player gets the delay the controller holds
+  at once, so the two never differ.
+- Log: `video.config ... capture_time=on|off`; `stats` adds
+  `capture_timed` (frames sent with a time) and `capture_to_send_ms_avg`
+  (age of the capture time when the frame's packets went out). The viewer
+  logs `av_sync.first` and `av_sync.change` (`skew_ms`, `video_ms`,
+  `audio_ms`, `extra_ms`), `sync_ms` in `audio.stats`, and
+  `av_sync_skew_ms` / `av_sync_extra_ms` in its 5 s stats.
 
 ## Input (H2)
 

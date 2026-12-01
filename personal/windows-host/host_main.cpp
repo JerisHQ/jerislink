@@ -328,6 +328,9 @@ struct State {
     std::atomic<bool> keyframeRequested{false};
     std::atomic<int> bitrateMbps{25};
     std::atomic<int> streamW{0}, streamH{0};
+    // 2026-11-30: whether the viewer of the session now announced asked for
+    // MR02 capture times (VIDEO_CONFIG caps 0x10), by session generation.
+    jlh::CaptureTimeOptIn captureTimeOptIn;
     // counters, read by the stats line
     std::atomic<uint64_t> keyframeRequests{0}, pings{0};
     // H2 input. One injector for every connection. More than one control
@@ -488,6 +491,10 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
     const jlh::HeldInput::Owner owner = *token;
     st.claims.openAs(owner);
     guard.owner = owner;
+    // 2026-11-30: a control login starts without MR02 capture times, even
+    // in a session generation an earlier connection asked for them in,
+    // until its own VIDEO_CONFIG asks.
+    if (const auto gen = st.broker->announcedGeneration(owner)) st.captureTimeOptIn.note(*gen, false);
     const bool isControl = ok->channel == jlh::auth::Channel::Control;
     const char* role = jlh::auth::channelName(ok->channel);
     ++st.controlConnections;
@@ -566,9 +573,19 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
             const auto out = jlh::videoConfigReply(
                 d, jlh::hostInfoPayload(jlh::kPlatformWindows, kHostCaps, uint8_t(monitors), JERISLINK_VERSION_STRING));
             if (!reply("video_config", out)) goto done;
-            logf("video.config peer=%s status=%u codec=h264 bitrate_mbps=%d flags=0x%02x size=%dx%d host_info=%s",
+            // 2026-11-30: MR02 capture times (caps 0x10) for the session this
+            // connection announces, never one that took over meanwhile.
+            bool captureTime = false;
+            if (d.accepted) {
+                if (const auto gen = st.broker->announcedGeneration(owner)) {
+                    st.captureTimeOptIn.note(*gen, d.captureTime);
+                    captureTime = d.captureTime;
+                }
+            }
+            logf("video.config peer=%s status=%u codec=h264 bitrate_mbps=%d flags=0x%02x size=%dx%d host_info=%s "
+                 "capture_time=%s",
                  peer.c_str(), unsigned(d.ack[1]), d.bitrateMbps, unsigned(d.ack[3]), st.streamW.load(),
-                 st.streamH.load(), d.hostInfo ? "sent" : "not_asked");
+                 st.streamH.load(), d.hostInfo ? "sent" : "not_asked", captureTime ? "on" : "off");
             if (d.hostInfo && !hostInfoLogged) {
                 hostInfoLogged = true;
                 logf("host.info peer=%s platform=windows caps=0x%02x monitors=%d version=%s", peer.c_str(),
@@ -1521,9 +1538,14 @@ public:
     // H3 r4: udp.send_dropped carries the drop's own error; send_err is
     // only for other send failures (takeFailError).
     jlh::auth::FrameSend send(const std::vector<uint8_t>& au, bool key, jlh::auth::SessionBroker& broker,
-                              const jlh::auth::UdpSession& sess, const in_addr& viewer) {
+                              const jlh::auth::UdpSession& sess, const in_addr& viewer, uint64_t captureUs = 0) {
         to_.sin_addr = viewer;
-        const auto packets = jlh::packetizeMr02(nextFrameId_++, au.data(), au.size(), key);
+        // 2026-11-30: captureUs != 0 sends the frame's capture time (MR02
+        // flag 0x08), only to a viewer that asked (CaptureTimeOptIn). Those
+        // packets leave room for the tag: at most 1200 bytes sealed (#87 r1
+        // item 1). Without it, the 1200 + 8 of before.
+        const auto packets =
+            jlh::packetizeMr02ToSeal(nextFrameId_++, au.data(), au.size(), key, jlh::auth::kTagBytes, captureUs);
         const auto r = jlh::auth::sendFrameWhileCurrent(
             broker, sess.generation, packets.size(),
             [&](size_t i) {
@@ -1588,6 +1610,7 @@ struct Grab {
     std::vector<uint8_t> bgra;
     int width = 0, height = 0;
     jlh::DesktopRect desktop{};
+    uint64_t captureUs = 0;  // CapturedFrame::captureUs (0: an old picture again, or unknown)
 
     jlh::CapturedFrame frame() const {
         jlh::CapturedFrame f;
@@ -1595,6 +1618,7 @@ struct Grab {
         f.width = width;
         f.height = height;
         f.stride = size_t(width) * 4;
+        f.captureUs = captureUs;
         return f;
     }
 };
@@ -1766,6 +1790,7 @@ private:
                 work.width = f.width;
                 work.height = f.height;
                 work.desktop = cap.desktopRect();
+                work.captureUs = f.captureUs;
                 const auto t2 = Clock::now();
                 {
                     std::lock_guard<std::mutex> l(m_);
@@ -2037,6 +2062,15 @@ void videoLoop(State& st) {
     double nv12MsSum = 0, sendMsSum = 0;
     std::vector<double> gaps;
     std::optional<Clock::time_point> prevSend;
+    // 2026-11-30, MR02 capture time: the capture time of the picture in
+    // `nv12` (0: unknown), each encoded picture's time by its sample time
+    // until the encoder hands it back, and per stats line the frames sent
+    // with one (capture_timed) and the mean age of a known capture time
+    // when its frame went out (capture_to_send_ms_avg).
+    uint64_t pictureCaptureUs = 0;
+    jlh::CaptureTimeQueue captureTimes;
+    uint64_t nCaptureTimed = 0, nCaptureKnown = 0;
+    double captureToSendMsSum = 0;
 
     while (st.running) {
         if (o.seconds > 0 && msSinceStart() > int64_t(o.seconds) * 1000) break;
@@ -2139,6 +2173,7 @@ void videoLoop(State& st) {
             const auto c0 = Clock::now();
             jlh::bgraToNv12(f.bgra, f.width, f.height, f.stride, nv12.data(), w, h);
             nv12MsSum += msBetween(c0, Clock::now());
+            pictureCaptureUs = f.captureUs;
             ++nConverted;
             st.streamW = w;
             st.streamH = h;
@@ -2159,6 +2194,7 @@ void videoLoop(State& st) {
             int w = 0, h = 0;
             jlh::fitEven(srcW, srcH, o.maxW, o.maxH, w, h);
             jlh::EncoderConfig ec{w, h, o.fps, bitrate, o.fps};
+            captureTimes.clear();  // nothing the encoder held comes back from a new one
             if (!enc.open(ec, err)) {
                 logf("encoder.open FAIL %s", err.c_str());
                 Sleep(1000);
@@ -2174,7 +2210,12 @@ void videoLoop(State& st) {
         if (keyAsked) st.keyframeRequested = false;
         bool key = false;
         const auto t0 = Clock::now();
-        if (!enc.encode(nv12.data(), int64_t(frameIndex++) * 10'000'000 / o.fps, forceKey, au, key, err)) {
+        const int64_t sampleTime = int64_t(frameIndex++) * 10'000'000 / o.fps;
+        // Only a picture new from capture has a capture time: a static
+        // refresh or a keyframe of the picture again is not stamped.
+        captureTimes.push(sampleTime, r == 1 ? pictureCaptureUs : 0);
+        int64_t outTime = -1;
+        if (!enc.encode(nv12.data(), sampleTime, forceKey, au, key, err, &outTime)) {
             logf("encoder.error %s; reopening", err.c_str());
             enc.close();
             Sleep(100);
@@ -2182,6 +2223,7 @@ void videoLoop(State& st) {
         }
         encMsSum += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         if (au.empty()) continue;
+        const uint64_t captureUs = outTime >= 0 ? captureTimes.take(outTime) : 0;
         if (key) { ++nKeys; lastKey = Clock::now(); needKey = false; }
         else if (needKey) continue;  // nothing but a keyframe may start a stream
         // Not to a session that ended while this frame was encoded: the
@@ -2191,8 +2233,11 @@ void videoLoop(State& st) {
             ++nSessionDrops;
             continue;
         }
+        // The capture time goes on the wire only to a viewer that asked
+        // for it in this session (VIDEO_CONFIG caps 0x10).
+        const uint64_t wireCaptureUs = st.captureTimeOptIn.reads(sv.s->generation) ? captureUs : 0;
         const auto s0 = Clock::now();
-        const auto frameSent = sender.send(au, key, *st.broker, *sv.s, sv.addr);
+        const auto frameSent = sender.send(au, key, *st.broker, *sv.s, sv.addr, wireCaptureUs);
         nPackets += frameSent.sent;
         if (frameSent.cut) {
             // H3 r2: the session moved mid-frame; the rest was not sent.
@@ -2202,6 +2247,12 @@ void videoLoop(State& st) {
         ++nEncoded;
         lastSend = Clock::now();
         sendMsSum += msBetween(s0, lastSend);
+        if (wireCaptureUs) ++nCaptureTimed;
+        if (captureUs) {
+            const uint64_t sentUs = jlh::audio::LoopbackSource::nowUs();
+            ++nCaptureKnown;
+            captureToSendMsSum += sentUs > captureUs ? double(sentUs - captureUs) / 1000.0 : 0.0;
+        }
         if (prevSend) gaps.push_back(msBetween(*prevSend, lastSend));
         prevSend = lastSend;
 
@@ -2232,7 +2283,8 @@ void videoLoop(State& st) {
                  "session_drops=%llu audio_requests=%llu audio_ignored=%llu audio_packets=%llu audio_send_fail=%llu "
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
-                 "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu",
+                 "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
+                 "capture_to_send_ms_avg=%.1f",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -2264,9 +2316,10 @@ void videoLoop(State& st) {
                  (unsigned long long)st.audioDeviceChanges.load(), pipe->backend().c_str(),
                  "threaded", capMs, copyMs, nConverted ? nv12MsSum / double(nConverted) : 0.0,
                  nEncoded ? sendMsSum / double(nEncoded) : 0.0, gapP50, gapP90, gapMax,
-                 (unsigned long long)capDropped);
-            nEncoded = nKeys = nPackets = nConverted = 0;
-            encMsSum = nv12MsSum = sendMsSum = 0;
+                 (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
+                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0);
+            nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
+            encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
         }
     }

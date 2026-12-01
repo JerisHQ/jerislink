@@ -556,6 +556,9 @@ public:
         // H2: this viewer reads a HOST_INFO behind the ACK (a Windows host
         // sends one only when asked; the macOS host ignores the bit).
         caps |= jl::hostinfo::kViewerCapHostInfo;
+        // 2026-11-30: this viewer reads MR02 capture times (A/V sync); a
+        // host that does not know the bit ignores it.
+        caps |= jl::hostinfo::kViewerCapCaptureTime;
         return {1, codec, caps, 0, uint8_t(requestedBitrateMbps >> 8), uint8_t(requestedBitrateMbps)};
     }
 

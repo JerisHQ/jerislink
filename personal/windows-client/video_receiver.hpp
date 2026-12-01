@@ -21,6 +21,13 @@
 // - All modes: frames never go backwards within one stream (a submitted
 //   watermark survives recovery; only a real restart resets it), and packet
 //   loss is counted per (frame id, index), de-duplicated (PacketLossCounter).
+// - MR02 capture time (2026-11-30): a packet with flag 0x08 has 8 more
+//   header bytes after the usual 20, the frame's capture time on the host
+//   (big-endian microseconds on the host's clock, the clock of its MRA1
+//   audio times), then the payload; `len` is still the payload length. The
+//   viewer asks for it with VIDEO_CONFIG caps 0x10; hosts that do not know
+//   the bit never set the flag. The time goes to hooks.captureTime just
+//   before each submit (0: none), for A/V sync (av_sync.hpp).
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +62,10 @@ struct ReceiverHooks {
     std::function<void()> requestKeyframe;
     std::function<void(uint64_t fid, const std::vector<NackRange>& ranges)> sendNack;
     std::function<void(const std::string&)> log;
+    // 2026-11-30: the capture time of the frame about to be submitted (MR02
+    // flag 0x08; 0 when its packets carried none), called right before
+    // submit for that frame, on the same thread.
+    std::function<void(uint64_t fid, uint64_t captureUs)> captureTime;
 };
 
 struct ReceiverStats {
@@ -84,7 +95,12 @@ struct ReceiverStats {
     uint64_t lossRaw = 0;             // of those, never arrived as an original
     uint64_t lossAfterNack = 0;       // never arrived at all, nor repaired in time
     uint64_t lossWholeFrames = 0;     // frames with no packet at all (size estimated)
+    uint64_t framesCaptureTimed = 0;  // 2026-11-30: frames submitted with a capture time (flag 0x08)
 };
+
+// MR02 flag 0x08 (2026-11-30): the packet carries the frame's capture time
+// (asked for with VIDEO_CONFIG caps 0x10, hostinfo::kViewerCapCaptureTime).
+constexpr uint8_t kMr02CaptureTimeFlag = 0x08;
 
 inline uint16_t receiverBe16(const uint8_t* p) {
     return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
@@ -287,9 +303,17 @@ public:
         ++st_.packets;
         if (n < 20 || std::memcmp(buf, "MR02", 4) || buf[4] != 1) { ++st_.bad; return; }
         const uint8_t flags = buf[5];
+        // Flag 0x08: the 8-byte capture time follows the 20-byte header.
+        const size_t header = (flags & kMr02CaptureTimeFlag) ? 28 : 20;
+        if (n < header) { ++st_.bad; return; }
         const uint64_t fid = receiverBe64(buf + 6);
         const uint16_t idx = receiverBe16(buf + 14), cnt = receiverBe16(buf + 16), len = receiverBe16(buf + 18);
-        if (!cnt || idx >= cnt || len != static_cast<uint16_t>(n - 20)) { ++st_.bad; return; }
+        if (!cnt || idx >= cnt || n - header > 0xFFFF || len != static_cast<uint16_t>(n - header)) {
+            ++st_.bad;
+            return;
+        }
+        packetCaptureUs_ = header == 28 ? receiverBe64(buf + 20) : 0;
+        const uint8_t* payload = buf + header;
 
         // A retransmit (flag 0x04) is always a copy of a frame the host already
         // sent in this stream, so an old frame id on one is a late repair (or a
@@ -335,13 +359,13 @@ public:
         if (cfg_.nack) {
             const bool usable = nackUsable();
             if (usable || settling_) {
-                onPacketNack(flags, fid, idx, cnt, buf + 20, len, nowMs);
+                onPacketNack(flags, fid, idx, cnt, payload, len, nowMs);
                 if (!usable) updateSettling();
             } else {
-                onPacketStrict(flags, fid, idx, cnt, buf + 20, len);
+                onPacketStrict(flags, fid, idx, cnt, payload, len);
             }
         } else {
-            onPacketStrict(flags, fid, idx, cnt, buf + 20, len);
+            onPacketStrict(flags, fid, idx, cnt, payload, len);
         }
     }
 
@@ -372,6 +396,7 @@ private:
         int nackAttempts = 0;      // NACK messages sent for this frame (D: max 2)
         bool wholeRequested = false;  // placeholder was asked for as a whole frame
         bool expired = false;      // deadline already missed: no NACK, no repair
+        uint64_t captureUs = 0;    // 2026-11-30: MR02 flag 0x08, from any of its packets
 
         void init(uint16_t cnt) {
             count = cnt;
@@ -380,11 +405,12 @@ private:
             requested.assign(cnt, 0);
             missSinceMs.assign(cnt, -1.0);
         }
-        bool add(uint16_t index, const uint8_t* data, size_t size, bool k) {
+        bool add(uint16_t index, const uint8_t* data, size_t size, bool k, uint64_t cap = 0) {
             if (index >= count || present[index]) return false;
             parts[index].assign(data, data + size);
             present[index] = true;
             key = key || k;
+            if (cap) captureUs = cap;
             ++received;
             maxIndex = std::max(maxIndex, int(index));
             return true;
@@ -404,6 +430,8 @@ private:
     void reset() { if (h_.resetForNewStream) h_.resetForNewStream(); }
     void requestKeyframe() { if (h_.requestKeyframe) h_.requestKeyframe(); }
     void submit(uint64_t fid, const Frame& f, bool disc) {
+        if (f.captureUs) ++st_.framesCaptureTimed;
+        if (h_.captureTime) h_.captureTime(fid, f.captureUs);
         if (h_.submit) h_.submit(fid, f.join(), disc, f.key);
         ++st_.complete;
         submittedMax_ = std::max(submittedMax_, fid);
@@ -477,7 +505,7 @@ private:
             it->second.init(cnt);
         }
         if (it->second.count != cnt) { ++st_.bad; assembling_.erase(it); return; }
-        if (it->second.add(idx, payload, len, (flags & 0x01) != 0) && (flags & 0x04)) {
+        if (it->second.add(idx, payload, len, (flags & 0x01) != 0, packetCaptureUs_) && (flags & 0x04)) {
             loss_.repaired(fid, idx, cnt);
             syncLoss();
         }
@@ -569,7 +597,7 @@ private:
             ++st_.latePacketsIgnored;
             return;
         }
-        if (!fr.add(idx, payload, len, key)) {
+        if (!fr.add(idx, payload, len, key, packetCaptureUs_)) {
             ++st_.duplicatePackets;
             return;
         }
@@ -797,6 +825,7 @@ private:
     bool nackPaused_ = false;
     bool settling_ = false;      // NACK paused, held frames still on their deadline
     PacketLossCounter loss_;
+    uint64_t packetCaptureUs_ = 0;  // the packet onPacket is handling (MR02 flag 0x08)
     std::map<uint64_t, Frame> carried_;  // keyframes dropped by a fallback, for a rebuild
 };
 
