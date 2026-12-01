@@ -1,6 +1,6 @@
 // Tests for file_panel.hpp (F4/F5a Files panel): host level from caps, the two cards,
 // guide/tip/last texts, drop notices, buttons, layout and hit-test at
-// several dpi, and the panel keys.
+// several dpi, and the panel keys. H5: the texts with a Windows host's words.
 #include "file_panel.hpp"
 
 #include <cstdio>
@@ -112,6 +112,76 @@ void texts() {
     expect(dropRefused(Host::None, false).find("no file transfer") != std::string::npos, "drop: old host");
     expectEq(dropDone(2), "Sent 2 files to the Mac \xC2\xB7 Finder shows them", "drop: done");
     expectEq(dropMacPermission(), "Allow JerisLink on the Mac to use Downloads, then drop again", "drop: mac permission");
+}
+
+// H5: a Windows host (HOST_INFO): Windows PC, Explorer and Ctrl+V, no Mac
+// or Finder anywhere; the Mac texts stay as they were.
+void windowsHostTexts() {
+    const auto noMac = [](const std::string& t) {
+        return t.find("Mac") == std::string::npos && t.find("Finder") == std::string::npos &&
+               t.find("Cmd") == std::string::npos;
+    };
+    expectEq(pcToHost(true), "This PC \xE2\x86\x92 Windows PC", "winhost: label PC to host");
+    expectEq(hostToPc(true), "Windows PC \xE2\x86\x92 This PC", "winhost: label host to PC");
+    expectEq(pcToHost(false), pcToMac(), "machost: label unchanged");
+    const auto cp = copyPasteRows(true);
+    expect(cp.size() == 2 && cp[0].label == pcToHost(true) && cp[1].label == hostToPc(true), "winhost card 1: labels");
+    expectEq(cp[0].text, "Ctrl+C in Explorer, then Ctrl+V in Explorer here. Files go to that folder.",
+             "winhost card 1: PC to host");
+    expectEq(cp[1].text, "Ctrl+C in Explorer here, then Ctrl+V in Explorer. Files go to that folder.",
+             "winhost card 1: host to PC");
+    const auto cpMac = copyPasteRows(false);
+    expect(cpMac.size() == 2 && cpMac[0].text == copyPasteRows()[0].text &&
+               cpMac[0].text.find("paste in Finder here") != std::string::npos,
+           "machost card 1: unchanged");
+    for (const auto& r : cp) {
+        expect(noMac(r.label) && noMac(r.text) && !r.muted, "winhost card 1: no Mac words, usable");
+        expect(r.text.size() <= cpMac[0].text.size(), "winhost card 1: no longer than the Mac text");
+    }
+
+    auto st = sendToRows(SendToSetup::Installed, true, true);
+    expect(st.size() == 2 && st[0].label == pcToHost(true) && st[1].label == hostToPc(true), "winhost card 2: labels");
+    expect(st[0].text.find("They go to Downloads/JerisLink on the Windows PC.") != std::string::npos,
+           "winhost card 2: Send to lands on the Windows PC");
+    expectEq(st[1].text,
+             "Right-click files in Explorer here \xE2\x80\xBA Send to \xE2\x80\xBA JerisLink. They go to "
+             "Downloads\\JerisLink on this PC.",
+             "winhost card 2: the host's Explorer Send to");
+    const auto stMac = sendToRows(SendToSetup::Installed, true);
+    expect(st[1].text.size() <= stMac[1].text.size(), "winhost card 2: host line no longer than the Mac's");
+    for (SendToSetup setup : {SendToSetup::Installed, SendToSetup::StoreMenu, SendToSetup::StorePackage,
+                              SendToSetup::NotInstalled}) {
+        for (const auto& r : sendToRows(setup, true, true)) expect(noMac(r.label) && noMac(r.text), "winhost card 2: no Mac words");
+    }
+    expect(sendToRows(SendToSetup::Installed, false, true).size() == 1, "winhost card 2: no host line without push_service");
+
+    for (Host h : {Host::Full, Host::PasteOnly, Host::None, Host::Unknown}) {
+        const std::string t = tipLine(h, true);
+        expect(noMac(t) && t.find("Windows PC") != std::string::npos, "winhost tip: names the Windows PC");
+    }
+    expectEq(tipLine(Host::Full, true), "Tip: you can also drag files onto this window to send them to the Windows PC.",
+             "winhost tip: F4 host");
+    expectEq(tipLine(Host::None, true), "JerisLink on the Windows PC has no file transfer. Update it there.",
+             "winhost tip: old host");
+    expectEq(tipLine(Host::None), "The Mac's JerisLink has no file transfer. Update JerisLink on the Mac.",
+             "machost tip: old host unchanged");
+
+    expectEq(lastLine(lastFrom(2, true, 0, 3), true), "Last: 3 files sent to the Windows PC", "winhost last: drop");
+    expectEq(lastLine(lastFrom(2, false, 0, 3), true), "Last: 3 files pasted in Explorer", "winhost last: paste");
+    expectEq(lastLine(lastFrom(3, true, jl::file::status::kFailed, 3), true), "Last: sending to the Windows PC failed",
+             "winhost last: drop failed");
+    expectEq(lastLine(lastFrom(3, false, jl::file::status::kNoSpace, 3), true), "Last: paste to the Windows PC failed",
+             "winhost last: paste failed");
+
+    expectEq(dropDone(2, true), "Sent 2 files to the Windows PC \xC2\xB7 Explorer shows them", "winhost drop: done");
+    expectEq(dropFailed(true), "Sending to the Windows PC failed", "winhost drop: failed");
+    expectEq(dropFailed(), "Sending to the Mac failed", "machost drop: failed unchanged");
+    expectEq(dropRefused(Host::PasteOnly, false, true), "Update JerisLink on the Windows PC to drag files onto this window",
+             "winhost drop: F3-level host");
+    expectEq(dropRefused(Host::None, false, true), "JerisLink on the Windows PC has no file transfer. Update it there.",
+             "winhost drop: old host");
+    expect(noMac(dropRefused(Host::Unknown, false, true)), "winhost drop: still connecting, no Mac words");
+    expectEq(dropRefused(Host::Full, true, true), dropRefused(Host::Full, true), "winhost drop: busy text is the same");
 }
 
 void buttonSets() {
@@ -228,6 +298,7 @@ int main() {
     hostLevels();
     cards();
     texts();
+    windowsHostTexts();
     buttonSets();
     layouts();
     keys();

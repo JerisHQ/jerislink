@@ -1,6 +1,7 @@
 // Tests for file_upload.hpp (F2 Windows->Mac paste): the Cmd+V hold in both
 // keyboard presets, the 3 s paste window, the pacer, chip and confirm text,
-// and the disconnect confirm keys.
+// and the disconnect confirm keys. H5: the Ctrl+V hold for a Windows host
+// (keys go through as they are) and its texts.
 #include "file_upload.hpp"
 
 #include <cmath>
@@ -10,6 +11,7 @@
 
 using namespace jl::fileup;
 using jl::keymap::KeyEvent;
+using jl::keymap::kAlt;
 using jl::keymap::kCtrl;
 using jl::keymap::kWin;
 using jl::keymap::kShift;
@@ -256,6 +258,171 @@ void lateAndFailed() {
     }
 }
 
+// H5: a Windows host. Keys go through as they are (keymap pass-through), so
+// the paste key is Ctrl (kCtrl) + V; Win+V (clipboard history), Shift+Insert
+// and Ctrl+Alt+V (AltGr) are never held.
+void windowsHostCtrlV() {
+    using jl::keymap::vk::Insert;
+    auto yes = [] { return true; };
+    auto no = [] { return false; };
+    {
+        PasteGate g(kCtrl);
+        expect(g.pasteModifier() == kCtrl, "winhost: gate made for Ctrl+V");
+        int asked = 0;
+        auto count = [&] { ++asked; return true; };
+        auto r = g.filter({D(kCtrl)}, 0, count);
+        expectEvents(r.events, {D(kCtrl)}, "winhost: Ctrl down passes");
+        expect(asked == 0, "winhost: eligibility not asked for a modifier");
+        r = g.filter({D(V)}, 5, count);
+        expectEvents(r.events, {}, "winhost: Ctrl+V with new files: V down held");
+        expect(r.startUpload && asked == 1 && g.holding(), "winhost: Ctrl+V starts the upload");
+        r = g.filter({D(V), D(V)}, 30, count);
+        expectEvents(r.events, {}, "winhost: auto-repeat V swallowed");
+        r = g.filter({U(V)}, 40, count);
+        expectEvents(r.events, {}, "winhost: V up swallowed");
+        r = g.filter({D(V), U(V)}, 60, count);
+        expectEvents(r.events, {}, "winhost: second Ctrl+V while held swallowed");
+        expect(asked == 1 && !r.startUpload, "winhost: no second upload");
+        r = g.filter({D(kShift), U(kShift)}, 70, count);
+        expectEvents(r.events, {D(kShift), U(kShift)}, "winhost: other keys pass while held");
+        const auto f = g.finish(true, 2900);
+        expect(f.outcome == PasteGate::Outcome::Paste, "winhost: done within 3 s pastes");
+        expectEvents(f.events, {D(V), U(V)}, "winhost: Ctrl still held, only V is sent");
+        r = g.filter({U(kCtrl)}, 3000, count);
+        expectEvents(r.events, {U(kCtrl)}, "winhost: Ctrl up passes");
+    }
+    {
+        // Ctrl let go before the upload ended: a whole Ctrl+V is sent.
+        PasteGate g(kCtrl);
+        g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, yes);
+        const auto f = g.finish(true, 800);
+        expect(f.outcome == PasteGate::Outcome::Paste, "winhost: Ctrl released, still pastes");
+        expectEvents(f.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "winhost: sends Ctrl+V whole");
+    }
+    {
+        // Win held too (Win+Ctrl+V is no paste): Win is lifted and put back.
+        PasteGate g(kCtrl);
+        g.filter({D(kWin), D(kCtrl), D(V)}, 0, yes);
+        const auto f = g.finish(true, 500);
+        expectEvents(f.events, {U(kWin), D(V), U(V), D(kWin)}, "winhost: held Win lifted around the paste");
+    }
+    {
+        // Text (no new files): Ctrl+V goes out at once.
+        PasteGate g(kCtrl);
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, no);
+        expectEvents(r.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "winhost: text Ctrl+V passes at once");
+        expect(!r.startUpload && !g.holding(), "winhost: text Ctrl+V starts nothing");
+    }
+    {
+        // Not the paste key: never asked, never held.
+        PasteGate g(kCtrl);
+        int asked = 0;
+        auto count = [&] { ++asked; return true; };
+        auto r = g.filter({D(kWin), D(V), U(V), U(kWin)}, 0, count);
+        expectEvents(r.events, {D(kWin), D(V), U(V), U(kWin)}, "winhost: Win+V (clipboard history) passes");
+        r = g.filter({D(kShift), D(Insert), U(Insert), U(kShift)}, 10, count);
+        expectEvents(r.events, {D(kShift), D(Insert), U(Insert), U(kShift)}, "winhost: Shift+Insert passes");
+        r = g.filter({D(kCtrl), D(kAlt), D(V), U(V), U(kAlt), U(kCtrl)}, 20, count);
+        expectEvents(r.events, {D(kCtrl), D(kAlt), D(V), U(V), U(kAlt), U(kCtrl)},
+                     "winhost: Ctrl+Alt+V (AltGr) passes");
+        r = g.filter({D(V), U(V)}, 30, count);
+        expectEvents(r.events, {D(V), U(V)}, "winhost: plain V passes");
+        expect(asked == 0 && !g.holding(), "winhost: none of them asks for files");
+        // Alt let go: Ctrl+V is the paste key again.
+        r = g.filter({D(kCtrl), D(V)}, 40, count);
+        expect(r.startUpload && asked == 1, "winhost: Ctrl+V after Alt up is held");
+    }
+    {
+        // The Mac gate leaves Ctrl+V alone (Mac hosts keep Cmd+V).
+        PasteGate g;
+        int asked = 0;
+        auto count = [&] { ++asked; return true; };
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, count);
+        expectEvents(r.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "machost: Control+V passes, not asked");
+        expect(asked == 0 && g.pasteModifier() == kWin, "machost: paste key stays Cmd+V");
+    }
+    {
+        // A transfer runs: the Ctrl+V with new files is eaten, never pasted stale.
+        PasteGate g(kCtrl);
+        auto r = g.filter({D(kCtrl), D(V), D(V), U(V), U(kCtrl)}, 0, yes, yes);
+        expectEvents(r.events, {D(kCtrl), U(kCtrl)}, "winhost busy: V down, repeat and up eaten");
+        expect(r.refusedBusy && !r.startUpload && !g.holding(), "winhost busy: refused, no upload");
+        r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 100, yes, no);
+        expect(r.startUpload, "winhost busy: next Ctrl+V after the transfer holds");
+    }
+    {
+        // Over 3 s: no keys, the chip says Ready.
+        PasteGate g(kCtrl);
+        g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 1000, yes);
+        const auto f = g.finish(true, 4001);
+        expect(f.outcome == PasteGate::Outcome::Late && f.events.empty(), "winhost: over 3 s gives Ready, no keys");
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 5000, no);
+        expectEvents(r.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "winhost: next Ctrl+V (same files) passes");
+    }
+    {
+        // Upload failed: dropped, nothing sent.
+        PasteGate g(kCtrl);
+        g.filter({D(kCtrl), D(V)}, 0, yes);
+        const auto f = g.finish(false, 100);
+        expect(f.outcome == PasteGate::Outcome::Dropped && f.events.empty(), "winhost: failed upload dropped");
+    }
+    {
+        // Text copied while the file paste is held: the text Ctrl+V goes out
+        // and the files are never pasted over it.
+        PasteGate g(kCtrl);
+        g.filter({D(kCtrl), D(V), U(V)}, 0, yes, no, yes);
+        auto r = g.filter({D(V), U(V)}, 100, yes, no, yes);
+        expectEvents(r.events, {D(V), U(V)}, "winhost text-held: text Ctrl+V passes");
+        const auto f = g.finish(true, 200);
+        expect(f.outcome == PasteGate::Outcome::Late && f.superseded, "winhost text-held: files not pasted");
+    }
+    {
+        // HOST_INFO said Windows while a Cmd+V paste was held: it is never
+        // sent with either key (Late), and Ctrl+V then holds.
+        PasteGate g;
+        g.filter({D(kWin), D(V), U(V)}, 0, yes);
+        g.setPasteModifier(kCtrl);
+        expect(g.pasteModifier() == kCtrl, "switch: gate now Ctrl+V");
+        const auto f = g.finish(true, 100);
+        expect(f.outcome == PasteGate::Outcome::Late && f.events.empty(), "switch: held paste ends as Ready");
+        auto r = g.filter({D(kCtrl), D(V)}, 200, yes);
+        expect(r.startUpload, "switch: Ctrl+V holds after the switch");
+        g.finish(true, 300);
+        g.setPasteModifier(kCtrl);  // same key again: nothing changes
+        r = g.filter({U(V), D(V)}, 400, yes);
+        expect(r.startUpload, "switch: same modifier keeps the held Ctrl");
+        g.setPasteModifier(kWin);
+        expect(g.pasteModifier() == kWin, "switch: back to Cmd+V for a Mac host");
+    }
+    // Texts for a Windows host.
+    expect(pasteBusy(true) == "A transfer is already running. Wait or cancel it in Files, then press Ctrl+V again.",
+           "winhost text: busy notice");
+    expect(pastedText(3, true) == "Pasted 3 files on the Windows PC", "winhost text: pasted chip");
+    expect(pasteReadyText(true) == "Ready, press Ctrl+V again", "winhost text: ready chip");
+    expect(pasteFailedText(true) == "Paste to the Windows PC failed", "winhost text: failed chip");
+    expect(pastedText(1) == "Pasted 1 file on the Mac" && pasteReadyText() == "Ready, press Cmd+V again" &&
+               pasteFailedText() == "Paste to the Mac failed",
+           "machost text: chips unchanged");
+    expect(chipTextReceive(20, 5000000, 70000000, true) == "\xE2\x86\x93 20 files from the Windows PC \xC2\xB7 5 / 70 MB",
+           "winhost text: Send to push chip");
+    expect(confirmBody(2, 1200000000, 4000000000ull, true) ==
+               "2 file(s) are still transferring (1.2 GB of 4.0 GB). If you disconnect now, the transfer "
+               "stops and unfinished files are removed from the Windows PC. Files that already finished are kept.",
+           "winhost text: confirm body");
+    expect(confirmBodyPush(2, 70000, 4000000000ull, true) ==
+               "2 file(s) from the Windows PC are still arriving in Downloads\\JerisLink (70 KB of 4.0 GB). If you "
+               "disconnect now, the unfinished file is removed. Files that already arrived are kept.",
+           "winhost text: confirm push body");
+    expect(receiveFailedText(true) == "Receiving from the Windows PC failed \xE2\x80\x94 send again from Explorer",
+           "winhost text: push failed");
+    expect(receiveFailedText() == "Receiving from the Mac failed \xE2\x80\x94 send again from Finder",
+           "machost text: push failed unchanged");
+    expect(pullFailedText(true) == "Paste from the Windows PC failed \xE2\x80\x94 copy there and try again",
+           "winhost text: pull failed");
+    expect(pullFailedText() == "Paste from the Mac failed \xE2\x80\x94 copy on the Mac and try again",
+           "machost text: pull failed unchanged");
+}
+
 void pacer() {
     Pacer p(100);  // 12.5 MB/s = 12500 bytes/ms
     double t = 0;
@@ -335,6 +502,7 @@ int main() {
     busy();
     lateAndFailed();
     textWhileHeld();
+    windowsHostCtrlV();
     pacer();
     text();
     confirmKeys();

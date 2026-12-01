@@ -774,10 +774,13 @@ text or file names.
 
 Limits in H5:
 
-- The viewer starts a file paste on its Mac shortcut. Taking Ctrl+V for a
-  Windows host is a viewer change that waits for approval; until then a
-  file paste from the viewer PC into Explorer does not start from Ctrl+V.
-  Text, sends and the host's own copies and Send to need no viewer change.
+- The viewer holds Ctrl+V for a Windows host (HOST_INFO said Windows; a
+  Mac host keeps Cmd+V): with new files on the viewer PC's clipboard it
+  uploads them (kPaste), and once the host has set CF_HDROP it sends the
+  Ctrl+V on, within 3 s, else its chip says "Ready, press Ctrl+V again".
+  A Ctrl+V with new files is eaten while a transfer runs. Text Ctrl+V,
+  Win+V, Ctrl+Alt+V (AltGr), Shift+Insert and right-click Paste are never
+  held, so a file paste does not start from those. No host change.
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for

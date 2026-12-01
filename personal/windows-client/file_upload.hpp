@@ -1,10 +1,13 @@
 #pragma once
 
-// Windows->Mac paste (F2): the parts of the viewer side that need no Win32,
-// so file_upload_test.cpp can lock them down.
+// Paste to the host (F2; H5 for a Windows host): the parts of the viewer
+// side that need no Win32, so file_upload_test.cpp can lock them down.
 //
-// - PasteGate: watches the key events the viewer sends to the Mac. When a
-//   Cmd+V goes out while the Windows clipboard holds files newer than the
+// - PasteGate: watches the key events the viewer sends to the host. Its
+//   paste key is Cmd+V for a Mac host and Ctrl+V for a Windows host (keys
+//   go through as they are then); "Cmd+V" and "the Mac" below mean that key
+//   and that host. Shift+Insert and a right-click Paste are never held.
+//   When a Cmd+V goes out while the Windows clipboard holds files newer than the
 //   last upload, it holds the V (the Mac sees no paste yet) and asks the
 //   viewer to upload. When the upload ends within 3 s it gives back a Cmd+V
 //   to send; later than that, or after focus left, the chip says "Ready,
@@ -37,6 +40,20 @@ inline constexpr uint64_t kWindowBytes = 4ull * 1024 * 1024;  // max unacknowled
 
 class PasteGate {
 public:
+    // The paste key's modifier: keymap::kWin (Command, a Mac host) or
+    // keymap::kCtrl (a Windows host).
+    explicit PasteGate(uint16_t pasteModifier = keymap::kWin) { setPasteModifier(pasteModifier); }
+    // The host turned out to be another kind (HOST_INFO): a held paste is
+    // never sent with the new key, it ends as Late (the chip says Ready).
+    void setPasteModifier(uint16_t pasteModifier) {
+        const uint16_t m = pasteModifier == keymap::kCtrl ? keymap::kCtrl : keymap::kWin;
+        if (m == mod_) return;
+        abandon();
+        modifiersReleased();
+        mod_ = m;
+        other_ = m == keymap::kCtrl ? keymap::kWin : keymap::kCtrl;
+    }
+    uint16_t pasteModifier() const { return mod_; }
     struct Filtered {
         std::vector<keymap::KeyEvent> events;  // what to send to the Mac
         bool startUpload = false;              // a new hold began: start the upload now
@@ -65,8 +82,9 @@ public:
                     const std::function<bool()>& passWhileHeld = nullptr) {
         Filtered out;
         for (const auto& e : in) {
-            if (e.semantic == keymap::kWin) cmd_ = e.down;
-            else if (e.semantic == keymap::kCtrl) ctrl_ = e.down;
+            if (e.semantic == mod_) cmd_ = e.down;
+            else if (e.semantic == other_) ctrl_ = e.down;
+            else if (e.semantic == keymap::kAlt) alt_ = e.down;
             if (e.semantic == kKeyV) {
                 if (e.down && holding_ && !refusing_ && cmd_ && (!swallowUp_ || passing_) && passWhileHeld &&
                     passWhileHeld()) {
@@ -82,7 +100,10 @@ public:
                     continue;
                 }
                 if (!e.down && refusing_) refusing_ = false;
-                if (e.down && cmd_ && eligible && eligible()) {
+                // On a Windows host Ctrl+Alt (AltGr) +V types a character on
+                // some layouts: only a Ctrl+V without Alt is a paste.
+                const bool pasteKey = cmd_ && !(mod_ == keymap::kCtrl && alt_);
+                if (e.down && pasteKey && eligible && eligible()) {
                     if (busy && busy()) {
                         refusing_ = true;
                         swallowUp_ = true;
@@ -124,14 +145,15 @@ public:
             return f;
         }
         f.outcome = Outcome::Paste;
-        // Plain Cmd+V on the Mac: lift a held Control first (Mac preset
-        // re-sends it after Ctrl+V) and put it back afterwards.
-        if (ctrl_) f.events.push_back({false, keymap::kCtrl});
-        if (!cmd_) f.events.push_back({true, keymap::kWin});
+        // A plain paste key: lift the other modifier if held (on a Mac, the
+        // Mac preset re-sends Control after Ctrl+V; on Windows, Win+Ctrl+V
+        // is no paste) and put it back afterwards.
+        if (ctrl_) f.events.push_back({false, other_});
+        if (!cmd_) f.events.push_back({true, mod_});
         f.events.push_back({true, kKeyV});
         f.events.push_back({false, kKeyV});
-        if (!cmd_) f.events.push_back({false, keymap::kWin});
-        if (ctrl_) f.events.push_back({true, keymap::kCtrl});
+        if (!cmd_) f.events.push_back({false, mod_});
+        if (ctrl_) f.events.push_back({true, other_});
         return f;
     }
 
@@ -143,6 +165,7 @@ public:
     void modifiersReleased() {
         cmd_ = false;
         ctrl_ = false;
+        alt_ = false;
         swallowUp_ = false;
         refusing_ = false;
         passing_ = false;
@@ -150,8 +173,11 @@ public:
     bool holding() const { return holding_; }
 
 private:
-    bool cmd_ = false;
-    bool ctrl_ = false;
+    uint16_t mod_ = keymap::kWin;     // the paste key's modifier
+    uint16_t other_ = keymap::kCtrl;  // lifted around the paste key when held
+    bool cmd_ = false;   // mod_ is down
+    bool ctrl_ = false;  // other_ is down
+    bool alt_ = false;   // Alt is down
     bool holding_ = false;
     bool refusing_ = false;  // a busy refusal ate this V down; eat its repeats too
     bool late_ = false;
@@ -239,9 +265,22 @@ inline std::string chipText(uint64_t files, uint64_t done, uint64_t total, uint6
     return s;
 }
 
-// F5b: a Finder "Send to JerisLink" push coming into this PC.
-inline std::string chipTextReceive(uint64_t files, uint64_t done, uint64_t total) {
-    return "\xE2\x86\x93 " + plural(files, "file", "files") + " from the Mac \xC2\xB7 " + formatPair(done, total);
+// The words for the host: "Mac" or "Windows PC", its paste key and its file
+// manager (H5: a Windows host).
+struct HostWords {
+    const char* name;
+    const char* pasteKey;
+    const char* fileManager;
+};
+inline HostWords hostWords(bool windowsHost) {
+    return windowsHost ? HostWords{"Windows PC", "Ctrl+V", "Explorer"} : HostWords{"Mac", "Cmd+V", "Finder"};
+}
+
+// F5b: a Finder "Send to JerisLink" push coming into this PC (on a Windows
+// host, Explorer's Send to).
+inline std::string chipTextReceive(uint64_t files, uint64_t done, uint64_t total, bool windowsHost = false) {
+    return "\xE2\x86\x93 " + plural(files, "file", "files") + " from the " + hostWords(windowsHost).name +
+           " \xC2\xB7 " + formatPair(done, total);
 }
 
 inline std::string receivedText(uint64_t files) {
@@ -249,8 +288,32 @@ inline std::string receivedText(uint64_t files) {
 }
 
 // Cmd+V with copied files while a transfer runs: nothing is pasted on the Mac.
-inline std::string pasteBusy() {
-    return "A transfer is already running. Wait or cancel it in Files, then press Cmd+V again.";
+inline std::string pasteBusy(bool windowsHost = false) {
+    return std::string("A transfer is already running. Wait or cancel it in Files, then press ") +
+           hostWords(windowsHost).pasteKey + " again.";
+}
+
+// The chip after a paste upload: pasted, ready (the upload took over 3 s or
+// focus left: press the key again), failed.
+inline std::string pastedText(uint64_t files, bool windowsHost = false) {
+    return "Pasted " + plural(files, "file", "files") + " on the " + hostWords(windowsHost).name;
+}
+inline std::string pasteReadyText(bool windowsHost = false) {
+    return std::string("Ready, press ") + hostWords(windowsHost).pasteKey + " again";
+}
+inline std::string pasteFailedText(bool windowsHost = false) {
+    return std::string("Paste to the ") + hostWords(windowsHost).name + " failed";
+}
+
+// The host's Send to push (F5b; H5 on a Windows host) failed, and a paste of
+// the host's copied files into this PC failed (F3).
+inline std::string receiveFailedText(bool windowsHost = false) {
+    const HostWords w = hostWords(windowsHost);
+    return std::string("Receiving from the ") + w.name + " failed \xE2\x80\x94 send again from " + w.fileManager;
+}
+inline std::string pullFailedText(bool windowsHost = false) {
+    return windowsHost ? "Paste from the Windows PC failed \xE2\x80\x94 copy there and try again"
+                       : "Paste from the Mac failed \xE2\x80\x94 copy on the Mac and try again";
 }
 
 // A text Cmd+V went out while a file paste upload ran: the files are not
@@ -262,12 +325,12 @@ inline std::string pasteSuperseded() {
 inline std::string confirmTitle() { return "File transfer in progress"; }
 
 // {n} = files not finished; bytes like the chip. F2 has uploads only, so the
-// destination is always the Mac.
-inline std::string confirmBody(uint64_t filesLeft, uint64_t done, uint64_t total) {
+// destination is always the host.
+inline std::string confirmBody(uint64_t filesLeft, uint64_t done, uint64_t total, bool windowsHost = false) {
     return std::to_string(filesLeft) + " file(s) are still transferring (" + formatBytes(std::min(done, total)) +
            " of " + formatBytes(total) +
-           "). If you disconnect now, the transfer stops and unfinished files are removed from the Mac. "
-           "Files that already finished are kept.";
+           "). If you disconnect now, the transfer stops and unfinished files are removed from the " +
+           hostWords(windowsHost).name + ". Files that already finished are kept.";
 }
 
 // Same, while Explorer is pasting Mac files into this PC (F3). Explorer
@@ -279,8 +342,9 @@ inline std::string confirmBodyPull(uint64_t filesLeft, uint64_t done, uint64_t t
            "Files that already finished are kept.";
 }
 
-inline std::string confirmBodyPush(uint64_t filesLeft, uint64_t done, uint64_t total) {
-    return std::to_string(filesLeft) + " file(s) from the Mac are still arriving in Downloads\\JerisLink (" +
+inline std::string confirmBodyPush(uint64_t filesLeft, uint64_t done, uint64_t total, bool windowsHost = false) {
+    return std::to_string(filesLeft) + " file(s) from the " + hostWords(windowsHost).name +
+           " are still arriving in Downloads\\JerisLink (" +
            formatBytes(std::min(done, total)) + " of " + formatBytes(total) +
            "). If you disconnect now, the unfinished file is removed. Files that already arrived are kept.";
 }
