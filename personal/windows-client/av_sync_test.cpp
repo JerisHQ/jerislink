@@ -41,6 +41,11 @@
 // 17. (#87 r4) An AUTH completes after the old session's last take and
 //     before its delay is set: the player keeps its delay, the controller
 //     takes the change back, the new session is measured alone.
+// 18. (#87 r5) An AUTH comes while the delay is set, before the player's
+//     check or between its check and its write: it waits for the session
+//     hold and lands after, so the delay is written in the window's session
+//     (the one it measured); the new session starts from that delay and its
+//     own window measures with it in place.
 #include "av_sync.hpp"
 #include "video_receiver.hpp"
 
@@ -64,10 +69,35 @@ static int gFailures = 0;
 static bool near(double a, double b, double eps = 0.5) { return std::fabs(a - b) <= eps; }
 
 // The media session tick() is given to read (the viewer reads its UDP
-// session generation); a test moves it on as the control thread's AUTH does.
+// session generation) and to hold while it sets a delay (#87 r5,
+// udptag::SessionRead). A test moves it on as the control thread's AUTH
+// does: publish() moves it at once, or, while it is held, when the hold
+// ends (a publish waits for the lock the hold keeps).
 struct MediaSession {
-    uint64_t now = 1;
+    explicit MediaSession(uint64_t session = 1) : now(session) {}
+    mutable uint64_t now;
+    mutable bool held = false;
+    mutable uint64_t waiting = 0;               // publishes waiting for the hold
+    mutable std::function<void()> beforeHold;  // once, just before the next hold
     uint64_t operator()() const { return now; }
+    void publish() const {
+        if (held) ++waiting;
+        else ++now;
+    }
+    template <class F>
+    auto hold(F&& f) const {
+        if (beforeHold) {
+            auto g = std::move(beforeHold);
+            beforeHold = nullptr;
+            g();
+        }
+        held = true;
+        auto r = f();
+        held = false;
+        now += waiting;
+        waiting = 0;
+        return r;
+    }
 };
 const MediaSession kSession{};
 
@@ -247,10 +277,12 @@ struct FakePlayer {
     uint64_t gen = 0;
     uint64_t opens = 0;
     std::vector<Stamped> buffered;
+    std::vector<uint64_t> writeSessions;  // the session each checked delay was written in
     // Run once, first thing in the next take or checked delay set: what the
     // render thread (or the control thread's AUTH) did just before the
-    // player's lock was taken.
-    std::function<void(FakePlayer&)> beforeTake, beforeSet;
+    // player's lock was taken; beforeWrite between the set's check and its
+    // write.
+    std::function<void(FakePlayer&)> beforeTake, beforeSet, beforeWrite;
     void setSyncDelayMs(double ms) {
         delayMs = ms;
         ++setCalls;
@@ -259,6 +291,8 @@ struct FakePlayer {
     bool setSyncDelayMs(double ms, uint64_t o, uint64_t session, Session& current) {
         once(beforeSet);
         if (!SyncStamp{opens, current()}.same(o, session)) return false;  // as AudioPlayer
+        once(beforeWrite);
+        writeSessions.push_back(current());
         setSyncDelayMs(ms);
         return true;
     }
@@ -711,11 +745,12 @@ static void testAuthInsideTake() {
 }
 
 // Pepper's review of #87 r4, the delay: the AUTH completes after the old
-// session's last take and before its delay is set. The window was the old
-// session's (video 80 ms late): it is measured, but its 80 ms is not given
-// to the new session. The player keeps its delay, the controller takes the
-// change back and a new generation starts in the new session; the next
-// window measures the new session (video 30 ms late) and sets that.
+// session's last take and before its delay is set (r5: before the set
+// holds the session). The window was the old session's (video 80 ms late):
+// it is measured, but its 80 ms is not given to the new session. The
+// player keeps its delay, the controller takes the change back and a new
+// generation starts in the new session; the next window measures the new
+// session (video 30 ms late) and sets that.
 static void testAuthBetweenTakeAndSet() {
     Controller c;
     PlayerSync<FakePlayer> s(c);
@@ -725,10 +760,10 @@ static void testAuthBetweenTakeAndSet() {
     double now = 0;
     s.playerStarted(p);
     const int setCalls = p.setCalls;
-    p.beforeSet = [&auth](FakePlayer&) { ++auth.now; };  // the AUTH completes
+    auth.beforeHold = [&auth] { auth.publish(); };  // the AUTH completes
     Controller::Window w = runWindow(s, v, now, 80000, nullptr, auth);
     const uint64_t g = s.generation();
-    CHECK(!p.beforeSet);  // the AUTH did complete inside the set
+    CHECK(!auth.beforeHold && auth.now == 2);  // the AUTH did complete before the set
     CHECK(w.measured && !w.changed && near(w.skewMs, 80) && w.extraMs == 0);
     CHECK(c.extraMs() == 0 && c.changes() == 0);
     CHECK(p.delayMs == 0 && p.setCalls == setCalls);
@@ -740,6 +775,48 @@ static void testAuthBetweenTakeAndSet() {
     CHECK(w.measured && w.changed && near(w.skewMs, 30));
     CHECK(near(c.extraMs(), 30) && near(p.delayMs, 30) && c.changes() == 1);
     CHECK(s.generation() == g);  // the new session was taken in once
+}
+
+// Pepper's review of #87 r5: an AUTH comes while the delay is set, after
+// the player read the session and before it wrote the delay (r4 read the
+// session under the player's lock, but the AUTH publishes it under its own,
+// so it landed in between: the old window's 80 ms was written in the new
+// session). Also just inside the set, before the check. The set now runs
+// with the session held: the AUTH waits and lands when the set is done.
+// The window was the old session's and its change is made in it, before
+// the new session begins; the new session starts from that delay, as from
+// any delay before it (testReconnectFrameIdsCarryOn), and its own window,
+// a new generation, measures with it in place: nothing more to move.
+static void testAuthInsideSet() {
+    for (int at = 0; at < 2; ++at) {  // 0: before the check, 1: after it (Pepper's)
+        Controller c;
+        PlayerSync<FakePlayer> s(c);
+        FakeVideo v;
+        FakePlayer p;
+        MediaSession auth;
+        double now = 0;
+        s.playerStarted(p);
+        (at ? p.beforeWrite : p.beforeSet) = [&auth](FakePlayer&) { auth.publish(); };  // the AUTH comes
+        Controller::Window w = runWindow(s, v, now, 80000, nullptr, auth);
+        CHECK(!p.beforeSet && !p.beforeWrite);       // inside the set
+        CHECK(auth.now == 2 && auth.waiting == 0);  // and landed when it was done
+        CHECK(p.writeSessions == std::vector<uint64_t>{1});  // written in the window's session
+        CHECK(w.measured && w.changed && near(w.skewMs, 80));
+        CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80) && c.changes() == 1);
+        const uint64_t g = s.generation();
+        CHECK(p.gen == g);
+        // The new session, video still 80 ms late: a new generation at its
+        // first tick (whose frames were queued before it), and a window
+        // that measures the 80 ms already in place.
+        int ticks = 0;
+        w = runWindow(s, v, now, 80000, &ticks, auth);
+        CHECK(s.generation() == g + 1 && p.gen == s.generation());
+        CHECK(ticks == 9);
+        CHECK(w.video == 8 * 15 && w.audio == 9 * 25);
+        CHECK(w.measured && !w.changed && near(w.skewMs, 0));
+        CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80) && c.changes() == 1);
+        CHECK(p.writeSessions.size() == 1);
+    }
 }
 
 int main() {
@@ -760,6 +837,7 @@ int main() {
     testReconnectFrameIdsCarryOn();
     testAuthInsideTake();
     testAuthBetweenTakeAndSet();
+    testAuthInsideSet();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

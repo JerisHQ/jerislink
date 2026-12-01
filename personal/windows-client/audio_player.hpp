@@ -209,7 +209,11 @@ public:
     // The delay a window measured on device `opens` in media session
     // `session` moved: set only when the device has not opened again since
     // (#87 r3 item 1) and the session has not moved on (#87 r4), both read
-    // under the lock the delay is set under. False: not set.
+    // under the lock the delay is set under. PlayerSync calls this with the
+    // session held (#87 r5, udptag::SessionRead::hold): no AUTH lands
+    // between the read and the write. Lock order: the session's publish
+    // lock, then mu_; nothing under mu_ takes the publish lock. False: not
+    // set.
     template <class Session>
     bool setSyncDelayMs(double ms, uint64_t opens, uint64_t session, Session& current) {
         std::lock_guard<std::mutex> lk(mu_);

@@ -7035,8 +7035,10 @@ static int appMain(int argc, char** argv) {
                 // starts a new sampling generation, whatever the frame IDs.
                 // Given as a read, not a value (#87 r4): an AUTH can complete
                 // while the tick runs, so the player reads it again under its
-                // lock with each take and before the delay is set.
-                const auto mediaSession = [] { return jl::udptag::generation(); };
+                // lock with each take and before the delay is set. And held
+                // while the delay is set (#87 r5): the check and the write
+                // are under the lock an AUTH publishes the session under.
+                const jl::udptag::SessionRead mediaSession;
                 const auto w = avSyncLink.tick(msSince(now), mediaSession, videoWorker, windowDone);
                 if (windowDone && (w.changed || (w.measured && !avSyncMeasuredOnce))) {
                     avSyncMeasuredOnce = true;

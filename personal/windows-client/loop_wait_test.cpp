@@ -372,6 +372,12 @@ struct SyncTestPlayer {  // a PlayerSync player without audio
     template <class Session>
     jl::avsync::SyncStamp takeSyncSamples(std::vector<int64_t>&, Session& session) { return {0, session()}; }
 };
+// Media session 1, which every frame below is in (nothing publishes here).
+struct SyncTestSession {
+    uint64_t operator()() const { return 1; }
+    template <class F>
+    auto hold(F&& f) const { return f(); }
+};
 
 static void testWorkerSyncGeneration() {
     FakeSink sink;
@@ -382,7 +388,7 @@ static void testWorkerSyncGeneration() {
     jl::avsync::PlayerSync<SyncTestPlayer> s(c);
     SyncTestPlayer a, b;
     bool done = false;
-    const auto session = [] { return uint64_t(1); };  // media session 1, which every frame below is in
+    const SyncTestSession session;
     s.tick(0, session, w, done);
     s.playerStarted(a);
     w.start();

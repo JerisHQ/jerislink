@@ -205,6 +205,39 @@ private:
 // or set that still reads the window's session under the player's lock
 // comes before any of the new session's packets reached the player (an
 // IP-only session has no key to tell its packets apart; AudioPlayer).
+//
+// Pepper's review of #87 r5: the player read the session under its own
+// lock, but an AUTH publishes it under another, so one could still land
+// between the read and the delay write. The delay is now set with the
+// session held (Session::hold, the lock the viewer's publish moves the
+// session under): the check and the write are one step for an AUTH, which
+// waits and lands after. Lock order: the session's publish lock, then the
+// player's (AudioPlayer::mu_); nothing takes them the other way round
+// (udptag::SessionRead). Where an AUTH or a device reopen can land in a
+// tick, and why none leaves an old window's change in force in a newer
+// session or on a newer device:
+//   before the tick: the tick's first read sees the new session (r3 item
+//     2) or its take the new device count (r3 item 1): new generation.
+//   before the take reads them (inside the take, before its read,
+//     included): the take comes back with the new session or count and
+//     counts for nothing (r3, r4).
+//   after the take read them, before the set: the set reads the new
+//     session or count
+//     with the session held and under the player's lock, and refuses; the
+//     controller takes the change back, new generation (r3, r4). No packet
+//     of the new session is in the old window: with a key one is let in
+//     only after the session moved, under the player's lock, so after a
+//     take that still read the old session (IP only: see r4).
+//   inside the set: an AUTH waits for the hold, a reopen for the player's
+//     lock (the count moves under it), so neither lands between the check
+//     and the write; the set is then all before it (next case).
+//   after the set: the change was made in the old session on the old
+//     device, before the new one began. It is the delay in force then, and
+//     it carries on as every delay does (a new player is given it, a
+//     reopen keeps it, a reconnect keeps it: testReconnectFrameIdsCarryOn);
+//     the next tick starts a new generation, so the new session's or
+//     device's own window measures with it in place and moves it by its own
+//     skew.
 // Player: setSyncDelayMs(double): always (a new player),
 //         bool setSyncDelayMs(double, uint64_t opens, uint64_t session,
 //         Session&): only while its device opens are still `opens` and the
@@ -214,7 +247,9 @@ private:
 //         SyncStamp takeSyncSamples(std::vector<int64_t>&, Session&): its
 //         device opens and the media session, with the samples (all read
 //         under one lock).
-// Session: uint64_t operator()(): the media session now.
+// Session: uint64_t operator()(): the media session now;
+//          hold(f): f() with the session held (no new one starts until f
+//          returns), returns what f returns.
 // Video:  takeSyncSamples(std::vector<int64_t>&, uint64_t generation): the
 //         samples of that generation since the last take; the rest go.
 template <class Player>
@@ -243,7 +278,7 @@ public:
     // and the player's, and sets the player's delay when the window moved
     // it. A window is only ever made of samples of one generation, so of
     // one session and one audio device, and its change is only set while
-    // the player is still on both.
+    // the player is still on both, with the session held (r5 above).
     template <class Session, class Video>
     Controller::Window tick(double nowMs, Session& session, Video& video, bool& done) {
         mediaSession(session());
@@ -263,7 +298,8 @@ public:
         }
         const double before = c_.extraMs();
         auto w = c_.update(nowMs, done);
-        if (done && w.changed && p_ && !p_->setSyncDelayMs(w.extraMs, opens_, session_, session)) {
+        if (done && w.changed && p_ &&
+            !session.hold([&] { return p_->setSyncDelayMs(w.extraMs, opens_, session_, session); })) {
             // The device opened again or a new session started after the
             // window's last take: the window was the old one's, its change
             // is not the new one's.

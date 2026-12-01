@@ -6,7 +6,8 @@
 // timeout, transition probe and the probe that crosses a late challenge;
 // then the PR-B review fixes: open_ip_only after a proof, HMAC failure,
 // a header split across the probe wait, what a counted probe race costs,
-// one channel at a time, distrusted saved keys, secrets wiped.
+// one channel at a time, distrusted saved keys, secrets wiped; and the UDP
+// session hold the viewer's A/V sync sets its delay in (#87 r5).
 //
 // Usage: JerislinkConnAuthTest <path to auth_vectors.json>
 #include "conn_auth.hpp"
@@ -1452,6 +1453,35 @@ void udpTagTests() {
     publishOpen();
 }
 
+// #87 r5: the A/V sync sets its delay with the media session held
+// (SessionRead::hold, av_sync.hpp PlayerSync::tick). An AUTH that completes
+// meanwhile, here a publish on another thread, waits for the hold to end,
+// so the session read inside stays the session until the delay is written.
+void udpTagHoldTests() {
+    using namespace jl::udptag;
+    const SessionRead session;
+    std::atomic<bool> published{false};
+    uint64_t first = 0, last = 0;
+    bool publishedInside = true;
+    std::thread auth;
+    const int r = session.hold([&] {
+        first = session();
+        auth = std::thread([&] {
+            publishOpen();
+            published = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        last = session();
+        publishedInside = published.load();
+        return 7;
+    });
+    auth.join();
+    expect(r == 7, "udp: a session hold returns what it ran returned");
+    expect(!publishedInside && last == first,
+           "udp: a publish waits while the session is held (no AUTH between the A/V sync's check and its write)");
+    expect(published && session() == first + 1, "udp: the publish that waited lands when the hold ends");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1470,6 +1500,7 @@ int main(int argc, char** argv) {
     r3Tests();
     r5BackgroundNoChallengeTests();
     udpTagTests();
+    udpTagHoldTests();
     WSACleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

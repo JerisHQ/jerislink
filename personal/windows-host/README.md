@@ -388,9 +388,11 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   sound samples, read under the same lock; a take that comes with a new
   count or session is not counted, and a delay is set only while the
   device and the session are both still the ones its window was measured
-  in (checked under the lock the delay is set under, so an AUTH that
-  completes while the sync tick runs cannot carry the old window's delay
-  into the new session). A new player gets the delay the controller holds
+  in. The check and the write run with the media session held: the sync
+  tick takes the lock every AUTH publishes the session under, then the
+  player's lock, so no AUTH lands between them (one that completes
+  meanwhile waits and lands after, and the next tick starts a new
+  window). A new player gets the delay the controller holds
   at once, so the two never differ.
 - Log: `video.config ... capture_time=on|off`; `stats` adds
   `capture_timed` (frames sent with a time) and `capture_to_send_ms_avg`

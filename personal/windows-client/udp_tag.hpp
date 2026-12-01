@@ -180,6 +180,25 @@ inline bool publishKey(const SessionKey& k) {
     return true;
 }
 
+// The media session as the viewer's A/V sync sees it (av_sync.hpp
+// PlayerSync, #87 r3 to r5): read() is the generation now; hold(f) runs f
+// with publishes held off, under the lock a publish moves the generation
+// under, so the generation f reads stays the session until f returns (an
+// AUTH that completes meanwhile waits and lands after). Lock order: this
+// lock, then whatever f takes (the audio player's mu_). Nothing takes this
+// lock while it holds the player's: under mu_ the player only loads the
+// generation, and the net thread copies a new session (View::get) before
+// it takes mu_. f must not publish or call current(): the lock is not
+// recursive.
+struct SessionRead {
+    uint64_t operator()() const { return generation(); }
+    template <class F>
+    auto hold(F&& f) const {
+        std::lock_guard<std::mutex> g(detail::m());
+        return f();
+    }
+};
+
 enum class Verdict : uint8_t { Ok, NoTag, BadTag, Pending, TaggedInOpen, Short };
 
 inline const char* verdictName(Verdict v) {
