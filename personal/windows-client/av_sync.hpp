@@ -46,6 +46,16 @@ struct Config {
     size_t maxSamples = 8192;
 };
 
+// What a player hands back with each sample take (PlayerSync below), read
+// under the lock the take runs under: its device opens and the media
+// session. same() is also the check a player makes, under the lock it sets
+// the delay under, before it sets a window's delay.
+struct SyncStamp {
+    uint64_t opens = 0;
+    uint64_t session = 0;
+    bool same(uint64_t o, uint64_t s) const { return opens == o && session == s; }
+};
+
 // Median of v (reorders it); 0 when empty.
 inline double medianUs(std::vector<int64_t>& v) {
     if (v.empty()) return 0.0;
@@ -183,12 +193,28 @@ private:
 //    same moment) and starts a new generation when it moved, before taking
 //    anything. A reconnect whose frame IDs carry on from the old stream's
 //    never makes the receiver reset, so streamReset() alone missed it.
+//
+// Pepper's review of #87 r4: the session can move while a tick runs (the
+// control thread completes an AUTH between the tick's first read and the
+// delay set). tick() is given the session to read, not its value: the
+// player reads it again under its lock with each take, next to the device
+// opens, and the delay is set only while both are still the window's, in
+// one lock hold. The session is an atomic load (no lock), so there is no
+// new lock order. With a session key, a new session's audio is only let
+// in after its key is published, which moves the session first, so a take
+// or set that still reads the window's session under the player's lock
+// comes before any of the new session's packets reached the player (an
+// IP-only session has no key to tell its packets apart; AudioPlayer).
 // Player: setSyncDelayMs(double): always (a new player),
-//         bool setSyncDelayMs(double, uint64_t opens): only while its
-//         device opens are still `opens` (read under the same lock),
+//         bool setSyncDelayMs(double, uint64_t opens, uint64_t session,
+//         Session&): only while its device opens are still `opens` and the
+//         media session is still `session` (both read under the lock the
+//         delay is set under),
 //         uint64_t setSyncGeneration(uint64_t): its device opens,
-//         uint64_t takeSyncSamples(std::vector<int64_t>&): its device
-//         opens, with the samples (both read under one lock).
+//         SyncStamp takeSyncSamples(std::vector<int64_t>&, Session&): its
+//         device opens and the media session, with the samples (all read
+//         under one lock).
+// Session: uint64_t operator()(): the media session now.
 // Video:  takeSyncSamples(std::vector<int64_t>&, uint64_t generation): the
 //         samples of that generation since the last take; the rest go.
 template <class Player>
@@ -211,34 +237,40 @@ public:
     // Stamped on each video frame as it is queued for decode.
     uint64_t generation() const { return gen_; }
 
-    // Every 250 ms or so, with the media session the viewer is in. Takes
-    // the video samples (always, so they do not pile up; they count only
-    // while a player runs) and the player's, and sets the player's delay
-    // when the window moved it. A window is only ever made of samples of
-    // one generation, so of one session and one audio device.
-    template <class Video>
-    Controller::Window tick(double nowMs, uint64_t session, Video& video, bool& done) {
-        mediaSession(session);
+    // Every 250 ms or so, with the media session the viewer is in (read
+    // here and again by the player, see r4 above). Takes the video samples
+    // (always, so they do not pile up; they count only while a player runs)
+    // and the player's, and sets the player's delay when the window moved
+    // it. A window is only ever made of samples of one generation, so of
+    // one session and one audio device, and its change is only set while
+    // the player is still on both.
+    template <class Session, class Video>
+    Controller::Window tick(double nowMs, Session& session, Video& video, bool& done) {
+        mediaSession(session());
         video_.clear();
         video.takeSyncSamples(video_, gen_);
         if (p_) {
             audio_.clear();
-            if (p_->takeSyncSamples(audio_) == opens_) {
+            const SyncStamp st = p_->takeSyncSamples(audio_, session);
+            if (st.same(opens_, session_)) {
                 c_.noteVideo(video_);
                 c_.noteAudio(audio_);
             } else {
-                newGeneration();  // the device opened again: this take counts for nothing
+                // The device opened again or a new session started since
+                // the tick began: this take counts for nothing.
+                startOver(st.session);
             }
         }
         const double before = c_.extraMs();
         auto w = c_.update(nowMs, done);
-        if (done && w.changed && p_ && !p_->setSyncDelayMs(w.extraMs, opens_)) {
-            // The device opened again after the window's last take: the
-            // window was the old device's, its change is not the new one's.
+        if (done && w.changed && p_ && !p_->setSyncDelayMs(w.extraMs, opens_, session_, session)) {
+            // The device opened again or a new session started after the
+            // window's last take: the window was the old one's, its change
+            // is not the new one's.
             c_.undoChange(before);
             w.changed = false;
             w.extraMs = before;
-            newGeneration();
+            startOver(session());
         }
         return w;
     }
@@ -246,6 +278,9 @@ public:
 private:
     void mediaSession(uint64_t session) {
         if (session == session_) return;
+        startOver(session);
+    }
+    void startOver(uint64_t session) {
         session_ = session;
         newGeneration();
     }
@@ -259,7 +294,7 @@ private:
     Player* p_ = nullptr;
     uint64_t gen_ = 0;
     uint64_t opens_ = 0;    // the player's device opens when the generation started
-    uint64_t session_ = 0;  // the media session tick() was last given
+    uint64_t session_ = 0;  // the media session the generation is in
     std::vector<int64_t> video_, audio_;
 };
 

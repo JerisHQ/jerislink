@@ -26,6 +26,7 @@
 
 #include "audio_jitter.hpp"
 #include "audio_volume.hpp"
+#include "av_sync.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -205,25 +206,36 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         jb_.setSyncDelayMs(ms);
     }
-    // The delay a window measured on device `opens` moved: set only when
-    // the device has not opened again since (#87 r3 item 1). False: not set.
-    bool setSyncDelayMs(double ms, uint64_t opens) {
+    // The delay a window measured on device `opens` in media session
+    // `session` moved: set only when the device has not opened again since
+    // (#87 r3 item 1) and the session has not moved on (#87 r4), both read
+    // under the lock the delay is set under. False: not set.
+    template <class Session>
+    bool setSyncDelayMs(double ms, uint64_t opens, uint64_t session, Session& current) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (deviceOpens_.load() != opens) return false;
+        if (!jl::avsync::SyncStamp{deviceOpens_.load(), current()}.same(opens, session)) return false;
         jb_.setSyncDelayMs(ms);
         return true;
     }
-    // Both return the device opens so far (each a new output latency), read
-    // under the lock the samples are taken under and the count moves under
-    // (#87 r3 item 1): the samples taken since a generation started were
-    // all heard on one device when the count a take returns is still the
-    // one the generation started with.
-    uint64_t takeSyncSamples(std::vector<int64_t>& out) {
+    // The samples, with the device opens so far (each a new output latency)
+    // and the media session, read under the lock the samples are taken
+    // under, the count moves under (#87 r3 item 1) and every packet is
+    // buffered under (#87 r4). With a session key the net thread lets a
+    // new session's packet in only after it read the new session
+    // (udptag::View; before that its tag does not verify), so when the
+    // session read here is still the generation's, no packet of a newer
+    // one has been buffered. (Without a key, IP only, the first packets of
+    // a new stream can come before the AUTH is read; nothing marks them.)
+    // When the count is still the generation's, the samples since it
+    // started were all heard on one device.
+    template <class Session>
+    jl::avsync::SyncStamp takeSyncSamples(std::vector<int64_t>& out, Session& current) {
         std::lock_guard<std::mutex> lk(mu_);
         jb_.takeSyncSamples(out);
-        return deviceOpens_.load();
+        return {deviceOpens_.load(), current()};
     }
-    // The sampling generation (av_sync.hpp PlayerSync, #87 r2).
+    // The sampling generation (av_sync.hpp PlayerSync, #87 r2); returns
+    // the device opens, read under the same lock.
     uint64_t setSyncGeneration(uint64_t gen) {
         std::lock_guard<std::mutex> lk(mu_);
         jb_.setSyncGeneration(gen);

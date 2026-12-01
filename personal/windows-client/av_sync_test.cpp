@@ -35,6 +35,12 @@
 //     carry on, through the real VideoReceiver wired as the viewer wires it:
 //     no stream reset, yet the new media session starts a new generation and
 //     the old stream's samples stay out of the new window.
+// 16. (#87 r4) An AUTH completes inside the old session's last take, before
+//     the player reads the session: that take does not finish the old
+//     window or move the delay; the next window is the new session's.
+// 17. (#87 r4) An AUTH completes after the old session's last take and
+//     before its delay is set: the player keeps its delay, the controller
+//     takes the change back, the new session is measured alone.
 #include "av_sync.hpp"
 #include "video_receiver.hpp"
 
@@ -57,8 +63,13 @@ static int gFailures = 0;
 
 static bool near(double a, double b, double eps = 0.5) { return std::fabs(a - b) <= eps; }
 
-// The media session tick() is given (the viewer's UDP session generation).
-constexpr uint64_t kSession = 1;
+// The media session tick() is given to read (the viewer reads its UDP
+// session generation); a test moves it on as the control thread's AUTH does.
+struct MediaSession {
+    uint64_t now = 1;
+    uint64_t operator()() const { return now; }
+};
+const MediaSession kSession{};
 
 // n samples around `centerUs` with a +-spreadUs spread (deterministic).
 static std::vector<int64_t> samples(size_t n, int64_t centerUs, int64_t spreadUs = 3000) {
@@ -227,7 +238,8 @@ struct FakeVideo {
 // out baseUs + that delay after its capture (25 packets a take), packets
 // already received that keep the generation they arrived in (JitterBuffer),
 // and its device opens (AudioPlayer: handed back with each take and each
-// new generation, under the lock the samples are taken under).
+// new generation, under the lock the samples are taken under), with the
+// media session read under the same lock at each take and checked set.
 struct FakePlayer {
     double delayMs = 0;
     int64_t baseUs = 0;
@@ -236,15 +248,17 @@ struct FakePlayer {
     uint64_t opens = 0;
     std::vector<Stamped> buffered;
     // Run once, first thing in the next take or checked delay set: what the
-    // render thread did just before the player's lock was taken.
+    // render thread (or the control thread's AUTH) did just before the
+    // player's lock was taken.
     std::function<void(FakePlayer&)> beforeTake, beforeSet;
     void setSyncDelayMs(double ms) {
         delayMs = ms;
         ++setCalls;
     }
-    bool setSyncDelayMs(double ms, uint64_t o) {
+    template <class Session>
+    bool setSyncDelayMs(double ms, uint64_t o, uint64_t session, Session& current) {
         once(beforeSet);
-        if (o != opens) return false;
+        if (!SyncStamp{opens, current()}.same(o, session)) return false;  // as AudioPlayer
         setSyncDelayMs(ms);
         return true;
     }
@@ -256,12 +270,13 @@ struct FakePlayer {
     void arrive(const std::vector<int64_t>& us) {
         for (int64_t v : us) buffered.push_back({gen, v});
     }
-    uint64_t takeSyncSamples(std::vector<int64_t>& out) {
+    template <class Session>
+    SyncStamp takeSyncSamples(std::vector<int64_t>& out, Session& current) {
         once(beforeTake);
         takeCurrent(buffered, gen, out);
         const auto s = samples(25, baseUs + int64_t(std::llround(delayMs * 1000)));
         out.insert(out.end(), s.begin(), s.end());
-        return opens;
+        return {opens, current()};
     }
 
 private:
@@ -276,13 +291,13 @@ private:
 // 250 ms ticks until a window is done; each queues 15 frames videoUs late
 // (in the generation current then, as the viewer's submit hook does).
 static Controller::Window runWindow(PlayerSync<FakePlayer>& s, FakeVideo& v, double& nowMs, int64_t videoUs,
-                                    int* ticks = nullptr) {
+                                    int* ticks = nullptr, const MediaSession& session = kSession) {
     Controller::Window w;
     bool done = false;
     int n = 0;
     while (!done && n < 20) {
         v.queue(s.generation(), samples(15, videoUs));
-        w = s.tick(nowMs, kSession, v, done);
+        w = s.tick(nowMs, session, v, done);
         nowMs += 250;
         ++n;
     }
@@ -614,7 +629,8 @@ static void testReconnectFrameIdsCarryOn() {
                                            uint64_t(int64_t(now * 1000) + kHostAheadUs - videoUs));
             r.onPacket(pkt.data(), pkt.size(), now, 0);
         }
-        const Controller::Window w = s.tick(now, session, v, done);
+        const MediaSession m{session};
+        const Controller::Window w = s.tick(now, m, v, done);
         now += 250;
         return w;
     };
@@ -649,6 +665,83 @@ static void testReconnectFrameIdsCarryOn() {
     CHECK(near(c.extraMs(), 80) && near(p.delayMs, 80) && c.changes() == 1);
 }
 
+// Pepper's review of #87 r4, the take: the control thread completes an
+// AUTH while a tick runs, same player. The old session's window is all but
+// done, video 80 ms late (its change would be 80). The AUTH completes inside
+// the window's last take, before the player reads the session under its
+// lock: the take comes back with the new session and counts for nothing,
+// nothing is measured or moved, a new generation starts and the next window
+// is the new session's alone (on time: it moves nothing). Reading the
+// session once at the tick start, the old window set 80 ms here and the new
+// session kept it.
+static void testAuthInsideTake() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
+    FakePlayer p;
+    MediaSession auth;
+    double now = 0;
+    bool done = false;
+    s.playerStarted(p);
+    for (int i = 0; i < 8; ++i) {
+        v.queue(s.generation(), samples(15, 80000));
+        s.tick(now, auth, v, done);
+        CHECK(!done);
+        now += 250;
+    }
+    const uint64_t g = s.generation();
+    const int setCalls = p.setCalls;
+    p.beforeTake = [&auth](FakePlayer&) { ++auth.now; };  // the AUTH completes
+    v.queue(s.generation(), samples(15, 80000));
+    Controller::Window w = s.tick(now, auth, v, done);
+    now += 250;
+    CHECK(!p.beforeTake);  // the AUTH did complete inside the take
+    CHECK(!done && !w.measured && !w.changed);
+    CHECK(c.extraMs() == 0 && c.changes() == 0 && c.measured() == 0);
+    CHECK(p.delayMs == 0 && p.setCalls == setCalls);
+    CHECK(s.generation() == g + 1 && p.gen == s.generation());
+    // The new session's window (it started at the take that was dropped).
+    int ticks = 0;
+    w = runWindow(s, v, now, 0, &ticks, auth);
+    CHECK(ticks == 8);
+    CHECK(w.video == 8 * 15 && w.audio == 8 * 25);
+    CHECK(w.measured && !w.changed && near(w.skewMs, 0));
+    CHECK(c.extraMs() == 0 && p.delayMs == 0 && c.changes() == 0);
+    CHECK(s.generation() == g + 1);  // the new session was taken in once
+}
+
+// Pepper's review of #87 r4, the delay: the AUTH completes after the old
+// session's last take and before its delay is set. The window was the old
+// session's (video 80 ms late): it is measured, but its 80 ms is not given
+// to the new session. The player keeps its delay, the controller takes the
+// change back and a new generation starts in the new session; the next
+// window measures the new session (video 30 ms late) and sets that.
+static void testAuthBetweenTakeAndSet() {
+    Controller c;
+    PlayerSync<FakePlayer> s(c);
+    FakeVideo v;
+    FakePlayer p;
+    MediaSession auth;
+    double now = 0;
+    s.playerStarted(p);
+    const int setCalls = p.setCalls;
+    p.beforeSet = [&auth](FakePlayer&) { ++auth.now; };  // the AUTH completes
+    Controller::Window w = runWindow(s, v, now, 80000, nullptr, auth);
+    const uint64_t g = s.generation();
+    CHECK(!p.beforeSet);  // the AUTH did complete inside the set
+    CHECK(w.measured && !w.changed && near(w.skewMs, 80) && w.extraMs == 0);
+    CHECK(c.extraMs() == 0 && c.changes() == 0);
+    CHECK(p.delayMs == 0 && p.setCalls == setCalls);
+    CHECK(p.gen == g);  // a new generation, the player's count taken with it
+    int ticks = 0;
+    w = runWindow(s, v, now, 30000, &ticks, auth);
+    CHECK(ticks == 9);
+    CHECK(w.video == 9 * 15 && w.audio == 9 * 25);
+    CHECK(w.measured && w.changed && near(w.skewMs, 30));
+    CHECK(near(c.extraMs(), 30) && near(p.delayMs, 30) && c.changes() == 1);
+    CHECK(s.generation() == g);  // the new session was taken in once
+}
+
 int main() {
     testMedian();
     testWindowTiming();
@@ -665,6 +758,8 @@ int main() {
     testReopenBetweenCountAndTake();
     testReopenBetweenTakeAndSet();
     testReconnectFrameIdsCarryOn();
+    testAuthInsideTake();
+    testAuthBetweenTakeAndSet();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

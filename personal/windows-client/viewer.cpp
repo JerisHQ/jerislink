@@ -7033,7 +7033,11 @@ static int appMain(int argc, char** argv) {
                 // key, or open), and the host starts its new stream (new
                 // IDR, frame IDs carrying on) at that AUTH too. A new one
                 // starts a new sampling generation, whatever the frame IDs.
-                const auto w = avSyncLink.tick(msSince(now), jl::udptag::generation(), videoWorker, windowDone);
+                // Given as a read, not a value (#87 r4): an AUTH can complete
+                // while the tick runs, so the player reads it again under its
+                // lock with each take and before the delay is set.
+                const auto mediaSession = [] { return jl::udptag::generation(); };
+                const auto w = avSyncLink.tick(msSince(now), mediaSession, videoWorker, windowDone);
                 if (windowDone && (w.changed || (w.measured && !avSyncMeasuredOnce))) {
                     avSyncMeasuredOnce = true;
                     std::ostringstream vs;
