@@ -105,20 +105,30 @@ std::wstring SelfContext::knownFolder(const KNOWNFOLDERID& id) {
 
 void SelfContext::build() {
     tried_ = true;
+    // Why the token could not be made (kind "none"), for the log.
+    const auto fail = [this](const char* step) {
+        const DWORD e = GetLastError();
+        failure_ = std::string(step) + " err=" + std::to_string(e);
+    };
     TokenHandle self;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &self.h)) return;
+    // TOKEN_ADJUST_DEFAULT: the restricted token's handle has the same access
+    // as this one, and its integrity level, owner and default DACL are set
+    // below.
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT, &self.h))
+        return fail("open_process_token");
     TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
     DWORD got = 0;
-    if (!GetTokenInformation(self.h, TokenElevationType, &type, sizeof(type), &got)) return;
+    if (!GetTokenInformation(self.h, TokenElevationType, &type, sizeof(type), &got)) return fail("elevation_type");
     TokenHandle linked;
     if (type == TokenElevationTypeFull) {
         TOKEN_LINKED_TOKEN lt{};
         if (GetTokenInformation(self.h, TokenLinkedToken, &lt, sizeof(lt), &got)) linked.h = lt.LinkedToken;
-        if (!linked.h) return;   // elevated, but the user's own token cannot be seen: none
+        if (!linked.h) return fail("linked_token");   // elevated, but the user's own token cannot be seen
     }
     if (!linked.h && filter_ != Filter::Force) {
         // Not split: the host's own token is the user's.
         if (DuplicateToken(self.h, SecurityIdentification, &check_)) kind_ = "own";
+        else fail("duplicate_own");
         return;
     }
 
@@ -126,7 +136,7 @@ void SelfContext::build() {
     // the admin groups.
     std::vector<uint8_t> mine = tokenInfo(self.h, TokenGroups);
     std::vector<uint8_t> theirs = linked.h ? tokenInfo(linked.h, TokenGroups) : std::vector<uint8_t>();
-    if (mine.empty() || (linked.h && theirs.empty())) return;
+    if (mine.empty() || (linked.h && theirs.empty())) return fail("groups");
     const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(mine.data());
     const auto* linkedGroups = theirs.empty() ? nullptr : reinterpret_cast<const TOKEN_GROUPS*>(theirs.data());
     std::vector<SID_AND_ATTRIBUTES> disable;
@@ -150,26 +160,27 @@ void SelfContext::build() {
     // DISABLE_MAX_PRIVILEGE: every privilege but SeChangeNotifyPrivilege goes.
     if (!CreateRestrictedToken(self.h, DISABLE_MAX_PRIVILEGE, DWORD(disable.size()), disable.empty() ? nullptr : disable.data(),
                                0, nullptr, 0, nullptr, &restricted.h))
-        return;
+        return fail("restrict");
 
     // Integrity level: the linked token's, else Medium.
     std::vector<uint8_t> label = linked.h ? tokenInfo(linked.h, TokenIntegrityLevel) : std::vector<uint8_t>();
     PSID medium = nullptr;
     SID_IDENTIFIER_AUTHORITY mandatory = SECURITY_MANDATORY_LABEL_AUTHORITY;
-    if (!AllocateAndInitializeSid(&mandatory, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &medium)) return;
+    if (!AllocateAndInitializeSid(&mandatory, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &medium))
+        return fail("medium_sid");
     TOKEN_MANDATORY_LABEL tml{};
     tml.Label.Sid = label.empty() ? medium : reinterpret_cast<TOKEN_MANDATORY_LABEL*>(label.data())->Label.Sid;
     tml.Label.Attributes = SE_GROUP_INTEGRITY;
     const BOOL labelled = SetTokenInformation(restricted.h, TokenIntegrityLevel, &tml,
                                               DWORD(sizeof(tml) + GetLengthSid(tml.Label.Sid)));
     FreeSid(medium);
-    if (!labelled) return;
+    if (!labelled) return fail("integrity_level");
 
     // Owner of what it makes: the user.
     std::vector<uint8_t> user = tokenInfo(self.h, TokenUser);
-    if (user.empty()) return;
+    if (user.empty()) return fail("token_user");
     TOKEN_OWNER owner{reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid};
-    if (!SetTokenInformation(restricted.h, TokenOwner, &owner, sizeof(owner))) return;
+    if (!SetTokenInformation(restricted.h, TokenOwner, &owner, sizeof(owner))) return fail("owner");
 
     // Default DACL: the linked token's, else the user and SYSTEM.
     std::vector<uint8_t> dacl = linked.h ? tokenInfo(linked.h, TokenDefaultDacl) : std::vector<uint8_t>();
@@ -196,7 +207,7 @@ void SelfContext::build() {
     HANDLE imp = nullptr;
     if (!DuplicateTokenEx(restricted.h, TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_DUPLICATE, nullptr, SecurityImpersonation,
                           TokenImpersonation, &imp))
-        return;
+        return fail("duplicate_impersonation");
     // It must impersonate at full level (Windows silently drops to
     // identification when it may not): try it once here.
     bool full = false;
@@ -212,7 +223,7 @@ void SelfContext::build() {
     }
     if (!full) {
         CloseHandle(imp);
-        return;
+        return fail("impersonation_level");
     }
     impersonate_ = imp;
     kind_ = linked.h ? "linked" : "filtered";
@@ -222,6 +233,12 @@ const char* SelfContext::tokenKind() {
     std::lock_guard<std::mutex> g(m_);
     if (!tried_) build();
     return kind_;
+}
+
+std::string SelfContext::failure() {
+    std::lock_guard<std::mutex> g(m_);
+    if (!tried_) build();
+    return failure_;
 }
 
 bool SelfContext::run(const std::function<void()>& f) {

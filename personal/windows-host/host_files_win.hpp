@@ -185,9 +185,11 @@ bool clientIsUser(HANDLE pipe);
 // session, the pipe is owned by Administrators or SYSTEM (an unelevated
 // program cannot make that, so not a squatter that took the name first),
 // and the server process runs this very exe.
-bool serverIsHost(HANDLE pipe);
+// `why` (when given) gets the check that failed and its Win32 error.
+bool serverIsHost(HANDLE pipe, std::string* why = nullptr);
 // One request to the host at `name` (serverIsHost first: NotTrusted).
-jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstring>& items, DWORD timeoutMs);
+jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstring>& items, DWORD timeoutMs,
+                          std::string* why = nullptr);
 // "JerisLinkHost.exe --send-to <items>": asks the running host, shows a
 // dialog when nothing was sent, returns the exit code (send_to.hpp).
 int runSendTo(const jl::sendto::Args& args);

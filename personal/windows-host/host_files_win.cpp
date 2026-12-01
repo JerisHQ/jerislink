@@ -1174,30 +1174,41 @@ bool clientIsUser(HANDLE pipe) {
     return a && b && EqualSid(a, b);
 }
 
-bool serverIsHost(HANDLE pipe) {
+bool serverIsHost(HANDLE pipe, std::string* why) {
+    const auto no = [why](const char* step) {
+        const DWORD e = GetLastError();
+        if (why) *why = std::string(step) + " err=" + std::to_string(e);
+        return false;
+    };
     const DWORD session = mySession();
     ULONG serverSession = ULONG(-1);
-    if (session == DWORD(-1) || !GetNamedPipeServerSessionId(pipe, &serverSession) || serverSession != session)
-        return false;
+    if (session == DWORD(-1) || !GetNamedPipeServerSessionId(pipe, &serverSession)) return no("session");
+    if (serverSession != session) return no("other_session");
     PSID owner = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) !=
-            ERROR_SUCCESS ||
-        !sd)
-        return false;
+    const DWORD got = GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr,
+                                      nullptr, &sd);
+    if (got != ERROR_SUCCESS || !sd) {
+        SetLastError(got);
+        return no("owner");
+    }
     const bool adminOwned =
         owner && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid));
     LocalFree(sd);
-    if (!adminOwned) return false;
+    if (!adminOwned) return no("not_admin_owned");
     ULONG pid = 0;
-    if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0) return false;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0) return no("server_pid");
     fsw::Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-    if (!proc) return false;
+    if (!proc) return no("open_server");
     const std::wstring a = imagePath(proc.get()), b = imagePath(GetCurrentProcess());
-    return !a.empty() && CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) == CSTR_EQUAL;
+    if (a.empty() || b.empty()) return no("image_path");
+    if (CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) != CSTR_EQUAL)
+        return no("other_exe");
+    return true;
 }
 
-jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstring>& items, DWORD timeoutMs) {
+jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstring>& items, DWORD timeoutMs,
+                          std::string* why) {
     using R = jl::sendto::Reply;
     const auto request = jl::sendto::encodeRequest(items);
     if (request.size() > jl::sendto::kMaxRequestBytes) return R::TooMany;
@@ -1220,7 +1231,7 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
         if (!WaitNamedPipeW(name.c_str(), std::min<DWORD>(left, 2000)) && GetLastError() == ERROR_FILE_NOT_FOUND)
             return R::NotConnected;
     }
-    if (!serverIsHost(pipe.get())) return R::NotTrusted;
+    if (!serverIsHost(pipe.get(), why)) return R::NotTrusted;
     DWORD mode = PIPE_READMODE_MESSAGE;
     if (!SetNamedPipeHandleState(pipe.get(), &mode, nullptr, nullptr)) return R::Failed;
     fsw::Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));

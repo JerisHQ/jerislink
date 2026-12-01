@@ -922,12 +922,13 @@ void testDisk() {
         CHECK(readFileW(gRoot + L"\\send\\r.txt") == std::optional<std::string>("first"));
         CHECK(readFileW(gRoot + L"\\send\\r (2).txt") == std::optional<std::string>("second"));
         CHECK(fx.opened.size() == 2);
-        // The staging is hidden and left empty.
+        // The staging is hidden and left empty but for the ledger of what the
+        // host made there.
         const DWORD attrs = GetFileAttributesW((gRoot + L"\\send\\.jlstaging").c_str());
         CHECK(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN));
         fsw::Handle st = fsw::openRoot(gRoot + L"\\send\\.jlstaging");
         std::vector<fsw::Child> kids;
-        CHECK(st && fsw::list(st.get(), kids) && kids.empty());
+        CHECK(st && fsw::list(st.get(), kids) && kids.size() == 1 && kids[0].name == L".jlledger");
         rx.reveal(107);
         CHECK(fx.opened.size() == 3);
     }
@@ -1137,7 +1138,8 @@ fw::DiskConfig quietConfig(const std::wstring& incoming, const std::wstring& sen
 void testUserRights() {
     jlh::SelfContext filtered(jlh::SelfContext::Filter::Force);
     const std::string kind = filtered.tokenKind();
-    std::printf("  (filtered context token=%s, elevated=%d)\n", kind.c_str(), int(gElevated));
+    std::printf("  (filtered context token=%s%s%s, elevated=%d)\n", kind.c_str(), filtered.failure().empty() ? "" : " failed=",
+                filtered.failure().c_str(), int(gElevated));
     CHECK(kind == "filtered");
     if (kind != "filtered") return;
     const std::wstring sid = processUserSid();
@@ -1442,8 +1444,18 @@ void testPathWalk() {
 // One request with no check of the server (what any program of the user's
 // can send); the reply, Failed when there is none.
 jl::sendto::Reply rawAsk(const std::wstring& name, const std::vector<std::wstring>& items, DWORD* error = nullptr) {
-    HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    // The pipe has one instance: right after another client it may be busy
+    // for a moment.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 25 && h == INVALID_HANDLE_VALUE; ++i) {
+        h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(name.c_str(), 200);
+            continue;
+        }
+        break;
+    }
     if (h == INVALID_HANDLE_VALUE) {
         if (error) *error = GetLastError();
         return jl::sendto::Reply::Failed;
@@ -1483,14 +1495,19 @@ void testPipeTrust() {
         o.owner = L"BA";
         o.trustClient = [](HANDLE p) { return fw::clientIsUser(p); };
         CHECK(s.start(stem + L".host", handler, std::move(o)));
-        CHECK(fw::askHost(stem + L".host", {item}, 5000) == R::Busy);
+        std::string why;
+        CHECK(fw::askHost(stem + L".host", {item}, 5000, &why) == R::Busy);
+        if (!why.empty()) std::printf("  (askHost refused: %s)\n", why.c_str());
         CHECK(handled == 1);
         // From the user's unelevated rights (Explorer's Send to): trusted
         // both ways.
         jlh::SelfContext filtered(jlh::SelfContext::Filter::Force);
         R r = R::Failed;
-        CHECK(filtered.run([&] { r = fw::askHost(stem + L".host", {item}, 5000); }));
-        std::printf("  (askHost as the filtered user: %s)\n", jl::sendto::name(r));
+        why.clear();
+        CHECK(filtered.run([&] { r = fw::askHost(stem + L".host", {item}, 5000, &why); }));
+        std::printf("  (askHost as the filtered user (%s%s%s): %s%s%s)\n", filtered.tokenKind(),
+                    filtered.failure().empty() ? "" : " failed=", filtered.failure().c_str(), jl::sendto::name(r),
+                    why.empty() ? "" : " ", why.c_str());
         CHECK(r == R::Busy);
         CHECK(handled == 2);
         s.stop();
@@ -1505,7 +1522,10 @@ void testPipeTrust() {
         o.owner = processUserSid();
         CHECK(s.start(stem + L".squat", handler, std::move(o)));
         const int before = handled;
-        CHECK(fw::askHost(stem + L".squat", {item}, 5000) == R::NotTrusted);
+        std::string why;
+        CHECK(fw::askHost(stem + L".squat", {item}, 5000, &why) == R::NotTrusted);
+        CHECK(why.rfind("not_admin_owned", 0) == 0);
+        std::printf("  (squatter refused: %s)\n", why.c_str());
         CHECK(handled == before);
         CHECK(rawAsk(stem + L".squat", {item}) == R::Busy);   // the same pipe does answer an unchecked client
         s.stop();

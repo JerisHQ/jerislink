@@ -82,6 +82,9 @@ public:
     // split: the host's own token is the user's), "none" (could not be
     // made: run() and may() fail).
     const char* tokenKind();
+    // For kind "none": the step that failed and its Win32 error
+    // ("restrict err=5"); "" otherwise.
+    std::string failure();
 
 private:
     void build();
@@ -91,6 +94,7 @@ private:
     HANDLE impersonate_ = nullptr;  // linked, filtered: what run() impersonates
     HANDLE check_ = nullptr;        // own: the token may() asks (AccessCheck); else impersonate_
     const char* kind_ = "none";
+    std::string failure_;
 };
 
 }  // namespace jlh

@@ -3048,7 +3048,8 @@ int main(int argc, char** argv) {
     st.fileMemory = &fileMemory;
     st.files = &files;
     st.pushBroker = &pushBroker;
-    logf("files.user_context token=%s", user.tokenKind());
+    logf("files.user_context token=%s%s%s", user.tokenKind(), user.failure().empty() ? "" : " failed=",
+         user.failure().c_str());
     // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
     // The pipe is owned by Administrators (the client checks that), and a
     // request is taken only from this user in this session.
