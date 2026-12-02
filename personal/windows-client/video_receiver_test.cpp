@@ -14,6 +14,7 @@
 //    run against the H6 Windows host's rule for a 30 fps host.
 #include "abr.hpp"
 #include "present_scheduler.hpp"
+#include "udp_plan.hpp"
 #include "video_receiver.hpp"
 
 #include <algorithm>
@@ -1974,9 +1975,11 @@ struct RttRecovery {
 // (75 packets each); one report at lossAtMs has 5 lost after NACK (6.7%),
 // a step down to 14.4 Mbit/s. echoed(k): ping k's echo reaches the viewer
 // (the host gets every ping and echoes it). report(ping, nowUs): rtt_ms.
+// pings false: the viewer sends none. nack false: the lossy report has the
+// same 5 lost before and after NACK.
 template <class Echoed, class Report>
 static RttRecovery runRttRecovery(double linkRttMs, uint64_t endMs, uint64_t lossAtMs, uint64_t resumeMs,
-                                  Echoed&& echoed, Report&& report) {
+                                  Echoed&& echoed, Report&& report, bool pings = true, bool nack = true) {
     RttRecovery out;
     h6host::SlowHost host;
     PingRtt ping;
@@ -1984,7 +1987,7 @@ static RttRecovery runRttRecovery(double linkRttMs, uint64_t endMs, uint64_t los
     uint64_t k = 0;  // next ping
     for (uint64_t t = 250; t <= endMs; t += 250) {
         const uint64_t nowUs = t * 1000;
-        for (;; ++k) {  // pings sent at 100 ms + k s; host half-way, echo after the full RTT
+        for (; pings; ++k) {  // pings sent at 100 ms + k s; host half-way, echo after the full RTT
             const uint64_t sentUs = 100'000 + k * 1'000'000;
             const uint64_t echoUs = sentUs + uint64_t(linkRttMs * 1000.0);
             if (echoUs > nowUs) break;
@@ -1994,7 +1997,7 @@ static RttRecovery runRttRecovery(double linkRttMs, uint64_t endMs, uint64_t los
         ReceiverReport r;
         r.windowMs = 250;
         r.expected = 75;
-        if (t == lossAtMs) { r.lostRaw = 8; r.lostAfterNack = 5; }
+        if (t == lossAtMs) { r.lostRaw = nack ? 8 : 5; r.lostAfterNack = 5; }
         r.rttMs = report(ping, nowUs);
         out.rtt.push_back(r.rttMs);
         ++out.reports;
@@ -2074,6 +2077,32 @@ static void testRttReportRecovery() {
     }
 }
 
+// Viewer RTT r2 (Pepper's r1 review): ABR on, NACK off (a host run with
+// --nack off). Whether the viewer pings at all comes from udp_plan.hpp, as
+// in viewer.cpp; before r2 it pinged only for a NACK host or a read-only view.
+static void testAbrWithoutNackRecovery() {
+    const auto plan = jl::viewer::udpPlan(true, "udp", /*hostSupportsNack=*/false, false, false, /*abrReports=*/true);
+    const auto oldHost = jl::viewer::udpPlan(true, "udp", false, false, false, false);
+    CHECK(plan.channel && plan.keepAlive);
+    CHECK(!oldHost.keepAlive);  // no NACK, no ABR: still no ping
+    const auto fixed = [](const PingRtt& p, uint64_t nowUs) { return p.reportMs(nowUs); };
+    const auto all = [](uint64_t) { return true; };
+    const uint64_t never = ~uint64_t(0);
+    const auto now = runRttRecovery(20.0, 40000, 10000, never, all, fixed, plan.keepAlive, false);
+    const auto silent = runRttRecovery(20.0, 40000, 10000, never, all, fixed, false, false);
+    std::printf("rtt abr on, nack off: pings=%s downs=%llu ups=%llu lowest=%u final=%u back_at=%lld ms "
+                "zero_reports=%llu/%llu | no pings: ups=%llu final=%u\n",
+                plan.keepAlive ? "on" : "off", (unsigned long long)now.downs, (unsigned long long)now.ups, now.lowest,
+                now.final, (long long)now.backAtCeilingMs, (unsigned long long)now.zeroReports,
+                (unsigned long long)now.reports, (unsigned long long)silent.ups, silent.final);
+    CHECK(now.downs == 1 && now.lowest == 14400);
+    CHECK(now.final == 18000 && now.ups == 4);
+    CHECK(now.backAtCeilingMs > 10000 && now.backAtCeilingMs <= 20000);  // back within 10 s
+    CHECK(now.zeroReports == 0);
+    CHECK(silent.downs == 1 && silent.ups == 0 && silent.final == 14400);  // the bug: never climbs
+    CHECK(silent.zeroReports == silent.reports);
+}
+
 int main() {
     testStrictWithoutNack();
     testCaptureTime();
@@ -2106,6 +2135,7 @@ int main() {
     testCaptureRestartCadence();
     testPingRttReport();
     testRttReportRecovery();
+    testAbrWithoutNackRecovery();
     testPresentStillDrawingKeepsFrame();
     testPresentLatestFrameWins();
     testPresentLatencyGate();

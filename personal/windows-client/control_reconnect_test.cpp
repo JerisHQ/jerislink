@@ -1804,12 +1804,14 @@ void prcR3Tests() {
     // and only pointer input is off.
     {
         using jl::viewer::udpPlan;
-        const auto ro = udpPlan(false, "udp", false, true, true);
-        const auto roTcp = udpPlan(false, "tcp", false, true, true);
-        const auto roNoAudio = udpPlan(false, "udp", true, false, true);
-        const auto rw = udpPlan(true, "udp", true, true, true);
-        const auto rwOldHost = udpPlan(true, "udp", false, true, false);
-        const auto rwTcp = udpPlan(true, "tcp", true, true, true);
+        const auto ro = udpPlan(false, "udp", false, true, true, false);
+        const auto roTcp = udpPlan(false, "tcp", false, true, true, false);
+        const auto roNoAudio = udpPlan(false, "udp", true, false, true, false);
+        const auto rw = udpPlan(true, "udp", true, true, true, true);
+        const auto rwOldHost = udpPlan(true, "udp", false, true, false, false);
+        const auto rwTcp = udpPlan(true, "tcp", true, true, true, true);
+        // Viewer RTT r2: ABR reports on, the host runs --nack off.
+        const auto rwAbrNoNack = udpPlan(true, "udp", false, true, true, true);
         expect(ro.channel && !ro.input && ro.keepAlive && ro.audio,
                "prc r3 read-only: UDP channel, keep-alive and audio on, input off");
         expect(roTcp.channel && !roTcp.input && roTcp.keepAlive && roTcp.audio,
@@ -1819,6 +1821,8 @@ void prcR3Tests() {
         expect(rwOldHost.channel && rwOldHost.input && !rwOldHost.keepAlive && !rwOldHost.audio,
                "  with control, old host: no ping, no audio (as before)");
         expect(!rwTcp.channel && !rwTcp.input && !rwTcp.keepAlive && !rwTcp.audio, "  with control over TCP: no UDP channel (as before)");
+        expect(rwAbrNoNack.channel && rwAbrNoNack.input && rwAbrNoNack.keepAlive && rwAbrNoNack.audio,
+               "  with control, ABR reports, host NACK off: the ping still runs (its echo is rtt_ms)");
     }
 
     const uint8_t notice[ControlChannel::kHostNoticeBytes] = {'M', 'R', 'C', '1', 1, kTypeResult, 0, 1, 6};
@@ -2185,7 +2189,7 @@ void prcR5RenegotiateTest() {
             if (auto r = control.takeRenegotiated()) {
                 answers.push_back(*r);
                 // As viewer.cpp does with the answer.
-                const auto p = jl::viewer::udpPlan(false, "udp", r->hostSupportsNack, true, r->hostSupportsAudio);
+                const auto p = jl::viewer::udpPlan(false, "udp", r->hostSupportsNack, true, r->hostSupportsAudio, false);
                 audioOn = p.audio;
                 audioSeen.push_back(audioOn);
             }
