@@ -219,14 +219,76 @@ void textWhileHeld() {
         expect(f.outcome == PasteGate::Outcome::Late && f.superseded, "text-held: fast upload not pasted after text");
     }
     {
-        // Without Cmd held a V is just a letter: never asked; it goes out as it is.
+        // Without Cmd held a V is just a letter: never asked, never passed by
+        // the gate rule (a Mac host eats it while the paste is held).
         PasteGate g;
         int askedPass = 0;
         auto pass = [&] { ++askedPass; return true; };
         g.filter({D(kWin), D(V), U(V), U(kWin)}, 0, yes, no, pass);
         auto r = g.filter({D(V), U(V)}, 100, yes, no, pass);
         expect(askedPass == 0, "text-held: plain V not asked");
-        expectEvents(r.events, {D(V), U(V)}, "text-held: plain V goes out");
+        expectEvents(r.events, {}, "text-held: plain V eaten while held (Mac host)");
+    }
+}
+
+// Pepper r4 point 1: the r4 wait rule (only that press and a new paste key
+// are eaten) is for a Windows host (Ctrl+V) only. A Mac host (Cmd+V) keeps
+// the gate main and r3 have: while a paste is held or refused every V press
+// is eaten, whatever else is down; modifiers go out as they are. Uses only
+// what main's PasteGate has, so the same checks run against main and r3.
+void macHostWhileHeld() {
+    auto yes = [] { return true; };
+    auto no = [] { return false; };
+    {
+        PasteGate g;
+        int asked = 0, passAsked = 0;
+        auto count = [&] { ++asked; return true; };
+        auto pass = [&] { ++passAsked; return false; };
+        auto r = g.filter({D(kWin), D(V)}, 0, count, no, pass);
+        expectEvents(r.events, {D(kWin)}, "machost lock: Cmd+V held");
+        expect(r.startUpload && g.holding() && asked == 1, "machost lock: upload starts");
+        r = g.filter({U(kWin), D(V), D(V), U(V)}, 30, count, no, pass);
+        expectEvents(r.events, {U(kWin)}, "machost lock: Cmd let go, the held press's repeats and up eaten");
+        r = g.filter({D(V), D(V), U(V)}, 60, count, no, pass);
+        expectEvents(r.events, {}, "machost lock: plain V during the wait eaten (down, repeat, up)");
+        r = g.filter({D(kCtrl), D(V), D(V), U(V), U(kCtrl)}, 90, count, no, pass);
+        expectEvents(r.events, {D(kCtrl), U(kCtrl)}, "machost lock: Control+V during the wait: V eaten");
+        r = g.filter({D(kShift), D(V), U(V), U(kShift)}, 120, count, no, pass);
+        expectEvents(r.events, {D(kShift), U(kShift)}, "machost lock: Shift+V during the wait: V eaten");
+        r = g.filter({D(kAlt), D(V), U(V), U(kAlt)}, 150, count, no, pass);
+        expectEvents(r.events, {D(kAlt), U(kAlt)}, "machost lock: Option+V during the wait: V eaten");
+        expect(asked == 1 && passAsked == 0 && !r.startUpload, "machost lock: none of them asks or starts an upload");
+        r = g.filter({D(kWin), D(V), D(V), U(V), U(kWin)}, 180, count, no, pass);
+        expectEvents(r.events, {D(kWin), U(kWin)}, "machost lock: a new Cmd+V during the wait eaten (down, repeat, up)");
+        expect(asked == 1 && passAsked == 1 && !r.startUpload, "machost lock: no second upload");
+        r = g.filter({D(V), U(V)}, 210, count, no, pass);
+        expectEvents(r.events, {}, "machost lock: then a plain V is still eaten");
+        expect(g.holding(), "machost lock: hold kept");
+        const auto f = g.finish(true, 500);
+        expect(f.outcome == PasteGate::Outcome::Paste && !f.superseded, "machost lock: hold still pastes");
+        expectEvents(f.events, {D(kWin), D(V), U(V), U(kWin)}, "machost lock: the paste is a whole Cmd+V");
+        r = g.filter({D(V), U(V)}, 600, count, no, pass);
+        expectEvents(r.events, {D(V), U(V)}, "machost lock: after the hold a plain V goes out");
+        expect(asked == 1, "machost lock: plain V never asks for files");
+    }
+    {
+        // Refused while a transfer runs: Cmd let go while V is down, the
+        // press's repeats and up are eaten.
+        PasteGate g;
+        auto r = g.filter({D(kWin), D(V), U(kWin), D(V), D(V), U(V)}, 0, yes, yes);
+        expectEvents(r.events, {D(kWin), U(kWin)}, "machost lock busy: refused press eaten, also after Cmd up");
+        expect(r.refusedBusy && !g.holding(), "machost lock busy: refused once, no hold");
+        r = g.filter({D(V), U(V)}, 50, yes, yes);
+        expectEvents(r.events, {D(V), U(V)}, "machost lock busy: next plain V goes out (no hold, not refused)");
+    }
+    {
+        // Mac keyboard preset: Ctrl+V comes as Control up, Command chord,
+        // Control again; a plain V typed during the wait is eaten.
+        PasteGate g;
+        auto r = g.filter({D(kCtrl), U(kCtrl), D(kWin), D(V), U(V), U(kWin), D(kCtrl)}, 0, yes, no, no);
+        expect(r.startUpload && g.holding(), "machost lock mac preset: Ctrl+V held");
+        r = g.filter({U(kCtrl), D(V), U(V)}, 40, yes, no, no);
+        expectEvents(r.events, {U(kCtrl)}, "machost lock mac preset: plain V during the wait eaten");
     }
 }
 
@@ -456,16 +518,6 @@ void windowsHostCtrlV() {
         expectEvents(r.events, {D(kWin), U(kWin)}, "winhost r4 busy: refused V still down, its repeat with Win and its up eaten");
     }
     {
-        // The same rule for a Mac host (Cmd+V): Cmd let go, then V, passes.
-        PasteGate g;
-        g.filter({D(kWin), D(V), U(V), U(kWin)}, 0, yes);
-        auto r = g.filter({D(V), U(V)}, 50, yes);
-        expectEvents(r.events, {D(V), U(V)}, "machost r4: plain V during the wait passes");
-        r = g.filter({D(kWin), D(V), U(V), U(kWin)}, 60, yes);
-        expectEvents(r.events, {D(kWin), U(kWin)}, "machost r4: a new Cmd+V during the wait is eaten");
-        expect(g.holding(), "machost r4: hold kept");
-    }
-    {
         // The Mac gate leaves Ctrl+V alone (Mac hosts keep Cmd+V).
         PasteGate g;
         int asked = 0;
@@ -635,6 +687,7 @@ int main() {
     busy();
     lateAndFailed();
     textWhileHeld();
+    macHostWhileHeld();
     windowsHostCtrlV();
     pacer();
     text();

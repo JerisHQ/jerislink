@@ -3052,9 +3052,12 @@ int main(int argc, char** argv) {
          user.failure().c_str());
     {
         // The staging ledger's key: "machine" when the elevated host keeps
-        // it in HKLM out of the user's reach, else "run" and why.
+        // it in HKLM out of the user's reach, else "run" and why. Loaded
+        // before the port is taken: a second host started at the same time
+        // waits its turn and gets the same key (loadLedgerKey).
         const jlh::fileswin::LedgerKey& key = jlh::fileswin::ledgerKey(user);
-        logf("files.ledger_key=%s%s%s", key.source.c_str(), key.why.empty() ? "" : " why=", key.why.c_str());
+        logf("files.ledger_key=%s%s%s%s", key.source.c_str(), key.made ? " made=first" : "",
+             key.why.empty() ? "" : " why=", key.why.c_str());
     }
     // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
     // The pipe is owned by Administrators (the client checks that), and a

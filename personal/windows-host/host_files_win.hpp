@@ -131,15 +131,25 @@ struct LedgerKey {
     // "none": no key at all; nothing is staged.
     std::string source = "run";
     // For "run": why not the machine key ("open err=5", "untrusted_dacl",
-    // "user_can_open err=0").
+    // "user_can_open err=0", "lock_timeout").
     std::string why;
+    // "machine" made by this load: the first use on this machine.
+    bool made = false;
 };
 // The host's key, loaded or made on first use and kept for the run; `user`
 // is the context it must be hidden from. Registry, not file work: it runs
 // with the host's token.
 const LedgerKey& ledgerKey(UserContext& user);
 // ledgerKey's work for the key at HKLM\`path` (tests use their own path).
-LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path);
+// Hosts take turns (a machine-wide lock, ledgerKeyLockName(path), held up to
+// lockWaitMs): the first to find no value writes it, then reads it back;
+// every host uses what the registry holds, so two hosts started at once use
+// the same key. A lock that is not the host's (owned or opened up by anybody
+// but Administrators or SYSTEM) or not free in time: "run", why "lock_...".
+LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path, DWORD lockWaitMs = 10000);
+// The lock's name for HKLM\`path` ("Global\\JerisLinkHost.LedgerKey:" and
+// the path with '/' for '\\').
+std::wstring ledgerKeyLockName(const std::wstring& path);
 // Whether a key with this owner and DACL may hold the ledger key: nullptr
 // when its owner is Administrators or SYSTEM and every ACE of its DACL
 // either denies or allows only Administrators or SYSTEM;

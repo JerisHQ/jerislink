@@ -15,9 +15,10 @@
 //   press Cmd+V again" instead, so a late paste never lands elsewhere.
 //   While any transfer runs, a Cmd+V with new files is eaten and the chip
 //   says so (never a stale paste on the Mac, never a second transfer).
-//   While a paste is held or refused, only that V press (its repeats and
-//   its up) and a new Cmd+V are eaten; any other V (Cmd let go, then V;
-//   Win+V) goes out as it is.
+//   While a paste is held or refused, every V press is eaten (a Mac host,
+//   Cmd+V, as always). On a Windows host (Ctrl+V) only that V press (its
+//   repeats and its up) and a new Ctrl+V are eaten; any other V (Ctrl let
+//   go, then V; Win+V) goes out as it is.
 //   A new Cmd+V while a paste upload is held, after something other than
 //   files was copied (text), goes out at once: the text paste is not eaten,
 //   and the held file paste is given up (the chip says the files are on the
@@ -117,12 +118,13 @@ public:
                 // is still no paste key.
                 const bool pasteKey = cmd_ && !(mod_ == keymap::kCtrl && (shift_ || alt_ || ctrl_));
                 if (e.down && (holding_ || refusing_)) {
-                    // While a paste is held or refused, only that press (its
-                    // repeats; V is still down, so swallowUp_) and a new
-                    // paste key press are eaten: never a second paste. Any
-                    // other V (Ctrl let go, then V; Win+V) goes out as it is.
-                    if (swallowUp_) continue;
-                    if (pasteKey) {
+                    // A Mac host (Cmd+V) keeps the gate it always had: every
+                    // V press while a paste is held or refused is eaten. On a
+                    // Windows host (Ctrl+V) only that press (its repeats; V
+                    // is still down, so swallowUp_) and a new paste key press
+                    // are eaten: never a second paste. Any other V (Ctrl let
+                    // go, then V; Win+V) goes out as it is.
+                    if (mod_ != keymap::kCtrl || swallowUp_ || pasteKey) {
                         swallowUp_ = true;
                         continue;
                     }

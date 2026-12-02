@@ -2014,6 +2014,224 @@ void testLedgerKeyTrust() {
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, top.c_str());   // only when no other run's is in it
 }
 
+// r5 Point 2: hosts started at once, before any of them has the port, each
+// load the machine key for the first time. They take turns: exactly one
+// writes it, every other one reads that value, and all of them use the
+// value the registry holds. Threads of this test and processes of it
+// (--ledger-key) start together on one event.
+struct SeenKey {
+    std::string source, why;
+    bool made = false;
+    std::string bytes;   // hex
+};
+
+std::string keyHex(const std::array<uint8_t, 32>& b) { return hex(std::vector<uint8_t>(b.begin(), b.end())); }
+
+// --ledger-key <path> <go event> <ready semaphore>: one load of the key at
+// HKLM\<path> once the event is set; prints what it got.
+int runLedgerKeyChild(const std::wstring& path, const std::wstring& go, const std::wstring& ready) {
+    jlh::SelfContext user;
+    (void)user.tokenKind();   // made before the start, so all start alike
+    HANDLE goEvent = OpenEventW(SYNCHRONIZE, FALSE, go.c_str());
+    HANDLE readySem = OpenSemaphoreW(SEMAPHORE_MODIFY_STATE, FALSE, ready.c_str());
+    if (!goEvent || !readySem) {
+        std::printf("ledgerkey error=open %lu\n", (unsigned long)GetLastError());
+        return 1;
+    }
+    ReleaseSemaphore(readySem, 1, nullptr);
+    const DWORD w = WaitForSingleObject(goEvent, 30000);
+    const fw::LedgerKey k = fw::loadLedgerKey(user, path);
+    std::printf("ledgerkey wait=%lu source=%s made=%d hex=%s why=%s\n", (unsigned long)w, k.source.c_str(), int(k.made),
+                keyHex(k.bytes).c_str(), k.why.c_str());
+    std::fflush(stdout);
+    CloseHandle(goEvent);
+    CloseHandle(readySem);
+    return 0;
+}
+
+// The value of "name=" in a child's line (up to the next space).
+std::string fieldOf(const std::string& line, const std::string& name) {
+    const size_t at = line.find(" " + name + "=");
+    if (at == std::string::npos) return {};
+    const size_t from = at + name.size() + 2, to = line.find_first_of(" \r\n", from);
+    return line.substr(from, to == std::string::npos ? std::string::npos : to - from);
+}
+
+void testLedgerKeyRace() {
+    if (!gElevated) {
+        std::printf("  (ledger key race skipped: not elevated)\n");
+        return;
+    }
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring top = L"SOFTWARE\\JerisLinkHostTest",
+                       scratch = top + L"\\" + std::to_wstring(GetCurrentProcessId()) + L"-race";
+    const int rounds = 12, threads = 6, children = 3;
+    int sameEverywhere = 0;
+    for (int round = 0; round < rounds; ++round) {
+        const std::wstring path = scratch + L"\\r" + std::to_wstring(round);
+        const std::wstring tag = std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(round);
+        const std::wstring goName = L"Local\\JerisLinkHostTest.LedgerGo." + tag,
+                           readyName = L"Local\\JerisLinkHostTest.LedgerReady." + tag;
+        HANDLE go = CreateEventW(nullptr, TRUE, FALSE, goName.c_str());
+        HANDLE ready = CreateSemaphoreW(nullptr, 0, threads + children, readyName.c_str());
+        CHECK(go && ready);
+        if (!go || !ready) return;
+        // The processes, each with its stdout on a pipe of its own.
+        struct Child {
+            PROCESS_INFORMATION pi{};
+            HANDLE out = nullptr;
+        };
+        std::vector<Child> kids(children);
+        for (Child& c : kids) {
+            SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+            HANDLE write = nullptr;
+            CHECK(CreatePipe(&c.out, &write, &inherit, 0));
+            SetHandleInformation(c.out, HANDLE_FLAG_INHERIT, 0);
+            std::wstring cmd = L"\"" + std::wstring(self) + L"\" --ledger-key \"" + path + L"\" " + goName + L" " + readyName;
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = write;
+            si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+            CHECK(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &c.pi));
+            CloseHandle(write);
+        }
+        // The threads, each with a user context of its own.
+        std::vector<SeenKey> seen(threads);
+        std::vector<std::thread> ts;
+        for (int i = 0; i < threads; ++i) {
+            ts.emplace_back([&, i] {
+                jlh::SelfContext user;
+                (void)user.tokenKind();
+                ReleaseSemaphore(ready, 1, nullptr);
+                WaitForSingleObject(go, 30000);
+                const fw::LedgerKey k = fw::loadLedgerKey(user, path);
+                seen[i] = {k.source, k.why, k.made, keyHex(k.bytes)};
+            });
+        }
+        // All ready (or 10 s), then one start for all.
+        {
+            int got = 0;
+            const ULONGLONG until = GetTickCount64() + 10000;
+            while (got < threads + children && GetTickCount64() < until)
+                if (WaitForSingleObject(ready, 50) == WAIT_OBJECT_0) ++got;
+            CHECK(got == threads + children);
+        }
+        Sleep(20);
+        SetEvent(go);
+        for (std::thread& t : ts) t.join();
+        for (Child& c : kids) {
+            if (!c.pi.hProcess) continue;
+            CHECK(WaitForSingleObject(c.pi.hProcess, 30000) == WAIT_OBJECT_0);
+            std::string text;
+            char buf[512];
+            DWORD n = 0;
+            while (ReadFile(c.out, buf, sizeof(buf), &n, nullptr) && n > 0) text.append(buf, n);
+            const size_t at = text.find("ledgerkey ");
+            const std::string line = at == std::string::npos ? std::string() : " " + text.substr(at + 10);
+            CHECK(fieldOf(line, "wait") == "0");
+            seen.push_back({fieldOf(line, "source"), fieldOf(line, "why"), fieldOf(line, "made") == "1", fieldOf(line, "hex")});
+            CloseHandle(c.out);
+            CloseHandle(c.pi.hThread);
+            CloseHandle(c.pi.hProcess);
+        }
+        CloseHandle(go);
+        CloseHandle(ready);
+        LSTATUS e = ERROR_SUCCESS;
+        const auto stored = keyValue(path, e);
+        const std::string inRegistry = stored ? hex(*stored) : std::string();
+        CHECK(inRegistry.size() == 64);
+        int writers = 0;
+        bool same = !inRegistry.empty() && seen.size() == size_t(threads + children);
+        for (const SeenKey& s : seen) {
+            if (s.source != "machine" || !s.why.empty() || s.bytes != inRegistry) {
+                same = false;
+                std::printf("  FAIL race round %d: source=%s why=%s made=%d same_as_registry=%d\n", round, s.source.c_str(),
+                            s.why.c_str(), int(s.made), int(s.bytes == inRegistry));
+            }
+            writers += s.made ? 1 : 0;
+        }
+        CHECK(same);
+        CHECK(writers == 1);
+        if (same && writers == 1) ++sameEverywhere;
+    }
+    std::printf("  (ledger key race: %d of %d rounds of %d threads + %d processes: one writer, one key, the registry's)\n",
+                sameEverywhere, rounds, threads, children);
+
+    // The lock itself. Held by another host: this one waits, and when the
+    // wait runs out it is "run" and nothing is written.
+    jlh::SelfContext user;
+    {
+        const std::wstring path = scratch + L"\\held";
+        HANDLE taken = CreateEventW(nullptr, TRUE, FALSE, nullptr), done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::thread holder([&] {
+            HANDLE m = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, fw::ledgerKeyLockName(path).c_str());
+            if (!m) {
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAG:BAD:P(A;;GA;;;BA)(A;;GA;;;SY)", SDDL_REVISION_1,
+                                                                     &sd, nullptr);
+                SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+                m = CreateMutexW(&sa, FALSE, fw::ledgerKeyLockName(path).c_str());
+                if (sd) LocalFree(sd);
+            }
+            if (m && WaitForSingleObject(m, 5000) == WAIT_OBJECT_0) {
+                SetEvent(taken);
+                WaitForSingleObject(done, 30000);
+                ReleaseMutex(m);
+            } else {
+                SetEvent(taken);
+            }
+            if (m) CloseHandle(m);
+        });
+        WaitForSingleObject(taken, 10000);
+        const ULONGLONG t0 = GetTickCount64();
+        const fw::LedgerKey k = fw::loadLedgerKey(user, path, 300);
+        const ULONGLONG waited = GetTickCount64() - t0;
+        std::printf("  (held lock: source=%s why=%s after %llu ms)\n", k.source.c_str(), k.why.c_str(), waited);
+        CHECK(k.source == "run" && k.why == "lock_timeout" && !k.made && waited >= 250);
+        LSTATUS e = ERROR_SUCCESS;
+        CHECK(!keyValue(path, e));
+        SetEvent(done);
+        holder.join();
+        CloseHandle(taken);
+        CloseHandle(done);
+        const fw::LedgerKey later = fw::loadLedgerKey(user, path);
+        CHECK(later.source == "machine" && later.made);
+    }
+    // A lock under the name that is not the host's (here: Everyone may use
+    // it; a user who made it first would own it): never waited on, "run",
+    // nothing written.
+    {
+        const std::wstring path = scratch + L"\\squat";
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;WD)",
+                                                                    SDDL_REVISION_1, &sd, nullptr));
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        HANDLE squat = CreateMutexW(&sa, FALSE, fw::ledgerKeyLockName(path).c_str());
+        if (sd) LocalFree(sd);
+        CHECK(squat != nullptr);
+        const fw::LedgerKey k = fw::loadLedgerKey(user, path);
+        std::printf("  (other lock: source=%s why=%s)\n", k.source.c_str(), k.why.c_str());
+        // untrusted_dacl; untrusted_owner where objects an administrator makes are
+        // owned by the user (the owner policy)
+        CHECK(k.source == "run" && k.why.rfind("lock_untrusted_", 0) == 0);
+        LSTATUS e = ERROR_SUCCESS;
+        CHECK(!keyValue(path, e) && e == ERROR_FILE_NOT_FOUND);
+        if (squat) CloseHandle(squat);
+        const fw::LedgerKey later = fw::loadLedgerKey(user, path);
+        CHECK(later.source == "machine" && later.made);
+    }
+    CHECK(fw::ledgerKeyLockName(L"SOFTWARE\\JerisLinkHost\\Ledger") == L"Global\\JerisLinkHost.LedgerKey:SOFTWARE/JerisLinkHost/Ledger");
+    CHECK(RegDeleteTreeW(HKEY_LOCAL_MACHINE, scratch.c_str()) == ERROR_SUCCESS);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, scratch.c_str());
+    HKEY gone = nullptr;
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, scratch.c_str(), 0, KEY_READ, &gone) == ERROR_FILE_NOT_FOUND);
+    if (gone) RegCloseKey(gone);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, top.c_str());   // only when no other run's is in it
+}
+
 // r3 Point 3: a send folder is shown only while it is still the folder the
 // send landed in, opened again without following a link and held so that
 // neither it nor a folder above it can be renamed while it is shown.
@@ -2706,6 +2924,7 @@ void runWindows(bool keep) {
     testStagingLedger();
     testLedgerKey();
     testLedgerKeyTrust();
+    testLedgerKeyRace();
     testLedgerLink();
     testLedgerIdentity();
     testLedgerRunKey();
@@ -2756,6 +2975,7 @@ int main() {
         return finish();
     }
     if (mode == L"--reveal" && args.size() == 2) return runReveal();
+    if (mode == L"--ledger-key" && args.size() == 5) return runLedgerKeyChild(args[2], args[3], args[4]);
     if ((mode == L"--pipe-raw" || mode == L"--ask-host") && args.size() == 4) {
         DWORD error = 0;
         const jl::sendto::Reply r =

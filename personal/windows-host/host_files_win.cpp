@@ -691,9 +691,67 @@ const char* ledgerKeyTrust(PSECURITY_DESCRIPTOR sd) {
     return nullptr;
 }
 
+std::wstring ledgerKeyLockName(const std::wstring& path) {
+    std::wstring name = L"Global\\JerisLinkHost.LedgerKey:" + path;
+    std::replace(name.begin() + 7, name.end(), L'\\', L'/');   // no backslash after the namespace
+    return name;
+}
+
+namespace {
+
+// The machine-wide lock around one use of the key at HKLM\path (see
+// loadLedgerKey): a mutex owned by Administrators with a DACL of
+// Administrators and SYSTEM only. One made by anybody else (a user who got
+// the name first) is never waited on.
+class LedgerKeyLock {
+public:
+    LedgerKeyLock() = default;
+    LedgerKeyLock(const LedgerKeyLock&) = delete;
+    LedgerKeyLock& operator=(const LedgerKeyLock&) = delete;
+    ~LedgerKeyLock() {
+        if (owned_) ReleaseMutex(h_);
+        if (h_) CloseHandle(h_);
+    }
+    // "" once held; else why not ("lock_timeout", "lock_untrusted_dacl").
+    std::string take(const std::wstring& path, DWORD waitMs) {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAG:BAD:P(A;;GA;;;BA)(A;;GA;;;SY)", SDDL_REVISION_1,
+                                                                  &sd, nullptr))
+            return "lock_sd err=" + std::to_string(GetLastError());
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        h_ = CreateMutexExW(&sa, ledgerKeyLockName(path).c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE | READ_CONTROL);
+        const DWORD made = GetLastError();
+        LocalFree(sd);
+        if (!h_) return "lock err=" + std::to_string(made);
+        // Made now or by another host: the same owner and DACL as the key.
+        PSECURITY_DESCRIPTOR got = nullptr;
+        const DWORD read = GetSecurityInfo(h_, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                           nullptr, nullptr, nullptr, nullptr, &got);
+        if (read != ERROR_SUCCESS) return "lock_security err=" + std::to_string(read);
+        const char* bad = ledgerKeyTrust(got);
+        LocalFree(got);
+        if (bad) return std::string("lock_") + bad;
+        const DWORD w = WaitForSingleObject(h_, waitMs);
+        // Abandoned: a host ended while it held the lock. What it left in
+        // the registry is read again below, as for any other turn.
+        if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+            owned_ = true;
+            return {};
+        }
+        if (w == WAIT_TIMEOUT) return "lock_timeout";
+        return "lock_wait err=" + std::to_string(GetLastError());
+    }
+
+private:
+    HANDLE h_ = nullptr;
+    bool owned_ = false;
+};
+
+}  // namespace
+
 // Runs with the host's token: called outside UserContext::run (Disk's
 // constructor, tests).
-LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path) {
+LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path, DWORD lockWaitMs) {
     LedgerKey k;
     if (BCryptGenRandom(nullptr, k.bytes.data(), ULONG(k.bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
         k.source = "none";   // no key: nothing is recorded, so nothing is swept
@@ -704,6 +762,14 @@ LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path) {
     if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) {
         CloseHandle(t);
         k.why = "impersonating";
+        return k;
+    }
+    // Two hosts started at once (each loads the key before either listens)
+    // take turns here, so the first use on this machine has one writer:
+    // every other host reads the key that one wrote. Held to the end.
+    LedgerKeyLock lock;
+    if (std::string why = lock.take(path, lockWaitMs); !why.empty()) {
+        k.why = why;
         return k;
     }
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -759,10 +825,24 @@ LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path) {
     DWORD type = 0, size = sizeof(stored);
     const LSTATUS read = RegQueryValueExW(h, kLedgerKeyValue, nullptr, &type, stored, &size);
     if (read == ERROR_FILE_NOT_FOUND) {
-        // The first run on this machine: this run's key becomes the machine's.
+        // The first run on this machine: this run's key becomes the
+        // machine's. What the registry holds afterwards is the key, read
+        // back, never only what was written.
         const LSTATUS wrote = RegSetValueExW(h, kLedgerKeyValue, 0, REG_BINARY, k.bytes.data(), DWORD(k.bytes.size()));
-        if (wrote == ERROR_SUCCESS) k.source = "machine";
-        else k.why = "write err=" + std::to_string(wrote);
+        if (wrote != ERROR_SUCCESS) {
+            k.why = "write err=" + std::to_string(wrote);
+        } else {
+            type = 0;
+            size = sizeof(stored);
+            const LSTATUS again = RegQueryValueExW(h, kLedgerKeyValue, nullptr, &type, stored, &size);
+            if (again == ERROR_SUCCESS && type == REG_BINARY && size == sizeof(stored)) {
+                std::memcpy(k.bytes.data(), stored, sizeof(stored));
+                k.source = "machine";
+                k.made = true;
+            } else {
+                k.why = "reread err=" + std::to_string(again);
+            }
+        }
     } else if (read == ERROR_SUCCESS && type == REG_BINARY && size == sizeof(stored)) {
         std::memcpy(k.bytes.data(), stored, sizeof(stored));
         k.source = "machine";

@@ -779,8 +779,17 @@ text or file names.
   while that key is owned by Administrators or SYSTEM, its DACL allows
   nobody else (deny entries aside), and the user context cannot open it
   at all; otherwise (not elevated, or the key is not as it must be) the
-  key is this run's own. `files.ledger_key=machine|run [why=...]` at
-  start says which (`why=untrusted_owner|untrusted_dacl|open err=...`).
+  key is this run's own. Hosts load the key one at a time (a machine-wide
+  mutex, `Global\JerisLinkHost.LedgerKey:SOFTWARE/JerisLinkHost/Ledger`,
+  owned by Administrators with a DACL of Administrators and SYSTEM only):
+  the first to find no value writes one and reads it back, every other
+  host reads that value, and each uses what the registry holds, so two
+  hosts started at once (before either has the port) sign with the same
+  key. A mutex under that name made by anybody else is not waited on, and
+  one still held after 10 s is given up on: the key is then this run's
+  own. `files.ledger_key=machine|run [made=first] [why=...]` at start says
+  which (`made=first`: this host wrote the machine key;
+  `why=untrusted_owner|untrusted_dacl|lock_untrusted_owner|lock_untrusted_dacl|lock_timeout|open err=...`).
   With a run key nothing is written to a ledger and no ledger is read or
   changed (`file.ledger=kept reason=run_key`): the lines signed with the
   machine key stay as they are, and what they list is swept once the
@@ -833,7 +842,9 @@ Limits in H5:
   transfer runs, so a file paste does not start from those. While a press
   is held or refused, only that press's repeats and key-up and a new
   Ctrl+V are eaten: Ctrl let go and then a plain V, or Win+V, goes
-  through. No host change.
+  through. That rule is for a Windows host only: for a Mac host every V
+  press is eaten while a Cmd+V is held or refused, as before H5. No host
+  change.
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for
@@ -908,6 +919,11 @@ the machine key sweeps it later; the key's owner and DACL are checked
 `HKLM\SOFTWARE\JerisLinkHostTest\<pid>` that the test removes: a key
 readable by Users or Everyone, owned by the user, or widened after it was
 made is not used and its value is not written or changed); elevated, the
+first use of a key loaded at once by 6 threads and 3 processes of the
+test (12 rounds, under `HKLM\SOFTWARE\JerisLinkHostTest\<pid>-race`,
+removed) has one writer and every one of them gets the value the
+registry holds; a held key mutex times out to a run key and a mutex
+Everyone may use is not waited on, neither writing the key; elevated, the
 ledger key is the machine's and the user context cannot open it; the
 shell check (no token, another user or session: unverified; elevated:
 elevated; the desktop shell as the host asks, never yes while
