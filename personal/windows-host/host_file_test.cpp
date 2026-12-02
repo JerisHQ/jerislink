@@ -1936,7 +1936,7 @@ void testLedgerKeyTrust() {
         {L"G:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
         {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;BU)", "untrusted_dacl"},
         {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;IU)", "untrusted_dacl"},
-        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KQ;;;S-1-5-21-1-2-3-1001)", "untrusted_dacl"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;0x1;;;S-1-5-21-1-2-3-1001)", "untrusted_dacl"},
         {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;WD;;;CO)", "untrusted_dacl"},
         {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;CIIO;KA;;;BU)", "untrusted_dacl"},
         {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;WD)", "untrusted_dacl"},
@@ -1974,7 +1974,7 @@ void testLedgerKeyTrust() {
     };
     const Bad bad[] = {
         {L"users", L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;BU)", "untrusted_dacl"},
-        {L"world", L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KQ;;;WD)", "untrusted_dacl"},
+        {L"world", L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;0x1;;;WD)", "untrusted_dacl"},
         {L"owner", L"O:" + me + L"G:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
     };
     for (const Bad& b : bad) {
