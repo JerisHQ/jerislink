@@ -300,11 +300,17 @@ void windowsHostCtrlV() {
         expectEvents(f.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "winhost: sends Ctrl+V whole");
     }
     {
-        // Win held too (Win+Ctrl+V is no paste): Win is lifted and put back.
+        // Win pressed during the hold (Win+Ctrl+V is no paste): Win is lifted
+        // and put back; so are Shift and Alt.
         PasteGate g(kCtrl);
-        g.filter({D(kWin), D(kCtrl), D(V)}, 0, yes);
-        const auto f = g.finish(true, 500);
-        expectEvents(f.events, {U(kWin), D(V), U(V), D(kWin)}, "winhost: held Win lifted around the paste");
+        g.filter({D(kCtrl), D(V), D(kWin)}, 0, yes);
+        auto f = g.finish(true, 500);
+        expectEvents(f.events, {U(kWin), D(V), U(V), D(kWin)}, "winhost: Win pressed during the hold lifted around the paste");
+        PasteGate g2(kCtrl);
+        g2.filter({D(kCtrl), D(V), D(kShift), D(kAlt)}, 0, yes);
+        f = g2.finish(true, 500);
+        expectEvents(f.events, {U(kShift), U(kAlt), D(V), U(V), D(kAlt), D(kShift)},
+                     "winhost: Shift and Alt pressed during the hold lifted around the paste");
     }
     {
         // Text (no new files): Ctrl+V goes out at once.
@@ -331,6 +337,70 @@ void windowsHostCtrlV() {
         // Alt let go: Ctrl+V is the paste key again.
         r = g.filter({D(kCtrl), D(V)}, 40, count);
         expect(r.startUpload && asked == 1, "winhost: Ctrl+V after Alt up is held");
+    }
+    // Pepper r2 point 4: only a plain Ctrl+V is held. Ctrl+V with Shift,
+    // Alt or Win as well goes through as it is (Ctrl+Shift+V pastes plain
+    // text in many apps), with new files on the clipboard, before an upload,
+    // while one is held and while a transfer runs.
+    for (const uint16_t extra : {kShift, kAlt, kWin}) {
+        const std::string x = extra == kShift ? "Ctrl+Shift+V" : extra == kAlt ? "Ctrl+Alt+V" : "Win+Ctrl+V";
+        int asked = 0, busyAsked = 0;
+        auto count = [&] { ++asked; return true; };
+        auto running = [&] { ++busyAsked; return true; };
+        {
+            // Before an upload, both orders of the modifiers.
+            PasteGate g(kCtrl);
+            auto r = g.filter({D(kCtrl), D(extra), D(V), D(V), U(V), U(extra), U(kCtrl)}, 0, count, running);
+            expectEvents(r.events, {D(kCtrl), D(extra), D(V), D(V), U(V), U(extra), U(kCtrl)},
+                         "winhost " + x + ": passes as it is (down, repeat, up)");
+            r = g.filter({D(extra), D(kCtrl), D(V), U(V), U(kCtrl), U(extra)}, 10, count, running);
+            expectEvents(r.events, {D(extra), D(kCtrl), D(V), U(V), U(kCtrl), U(extra)},
+                         "winhost " + x + ": modifier first, passes as it is");
+            expect(asked == 0 && busyAsked == 0 && !r.startUpload && !r.refusedBusy && !g.holding(),
+                   "winhost " + x + ": never asks for files, never holds or refuses");
+        }
+        {
+            // While a paste upload is held: the press goes out, the hold
+            // stays and still pastes a plain Ctrl+V.
+            PasteGate g(kCtrl);
+            auto r = g.filter({D(kCtrl), D(V), U(V)}, 0, count);
+            expect(r.startUpload && g.holding() && asked == 1, "winhost " + x + ": plain Ctrl+V held first");
+            r = g.filter({D(extra), D(V), D(V), U(V), U(extra)}, 100, count, running, [] { return false; });
+            expectEvents(r.events, {D(extra), D(V), D(V), U(V), U(extra)},
+                         "winhost " + x + " while held: passes as it is (down, repeat, up)");
+            expect(asked == 1 && busyAsked == 0 && !r.startUpload && g.holding(),
+                   "winhost " + x + " while held: no new upload, hold kept");
+            const auto f = g.finish(true, 500);
+            expect(f.outcome == PasteGate::Outcome::Paste && !f.superseded, "winhost " + x + " while held: hold still pastes");
+            expectEvents(f.events, {D(V), U(V)}, "winhost " + x + " while held: the paste is a plain Ctrl+V");
+            r = g.filter({U(kCtrl)}, 600, count);
+            expectEvents(r.events, {U(kCtrl)}, "winhost " + x + " while held: Ctrl up passes");
+        }
+        {
+            // While a transfer runs (busy): not eaten, no busy notice.
+            PasteGate g(kCtrl);
+            auto r = g.filter({D(kCtrl), D(extra), D(V), U(V), U(extra), U(kCtrl)}, 0, count, running);
+            expectEvents(r.events, {D(kCtrl), D(extra), D(V), U(V), U(extra), U(kCtrl)},
+                         "winhost " + x + " while busy: passes as it is");
+            expect(!r.refusedBusy && busyAsked == 0, "winhost " + x + " while busy: no refusal");
+        }
+        {
+            // The held press's own repeats stay swallowed when a modifier is
+            // added (it is the same press); its up too.
+            PasteGate g(kCtrl);
+            g.filter({D(kCtrl), D(V)}, 0, [] { return true; });
+            auto r = g.filter({D(extra), D(V), D(V), U(V), U(extra), U(kCtrl)}, 30, count);
+            expectEvents(r.events, {D(extra), U(extra), U(kCtrl)}, "winhost " + x + ": repeats of the held press stay held");
+        }
+        {
+            // A Mac host is unchanged: its paste key is Cmd+V.
+            PasteGate g;
+            auto r = g.filter({D(kCtrl), D(extra), D(V), U(V), U(extra), U(kCtrl)}, 0, [] { return true; });
+            if (extra != kWin) {
+                expectEvents(r.events, {D(kCtrl), D(extra), D(V), U(V), U(extra), U(kCtrl)},
+                             "machost: Control+" + x.substr(5) + " passes");
+            }
+        }
     }
     {
         // The Mac gate leaves Ctrl+V alone (Mac hosts keep Cmd+V).

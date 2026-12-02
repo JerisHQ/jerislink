@@ -6,7 +6,8 @@
 // - PasteGate: watches the key events the viewer sends to the host. Its
 //   paste key is Cmd+V for a Mac host and Ctrl+V for a Windows host (keys
 //   go through as they are then); "Cmd+V" and "the Mac" below mean that key
-//   and that host. Shift+Insert and a right-click Paste are never held.
+//   and that host. Shift+Insert and a right-click Paste are never held, nor
+//   on a Windows host Ctrl+V with Shift, Alt or Win as well.
 //   When a Cmd+V goes out while the Windows clipboard holds files newer than the
 //   last upload, it holds the V (the Mac sees no paste yet) and asks the
 //   viewer to upload. When the upload ends within 3 s it gives back a Cmd+V
@@ -85,24 +86,38 @@ public:
             if (e.semantic == mod_) cmd_ = e.down;
             else if (e.semantic == other_) ctrl_ = e.down;
             else if (e.semantic == keymap::kAlt) alt_ = e.down;
+            else if (e.semantic == keymap::kShift) shift_ = e.down;
             if (e.semantic == kKeyV) {
-                if (e.down && holding_ && !refusing_ && cmd_ && (!swallowUp_ || passing_) && passWhileHeld &&
-                    passWhileHeld()) {
+                if (passing_) {  // this V press went out as it is: so do its repeats and its up
+                    if (!e.down) passing_ = false;
+                    out.events.push_back(e);
+                    continue;
+                }
+                // On a Windows host only a plain Ctrl+V is the paste key.
+                // With Shift, Alt or Win as well it is another shortcut
+                // (Ctrl+Shift+V pastes plain text; Ctrl+Alt+V is AltGr+V on
+                // some layouts): a fresh press goes out as it is, before,
+                // during and after a hold, and leaves the hold alone.
+                if (e.down && mod_ == keymap::kCtrl && cmd_ && (shift_ || alt_ || ctrl_) && !swallowUp_) {
+                    passing_ = true;
+                    out.events.push_back(e);
+                    continue;
+                }
+                if (e.down && holding_ && !refusing_ && cmd_ && !swallowUp_ && passWhileHeld && passWhileHeld()) {
                     late_ = true;  // never paste the files over this newer copy
                     superseded_ = true;
                     passing_ = true;
                     out.events.push_back(e);
                     continue;
                 }
-                if (!e.down && passing_) passing_ = false;
                 if (e.down && (holding_ || refusing_)) {  // repeat or a second press while held
                     swallowUp_ = true;
                     continue;
                 }
                 if (!e.down && refusing_) refusing_ = false;
-                // On a Windows host Ctrl+Alt (AltGr) +V types a character on
-                // some layouts: only a Ctrl+V without Alt is a paste.
-                const bool pasteKey = cmd_ && !(mod_ == keymap::kCtrl && alt_);
+                // A repeat of a held press with Shift, Alt or Win added since
+                // is still no paste key.
+                const bool pasteKey = cmd_ && !(mod_ == keymap::kCtrl && (shift_ || alt_ || ctrl_));
                 if (e.down && pasteKey && eligible && eligible()) {
                     if (busy && busy()) {
                         refusing_ = true;
@@ -135,7 +150,6 @@ public:
         holding_ = false;
         f.superseded = superseded_;
         superseded_ = false;
-        passing_ = false;
         if (!ok) {
             f.outcome = Outcome::Dropped;
             return f;
@@ -147,12 +161,19 @@ public:
         f.outcome = Outcome::Paste;
         // A plain paste key: lift the other modifier if held (on a Mac, the
         // Mac preset re-sends Control after Ctrl+V; on Windows, Win+Ctrl+V
-        // is no paste) and put it back afterwards.
+        // is no paste) and put it back afterwards. On a Windows host Shift
+        // and Alt pressed during the hold are lifted too: the paste is a
+        // plain Ctrl+V.
+        const bool liftShift = mod_ == keymap::kCtrl && shift_, liftAlt = mod_ == keymap::kCtrl && alt_;
         if (ctrl_) f.events.push_back({false, other_});
+        if (liftShift) f.events.push_back({false, keymap::kShift});
+        if (liftAlt) f.events.push_back({false, keymap::kAlt});
         if (!cmd_) f.events.push_back({true, mod_});
         f.events.push_back({true, kKeyV});
         f.events.push_back({false, kKeyV});
         if (!cmd_) f.events.push_back({false, mod_});
+        if (liftAlt) f.events.push_back({true, keymap::kAlt});
+        if (liftShift) f.events.push_back({true, keymap::kShift});
         if (ctrl_) f.events.push_back({true, other_});
         return f;
     }
@@ -166,6 +187,7 @@ public:
         cmd_ = false;
         ctrl_ = false;
         alt_ = false;
+        shift_ = false;
         swallowUp_ = false;
         refusing_ = false;
         passing_ = false;
@@ -178,6 +200,7 @@ private:
     bool cmd_ = false;   // mod_ is down
     bool ctrl_ = false;  // other_ is down
     bool alt_ = false;   // Alt is down
+    bool shift_ = false; // Shift is down
     bool holding_ = false;
     bool refusing_ = false;  // a busy refusal ate this V down; eat its repeats too
     bool late_ = false;
