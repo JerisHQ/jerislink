@@ -128,6 +128,10 @@ std::wstring currentPipeName() {
 }
 
 bool Server::start(const std::wstring& name, Handler handler) {
+    return start(name, std::move(handler), ServerOptions());
+}
+
+bool Server::start(const std::wstring& name, Handler handler, ServerOptions options) {
     stop();
     error_ = 0;
     const std::wstring sid = currentUserSid();
@@ -136,7 +140,9 @@ bool Server::start(const std::wstring& name, Handler handler) {
         return false;
     }
     // Protected DACL: full access for this user only (no inherited ACEs).
-    const std::wstring sddl = L"D:P(A;;GA;;;" + sid + L")";
+    // The owner, when asked for, is set explicitly (see ServerOptions).
+    const std::wstring owner = options.owner.empty() ? std::wstring() : L"O:" + options.owner;
+    const std::wstring sddl = owner + L"D:P(A;;GA;;;" + sid + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         error_ = GetLastError();
@@ -157,6 +163,7 @@ bool Server::start(const std::wstring& name, Handler handler) {
         return false;
     }
     handler_ = std::move(handler);
+    options_ = std::move(options);
     thread_ = std::thread([this] { run(); });
     return true;
 }
@@ -171,6 +178,7 @@ void Server::stop() {
     pipe_ = INVALID_HANDLE_VALUE;
     stop_ = nullptr;
     handler_ = nullptr;
+    options_ = ServerOptions();
 }
 
 void Server::run() {
@@ -215,7 +223,9 @@ void Server::serveOne(OVERLAPPED& ov) {
     }
     std::vector<std::wstring> items;
     Reply reply = Reply::BadRequest;
-    if (!tooBig && decodeRequest(request.data(), request.size(), items)) {
+    if (options_.trustClient && !options_.trustClient(pipe_)) {
+        reply = Reply::NotTrusted;
+    } else if (!tooBig && decodeRequest(request.data(), request.size(), items)) {
         reply = handler_ ? handler_(std::move(items)) : Reply::Failed;
     }
     const auto out = encodeReply(reply);

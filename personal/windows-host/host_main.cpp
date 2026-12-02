@@ -1,4 +1,4 @@
-// JerisLink Windows host, H4 (design doc 2026-11-27, phases H1 to H4).
+// JerisLink Windows host, H5 (design doc 2026-11-27, phases H1 to H5).
 //
 // H1: captures the screen, encodes H.264 with the Media Foundation software
 // encoder and sends it as MR02 to one viewer, so the existing viewer shows
@@ -24,7 +24,16 @@
 // the port it names, with silence while nothing plays or there is no
 // output device. VIDEO_CONFIG's ACK says so (flag 0x80); --no-audio turns
 // it all off.
-// No clipboard, files, NACK or ABR yet.
+// H5: the clipboard both ways. Text goes on the clipboard connection (MRC1
+// 0x30 first, 0x31 UTF-8 text) as the macOS host does it; files go on the
+// file connection (0x50 first, jl::file messages): a paste from the viewer
+// stages and lands on this clipboard as CF_HDROP, a copy in Explorer is
+// announced and the viewer pulls it, a send from the viewer lands in
+// Downloads\JerisLink, and Explorer's Send to > JerisLink (this exe with
+// --send-to, over a named pipe) pushes files to the viewer. Every file
+// action runs through one user context and never follows a link
+// (host_files_win.hpp, host_fs_win.hpp, host_user_context.hpp).
+// No NACK or ABR yet.
 // GDI pipeline (2026-11-29): with GDI capture the grabs run on their own
 // thread and the encode thread takes the newest one (CaptureThread);
 // --gdi-captureblt off leaves CAPTUREBLT out of the BitBlt; --video-bench N
@@ -47,6 +56,8 @@
 //                     [--fps 30] [--bitrate 25] [--max-size 1920x1080]
 //   JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
 //                     [--log file]
+//   JerisLinkHost.exe --send-to <files>     (Explorer's Send to; not elevated)
+//   JerisLinkHost.exe --install-send-to     (puts it in the Send to menu)
 //
 // Runs elevated (the key is readable by SYSTEM and Administrators only).
 // Ports as the macOS host: control TCP 38400, MRM1 UDP 38412 on the bind
@@ -76,6 +87,10 @@
 #include "host_config_win.hpp"
 #include "settings_window.hpp"
 #include "audio_wasapi.hpp"  // H4; its windows.h after the Winsock headers
+// H5: clipboard text and files, Send to (host_files_win.hpp says how).
+#include "host_files_win.hpp"
+#include "../windows-client/send_to_win.hpp"
+#include <shellapi.h>  // CommandLineToArgvW
 // H4: --audio-probe plays what it sends through the viewer's own parser
 // and jitter buffer.
 #include "../windows-client/audio_jitter.hpp"
@@ -375,6 +390,15 @@ struct State {
     jlh::audio::RequestLog audioRequestLog;
     std::atomic<uint64_t> audioRequests{0}, audioIgnored{0}, audioPackets{0}, audioSendFail{0},
         audioSessionDrops{0}, audioEncodeErr{0}, audioDeviceChanges{0};
+    // H5: clipboard and file connections (serveSideChannel). main() makes
+    // these before anything listens. Every file action goes through
+    // `user`, the logged-on user's context (host_user_context.hpp).
+    jlh::files::Shared* files = nullptr;
+    jlh::files::PushBroker* pushBroker = nullptr;
+    jlh::fileswin::Memory* fileMemory = nullptr;
+    jlh::UserContext* user = nullptr;
+    std::atomic<uint32_t> pushCounter{0};
+    std::atomic<uint64_t> fileSessions{0}, fileRefused{0}, clipboardSessions{0};
 };
 State* gState = nullptr;
 
@@ -409,6 +433,438 @@ bool applyPointerSync(State& st, uint32_t peerAddr, const jlh::InputEvent& sync,
     ++st.pointerSyncs;
     st.input.moveNormalized(sync.x, sync.y);
     return button ? st.input.apply(*button, owner, held) : true;
+}
+
+// ------------------------------------------------- H5: clipboard and files
+
+// A clipboard or file session is looked at every kSideTurnMs (the Mac's
+// 100 ms poll): the clipboard's sequence number, a Send to job, the
+// policy. One frame may take at most kIdleTimeoutMs to arrive whole.
+constexpr int kSideTurnMs = 100;
+// A file frame the viewer does not take within this long ends the session.
+constexpr int kFileSendMs = int(jlh::files::kIdleTimeoutMs);
+// The clipboard busy (another program has it open): read again on the
+// next turns, at most this many, before the change is let go.
+constexpr int kClipboardRetries = 10;
+
+enum class Turn { Frame, Quiet, Closed, Stopped };
+
+// One turn: a whole frame, or nothing within kSideTurnMs.
+Turn nextFrame(State& st, SOCKET c, const jlh::auth::ConnLife& life, jlh::Mrc1Header& hdr,
+               std::vector<uint8_t>& payload) {
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(c, &r);
+    timeval tv{0, kSideTurnMs * 1000};
+    const int n = select(0, &r, nullptr, nullptr, &tv);
+    if (n < 0) return Turn::Closed;
+    if (n == 0) return Turn::Quiet;
+    const int64_t until = msSinceStart() + jlh::files::kIdleTimeoutMs;
+    const auto rr = jlh::readMrc1FrameUntil(c, hdr, payload, jlh::kReadSliceMs, [&] {
+        return !st.running.load() || life.revoked() || msSinceStart() > until;
+    });
+    if (rr == jlh::ReadResult::Ok) return Turn::Frame;
+    return rr == jlh::ReadResult::Stopped ? Turn::Stopped : Turn::Closed;
+}
+
+const char* stoppedWhy(State& st, const jlh::auth::ConnLife& life) {
+    if (!st.running) return "stopping";
+    return life.revoked() ? "voided" : "slow_frame";
+}
+
+// A clipboard connection (the Mac's handleClipboardSession): CLIPBOARD_TEXT
+// 0x31 both ways, UTF-8, at most kMaxClipboardBytes, PING echoed. Each turn
+// reads the clipboard's sequence number only; the text is read when it
+// moved. Text this host wrote for the viewer is not sent back, nor this
+// host's own file paste, nor a copy of files while a file session announces
+// them, nor anything while a paste pulls (the Mac's rules). The text at the
+// start is not sent. Logs carry sizes, never text. Returns why it ended.
+const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
+                           const std::shared_ptr<jlh::auth::ConnLife>& life, SOCKET c,
+                           const std::vector<uint8_t>& hello) {
+    namespace clip = jlh::fileswin::clip;
+    if (!hello.empty()) return "bad_hello";
+    ++st.clipboardSessions;
+    DWORD lastSeq = clip::sequence();
+    std::optional<std::string> lastSent = clip::readText(), lastRemote;
+    int retries = 0;
+    jlh::Mrc1Header hdr;
+    std::vector<uint8_t> payload;
+    for (;;) {
+        if (!st.running) return "stopping";
+        // The Mac r5/r10: no clipboard read or write once the policy moved
+        // or the connection was voided; such a connection is reset.
+        if (!ac.stillAdmitted(*life, "clipboard")) {
+            ac.resetPeer();
+            return "voided";
+        }
+        const Turn t = nextFrame(st, c, *life, hdr, payload);
+        if (t == Turn::Closed) return "peer_closed";
+        if (t == Turn::Stopped) {
+            if (life->revoked()) ac.resetPeer();
+            return stoppedWhy(st, *life);
+        }
+        if (t == Turn::Frame) {
+            if (payload.size() > jlh::files::kMaxClipboardBytes) return "too_long";
+            if (!ac.admitMessage(ok, *life, hdr.type, false)) {
+                ac.resetPeer();
+                return "voided";
+            }
+            if (hdr.type == jlh::kMsgClipboardText) {
+                const std::string text(payload.begin(), payload.end());
+                if (!text.empty() && jlh::fsw::widen(text).empty()) {
+                    logf("clipboard.rx_rejected reason=invalid_utf8 bytes=%zu", payload.size());
+                    continue;
+                }
+                // Voided since the frame was admitted: nothing lands.
+                if (life->revoked()) {
+                    ac.resetPeer();
+                    return "voided";
+                }
+                if (clip::readText() != text && !clip::writeText(text)) {
+                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), GetLastError());
+                    continue;
+                }
+                lastSeq = clip::sequence();
+                lastRemote = text;
+                lastSent = text;
+                st.files->update([](jlh::files::Shared::Stats& s) { ++s.clipReceived; });
+                logf("clipboard.rx bytes=%zu", payload.size());
+            } else if (hdr.type == jlh::kMsgPing && payload.size() == 4) {
+                if (ac.sendChecked(life.get(), "clipboard", jlh::kMsgPong, payload) != jlh::auth::CheckedSend::Sent)
+                    return "send_failed";
+            }
+        }
+
+        const DWORD seq = clip::sequence();
+        if (seq == lastSeq) continue;
+        // Mid-paste the change waits: the files Explorer reads stay put.
+        if (st.files->pullHeld()) continue;
+        // This host's own file paste: the viewer already has those files.
+        if (st.fileMemory->ownWrite(seq)) {
+            lastSeq = seq;
+            continue;
+        }
+        // Copied files go to the viewer on its file session (announce);
+        // their names as text must not replace them there.
+        if (st.files->announceSessionsOpen() && clip::hasFiles()) {
+            lastSeq = seq;
+            continue;
+        }
+        const auto text = clip::readText();
+        const DWORD settled = clip::sequence();
+        if (st.fileMemory->ownWrite(settled)) {
+            lastSeq = settled;
+            continue;
+        }
+        if (!text) {
+            // Text there but not readable (the clipboard busy): next turn.
+            if (IsClipboardFormatAvailable(CF_UNICODETEXT) && ++retries <= kClipboardRetries) continue;
+            retries = 0;
+            lastSeq = seq;
+            continue;
+        }
+        retries = 0;
+        lastSeq = seq;
+        if (text->size() > jlh::files::kMaxClipboardBytes) {
+            logf("clipboard.tx_skipped reason=oversize bytes=%zu", text->size());
+            continue;
+        }
+        if (lastRemote && *text == *lastRemote) {
+            lastRemote.reset();
+            lastSent = text;
+            continue;
+        }
+        if (lastSent && *text == *lastSent) continue;
+        const std::vector<uint8_t> out(text->begin(), text->end());
+        if (ac.sendChecked(life.get(), "clipboard", jlh::kMsgClipboardText, out) != jlh::auth::CheckedSend::Sent)
+            return "send_failed";
+        lastSent = text;
+        st.files->update([](jlh::files::Shared::Stats& s) { ++s.clipSent; });
+        logf("clipboard.tx bytes=%zu", out.size());
+    }
+}
+
+// The first announce id of a file session: random, as the Mac's.
+uint32_t firstAnnounceId(State& st) {
+    uint32_t v = 0;
+    if (!st.auth->random || !st.auth->random(reinterpret_cast<uint8_t*>(&v), sizeof(v)))
+        v = uint32_t(GetTickCount64());
+    v &= 0x3FFFFFFFu;
+    return v ? v : 1;
+}
+
+// A file connection (the Mac's handleFileSession): HELLO_ACK with this
+// host's caps (upload, push_service, reveal, announce), PING echoed,
+// paste and send uploads (UploadReceiver: pastes land on the clipboard,
+// sends in Downloads\JerisLink), REVEAL (no reply), Explorer copies
+// announced to a viewer with caps announce and served on REQUEST, and
+// Send to jobs pushed to a viewer with caps push_service, one at a time on
+// the whole host (PushBroker). Every file action runs as the logged-on user
+// (State::user). Anything malformed or unexpected closes the session; an
+// upload cut short leaves nothing behind. Logs carry no names, only counts.
+const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
+                       const std::shared_ptr<jlh::auth::ConnLife>& life, SOCKET c, const std::string& peer,
+                       const std::vector<uint8_t>& helloPayload) {
+    namespace jf = jlh::files;
+    namespace wire = jlh::files::wire;
+    namespace fw = jlh::fileswin;
+    const auto hello = wire::decode(wire::type::kHello, helloPayload);
+    const auto* h = hello ? std::get_if<wire::Hello>(&*hello) : nullptr;
+    if (!h || h->proto < 1) {
+        ++st.fileRefused;
+        logf("file.session=refused peer=%s", peer.c_str());
+        return "bad_hello";
+    }
+    const uint16_t peerCaps = h->caps;
+    ++st.fileSessions;
+    const std::function<bool()> live = [life] { return !life->revoked(); };
+    const jf::LogFn log = [](const std::string& s) { logf("%s", s.c_str()); };
+    fw::Disk disk(*st.user, *st.fileMemory, fw::DiskConfig{}, live, log);
+    jf::UploadReceiver receiver(disk, fw::sha256(), live, log);
+    std::optional<jf::Announcer> announcer;
+    if (peerCaps & wire::caps::kAnnounce) {
+        announcer.emplace(firstAnnounceId(st), fw::announceOpener(*st.user), fw::sha256(), log);
+        st.files->announceSession(+1);
+    }
+    // A copy made before the session opened is not announced (the Mac):
+    // the viewer connecting must not replace what its clipboard holds.
+    DWORD lastSeq = fw::clip::sequence();
+    int retries = 0;
+    bool refusedSend = false;
+    const auto sendRaw = [&](uint8_t type, const std::vector<uint8_t>& p) {
+        const auto r = ac.sendChecked(life.get(), "file", type, p, kFileSendMs);
+        if (r == jlh::auth::CheckedSend::Refused) refusedSend = true;
+        return r == jlh::auth::CheckedSend::Sent;
+    };
+    const auto sendMsg = [&](const wire::Message& m) {
+        const auto bytes = wire::encode(m);
+        return bytes && sendRaw(wire::typeOf(m), *bytes);
+    };
+    const auto sendAll = [&](const std::vector<wire::Message>& ms) {
+        for (const auto& m : ms)
+            if (!sendMsg(m)) return false;
+        return true;
+    };
+    if (!sendMsg(wire::HelloAck{wire::kVersion, jf::kHostCaps, wire::kMaxChunk, wire::kMaxTotalBytes})) {
+        if (announcer) st.files->announceSession(-1);
+        return "send_failed";
+    }
+    logf("file.session=open peer=%s caps=0x%x peer_caps=0x%x", peer.c_str(), unsigned(jf::kHostCaps),
+         unsigned(peerCaps));
+    const uint64_t pushSession = st.pushBroker->registerSession(peerCaps);
+    std::unique_ptr<jf::PushSender> push;
+    uint64_t received = 0, refused = 0;
+    const auto endPush = [&] {
+        if (!push) return;
+        push->close();
+        const uint64_t out = push->bytesOut();
+        st.files->update([out](jf::Shared::Stats& s) {
+            ++s.pushes;
+            s.txBytes += out;
+        });
+        st.pushBroker->finished(push->job());
+        push.reset();
+    };
+    jlh::Mrc1Header hdr;
+    std::vector<uint8_t> payload;
+    int64_t lastMessage = msSinceStart();
+
+    const char* reason = [&]() -> const char* {
+        for (;;) {
+            if (!st.running) return "stopping";
+            if (!ac.stillAdmitted(*life, "file")) return "voided";
+            if (msSinceStart() - lastMessage > jf::kIdleTimeoutMs) return "idle";
+            if (push && push->ended()) endPush();
+            if (push && !push->accepted() && push->job()->abandoned()) {
+                // The Send to client stopped waiting before the viewer said.
+                if (!sendAll(push->abandon())) return "send_failed";
+                endPush();
+            }
+            if (!push) {
+                if (auto job = st.pushBroker->take(pushSession, live)) {
+                    push = std::make_unique<jf::PushSender>(job, jf::pushTransferId(++st.pushCounter), fw::sha256(),
+                                                            live, log);
+                    if (!sendAll(push->start())) return "send_failed";
+                }
+            }
+            if (announcer) {
+                const DWORD seq = fw::clip::sequence();
+                // Mid-paste the change waits (lastSeq stays), so the
+                // announce Explorer is reading stays served.
+                if (seq != lastSeq && !st.files->pullHeld()) {
+                    // This host's own paste holds staging files the viewer
+                    // already has: never announced back.
+                    const bool own = st.fileMemory->ownWrite(seq);
+                    std::vector<std::wstring> paths;
+                    if (!own && fw::clip::hasFiles()) paths = fw::clip::readFiles();
+                    if (!own && paths.empty() && fw::clip::hasFiles() && ++retries <= kClipboardRetries) {
+                        // The clipboard busy: next turn.
+                    } else {
+                        retries = 0;
+                        lastSeq = seq;
+                        std::optional<jf::Manifest> m;
+                        if (!paths.empty()) m = fw::buildManifest(*st.user, paths);
+                        if (life->revoked()) return "voided";
+                        if (!sendAll(announcer->announce(m ? &*m : nullptr))) return "send_failed";
+                    }
+                }
+            }
+
+            const Turn t = nextFrame(st, c, *life, hdr, payload);
+            if (t == Turn::Closed) return "peer_closed";
+            if (t == Turn::Stopped) return stoppedWhy(st, *life);
+            if (t == Turn::Quiet) continue;
+            if (payload.size() > wire::kMaxPayload) return "too_long";
+            if (!ac.admitMessage(ok, *life, hdr.type, false)) return "voided";
+            ++received;
+            lastMessage = msSinceStart();
+            st.pushBroker->heard(pushSession);
+            const auto msg = wire::decode(hdr.type, payload);
+            if (!msg) return "malformed";
+
+            if (std::holds_alternative<wire::Ping>(*msg)) {
+                if (!sendRaw(hdr.type, payload)) return "send_failed";
+                continue;
+            }
+            if (const auto* q = std::get_if<wire::Request>(&*msg)) {
+                if (push && q->transfer == push->transfer()) {
+                    if (!push->serve(q->index, q->offset, q->length, sendMsg))
+                        return life->revoked() ? "voided" : "send_failed";
+                } else if (!announcer) {
+                    ++refused;
+                    if (!sendMsg(wire::Reply{q->transfer, wire::status::kDenied})) return "send_failed";
+                    continue;
+                } else {
+                    if (announcer->current() == q->transfer) st.files->notePullServe();
+                    if (!announcer->serve(q->transfer, q->index, q->offset, q->length, sendMsg))
+                        return life->revoked() ? "voided" : "send_failed";
+                }
+                // Serving can take a while on a slow link; it is activity.
+                lastMessage = msSinceStart();
+                continue;
+            }
+            if (const auto* r = std::get_if<wire::Reply>(&*msg)) {
+                if (push && r->transfer == push->transfer()) push->reply(r->status);
+                // The viewer dropped the announce (cleared, or names it
+                // cannot take).
+                else if (announcer && announcer->current() == r->transfer) announcer->cancel(r->transfer);
+                continue;
+            }
+            if (const auto* r = std::get_if<wire::Result>(&*msg)) {
+                if (push && r->transfer == push->transfer()) push->result(r->status, r->filesOk);
+                continue;
+            }
+            if (const auto* x = std::get_if<wire::Cancel>(&*msg)) {
+                if (push && x->transfer == push->transfer()) {
+                    push->cancelled();
+                    continue;
+                }
+                if (announcer && announcer->current() == x->transfer) {
+                    announcer->cancel(x->transfer);
+                    continue;
+                }
+                // Otherwise an upload's: the receiver below.
+            }
+            const auto* offer = std::get_if<wire::Offer>(&*msg);
+            const bool upload =
+                (offer && (offer->purpose == wire::purpose::kPaste || offer->purpose == wire::purpose::kSend)) ||
+                std::holds_alternative<wire::Entry>(*msg) || std::holds_alternative<wire::Data>(*msg) ||
+                std::holds_alternative<wire::FileEnd>(*msg) || std::holds_alternative<wire::Cancel>(*msg);
+            if (upload) {
+                // The Mac r11/r13: the step (staging write, send-folder move,
+                // clipboard write) runs only while this connection counts,
+                // and nothing of it is sent once a takeover voided it. The
+                // landing points ask `live` themselves too.
+                if (life->revoked()) return "voided";
+                const auto step = receiver.handle(*msg);
+                if (life->revoked()) return "voided";
+                if (!sendAll(step.send)) return "send_failed";
+                if (step.close) return step.close;
+                continue;
+            }
+            if (const auto* rv = std::get_if<wire::Reveal>(&*msg)) {
+                // Explorer opens the folder that send went to. No reply.
+                if (life->revoked()) return "voided";
+                receiver.reveal(rv->transfer);
+                continue;
+            }
+            if (offer) {
+                ++refused;
+                if (!sendMsg(wire::Reply{offer->transfer, wire::status::kDenied})) return "send_failed";
+                continue;
+            }
+            if (std::holds_alternative<wire::Hello>(*msg) || std::holds_alternative<wire::HelloAck>(*msg) ||
+                std::holds_alternative<wire::Notice>(*msg))
+                return "unexpected";
+            // PROGRESS: host-to-viewer, nothing to answer.
+        }
+    }();
+
+    // A session voided (takeover, policy, block) or refused mid-send is
+    // reset, not drained; its push job is aborted at once and the upload in
+    // flight dropped (staging removed, nothing lands).
+    const bool voided = life->revoked();
+    if (voided) st.pushBroker->abort(pushSession);
+    if (voided || refusedSend) ac.resetPeer();
+    endPush();
+    st.pushBroker->unregister(pushSession);
+    receiver.abort(reason);
+    if (announcer) {
+        announcer->close();
+        st.files->announceSession(-1);
+    }
+    const uint64_t up = receiver.completed(), upFailed = receiver.failed(), rx = receiver.bytesIn();
+    const uint64_t ann = announcer ? announcer->announces() : 0, pulls = announcer ? announcer->filesServed() : 0,
+                   tx = announcer ? announcer->bytesOut() : 0;
+    st.files->update([&](jf::Shared::Stats& s) {
+        s.uploads += up;
+        s.uploadFailed += upFailed;
+        s.rxBytes += rx;
+        s.announces += ann;
+        s.pulls += pulls;
+        s.txBytes += tx;
+    });
+    logf("file.session=closed peer=%s reason=%s messages=%llu refused=%llu", peer.c_str(), reason,
+         (unsigned long long)received, (unsigned long long)refused);
+    return reason;
+}
+
+// H5: a clipboard or file connection past AUTH. Its first frame opens the
+// session (CLIPBOARD_HELLO 0x30 with nothing in it, FILE_HELLO 0x50 with
+// proto 1 or later); it never opens input claims, sends no input and gets
+// no VIDEO_CONFIG. It counts among the viewer's connections while open.
+// Every frame goes through admitMessage, every turn through stillAdmitted,
+// every frame back through sendChecked.
+void serveSideChannel(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
+                      const std::shared_ptr<jlh::auth::ConnLife>& life, uint64_t token, SOCKET c,
+                      const std::string& peer) {
+    const char* role = jlh::auth::channelName(ok.channel);
+    logf("control.open peer=%s channel=%s auth=password session=-", peer.c_str(), role);
+    jlh::Mrc1Header hdr;
+    std::vector<uint8_t> payload;
+    const char* reason = "peer_closed";
+    const int64_t until = msSinceStart() + jlh::files::kIdleTimeoutMs;
+    const auto rr = jlh::readMrc1FrameUntil(c, hdr, payload, jlh::kReadSliceMs, [&] {
+        return !st.running.load() || life->revoked() || msSinceStart() > until;
+    });
+    if (rr == jlh::ReadResult::Stopped) {
+        reason = stoppedWhy(st, *life);
+    } else if (rr == jlh::ReadResult::Ok) {
+        if (!ac.admitMessage(ok, *life, hdr.type, true)) {
+            reason = "refused";
+        } else if (ok.channel == jlh::auth::Channel::Clipboard) {
+            logf("clipboard.session=open peer=%s", peer.c_str());
+            reason = serveClipboard(st, ac, ok, life, c, payload);
+            logf("clipboard.session=closed peer=%s reason=%s", peer.c_str(), reason);
+        } else {
+            reason = serveFiles(st, ac, ok, life, c, peer, payload);
+        }
+    }
+    const auto why = life->kickReason();
+    ac.finish(ok, token, *life);
+    logf("control.closed peer=%s channel=%s reason=%s", peer.c_str(), role,
+         why ? jlh::auth::closeReasonName(*why) : reason);
 }
 
 // Runs on its own thread holding one of st.controlSlots, taken by the
@@ -488,6 +944,13 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
     const auto life = std::make_shared<jlh::auth::ConnLife>();
     const auto token = ac.admit(*ok, life);  // a control login takes over here
     if (!token) return;
+    if (ok->channel == jlh::auth::Channel::Clipboard || ok->channel == jlh::auth::Channel::File) {
+        // H5: served on their own; they never open input claims (no owner).
+        ++st.controlConnections;
+        guard.established = true;
+        serveSideChannel(st, ac, *ok, life, *token, c, peer);
+        return;
+    }
     const jlh::HeldInput::Owner owner = *token;
     st.claims.openAs(owner);
     guard.owner = owner;
@@ -533,14 +996,8 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
         // messages it authenticated for.
         if (!ac.admitMessage(*ok, *life, hdr.type, first)) break;
         // r11 (InputClaims::heard, Pepper's review of 5880264, item 1): a
-        // ping after the first frame is a liveness ping; a FILE_HELLO first
-        // is refused.
+        // ping after the first frame is a liveness ping.
         const jlh::InputClaims::Heard heard = st.claims.heard(owner, hdr, msSinceStart());
-        if (heard.refuse) {
-            // No file transfer yet: the viewer reads a close as refused.
-            logf("control.file_refused peer=%s reason=not_in_h3", peer.c_str());
-            break;
-        }
         first = false;
         // H3: input and VIDEO_CONFIG only on the control channel.
         switch (hdr.type) {
@@ -682,7 +1139,7 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
             break;
         }
         default:
-            break;  // clipboard data etc.: not yet
+            break;  // anything else: ignored, as the Mac does
         }
     }
 done:
@@ -2025,6 +2482,26 @@ int runVideoBench(const Options& o) {
 
 // ------------------------------------------------------------- video loop
 
+// H5: clipboard and file counts, a line of their own (the stats line is
+// at its length limit), logged only when one moved.
+void logFileStats(State& st) {
+    static uint64_t last[13] = {};
+    const auto s = st.files->stats();
+    const uint64_t v[13] = {st.clipboardSessions.load(), s.clipSent,  s.clipReceived, st.fileSessions.load(),
+                            st.fileRefused.load(),       s.uploads,   s.uploadFailed, s.rxBytes,
+                            s.announces,                 s.pulls,     s.pushes,       s.txBytes,
+                            s.sendToRequests};
+    if (std::equal(std::begin(v), std::end(v), std::begin(last))) return;
+    std::copy(std::begin(v), std::end(v), std::begin(last));
+    logf("stats.files clipboard_sessions=%llu clipboard_tx=%llu clipboard_rx=%llu file_sessions=%llu "
+         "file_refused=%llu uploads=%llu upload_failed=%llu rx_bytes=%llu announces=%llu pulls=%llu pushes=%llu "
+         "tx_bytes=%llu sendto_requests=%llu",
+         (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3],
+         (unsigned long long)v[4], (unsigned long long)v[5], (unsigned long long)v[6], (unsigned long long)v[7],
+         (unsigned long long)v[8], (unsigned long long)v[9], (unsigned long long)v[10], (unsigned long long)v[11],
+         (unsigned long long)v[12]);
+}
+
 void videoLoop(State& st) {
     const Options& o = st.opt;
     VideoSender sender(st);
@@ -2321,6 +2798,7 @@ void videoLoop(State& st) {
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
+            logFileStats(st);  // H5
         }
     }
     if (pipe) pipe->stop();
@@ -2366,9 +2844,52 @@ int runSettings() {
     return jlh::settingsui::runConnectionSettings(jlh::config::Location{});
 }
 
+// H5: "--send-to <items>" (Explorer's Send to > JerisLink, not elevated):
+// asks the running host over its pipe, a dialog when nothing was sent.
+// "--install-send-to": puts JerisLink (this exe) in the user's Send to menu.
+// Neither needs administrator rights. The paths come from the wide command
+// line.
+int runSendToCommand() {
+    int n = 0;
+    LPWSTR* w = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (!w) return 64;
+    const std::vector<std::wstring> args(w, w + n);
+    LocalFree(w);
+    // Started from Explorer, the console is this run's own: it goes away.
+    DWORD pids[2];
+    if (GetConsoleProcessList(pids, 2) == 1) FreeConsole();
+    if (args.size() >= 2 && args[1] == L"--install-send-to") {
+        const int rc = jlh::fileswin::installSendTo();
+        std::printf("install-send-to %s\n", rc == 0 ? "ok" : "failed");
+        return rc;
+    }
+    return jlh::fileswin::runSendTo(jl::sendto::parseArgs(args));
+}
+
+// H5: a Send to request on the host's pipe (its server thread): the items
+// as push files, opened as the user may read them, then the newest file
+// session's viewer is asked (PushBroker::submit, at most kPushWaitMs).
+jl::sendto::Reply onSendTo(State& st, std::vector<std::wstring>&& items) {
+    st.files->update([](jlh::files::Shared::Stats& s) { ++s.sendToRequests; });
+    jlh::fileswin::PushBuild built = jlh::fileswin::buildPush(*st.user, items);
+    if (built.refused) {
+        logf("sendto.request items=%zu result=%s", items.size(), jl::sendto::name(*built.refused));
+        return *built.refused;
+    }
+    const auto job = std::make_shared<jlh::files::PushJob>(std::move(built.files));
+    const jlh::files::PushReply r = st.pushBroker->submit(job);
+    logf("sendto.request items=%zu result=%s", items.size(), jlh::files::pushReplyName(r));
+    return jlh::fileswin::pipeReply(r);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    // H5: Explorer's Send to (not elevated, a wide command line).
+    if (argc >= 2 && (std::strcmp(argv[1], "--send-to") == 0 || std::strcmp(argv[1], "--send-to-too-many") == 0 ||
+                      std::strcmp(argv[1], "--install-send-to") == 0)) {
+        return runSendToCommand();
+    }
     Options o;
     std::string err;
     if (!parseArgs(argc, argv, o, err)) {
@@ -2381,7 +2902,9 @@ int main(int argc, char** argv) {
                      "       JerisLinkHost --probe [--capture ...] [--capture-output ...] [--snapshot file.bmp]\n"
                      "       JerisLinkHost --video-bench N [--capture ...] [--capture-output ...] [--gdi-captureblt on|off] [--fps N] [--bitrate Mbps] "
                      "[--max-size WxH]\n"
-                     "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n");
+                     "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n"
+                     "       JerisLinkHost --send-to <files>\n"
+                     "       JerisLinkHost --install-send-to\n");
         return 64;
     }
     if (o.connectionSettings) return runSettings();
@@ -2392,8 +2915,8 @@ int main(int argc, char** argv) {
         logf("init FAIL com/mf");
         return 1;
     }
-    logf("JerisLinkHost %s (H4: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
-         "loopback Opus audio)",
+    logf("JerisLinkHost %s (H5: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
+         "loopback Opus audio + clipboard text and files)",
          JERISLINK_VERSION_STRING);
     if (o.probe) {
         const int rc = runProbe(o);
@@ -2514,6 +3037,47 @@ int main(int argc, char** argv) {
     st.guard = &guard;
     st.mrm1BadTag = &mrm1BadTag;
     st.sendDrops = &sendDrops;
+    // H5: every file action runs inside the user's context: the user's own
+    // unelevated rights (host_user_context.hpp); until H7 made from the
+    // host's token for the logged-on user.
+    static jlh::SelfContext user;
+    static jlh::fileswin::Memory fileMemory;
+    static jlh::files::Shared files;
+    static jlh::files::PushBroker pushBroker(jlh::files::monoMs, logLine);
+    st.user = &user;
+    st.fileMemory = &fileMemory;
+    st.files = &files;
+    st.pushBroker = &pushBroker;
+    logf("files.user_context token=%s%s%s", user.tokenKind(), user.failure().empty() ? "" : " failed=",
+         user.failure().c_str());
+    {
+        // The staging ledger's key: "machine" when the elevated host keeps
+        // it in HKLM out of the user's reach, else "run" and why. Loaded
+        // before the port is taken: a second host started at the same time
+        // waits its turn and gets the same key (loadLedgerKey).
+        const jlh::fileswin::LedgerKey& key = jlh::fileswin::ledgerKey(user);
+        logf("files.ledger_key=%s%s%s%s", key.source.c_str(), key.made ? " made=first" : "",
+             key.why.empty() ? "" : " why=", key.why.c_str());
+    }
+    // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
+    // The pipe is owned by Administrators (the client checks that), and a
+    // request is taken only from this user in this session.
+    static jl::sendto::Server sendToServer;
+    jl::sendto::ServerOptions sendToOptions;
+    sendToOptions.owner = L"BA";
+    sendToOptions.trustClient = [](HANDLE pipe) {
+        const bool ok = jlh::fileswin::clientIsUser(pipe);
+        if (!ok) {
+            ULONG session = ULONG(-1);
+            GetNamedPipeClientSessionId(pipe, &session);
+            logf("sendto.refused reason=client session=%ld", session == ULONG(-1) ? -1l : long(session));
+        }
+        return ok;
+    };
+    const bool sendToOn = sendToServer.start(
+        jlh::fileswin::hostPipeName(),
+        [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); }, std::move(sendToOptions));
+    logf("sendto.pipe=%s err=%lu", sendToOn ? "on" : "off", sendToOn ? 0ul : (unsigned long)sendToServer.error());
     SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 
     SOCKET ctl = listenOn(st.bindAddr, kControlPort, SOCK_STREAM);

@@ -12,6 +12,10 @@
 // Client: "Jerislink.exe --send-to" connects with identification-level
 // impersonation only, checks the server process belongs to the same user
 // and session, sends the paths and reads one reply.
+//
+// ServerOptions lets JerisLink Host (elevated, H5) set the pipe's owner to
+// Administrators and check each client (user and session) before a request
+// is decoded; the viewer uses neither.
 
 #include "send_to.hpp"
 
@@ -35,6 +39,19 @@ std::wstring currentPipeName();
 // name cannot be read.
 bool currentPackageFamily(std::wstring& family);
 
+// How a server checks more than the DACL (JerisLink Host, H5).
+struct ServerOptions {
+    // SDDL owner of the pipe, e.g. "BA": only a process whose token has
+    // Administrators enabled (elevated) can make a pipe owned by it, so a
+    // client can tell the pipe from one an unelevated program of the same
+    // user made first. "": the creator's default owner.
+    std::wstring owner;
+    // Called on the server thread once the request is read, before it is
+    // decoded; false: the client gets NotTrusted and the handler is not
+    // called. ImpersonateNamedPipeClient works on `pipe` here.
+    std::function<bool(HANDLE pipe)> trustClient;
+};
+
 class Server {
 public:
     // Runs on the server thread; must return within a few seconds.
@@ -48,6 +65,7 @@ public:
     // false when the name is already taken (another viewer of this user and
     // session) or the pipe could not be made; error() says why.
     bool start(const std::wstring& name, Handler handler);
+    bool start(const std::wstring& name, Handler handler, ServerOptions options);
     void stop();
     bool running() const { return thread_.joinable(); }
     DWORD error() const { return error_; }
@@ -59,6 +77,7 @@ private:
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
     HANDLE stop_ = nullptr;
     Handler handler_;
+    ServerOptions options_;
     std::thread thread_;
     DWORD error_ = 0;
 };

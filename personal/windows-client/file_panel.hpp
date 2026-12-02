@@ -20,7 +20,9 @@ namespace jl::filepanel {
 
 namespace ov = jl::overlay;
 
-// What the Mac's JerisLink can do, from its HELLO_ACK caps.
+// What the host's JerisLink can do, from its HELLO_ACK caps. Texts below take
+// win (the host said it is Windows in HOST_INFO): "Windows PC", Explorer and
+// Ctrl+V instead of "Mac", Finder and Cmd+V. Same layout, no longer texts.
 enum class Host { Unknown, None, PasteOnly, Full };
 
 inline Host hostFromCaps(bool answered, bool capable, uint16_t caps) {
@@ -62,8 +64,16 @@ struct CardRow {
 
 inline const char* pcToMac() { return "This PC \xE2\x86\x92 Mac"; }
 inline const char* macToPc() { return "Mac \xE2\x86\x92 This PC"; }
+inline const char* pcToHost(bool win) { return win ? "This PC \xE2\x86\x92 Windows PC" : pcToMac(); }
+inline const char* hostToPc(bool win) { return win ? "Windows PC \xE2\x86\x92 This PC" : macToPc(); }
 
-inline std::vector<CardRow> copyPasteRows() {
+inline std::vector<CardRow> copyPasteRows(bool win = false) {
+    if (win) {
+        return {
+            {pcToHost(true), "Ctrl+C in Explorer, then Ctrl+V in Explorer here. Files go to that folder.", false},
+            {hostToPc(true), "Ctrl+C in Explorer here, then Ctrl+V in Explorer. Files go to that folder.", false},
+        };
+    }
     return {
         {pcToMac(), "Ctrl+C in Explorer, then paste in Finder here. Files go to the folder you paste into.", false},
         {macToPc(), "Cmd+C in Finder here, then Ctrl+V in Explorer. Files go to that folder.", false},
@@ -78,54 +88,63 @@ enum class SendToSetup {
     StoreMenu,     // the Microsoft Store (MSIX) build: its own Explorer command (JerisLinkSendTo.dll)
 };
 
-// macPush: the Mac host has Finder's Send to JerisLink (HELLO_ACK caps
-// push_service, F5b). Without it the Mac line is not shown at all.
-inline std::vector<CardRow> sendToRows(SendToSetup setup, bool macPush = false) {
+// hostPush: the host has its own Send to JerisLink (HELLO_ACK caps
+// push_service: Finder's on a Mac, F5b; Explorer's on a Windows host, H5).
+// Without it the host line is not shown at all.
+inline std::vector<CardRow> sendToRows(SendToSetup setup, bool hostPush = false, bool win = false) {
+    const std::string onHost = win ? "on the Windows PC." : "on the Mac.";
     std::vector<CardRow> rows;
     switch (setup) {
     case SendToSetup::Installed:
-        rows.push_back({pcToMac(),
+        rows.push_back({pcToHost(win),
                         "Right-click files \xE2\x80\xBA Send to \xE2\x80\xBA JerisLink (Windows 11: Show more "
-                        "options first). They go to Downloads/JerisLink on the Mac.",
+                        "options first). They go to Downloads/JerisLink " + onHost,
                         false});
         break;
     case SendToSetup::StoreMenu:
-        rows.push_back({pcToMac(),
+        rows.push_back({pcToHost(win),
                         "If you see Send to JerisLink in the right-click menu, choose it; otherwise drag "
-                        "files onto this window. They go to Downloads/JerisLink on the Mac.",
+                        "files onto this window. They go to Downloads/JerisLink " + onHost,
                         false});
         break;
     case SendToSetup::StorePackage:
-        rows.push_back({pcToMac(), "No Explorer menu entry on this Windows version. Drag files onto this window instead.", true});
+        rows.push_back({pcToHost(win), "No Explorer menu entry on this Windows version. Drag files onto this window instead.", true});
         break;
     default:
-        rows.push_back({pcToMac(), "Not set up on this PC. Install JerisLink with its installer to add it.", true});
+        rows.push_back({pcToHost(win), "Not set up on this PC. Install JerisLink with its installer to add it.", true});
         break;
     }
-    if (macPush) {
-        rows.push_back({macToPc(),
-                        "Right-click files in Finder \xE2\x80\xBA Send to JerisLink (under Quick Actions or "
-                        "Services). They go to Downloads\\JerisLink here.",
+    if (hostPush) {
+        rows.push_back({hostToPc(win),
+                        win ? "Right-click files in Explorer here \xE2\x80\xBA Send to \xE2\x80\xBA JerisLink. "
+                              "They go to Downloads\\JerisLink on this PC."
+                            : "Right-click files in Finder \xE2\x80\xBA Send to JerisLink (under Quick Actions or "
+                              "Services). They go to Downloads\\JerisLink here.",
                         false});
     }
     return rows;
 }
 
-inline std::string tipLine(Host h) {
+inline std::string tipLine(Host h, bool win = false) {
+    const std::string host = win ? "Windows PC" : "Mac";
     switch (h) {
-    case Host::Full: return "Tip: you can also drag files onto this window to send them to the Mac.";
-    case Host::PasteOnly: return "Update JerisLink on the Mac to drag files onto this window.";
-    case Host::None: return "The Mac's JerisLink has no file transfer. Update JerisLink on the Mac.";
-    default: return "Checking what the Mac's JerisLink can do\xE2\x80\xA6";
+    case Host::Full: return "Tip: you can also drag files onto this window to send them to the " + host + ".";
+    case Host::PasteOnly: return "Update JerisLink on the " + host + " to drag files onto this window.";
+    case Host::None:
+        return win ? "JerisLink on the Windows PC has no file transfer. Update it there."
+                   : "The Mac's JerisLink has no file transfer. Update JerisLink on the Mac.";
+    default: return "Checking what the " + host + "'s JerisLink can do\xE2\x80\xA6";
     }
 }
 
 // "" when nothing ran yet in this session.
-inline std::string lastLine(const Last& l) {
+inline std::string lastLine(const Last& l, bool win = false) {
     const std::string n = jl::fileup::plural(l.files, "file", "files");
+    const std::string host = win ? "Windows PC" : "Mac";
     switch (l.kind) {
-    case LastKind::Done: return l.send ? "Last: " + n + " sent to the Mac" : "Last: " + n + " pasted in Finder";
-    case LastKind::Failed: return l.send ? "Last: sending to the Mac failed" : "Last: paste to the Mac failed";
+    case LastKind::Done:
+        return l.send ? "Last: " + n + " sent to the " + host : "Last: " + n + " pasted in " + (win ? "Explorer" : "Finder");
+    case LastKind::Failed: return l.send ? "Last: sending to the " + host + " failed" : "Last: paste to the " + host + " failed";
     case LastKind::Cancelled: return "Last: cancelled";
     case LastKind::MacPermission: return "Last: the Mac asked for access. Click Allow there, then drop again.";
     default: return "";
@@ -133,19 +152,24 @@ inline std::string lastLine(const Last& l) {
 }
 
 // One-line chip notices about a drop (shown in the viewer, not the panel).
-inline std::string dropRefused(Host h, bool busy) {
+inline std::string dropRefused(Host h, bool busy, bool win = false) {
+    const std::string host = win ? "Windows PC" : "Mac";
     if (busy) return "A transfer is already running \xE2\x80\x94 cancel it in Files to send more";
-    if (h == Host::PasteOnly) return "Update JerisLink on the Mac to drag files onto this window";
-    if (h == Host::Unknown) return "Still connecting to the Mac's file transfer \xE2\x80\x94 try again in a moment";
-    return "The Mac's JerisLink has no file transfer. Update JerisLink on the Mac.";
+    if (h == Host::PasteOnly) return "Update JerisLink on the " + host + " to drag files onto this window";
+    if (h == Host::Unknown) return "Still connecting to the " + host + "'s file transfer \xE2\x80\x94 try again in a moment";
+    return win ? "JerisLink on the Windows PC has no file transfer. Update it there."
+               : "The Mac's JerisLink has no file transfer. Update JerisLink on the Mac.";
 }
-inline std::string dropDone(uint64_t files) {
-    return "Sent " + jl::fileup::plural(files, "file", "files") + " to the Mac \xC2\xB7 Finder shows them";
+inline std::string dropDone(uint64_t files, bool win = false) {
+    return "Sent " + jl::fileup::plural(files, "file", "files") + " to the " + (win ? "Windows PC" : "Mac") +
+           " \xC2\xB7 " + (win ? "Explorer" : "Finder") + " shows them";
 }
 inline std::string dropMacPermission() {
     return "Allow JerisLink on the Mac to use Downloads, then drop again";
 }
-inline std::string dropFailed() { return "Sending to the Mac failed"; }
+inline std::string dropFailed(bool win = false) {
+    return std::string("Sending to the ") + (win ? "Windows PC" : "Mac") + " failed";
+}
 
 enum class Button { None, Cancel, OpenFolder };
 
@@ -216,7 +240,7 @@ inline Button hit(const Layout& l, const State& s, int x, int y) {
     return Button::None;
 }
 
-// Keys while the panel is open. It owns every key: none reaches the Mac.
+// Keys while the panel is open. It owns every key: none reaches the host.
 class Keys {
 public:
     enum class Action { None, Close, Press };

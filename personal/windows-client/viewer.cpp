@@ -700,7 +700,8 @@ static jl::keymap::Held heldModifiers() {
 
 // Sends a keymap result to the host. The shortcut name is logged only with
 // JERISLINK_DEBUG=1; ordinary keys are never logged.
-// A Cmd+V with copied Windows files is held here while they upload (F2).
+// A Cmd+V with copied Windows files is held here while they upload (F2); on
+// a Windows host, a Ctrl+V (H5).
 static void sendKeyOutput(const jl::keymap::Output& out) {
     if (!gControl) return;
     const auto f = gPasteGate.filter(out.events, steadyMsNow(), pasteEligible, pasteBusy, pasteTextWhileHeld);
@@ -814,6 +815,10 @@ static void applyHostInfo(const jl::hostinfo::Info& info, const char* via) {
     gHostWindows = win;
     gHostPlatformKnown = true;
     if (changed) gKeys.setPassthrough(win);
+    // H5: files paste on a Windows host with Ctrl+V (keys go through as
+    // they are), on a Mac with Cmd+V. A paste held while the host turned out
+    // to be the other kind is never sent: the chip says Ready.
+    gPasteGate.setPasteModifier(win ? jl::keymap::kCtrl : jl::keymap::kWin);
     // H2 (Pepper's H2 review, item 5): clicks carry their position. The
     // control channel set this from the same ACK, before any queued click
     // went out (Pepper's review of 8f8a33b, item 5b).
@@ -825,6 +830,7 @@ static void applyHostInfo(const jl::hostinfo::Info& info, const char* via) {
             " format=" + std::to_string(info.format) + " caps=" + caps +
             " monitors=" + std::to_string(info.monitors) + " version=" + info.version +
             " keymap=" + (gKeys.passthrough() ? "passthrough" : jl::keymap::presetName(gKeys.preset())) +
+            " paste_key=" + (gPasteGate.pasteModifier() == jl::keymap::kCtrl ? "ctrl_v" : "cmd_v") +
             " pointer_sync=" + (sync ? "on" : "off") +
             " liveness=" + (gControl && gControl->liveness() ? "on" : "off"));
     if (changed && gOverlayTip) {
@@ -2907,10 +2913,13 @@ static void overlayDestroy() {
 // Cmd+V with files on the Windows clipboard (newer than the last upload)
 // is held by gPasteGate while FileSession uploads them; the Mac pasteboard
 // then holds the files and the held Cmd+V is sent (within 3 s), or the chip
-// says "Ready, press Cmd+V again". The chip (top right, under the remote
-// menu bar) shows progress with Cancel. X, Alt+F4 and overlay Disconnect
-// ask first while an upload runs. Both windows are layered, non-activating
-// popups drawn with GDI like the overlay: no modal loop on the UI thread.
+// says "Ready, press Cmd+V again". H5: on a Windows host the same with
+// Ctrl+V, the host's clipboard (CF_HDROP) and "Windows PC" in the texts
+// (gHostWindows); Shift+Insert and right-click Paste are not held. The
+// chip (top right, under the remote menu bar) shows progress with Cancel.
+// X, Alt+F4 and overlay Disconnect ask first while an upload runs. Both
+// windows are layered, non-activating popups drawn with GDI like the
+// overlay: no modal loop on the UI thread.
 // Nothing here logs file names.
 
 namespace fu = jl::fileup;
@@ -3035,15 +3044,14 @@ static std::wstring chipLabel() {
         const auto p = currentUpload();
         return utf8ToWide(fu::chipText(p.files, p.committed, p.total, p.bytesPerSec));
     }
-    case ChipMode::Pasted:
-        return utf8ToWide("Pasted " + fu::plural(gChipPastedFiles, "file", "files") + " on the Mac");
-    case ChipMode::Ready: return L"Ready, press Cmd+V again";
-    case ChipMode::Failed: return L"Paste to the Mac failed";
+    case ChipMode::Pasted: return utf8ToWide(fu::pastedText(gChipPastedFiles, gHostWindows));
+    case ChipMode::Ready: return utf8ToWide(fu::pasteReadyText(gHostWindows));
+    case ChipMode::Failed: return utf8ToWide(fu::pasteFailedText(gHostWindows));
     case ChipMode::Cancelled: return L"Upload cancelled";
     case ChipMode::Notice: return gChipNotice;
     case ChipMode::Receiving: {
         const auto q = gFilePullSession ? gFilePullSession->pushProgress() : jl::filepush::Progress{};
-        return utf8ToWide(fu::chipTextReceive(q.files, q.received, q.total));
+        return utf8ToWide(fu::chipTextReceive(q.files, q.received, q.total, gHostWindows));
     }
     default: return L"";
     }
@@ -3272,11 +3280,11 @@ static void onFilePushNotice(FileSession::PullNotice kind) {
         gChipNoticeError = false;
         break;
     case N::PushCancelled:
-        gChipNotice = L"Receiving from the Mac cancelled";
+        gChipNotice = std::wstring(L"Receiving from the ") + hostNoun() + L" cancelled";
         gChipNoticeError = false;
         break;
     case N::PushFailed:
-        gChipNotice = L"Receiving from the Mac failed \x2014 send again from Finder";
+        gChipNotice = utf8ToWide(fu::receiveFailedText(gHostWindows));
         gChipNoticeError = true;
         break;
     default: return;
@@ -3303,11 +3311,12 @@ static void onFilePullNotice(WPARAM kind) {
         logLine("file.pull_notice=mac_permission");
         break;
     case N::PullFailed:
-        gChipNotice = L"Paste from the Mac failed — copy on the Mac and try again";
+        gChipNotice = utf8ToWide(fu::pullFailedText(gHostWindows));
         logLine("file.pull_notice=failed");
         break;
     case N::NotOffered:
-        gChipNotice = L"This Mac copy can't be pasted on Windows";
+        gChipNotice = gHostWindows ? L"This copy from the Windows PC can't be pasted here"
+                                   : L"This Mac copy can't be pasted on Windows";
         logLine("file.pull_notice=not_offered");
         break;
     default: return;
@@ -3381,10 +3390,11 @@ static void paintFileConfirm(HWND hwnd) {
             bodyText = fu::confirmBodyPull(q.files > q.filesDone ? q.files - q.filesDone : 0, q.received, q.total);
         } else if (pushing) {
             const auto q = gFilePullSession->pushProgress();
-            bodyText = fu::confirmBodyPush(q.files > q.filesDone ? q.files - q.filesDone : 0, q.received, q.total);
+            bodyText = fu::confirmBodyPush(q.files > q.filesDone ? q.files - q.filesDone : 0, q.received, q.total,
+                                           gHostWindows);
         } else {
             const uint64_t left = p.files > p.filesDone ? p.files - p.filesDone : 0;
-            bodyText = fu::confirmBody(left, p.committed, p.total);
+            bodyText = fu::confirmBody(left, p.committed, p.total, gHostWindows);
         }
         const std::wstring text = utf8ToWide(bodyText);
         DrawTextW(dc, text.c_str(), -1, &body, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
@@ -3657,10 +3667,11 @@ static void paintFilePanel(HWND hwnd) {
             block(rows[i].text, k.text[i], t.smallText, color);
         }
     };
-    card(l.copyPaste, fp::guideHeading(), fp::copyPasteRows());
+    card(l.copyPaste, fp::guideHeading(), fp::copyPasteRows(gHostWindows));
     card(l.sendTo, fp::sendToHeading(),
-         fp::sendToRows(gSendToSetup, gFileUiSample || (gFilePullSession && gFilePullSession->hostPushes())));
-    block(fp::tipLine(s.host), l.tip, t.smallText, s.host == fp::Host::Full ? c::kMuted : c::kError);
+         fp::sendToRows(gSendToSetup, gFileUiSample || (gFilePullSession && gFilePullSession->hostPushes()),
+                        gHostWindows));
+    block(fp::tipLine(s.host, gHostWindows), l.tip, t.smallText, s.host == fp::Host::Full ? c::kMuted : c::kError);
 
     // Progress: the running upload (with Cancel), else a running Mac paste.
     std::string progress = "No transfer running";
@@ -3675,7 +3686,7 @@ static void paintFilePanel(HWND hwnd) {
         progressColor = c::kText;
     } else if (gFilePullSession && gFilePullSession->pushRunning()) {
         const auto q = gFilePullSession->pushProgress();
-        progress = fu::chipTextReceive(q.files, q.received, q.total) + " to Downloads\\JerisLink";
+        progress = fu::chipTextReceive(q.files, q.received, q.total, gHostWindows) + " to Downloads\\JerisLink";
         progressColor = c::kText;
     }
     overlayText(dc, utf8ToWide(progress), toRECT(l.progress), t.label, progressColor, DT_LEFT | DT_VCENTER);
@@ -3686,7 +3697,7 @@ static void paintFilePanel(HWND hwnd) {
         if (b == fp::Button::OpenFolder)
             panelButton(dc, toRECT(l.openFolder), L"Open folder", gPanelHot == b, focus == b, dpi);
     }
-    const std::string last = fp::lastLine(s.last);
+    const std::string last = fp::lastLine(s.last, gHostWindows);
     const bool lastBad = s.last.kind == fp::LastKind::Failed || s.last.kind == fp::LastKind::MacPermission;
     overlayText(dc, utf8ToWide(last.empty() ? "Nothing sent from this PC yet" : last), toRECT(l.last), t.label,
                 last.empty() ? c::kMuted : (lastBad ? c::kError : c::kText), DT_LEFT | DT_VCENTER);
@@ -3834,7 +3845,7 @@ static void showChannelPaused(uint32_t paused) {
 static void pasteRefusedBusy() {
     gPendingRoots.clear();
     logLine("file.paste=refused reason=busy");
-    fileChipNotice(fu::pasteBusy(), true, 6000);
+    fileChipNotice(fu::pasteBusy(gHostWindows), true, 6000);
 }
 
 // The Mac did not pass Cmd+V to Finder while a transfer runs (NOTICE 0x5D):
@@ -3842,7 +3853,7 @@ static void pasteRefusedBusy() {
 // notice as a refused file paste, so the V is never eaten silently.
 static void pasteRefusedFinder() {
     logLine("file.paste=refused reason=busy_finder source=mac");
-    fileChipNotice(fu::pasteBusy(), true, 6000);
+    fileChipNotice(fu::pasteBusy(gHostWindows), true, 6000);
 }
 
 // Files dropped on the viewer (WM_DROPFILES): send them to the Mac.
@@ -3865,12 +3876,12 @@ static void onFileDrop(HDROP drop) {
     if (host != fp::Host::Full || busy || !gFileSession || !gFileSession->canSend()) {
         logLine(std::string("file.drop=refused reason=") + (busy ? "busy" : "host") +
                 " items=" + std::to_string(roots.size()));
-        fileChipNotice(fp::dropRefused(host, busy), true, 6000);
+        fileChipNotice(fp::dropRefused(host, busy, gHostWindows), true, 6000);
         return;
     }
     if (!gFileSession->startUpload(std::move(roots), readFileTransferMaxMbps(), FileSession::Purpose::Send)) {
         logLine("file.drop=not_started");
-        fileChipNotice(fp::dropFailed(), true, 6000);
+        fileChipNotice(fp::dropFailed(gHostWindows), true, 6000);
         return;
     }
     logLine("file.drop=started items=" + std::to_string(count));
@@ -3972,7 +3983,7 @@ static void sendToServerStop() {
 static void onFileSendDone(const FileSession::UploadProgress& p) {
     using S = FileSession::UploadState;
     if (p.state == S::Done) {
-        fileChipNotice(fp::dropDone(p.filesOk ? p.filesOk : p.files), false, 4000);
+        fileChipNotice(fp::dropDone(p.filesOk ? p.filesOk : p.files, gHostWindows), false, 4000);
         logLine("file.drop=done");
     } else if (p.state == S::Cancelled) {
         fileChipShow(ChipMode::Cancelled, 3000);
@@ -3981,7 +3992,7 @@ static void onFileSendDone(const FileSession::UploadProgress& p) {
         fileChipNotice(fp::dropMacPermission(), true, 10000);
         logLine("file.drop=mac_permission");
     } else {
-        fileChipNotice(fp::dropFailed(), true, 6000);
+        fileChipNotice(fp::dropFailed(gHostWindows), true, 6000);
         logLine("file.drop=failed status=" + std::to_string(p.hostStatus));
     }
 }
@@ -4044,7 +4055,7 @@ static void fileUiDestroy() {
 static void fileUiEndSession() {
     gFileSession = nullptr;
     gFilePullSession = nullptr;
-    gPasteGate = fu::PasteGate{};
+    gPasteGate = fu::PasteGate{gHostWindows ? jl::keymap::kCtrl : jl::keymap::kWin};
     gPendingRoots.clear();
     gLastUploadClipSeq = 0;
     gLastUpload = fp::Last{};
@@ -6348,6 +6359,7 @@ static int appMain(int argc, char** argv) {
             gHostPlatformKnown = false;
             gHoldBack.reset();
             gKeys.setPassthrough(false);
+            gPasteGate.setPasteModifier(jl::keymap::kWin);
             control->setPointerSync(false);
             if (!o.controlEnabled) logLine("control.read_only input=off clipboard=off file=off session=kept");
             // Startup negotiation may traverse a degraded Tailscale/DERP path.
@@ -7880,6 +7892,14 @@ static int runUiSnapshot(const std::wstring& dir, const std::wstring& accentName
         filePanelKey(VK_ESCAPE, 0);
         gOverlaySwallowUp.reset();
     }
+    // H5: the panel with a Windows host's words (Explorer, Ctrl+V, Windows PC).
+    gHostWindows = true;
+    gSendToSetup = fp::SendToSetup::Installed;
+    overlayActivate(ov::Item::Files, "snapshot");
+    snapshotWindow(viewer, dir, L"file-panel-windows-host");
+    filePanelKey(VK_ESCAPE, 0);
+    gOverlaySwallowUp.reset();
+    gHostWindows = false;
     // Every card text fits its box in the real fonts (no clipped line).
     bool panelTextFits = gFilePanel != nullptr && gOverlayTheme.text != nullptr;
     if (panelTextFits) {
@@ -7914,6 +7934,42 @@ static int runUiSnapshot(const std::wstring& dir, const std::wstring& accentName
         for (fp::Host h : {fp::Host::Full, fp::Host::PasteOnly, fp::Host::None, fp::Host::Unknown}) {
             fits(fp::tipLine(h), pl.tip, gOverlayTheme.smallText, true, "tip");
         }
+        // H5: the same cards and tips with a Windows host's words.
+        cardFits(pl.copyPaste, fp::guideHeading(), fp::copyPasteRows(true), "win_card1");
+        cardFits(pl.sendTo, fp::sendToHeading(), fp::sendToRows(fp::SendToSetup::Installed, true, true),
+                 "win_card2_host_push");
+        cardFits(pl.sendTo, fp::sendToHeading(), fp::sendToRows(fp::SendToSetup::StoreMenu, true, true),
+                 "win_card2_store_menu");
+        cardFits(pl.sendTo, fp::sendToHeading(), fp::sendToRows(fp::SendToSetup::StorePackage, false, true),
+                 "win_card2_store");
+        for (fp::Host h : {fp::Host::Full, fp::Host::PasteOnly, fp::Host::None, fp::Host::Unknown}) {
+            fits(fp::tipLine(h, true), pl.tip, gOverlayTheme.smallText, true, "win_tip");
+        }
+        // H5: the Windows host's chip texts fit the chip on one line (the
+        // chip draws one line and would end them with "...").
+        const ChipMode savedChipMode = gChipMode;
+        const auto chipFits = [&](ChipMode m, const std::string& text, const char* what) {
+            gChipMode = m;
+            const ChipLayout cl = chipLayout(fileUiDpi());
+            gChipMode = savedChipMode;
+            fits(text, ov::Rect{cl.text.left, cl.text.top, cl.text.right, cl.text.bottom}, gOverlayTheme.label,
+                 false, what);
+        };
+        chipFits(ChipMode::Pasted, fu::pastedText(120, true), "win_chip_pasted");
+        chipFits(ChipMode::Ready, fu::pasteReadyText(true), "win_chip_ready");
+        chipFits(ChipMode::Failed, fu::pasteFailedText(true), "win_chip_failed");
+        chipFits(ChipMode::Receiving, fu::chipTextReceive(120, 1200000000ull, 4000000000ull, true),
+                 "win_chip_receiving");
+        chipFits(ChipMode::Notice, fu::pasteBusy(true), "win_notice_busy");
+        chipFits(ChipMode::Notice, fp::dropDone(120, true), "win_notice_drop_done");
+        chipFits(ChipMode::Notice, fp::dropFailed(true), "win_notice_drop_failed");
+        for (fp::Host h : {fp::Host::PasteOnly, fp::Host::None, fp::Host::Unknown}) {
+            chipFits(ChipMode::Notice, fp::dropRefused(h, false, true), "win_notice_drop_refused");
+        }
+        chipFits(ChipMode::Notice, fu::receiveFailedText(true), "win_notice_push_failed");
+        chipFits(ChipMode::Notice, fu::pullFailedText(true), "win_notice_pull_failed");
+        // The busy notice is shared with a Mac host (Cmd+V).
+        chipFits(ChipMode::Notice, fu::pasteBusy(false), "notice_busy");
         ReleaseDC(gFilePanel, pdc);
     }
     std::wcout << L"file_panel text_fits=" << panelTextFits << L"\n";

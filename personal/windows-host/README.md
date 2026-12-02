@@ -1,4 +1,4 @@
-# JerisLink Windows host (H1 to H4, dev only)
+# JerisLink Windows host (H1 to H5, dev only)
 
 Phase H1 of the Windows host design (2026-11-27): capture the screen, encode
 H.264 with the Media Foundation software encoder and send it as MR02 to one
@@ -17,10 +17,14 @@ Phase H4: the sound. What Windows plays goes to the viewer as Opus, the
 way the macOS host sends it, and keeps going when the output device
 changes or there is none (see Sound below).
 
-Not in H1 to H4: secure desktop (UAC prompts, lock screen, sign-in screen),
-clipboard, files, NACK/retransmit, ABR, HEVC, hardware encoders,
-service/installer. The viewer's requests for those are refused or ignored
-the way an older macOS host would.
+Phase H5: the clipboard (text both ways) and files: a paste or a send from
+the viewer, a copy in Explorer pasted on the viewer PC, and Explorer's Send
+to (see Clipboard and files below).
+
+Not in H1 to H5: secure desktop (UAC prompts, lock screen, sign-in screen),
+NACK/retransmit, ABR, HEVC, hardware encoders, service/installer. The
+viewer's requests for those are refused or ignored the way an older macOS
+host would.
 
 ## Running (H4)
 
@@ -689,6 +693,187 @@ whether the silent stream runs, how often it was lost or failed to open,
 silence filled while loopback was quiet and captured frames dropped as
 already filled).
 
+## Clipboard and files (H5)
+
+The host answers the viewer's clipboard connection (first frame 0x30) and
+file connection (first frame 0x50) the way the macOS host does, on the
+existing wire: no new message or cap. Logs carry sizes and counts, never
+text or file names.
+
+- Text, both ways: CLIPBOARD_TEXT (0x31), UTF-8, at most 60 KiB, no
+  line-end conversion. Text the viewer sent is not sent back, and the text
+  already on the clipboard when the viewer connects is not sent.
+- Viewer to host, paste: the files stage in
+  `%LOCALAPPDATA%\JerisLinkHost\incoming\t<id>-<tick>\files` and the
+  clipboard gets them as a file copy (CF_HDROP, "Preferred DropEffect"
+  copy), so Ctrl+V in Explorer pastes them. The last paste stays until the
+  next one; staging this host made (see the ledger below) older than a
+  day goes when the host first stages.
+- Viewer to host, send (a drop on the viewer, or Send to on the viewer
+  PC): the files stage in `Downloads\JerisLink\.jlstaging` (hidden, the
+  same volume) and move into `Downloads\JerisLink`, `name (2).ext` on a
+  clash, then the user's own Explorer shows the folder. REVEAL shows it
+  again. The host never opens it itself: it opens the folder again by its
+  path without following a link, as the user, and only if it is still the
+  very folder the send landed in (same volume and file id) asks the
+  desktop's Explorer (the shell's own window, through ShellWindows) to
+  explore it, holding the folder meanwhile so that neither it nor a folder
+  above it can be renamed or replaced. A link, a file, another folder or
+  nothing at that path is refused (`file.send_open=` and
+  `file.reveal=refused reason=link|not_folder|other_folder|missing`).
+  Explorer is asked only when the desktop shell's process runs as the
+  host's user, in the host's session, and not elevated (not High
+  integrity, no administrators group enabled), and only while the desktop
+  window still belongs to that very process; otherwise the open and
+  REVEAL are skipped (`file.send_open=skipped` and `file.reveal=skipped
+  reason=shell_elevated|shell_unverified`) and the files stay where they
+  landed. On the built-in Administrator (Explorer at High) that is
+  always the case. The viewer is not told (no new message or cap).
+- Host to viewer, Explorer copy: copying files in Explorer announces them
+  (OFFER purpose=announce and one ENTRY per item, no data). Bytes move
+  only when the viewer PC pastes, read in order with a SHA-256 per file.
+  A file is served only if it is still the file that was copied (volume,
+  file id, size); links and junctions in a copy are skipped, never walked.
+- Host to viewer, Send to: `JerisLinkHost.exe --install-send-to` (once,
+  as the user) puts "JerisLink" in Explorer's Send to menu. Send to starts
+  `JerisLinkHost.exe --send-to <files>` (not elevated), which asks the
+  running host over `\\.\pipe\JerisLinkHost.SendTo.<user SID>.<session>`;
+  the host pushes the files to the newest live viewer whose file session
+  said `push_service`, one push at a time, and the client shows a dialog
+  only when nothing was sent. Plain files only: a folder or a link is
+  refused.
+- Every file action runs with the user's own unelevated rights, through
+  one user context (`host_user_context.hpp`): the host impersonates a
+  token it makes from its own, admin groups deny-only, no privilege but
+  SeChangeNotifyPrivilege, Medium integrity, the user as owner. Opening,
+  making, renaming and deleting files is then checked against the user's
+  rights below the folder it starts from too, and what lands belongs to
+  the user. If that token cannot be made or entered, the file action
+  fails; it never runs with the host's own rights.
+  `files.user_context token=linked|filtered|none` at start says which:
+  linked (elevated through UAC: the groups of the user's linked token),
+  filtered (no linked token: the built-in Administrator, UAC off, or not
+  elevated; made the same way from the host's own token), none (file
+  actions refused).
+- No-follow primitives (`host_fs_win.cpp`): below the user's folder, each
+  name is opened relative to an open folder handle with
+  FILE_OPEN_REPARSE_POINT, so a junction, symlink or mount point is
+  refused or deleted as itself, never followed. A full path the user chose
+  (an Explorer copy, a Send to item) is walked the same way from its drive
+  or share root: a reparse point anywhere on the way is refused (a
+  OneDrive placeholder folder too), and an announced file is served only
+  if it opens, that way, as the same file. Names from the viewer go
+  through the viewer's own rules (`../windows-client/file_path_safety.hpp`:
+  no `..`, no absolute path or drive, no `\`, no `:` so no alternate data
+  stream, no CON, NUL, COM1 and the rest). Nothing is written over an
+  existing name: files are created new and renames never replace. Every
+  landed file gets Mark of the Web (`Zone.Identifier`, ZoneId=3).
+- Staging is held open while in use with no delete sharing, so nothing
+  can rename it away and put another folder under its name, and it is
+  removed only through that handle (cancel, failure, the paste before the
+  kept one). Each staging folder the host makes goes into a ledger next to
+  it (`.jlledger-<16 hex from the key>`, hidden: name, volume, file id,
+  time and an HMAC-SHA256 of those and of the ledger's own folder). The
+  key is the host's: the elevated host keeps it in
+  `HKLM\SOFTWARE\JerisLinkHost\Ledger` (value `Key`) and uses it only
+  while that key is owned by Administrators or SYSTEM, its DACL allows
+  nobody else (deny entries aside), and the user context cannot open it
+  at all; otherwise (not elevated, or the key is not as it must be) the
+  key is this run's own. Hosts load the key one at a time (a machine-wide
+  mutex, `Global\JerisLinkHost.LedgerKey:SOFTWARE/JerisLinkHost/Ledger`,
+  owned by Administrators with a DACL of Administrators and SYSTEM only):
+  the first to find no value writes one and reads it back, every other
+  host reads that value, and each uses what the registry holds, so two
+  hosts started at once (before either has the port) sign with the same
+  key. A mutex under that name made by anybody else is not waited on, and
+  one still held after 10 s is given up on: the key is then this run's
+  own. `files.ledger_key=machine|run [made=first] [why=...]` at start says
+  which (`made=first`: this host wrote the machine key;
+  `why=untrusted_owner|untrusted_dacl|lock_untrusted_owner|lock_untrusted_dacl|lock_timeout|open err=...`).
+  With a run key nothing is written to a ledger and no ledger is read or
+  changed (`file.ledger=kept reason=run_key`): the lines signed with the
+  machine key stay as they are, and what they list is swept once the
+  machine key is back; staging of that run is still removed through its
+  handle, and one a crash leaves behind is not swept. A line
+  that does not verify (written or edited by a program, copied from
+  another ledger, signed with another key, or of r2's unsigned format) is
+  dropped without anything being opened for it. When the host first
+  stages, it removes only what a verified line lists that still opens,
+  without following a link, as the very folder recorded (same volume and
+  file id), is older than a day and is not the kept paste; a line whose
+  name is gone or is now another folder or a link is dropped and the
+  folder left alone. A folder the ledger does not list is never removed.
+  The ledger itself is used only as the very file the host made for this
+  folder. It is made under a temporary name with a first line of its own
+  (`jlledger2`, the file's own volume and file id, and an HMAC-SHA256 with
+  the key over those and the folder's) and renamed into place, never over
+  anything there; before every append or rewrite the host opens it, holds
+  it (read sharing only) and checks that line against the file it has
+  open. A link, a folder, a file being deleted, a file with a second name
+  (a hard link, which would let the host write into another file), or a
+  file whose first line does not fit (a plain file put under the name, a
+  byte copy of the ledger, another folder's ledger moved here) is refused
+  and left exactly as it is
+  (`file.ledger=refused reason=link|folder|deleting|links|other_file`),
+  and then nothing is staged. The r3 ledger (`.jlledger`) is no longer
+  read: its staging folders stay until removed by hand.
+- The clipboard is opened with the host's own message-only window
+  (class `JerisLinkHostClipboard`, on one thread), so after
+  EmptyClipboard the host's window owns what it writes.
+- The Send to pipe checks both ends. The host makes the pipe owned by
+  Administrators and takes a request only when the client is in the
+  host's session (as Windows reports it for the pipe, and in the client's
+  token) and its token's user is the host's user; anything else gets
+  `not_trusted` and `sendto.refused reason=client`. `--send-to` talks only
+  to a pipe in its own session, owned by Administrators or SYSTEM (an
+  unelevated program cannot make that, so not one that took the name
+  first) whose server process runs this very exe.
+
+Limits in H5:
+
+- The viewer holds Ctrl+V for a Windows host (HOST_INFO said Windows; a
+  Mac host keeps Cmd+V): with new files on the viewer PC's clipboard it
+  uploads them (kPaste), and once the host has set CF_HDROP it sends the
+  Ctrl+V on, within 3 s, else its chip says "Ready, press Ctrl+V again".
+  A Ctrl+V with new files is eaten while a transfer runs. Text Ctrl+V,
+  Ctrl+V with Shift, Alt or Win as well (Ctrl+Shift+V, Ctrl+Alt+V for
+  AltGr, Ctrl+Win+V), Win+V, Shift+Insert and right-click Paste are never
+  held and go through as they are, also while a paste is held or a
+  transfer runs, so a file paste does not start from those. While a press
+  is held or refused, only that press's repeats and key-up and a new
+  Ctrl+V are eaten: Ctrl let go and then a plain V, or Win+V, goes
+  through. That rule is for a Windows host only: for a Mac host every V
+  press is eaten while a Cmd+V is held or refused, as before H5. No host
+  change.
+- Until H7 the host runs elevated in the user's session, started by hand.
+  The user-rights token is made by the host, not taken from Windows (a
+  process without SeTcbPrivilege gets the linked token only for
+  identification). With the built-in Administrator or UAC off it is
+  made from the host's own token (filtered), so file actions there are
+  refused what only administrators may do; Explorer itself then runs as
+  the user's shell runs (on such an account, High integrity), so a send
+  is not opened and REVEAL does nothing there (`reason=shell_elevated`).
+- No NOTICE paste_busy: the host does not hold Ctrl+V in Explorer while a
+  transfer runs (the macOS host does for Cmd+V in Finder).
+- Send to is a console program: a console window may flash briefly.
+
+`stats.files` (once a second, only when a count moved): clipboard
+sessions, text sent and received, file sessions and refusals, uploads and
+failures, bytes in, announces, pulls, pushes, bytes out, Send to requests.
+Other lines: `clipboard.session=open|closed`, `clipboard.tx|rx bytes=...`,
+`file.session=open|closed|refused`, `file.upload=accepted|done|failed|
+cancelled|rejected`, `file.announce`, `file.pull`, `file.push`,
+`file.push_route`, `file.stage` (`swept where=... removed=... dropped=...
+unverified=... failed=...`, `refused reason=user_may_not_write`,
+`cleanup_failed`), `file.ledger` (`refused [where=...] reason=...`,
+`kept where=... reason=run_key|none_key`, `failed transfer=...`),
+`file.send_open=ok|skipped reason=shell_...|<reason>`,
+`file.reveal=ok|unknown|none|skipped|refused reason=...`,
+`file.open_folder=failed step=... hr=...` (`step=shell_changed`: the
+desktop shell is no longer the process that was checked),
+`files.user_context`, `files.ledger_key`, `sendto.pipe=on|off`,
+`sendto.request items=... result=...`, `sendto.refused reason=client`.
+
 ## Build
 
 ```
@@ -696,11 +881,75 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 build\Release\JerisLinkHostTest.exe
 build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
+build\Release\JerisLinkHostFileTest.exe
 build\Release\JerisLinkHost.exe --audio-probe 3
 ```
 
 The build compiles the vendored libopus (`../third_party/opus`) the same
 way the viewer does.
+
+`JerisLinkHostFileTest` (H5) runs the upload receiver (paste and send,
+bad names, folded duplicates, wrong hash, cancel, a takeover at landing),
+the announcer (in-order reads, a gap, a file that grew or is gone) and
+the Send to broker and sender (no viewer, old viewer, busy, takeover,
+timeout) against an in-memory disk. On Windows it then works in a fresh
+folder under `%TEMP%` with the clipboard and Explorer injected: names the
+rules refuse, a junction refused by the primitives and skipped by an
+Explorer copy, no write or rename over an existing name, a paste and two
+sends (`r (2).txt`), Mark of the Web, a junction planted as the send
+staging refused, a file swapped after the copy not served, Send to items
+(a folder, a junction, a relative or missing path refused), and BCrypt
+SHA-256. With the very user context the host uses (never the process's
+own token; it checks the kind against the process's elevation type and,
+inside it, no administrator, Medium at most, no privilege but
+SeChangeNotifyPrivilege): a send into a folder only administrators may
+add to is refused and what lands belongs to the user; staging cannot be
+renamed away while held and goes through its handle; the ledger sweep
+removes only its own folder, leaving one put under the name, a junction,
+a folder it never recorded, and the folders of lines it did not sign for
+this ledger with its key (a made-up mac, an unsigned line, another key,
+a line moved from another ledger); a hard-linked ledger is refused and
+its other file left as it was; a plain file, a byte copy of the ledger,
+another folder's ledger or a folder under the ledger's name is refused
+by the sweep and by staging, keeps every byte and its file id, and the
+real ledger renamed back is used again; with a run key or no key the
+machine key's ledger is left byte for byte and no ledger is made, and
+the machine key sweeps it later; the key's owner and DACL are checked
+(SDDL cases, and elevated, real keys under a scratch
+`HKLM\SOFTWARE\JerisLinkHostTest\<pid>` that the test removes: a key
+readable by Users or Everyone, owned by the user, or widened after it was
+made is not used and its value is not written or changed); elevated, the
+first use of a key loaded at once by 6 threads and 3 processes of the
+test (12 rounds, under `HKLM\SOFTWARE\JerisLinkHostTest\<pid>-race`,
+removed) has one writer and every one of them gets the value the
+registry holds; a held key mutex times out to a run key and a mutex
+Everyone may use is not waited on, neither writing the key; elevated, the
+ledger key is the machine's and the user context cannot open it; the
+shell check (no token, another user or session: unverified; elevated:
+elevated; the desktop shell as the host asks, never yes while
+impersonating) and a skipped send and REVEAL (the file lands, nothing is
+opened); a send folder is shown only while
+it is that folder and held (swapped for a junction, a file or another
+folder, or gone: refused); a junction anywhere on a copied path or Send
+to item is refused, also when swapped in after the copy; a file only
+administrators may read is refused; the Send to pipe answers only a
+client it trusts and the client refuses a pipe the user owns. Elevated,
+the test writes the host's own ledger key in
+`HKLM\SOFTWARE\JerisLinkHost\Ledger` if there is none yet. The clipboard
+owner window is checked without touching the clipboard. By hand:
+`--clipboard` checks the real clipboard (it puts the text back),
+`--reveal` lands three sends and lists the shell's windows: one the host's
+own way (opened and revealed only when the desktop shell is fit, else
+both skipped and no window), one told another process than the shell
+(`step=shell_changed`, no window), and one told the desktop shell's own
+pid (the folder's window must be explorer.exe's; it closes it), `--keep`
+leaves the test folder, `--pipe-raw <pipe> <path>` and `--ask-host <pipe>
+<path>` send one request (from another session, the running host must
+answer `not_trusted`). The portable part builds and runs on Linux:
+
+```
+c++ -std=c++20 -o host_file_test host_file_test.cpp && ./host_file_test
+```
 
 `JerisLinkHostTest` checks the wire formats against the viewer's own
 parsers (`../windows-client/video_receiver.hpp`, `h264_nal_summary.hpp`,
