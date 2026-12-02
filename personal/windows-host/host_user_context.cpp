@@ -92,7 +92,6 @@ struct Active {
 
 SelfContext::~SelfContext() {
     if (impersonate_) CloseHandle(impersonate_);
-    if (check_) CloseHandle(check_);
 }
 
 std::wstring SelfContext::knownFolder(const KNOWNFOLDERID& id) {
@@ -125,12 +124,9 @@ void SelfContext::build() {
         if (GetTokenInformation(self.h, TokenLinkedToken, &lt, sizeof(lt), &got)) linked.h = lt.LinkedToken;
         if (!linked.h) return fail("linked_token");   // elevated, but the user's own token cannot be seen
     }
-    if (!linked.h && filter_ != Filter::Force) {
-        // Not split: the host's own token is the user's.
-        if (DuplicateToken(self.h, SecurityIdentification, &check_)) kind_ = "own";
-        else fail("duplicate_own");
-        return;
-    }
+    // Not split (no linked token: UAC off, the built-in Administrator, or
+    // not elevated): the same is made from the host's own token, never the
+    // host's token itself.
 
     // Groups: deny-only what the linked token has deny-only or lacks, and
     // the admin groups.
@@ -250,8 +246,8 @@ bool SelfContext::run(const std::function<void()>& f) {
     {
         std::lock_guard<std::mutex> g(m_);
         if (!tried_) build();
-        if (!impersonate_ && !check_) return false;   // none
-        token = impersonate_;                           // nullptr for "own": run as the process
+        if (!impersonate_) return false;   // none: never run as the process
+        token = impersonate_;
     }
     ThreadTokenSwap swap;
     if (!swap.to(token)) return false;
@@ -265,7 +261,7 @@ bool SelfContext::may(HANDLE h, ACCESS_MASK want) {
     {
         std::lock_guard<std::mutex> g(m_);
         if (!tried_) build();
-        token = impersonate_ ? impersonate_ : check_;
+        token = impersonate_;
     }
     if (!token || !h) return false;
     PSECURITY_DESCRIPTOR sd = nullptr;

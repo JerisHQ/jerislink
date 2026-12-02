@@ -10,17 +10,23 @@
 // "name (2).ext"; a file swapped after the copy is not served; a landed
 // file carries Zone.Identifier. The clipboard and Explorer are injected:
 // nothing here touches the real clipboard or opens a window.
-// Windows, the user's rights (SelfContext::Filter::Force stands in for an
-// unelevated user: medium integrity, admin groups deny-only): a folder or
-// file only administrators may write or read is refused, what lands belongs
-// to the user; staging is removed only through its own handle and the
-// ledger; a junction anywhere on a copied path is refused; the Send to pipe
-// checks both ends.
+// Windows, the user's rights, with the very context the host uses
+// (SelfContext: "filtered" on the built-in Administrator, with UAC off and
+// when not elevated, "linked" with UAC on; never the host's own token): a
+// folder or file only administrators may write or read is refused, what
+// lands belongs to the user; staging is removed only through its own handle
+// and a ledger line the host signed; a hard-linked ledger is refused; a
+// junction anywhere on a copied path is refused; a send folder swapped
+// before it is shown is not opened; the Send to pipe checks both ends.
 //
 // Modes (Windows): --keep leaves this run's folder under %TEMP%;
 // --clipboard checks the real clipboard (it overwrites it, then puts the
 // text back); --pipe-raw <pipe> <path> sends one request with no checks of
-// the server; --ask-host <pipe> <path> asks as "--send-to" does.
+// the server; --ask-host <pipe> <path> asks as "--send-to" does; --reveal
+// lands a send in a fresh folder under %TEMP% with nothing injected, so the
+// user's shell is asked to show it (a window opens on the desktop), then
+// lists the shell's windows with the process showing each and its
+// integrity level, and closes the one it opened.
 
 #include "host_files.hpp"
 #ifdef _WIN32
@@ -28,8 +34,12 @@
 #include "host_files_win.hpp"
 
 #include <aclapi.h>
+#include <exdisp.h>
 #include <sddl.h>
+#include <servprov.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #endif
 
 #include <algorithm>
@@ -39,6 +49,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1053,6 +1064,39 @@ std::wstring processUserSid() {
     return s;
 }
 
+// This process's elevation type and whether it is the built-in
+// Administrator (RID 500).
+const char* processElevationType() {
+    HANDLE t = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return "unknown";
+    TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+    DWORD got = 0;
+    const bool ok = GetTokenInformation(t, TokenElevationType, &type, sizeof(type), &got);
+    CloseHandle(t);
+    if (!ok) return "unknown";
+    return type == TokenElevationTypeFull ? "full" : type == TokenElevationTypeLimited ? "limited" : "default";
+}
+
+bool processIsRid500() {
+    const std::wstring sid = processUserSid();
+    const size_t cut = sid.find_last_of(L'-');
+    return cut != std::wstring::npos && sid.substr(cut + 1) == L"500";
+}
+
+// The host process's own token, as r1 and r2 used it when there was no
+// linked token (the built-in Administrator, UAC off). Never the host's: it
+// only shows what the user context refuses.
+class ProcessContext final : public jlh::UserContext {
+public:
+    const char* name() const override { return "process"; }
+    bool run(const std::function<void()>& f) override {
+        f();
+        return true;
+    }
+    std::wstring knownFolder(const KNOWNFOLDERID&) override { return {}; }
+    bool may(HANDLE, ACCESS_MASK) override { return true; }
+};
+
 // A folder or file made with the security descriptor `sddl`.
 bool makeDirSddl(const std::wstring& path, const std::wstring& sddl) {
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -1133,15 +1177,68 @@ fw::DiskConfig quietConfig(const std::wstring& incoming, const std::wstring& sen
     return c;
 }
 
+// The kinds the host's context may be: never the host's own token.
+bool userKind(jlh::SelfContext& c) {
+    const std::string k = c.tokenKind();
+    return k == "filtered" || k == "linked";
+}
+
+// r3 Point 1: the context the host uses is never the host's own token. With
+// no linked token (the built-in Administrator, UAC off, not elevated) it is
+// made from the host's token ("filtered"); inside run() the thread's token
+// is no administrator, Medium at most, with no privilege but
+// SeChangeNotifyPrivilege enabled.
+void testContextToken() {
+    jlh::SelfContext user;
+    const std::string kind = user.tokenKind();
+    const char* type = processElevationType();
+    std::printf("  (process: elevated=%d elevation_type=%s rid500=%d; user context token=%s%s%s)\n", int(gElevated),
+                type, int(processIsRid500()), kind.c_str(), user.failure().empty() ? "" : " failed=",
+                user.failure().c_str());
+    CHECK(kind == (std::string(type) == "full" ? "linked" : "filtered"));
+    bool admin = true, read = false;
+    DWORD level = 0xFFFFFFFF, others = 0xFFFFFFFF;
+    CHECK(user.run([&] {
+        HANDLE t = nullptr;
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) return;
+        uint8_t adminsBuf[SECURITY_MAX_SID_SIZE];
+        DWORD n = sizeof(adminsBuf);
+        BOOL member = TRUE;
+        if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminsBuf, &n) &&
+            CheckTokenMembership(nullptr, adminsBuf, &member))
+            admin = member != FALSE;
+        std::vector<uint8_t> il(256), pv(4096);
+        DWORD got = 0;
+        if (GetTokenInformation(t, TokenIntegrityLevel, il.data(), DWORD(il.size()), &got)) {
+            PSID s = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid;
+            level = *GetSidSubAuthority(s, *GetSidSubAuthorityCount(s) - 1);
+        }
+        if (GetTokenInformation(t, TokenPrivileges, pv.data(), DWORD(pv.size()), &got)) {
+            const auto* p = reinterpret_cast<const TOKEN_PRIVILEGES*>(pv.data());
+            LUID change{};
+            LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME, &change);
+            others = 0;
+            for (DWORD i = 0; i < p->PrivilegeCount; ++i) {
+                const LUID& l = p->Privileges[i].Luid;
+                if ((p->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) &&
+                    !(l.LowPart == change.LowPart && l.HighPart == change.HighPart))
+                    ++others;
+            }
+        }
+        read = true;
+        CloseHandle(t);
+    }));
+    std::printf("  (inside the user context: administrator=%d integrity=0x%lx other_enabled_privileges=%lu)\n",
+                int(admin), (unsigned long)level, (unsigned long)others);
+    CHECK(read && !admin && level <= SECURITY_MANDATORY_MEDIUM_RID && others == 0);
+}
+
 // Point 2: every file action of an upload runs with the user's rights,
 // below the folder it starts from too.
 void testUserRights() {
-    jlh::SelfContext filtered(jlh::SelfContext::Filter::Force);
-    const std::string kind = filtered.tokenKind();
-    std::printf("  (filtered context token=%s%s%s, elevated=%d)\n", kind.c_str(), filtered.failure().empty() ? "" : " failed=",
-                filtered.failure().c_str(), int(gElevated));
-    CHECK(kind == "filtered");
-    if (kind != "filtered") return;
+    jlh::SelfContext user;
+    CHECK(userKind(user));
+    if (!userKind(user)) return;
     const std::wstring sid = processUserSid();
     CHECK(!sid.empty());
     std::vector<std::string> log;
@@ -1156,7 +1253,7 @@ void testUserRights() {
     const fw::DiskConfig roConfig = quietConfig(gRoot + L"\\inc", ro);
     {
         fw::Memory mem;
-        fw::Disk disk(filtered, mem, roConfig, [] { return true; }, logTo);
+        fw::Disk disk(user, mem, roConfig, [] { return true; }, logTo);
         jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
         const auto out = upload(rx, 201, wire::purpose::kSend, "u.txt", "user");
         const auto* r = find<wire::Reply>(out);
@@ -1164,19 +1261,19 @@ void testUserRights() {
         CHECK(!exists(ro + L"\\u.txt"));
         CHECK(namesIn(ro + L"\\.jlstaging").empty());
     }
-    // The host's own elevated token writes there (what r1 did below the
-    // folder it checked): only where the host's token is not the user's.
-    jlh::SelfContext own;
-    if (gElevated && std::string(own.tokenKind()) == "own") {
+    // The host's own elevated token writes there: what r1 and r2 did with no
+    // linked token (win01's built-in Administrator).
+    if (gElevated) {
+        ProcessContext proc;
         fw::Memory mem;
-        fw::Disk disk(own, mem, roConfig, [] { return true; }, nullptr);
+        fw::Disk disk(proc, mem, roConfig, [] { return true; }, nullptr);
         jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
         const auto out = upload(rx, 203, wire::purpose::kSend, "u.txt", "admin");
         const auto* res = find<wire::Result>(out);
         CHECK(res && res->status == wire::status::kOk);
         CHECK(readFileW(ro + L"\\u.txt") == std::optional<std::string>("admin"));
     } else {
-        std::printf("  (elevated contrast skipped: elevated=%d own=%s)\n", int(gElevated), own.tokenKind());
+        std::printf("  (elevated contrast skipped: not elevated)\n");
     }
 
     // What lands belongs to the user.
@@ -1184,7 +1281,7 @@ void testUserRights() {
     CHECK(CreateDirectoryW(mine.c_str(), nullptr));
     {
         fw::Memory mem;
-        fw::Disk disk(filtered, mem, quietConfig(gRoot + L"\\inc", mine), [] { return true; }, logTo);
+        fw::Disk disk(user, mem, quietConfig(gRoot + L"\\inc", mine), [] { return true; }, logTo);
         jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
         const auto out = upload(rx, 205, wire::purpose::kSend, "o.txt", "owned");
         const auto* res = find<wire::Result>(out);
@@ -1287,6 +1384,74 @@ void testStagingLedger() {
             CloseHandle(h);
         }
     }
+    // r3: a line is used only when the host signed it, for this ledger, with
+    // its key. Each folder below is real, at its name with the very id its
+    // line gives, and two days old by its line: all would go if the line
+    // were taken.
+    const auto idOf = [](const std::wstring& path) {
+        fsw::FileId id;
+        fsw::Handle h = fsw::openRoot(path);
+        CHECK(h && fsw::fileIdOf(h.get(), id));
+        return id;
+    };
+    const auto idText = [](const fsw::FileId& id) {
+        char t[64];
+        std::snprintf(t, sizeof(t), "%016llx\t", (unsigned long long)id.volume);
+        std::string s = t;
+        for (int i = 0; i < 16; ++i) {
+            std::snprintf(t, sizeof(t), "%02x", id.id[i]);
+            s += t;
+        }
+        return s;
+    };
+    const auto appendLedger = [&](const std::string& text) {
+        HANDLE h = CreateFileW((inc + L"\\.jlledger").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        if (h == INVALID_HANDLE_VALUE) return;
+        DWORD wrote = 0;
+        CHECK(WriteFile(h, text.data(), DWORD(text.size()), &wrote, nullptr) && wrote == text.size());
+        CloseHandle(h);
+    };
+    {
+        // Written by a user program with the right id: once with a made-up
+        // mac, once in r2's format (no mac).
+        CHECK(CreateDirectoryW((inc + L"\\t4-400").c_str(), nullptr));
+        CHECK(writeFileW(inc + L"\\t4-400\\x.txt", "x"));
+        const std::string line = "t4-400\t" + idText(idOf(inc + L"\\t4-400")) + "\t" + std::to_string(clock);
+        appendLedger(line + "\t" + std::string(64, '0') + "\n" + line + "\n");
+    }
+    {
+        // Signed, but with another key (another machine's or run's).
+        fw::DiskConfig other = c;
+        other.ledgerKey = fw::LedgerKey{};
+        other.ledgerKey->bytes.fill(0x5a);
+        other.ledgerKey->source = "machine";
+        fw::Memory mem;
+        fw::Disk dOther(user, mem, other, [] { return true; }, nullptr);
+        fsw::Handle h = fsw::dir(base.get(), L"t6-600", fsw::Make::Create);
+        fsw::FileId id;
+        CHECK(h && fsw::fileIdOf(h.get(), id) && dOther.record(base.get(), L"t6-600", id));
+        h.reset();
+        CHECK(writeFileW(inc + L"\\t6-600\\x.txt", "x"));
+    }
+    {
+        // Signed by this host with its key, for another ledger: the line
+        // and its folder moved here from there.
+        const std::wstring inc6 = gRoot + L"\\inc6";
+        CHECK(CreateDirectoryW(inc6.c_str(), nullptr));
+        fsw::Handle base6 = fsw::openRoot(inc6);
+        fsw::Handle h = base6 ? fsw::dir(base6.get(), L"t5-500", fsw::Make::Create) : fsw::Handle();
+        fsw::FileId id;
+        CHECK(h && fsw::fileIdOf(h.get(), id) && d1.record(base6.get(), L"t5-500", id));
+        h.reset();
+        CHECK(writeFileW(inc6 + L"\\t5-500\\x.txt", "x"));
+        CHECK(MoveFileW((inc6 + L"\\t5-500").c_str(), (inc + L"\\t5-500").c_str()));
+        CHECK(idOf(inc + L"\\t5-500").volume == id.volume);
+        const auto there = readFileW(inc6 + L"\\.jlledger");
+        CHECK(there && there->find("t5-500\t") == 0);
+        if (there) appendLedger(*there);
+    }
 
     // Two days later, the next run (the sweep runs once per run).
     clock += 2 * 86400;
@@ -1308,14 +1473,19 @@ void testStagingLedger() {
     CHECK(exists(inc + L"\\t3-300-old\\x.txt"));
     CHECK(exists(inc + L"\\t99-1\\d.txt"));
     CHECK(exists(inc + L"\\" + kept + L"\\files\\k.txt"));   // held by the first run
-    // t1-100 removed; t301 (gone), t2-200 (another folder), t3-300 (a link)
-    // and the forged t99-1 line dropped from the ledger.
-    CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=4 failed=0"));
+    CHECK(exists(inc + L"\\t4-400\\x.txt"));
+    CHECK(exists(inc + L"\\t5-500\\x.txt"));
+    CHECK(exists(inc + L"\\t6-600\\x.txt"));
+    // t1-100 removed; t301 (gone), t2-200 (another folder) and t3-300 (a
+    // link) dropped; the lines of t99-1, t4-400 (twice), t5-500 and t6-600
+    // do not verify and are dropped unopened.
+    CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=3 unverified=5 failed=0"));
     const auto ledger = readFileW(inc + L"\\.jlledger");
     CHECK(ledger && ledger->find(fsw::narrow(kept)) != std::string::npos);
     CHECK(ledger && ledger->find("t1-100") == std::string::npos && ledger->find("t2-200") == std::string::npos &&
           ledger->find("t3-300") == std::string::npos && ledger->find("t99-1") == std::string::npos &&
-          ledger->find("..") == std::string::npos);
+          ledger->find("t4-400") == std::string::npos && ledger->find("t5-500") == std::string::npos &&
+          ledger->find("t6-600") == std::string::npos && ledger->find("..") == std::string::npos);
 
     // Once the first run has let go of its paste (as a host that quit), a
     // later run sweeps it.
@@ -1328,18 +1498,18 @@ void testStagingLedger() {
     }
     printLog(log);
     CHECK(!exists(inc + L"\\" + kept));
-    CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=0 failed=0"));
+    CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=0 unverified=0 failed=0"));
     CHECK(exists(inc + L"\\t99-1\\d.txt"));
+    CHECK(exists(inc + L"\\t4-400\\x.txt") && exists(inc + L"\\t5-500\\x.txt") && exists(inc + L"\\t6-600\\x.txt"));
 
     // Removal runs with the user's rights: a folder only administrators may
     // delete, put inside a cancelled staging, stays.
-    jlh::SelfContext filtered(jlh::SelfContext::Filter::Force);
-    if (gElevated && std::string(filtered.tokenKind()) == "filtered") {
+    if (gElevated && userKind(user)) {
         const std::wstring inc5 = gRoot + L"\\inc5";
         CHECK(CreateDirectoryW(inc5.c_str(), nullptr));
         fw::Memory mem;
         log.clear();
-        fw::Disk d4(filtered, mem, quietConfig(inc5, gRoot + L"\\send"), [] { return true; }, logTo);
+        fw::Disk d4(user, mem, quietConfig(inc5, gRoot + L"\\send"), [] { return true; }, logTo);
         uint8_t status = 0;
         auto stg = d4.begin(311, wire::purpose::kPaste, {}, status);
         CHECK(stg != nullptr);
@@ -1355,6 +1525,119 @@ void testStagingLedger() {
     } else {
         std::printf("  (user-rights removal skipped: elevated=%d)\n", int(gElevated));
     }
+}
+
+// r3 Point 2: the ledger key. Elevated, it is the machine's, kept in HKLM
+// where the user context cannot open it at all; not elevated it is this
+// run's own.
+void testLedgerKey() {
+    jlh::SelfContext user;
+    const fw::LedgerKey& key = fw::ledgerKey(user);
+    std::printf("  (ledger key source=%s%s%s)\n", key.source.c_str(), key.why.empty() ? "" : " why=", key.why.c_str());
+    CHECK(&fw::ledgerKey(user) == &key);   // one key for the run
+    if (!gElevated) {
+        CHECK(key.source == "run");
+        return;
+    }
+    CHECK(key.source == "machine");
+    if (key.source != "machine") return;
+    const wchar_t* path = L"SOFTWARE\\JerisLinkHost\\Ledger";
+    LSTATUS asUser = ERROR_SUCCESS;
+    CHECK(user.run([&] {
+        HKEY u = nullptr;
+        asUser = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, MAXIMUM_ALLOWED, &u);
+        if (u) RegCloseKey(u);
+    }));
+    CHECK(asUser == ERROR_ACCESS_DENIED);
+    HKEY h = nullptr;
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &h) == ERROR_SUCCESS);
+    if (!h) return;
+    uint8_t stored[32] = {};
+    DWORD type = 0, size = sizeof(stored);
+    CHECK(RegQueryValueExW(h, L"Key", nullptr, &type, stored, &size) == ERROR_SUCCESS && type == REG_BINARY &&
+          size == sizeof(stored) && std::memcmp(stored, key.bytes.data(), sizeof(stored)) == 0);
+    SecureZeroMemory(stored, sizeof(stored));
+    RegCloseKey(h);
+}
+
+// r3 Point 2: a ledger that is a second name of another file (a hard link)
+// is neither read nor written, and nothing is staged without it.
+void testLedgerLink() {
+    const std::wstring inc7 = gRoot + L"\\inc7";
+    CHECK(CreateDirectoryW(inc7.c_str(), nullptr));
+    CHECK(writeFileW(gRoot + L"\\target7.txt", "target"));
+    CHECK(CreateHardLinkW((inc7 + L"\\.jlledger").c_str(), (gRoot + L"\\target7.txt").c_str(), nullptr));
+    jlh::SelfContext user;
+    std::vector<std::string> log;
+    fw::Memory mem;
+    fw::Disk d(user, mem, quietConfig(inc7, gRoot + L"\\send"), [] { return true; },
+               [&log](const std::string& s) { log.push_back(s); });
+    CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
+    uint8_t status = 0;
+    auto stg = d.begin(701, wire::purpose::kPaste, {}, status);
+    CHECK(stg == nullptr);
+    printLog(log);
+    CHECK(logHas(log, "file.ledger=refused where=incoming reason=links"));
+    CHECK(logHas(log, "file.ledger=refused reason=links"));
+    CHECK(readFileW(gRoot + L"\\target7.txt") == std::optional<std::string>("target"));
+    CHECK(startingWith(namesIn(inc7), L"t701-").empty());
+}
+
+// r3 Point 3: a send folder is shown only while it is still the folder the
+// send landed in, opened again without following a link and held so that
+// neither it nor a folder above it can be renamed while it is shown.
+void testReveal() {
+    const std::wstring up = gRoot + L"\\up6", send = up + L"\\send6";
+    CHECK(CreateDirectoryW(up.c_str(), nullptr) && CreateDirectoryW(send.c_str(), nullptr));
+    jlh::SelfContext user;
+    std::vector<std::string> log;
+    std::vector<std::wstring> opened;
+    bool heldSend = true, heldUp = true;
+    fw::DiskConfig c = quietConfig(gRoot + L"\\inc", send);
+    c.openFolder = [&](const std::wstring& f) {
+        opened.push_back(f);
+        heldSend = heldSend && !MoveFileW(send.c_str(), (gRoot + L"\\send6-moved").c_str());
+        heldUp = heldUp && !MoveFileW(up.c_str(), (gRoot + L"\\up6-moved").c_str());
+    };
+    fw::Memory mem;
+    fw::Disk disk(user, mem, c, [] { return true; }, [&log](const std::string& s) { log.push_back(s); });
+    jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
+    const auto out = upload(rx, 601, wire::purpose::kSend, "r.txt", "reveal");
+    const auto* res = find<wire::Result>(out);
+    CHECK(res && res->status == wire::status::kOk);
+    CHECK(logHas(log, "file.send_open=ok transfer=601"));
+    CHECK(opened.size() == 1);
+    if (opened.size() == 1) CHECK(readFileW(opened[0] + L"\\r.txt") == std::optional<std::string>("reveal"));
+    const auto revealIs = [&](uint32_t transfer, const std::string& expect) {
+        log.clear();
+        disk.reveal(transfer);
+        printLog(log);
+        CHECK(logHas(log, expect));
+    };
+    revealIs(601, "file.reveal=ok transfer=601");
+    CHECK(opened.size() == 2);
+    CHECK(heldSend && heldUp && !exists(gRoot + L"\\send6-moved") && !exists(gRoot + L"\\up6-moved"));
+    // Not held otherwise: swapped for a junction to it.
+    CHECK(MoveFileW(send.c_str(), (up + L"\\send6-real").c_str()));
+    CHECK(makeJunction(send, up + L"\\send6-real"));
+    revealIs(601, "file.reveal=refused transfer=601 reason=link");
+    // A file under the name.
+    CHECK(RemoveDirectoryW(send.c_str()));
+    CHECK(exists(up + L"\\send6-real\\r.txt"));
+    CHECK(writeFileW(send, "file"));
+    revealIs(601, "file.reveal=refused transfer=601 reason=not_folder");
+    // Another folder under the name.
+    CHECK(DeleteFileW(send.c_str()) && CreateDirectoryW(send.c_str(), nullptr));
+    revealIs(601, "file.reveal=refused transfer=601 reason=other_folder");
+    // Nothing there.
+    CHECK(RemoveDirectoryW(send.c_str()));
+    revealIs(601, "file.reveal=refused transfer=601 reason=missing");
+    CHECK(opened.size() == 2);
+    // The folder back: shown again; an unknown transfer gets the last send.
+    CHECK(MoveFileW((up + L"\\send6-real").c_str(), send.c_str()));
+    revealIs(601, "file.reveal=ok transfer=601");
+    revealIs(999, "file.reveal=unknown transfer=999");
+    CHECK(opened.size() == 4);
 }
 
 // Point 4: a copied path or Send to item is walked from its root, every
@@ -1399,19 +1682,20 @@ void testPathWalk() {
 
     // With the user's rights: a file only administrators may read is
     // refused, the open itself denied.
-    jlh::SelfContext filtered(jlh::SelfContext::Filter::Force);
-    if (gElevated && std::string(filtered.tokenKind()) == "filtered") {
+    if (gElevated && userKind(user)) {
+        ProcessContext proc;
         CHECK(CreateDirectoryW((gRoot + L"\\adm2").c_str(), nullptr));
         const std::wstring secret = gRoot + L"\\adm2\\secret.txt";
         CHECK(makeFileSddl(secret, L"D:P(A;;FA;;;BA)(A;;FA;;;SY)", "secret"));
-        CHECK(fw::buildManifest(user, {secret}).refused == nullptr || std::string(user.tokenKind()) != "own");
-        const jf::Manifest fm = fw::buildManifest(filtered, {secret});
+        // The host's own token reads it (r1, and r2 with no linked token).
+        CHECK(fw::buildManifest(proc, {secret}).refused == nullptr);
+        const jf::Manifest fm = fw::buildManifest(user, {secret});
         CHECK(fm.refused && std::string(fm.refused) == "unreadable");
-        const fw::PushBuild fb = fw::buildPush(filtered, {secret});
+        const fw::PushBuild fb = fw::buildPush(user, {secret});
         CHECK(fb.refused && *fb.refused == jl::sendto::Reply::BadRequest);
         long status = 0;
         bool opened = true;
-        CHECK(filtered.run([&] {
+        CHECK(user.run([&] {
             fsw::Handle h = fsw::openPath(secret, GENERIC_READ);
             opened = bool(h);
             status = fsw::lastStatus();
@@ -1420,7 +1704,7 @@ void testPathWalk() {
         // Announced while readable, then made admin-only: not served.
         const std::wstring later = gRoot + L"\\adm2\\later.txt";
         CHECK(writeFileW(later, "later"));
-        const jf::Manifest lm = fw::buildManifest(filtered, {later});
+        const jf::Manifest lm = fw::buildManifest(user, {later});
         CHECK(lm.refused == nullptr && lm.items.size() == 1);
         if (lm.items.size() == 1) {
             PSECURITY_DESCRIPTOR sd = nullptr;
@@ -1433,8 +1717,8 @@ void testPathWalk() {
                                         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
                                         nullptr, acl, nullptr) == ERROR_SUCCESS);
             if (sd) LocalFree(sd);
-            CHECK(fw::announceOpener(filtered)(lm.items[0]) == nullptr);
-            CHECK(fw::announceOpener(user)(lm.items[0]) != nullptr || std::string(user.tokenKind()) != "own");
+            CHECK(fw::announceOpener(user)(lm.items[0]) == nullptr);
+            CHECK(fw::announceOpener(proc)(lm.items[0]) != nullptr);
         }
     } else {
         std::printf("  (user-rights reads skipped: elevated=%d)\n", int(gElevated));
@@ -1501,12 +1785,12 @@ void testPipeTrust() {
         CHECK(handled == 1);
         // From the user's unelevated rights (Explorer's Send to): trusted
         // both ways.
-        jlh::SelfContext filtered(jlh::SelfContext::Filter::Force);
+        jlh::SelfContext user;
         R r = R::Failed;
         why.clear();
-        CHECK(filtered.run([&] { r = fw::askHost(stem + L".host", {item}, 5000, &why); }));
-        std::printf("  (askHost as the filtered user (%s%s%s): %s%s%s)\n", filtered.tokenKind(),
-                    filtered.failure().empty() ? "" : " failed=", filtered.failure().c_str(), jl::sendto::name(r),
+        CHECK(user.run([&] { r = fw::askHost(stem + L".host", {item}, 5000, &why); }));
+        std::printf("  (askHost as the user context (%s%s%s): %s%s%s)\n", user.tokenKind(),
+                    user.failure().empty() ? "" : " failed=", user.failure().c_str(), jl::sendto::name(r),
                     why.empty() ? "" : " ", why.c_str());
         CHECK(r == R::Busy);
         CHECK(handled == 2);
@@ -1620,6 +1904,161 @@ int runClipboard() {
     return 0;
 }
 
+DWORD integrityOf(DWORD pid) {
+    DWORD level = 0;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return 0;
+    HANDLE t = nullptr;
+    if (OpenProcessToken(p, TOKEN_QUERY, &t)) {
+        std::vector<uint8_t> il(256);
+        DWORD got = 0;
+        if (GetTokenInformation(t, TokenIntegrityLevel, il.data(), DWORD(il.size()), &got)) {
+            PSID s = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid;
+            level = *GetSidSubAuthority(s, *GetSidSubAuthorityCount(s) - 1);
+        }
+        CloseHandle(t);
+    }
+    CloseHandle(p);
+    return level;
+}
+
+std::wstring imageOf(DWORD pid) {
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return L"?";
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD n = DWORD(sizeof(buf) / sizeof(buf[0]));
+    std::wstring out = QueryFullProcessImageNameW(p, 0, buf, &n) ? std::wstring(buf, n) : std::wstring(L"?");
+    CloseHandle(p);
+    const size_t cut = out.find_last_of(L'\\');
+    return cut == std::wstring::npos ? out : out.substr(cut + 1);
+}
+
+// The folder a shell window shows ("" for none or not a file folder).
+std::wstring shellWindowPath(IDispatch* d) {
+    static const GUID kTopLevelBrowser = {0x4c96be40, 0x915c, 0x11cf, {0x99, 0xd3, 0x00, 0xaa, 0x00, 0x4a, 0xe8, 0x37}};
+    std::wstring out;
+    IServiceProvider* sp = nullptr;
+    if (FAILED(d->QueryInterface(__uuidof(IServiceProvider), reinterpret_cast<void**>(&sp))) || !sp) return out;
+    IShellBrowser* sb = nullptr;
+    if (SUCCEEDED(sp->QueryService(kTopLevelBrowser, __uuidof(IShellBrowser), reinterpret_cast<void**>(&sb))) && sb) {
+        IShellView* sv = nullptr;
+        if (SUCCEEDED(sb->QueryActiveShellView(&sv)) && sv) {
+            IFolderView* fv = nullptr;
+            if (SUCCEEDED(sv->QueryInterface(__uuidof(IFolderView), reinterpret_cast<void**>(&fv))) && fv) {
+                IPersistFolder2* pf = nullptr;
+                if (SUCCEEDED(fv->GetFolder(__uuidof(IPersistFolder2), reinterpret_cast<void**>(&pf))) && pf) {
+                    PIDLIST_ABSOLUTE pidl = nullptr;
+                    if (SUCCEEDED(pf->GetCurFolder(&pidl)) && pidl) {
+                        wchar_t p[MAX_PATH * 4] = {};
+                        if (SHGetPathFromIDListEx(pidl, p, DWORD(sizeof(p) / sizeof(p[0])), GPFIDL_DEFAULT)) out = p;
+                        CoTaskMemFree(pidl);
+                    }
+                    pf->Release();
+                }
+                fv->Release();
+            }
+            sv->Release();
+        }
+        sb->Release();
+    }
+    sp->Release();
+    return out;
+}
+
+int finish();
+
+// --reveal (r3 Point 3 by hand, on a real desktop).
+int runReveal() {
+    gElevated = processElevated();
+    const std::wstring root = tempRoot();
+    CHECK(!root.empty());
+    if (root.empty()) return finish();
+    const std::wstring send = root + L"\\send";
+    CHECK(CreateDirectoryW(send.c_str(), nullptr));
+    jlh::SelfContext user;
+    std::mutex m;
+    std::vector<std::string> log;
+    fw::DiskConfig c;
+    c.incoming = root;
+    c.sendFolder = send;
+    c.setClipboardFiles = [](const std::vector<std::wstring>&) { return DWORD(77); };
+    // openFolder not set: the host's own way.
+    fw::Memory mem;
+    fw::Disk disk(user, mem, c, [] { return true; }, [&](const std::string& s) {
+        std::lock_guard<std::mutex> lock(m);
+        log.push_back(s);
+    });
+    jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
+    const auto out = upload(rx, 801, wire::purpose::kSend, "reveal.txt", "reveal");
+    const auto* res = find<wire::Result>(out);
+    CHECK(res && res->status == wire::status::kOk);
+    Sleep(5000);   // the window opens; the folder is held for 3 s
+    {
+        std::lock_guard<std::mutex> lock(m);
+        printLog(log);
+        CHECK(logHas(log, "file.send_open=ok transfer=801"));
+        CHECK(!logHas(log, "file.open_folder=failed"));
+    }
+    fsw::FileId want;
+    {
+        fsw::Handle h = fsw::openRoot(send);
+        CHECK(h && fsw::fileIdOf(h.get(), want));
+    }
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    std::printf("  (this process: pid %lu session %lu integrity=0x%lx elevated=%d; user context token=%s)\n",
+                (unsigned long)GetCurrentProcessId(), (unsigned long)session,
+                (unsigned long)integrityOf(GetCurrentProcessId()), int(gElevated), user.tokenKind());
+    bool found = false;
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const CLSID kShellWindows = {0x9ba05972, 0xf6a8, 0x11cf, {0xa4, 0x42, 0x00, 0xa0, 0xc9, 0x0a, 0x8f, 0x39}};
+    IShellWindows* windows = nullptr;
+    const HRESULT made =
+        CoCreateInstance(kShellWindows, nullptr, CLSCTX_ALL, __uuidof(IShellWindows), reinterpret_cast<void**>(&windows));
+    CHECK(SUCCEEDED(made) && windows);
+    if (SUCCEEDED(made) && windows) {
+        long n = 0;
+        windows->get_Count(&n);
+        for (long i = 0; i < n; ++i) {
+            VARIANT at;
+            VariantInit(&at);
+            at.vt = VT_I4;
+            at.lVal = i;
+            IDispatch* d = nullptr;
+            if (windows->Item(at, &d) != S_OK || !d) continue;
+            const std::wstring path = shellWindowPath(d);
+            IWebBrowserApp* app = nullptr;
+            SHANDLE_PTR hwnd = 0;
+            if (SUCCEEDED(d->QueryInterface(__uuidof(IWebBrowserApp), reinterpret_cast<void**>(&app))) && app)
+                app->get_HWND(&hwnd);
+            d->Release();
+            DWORD pid = 0;
+            GetWindowThreadProcessId(reinterpret_cast<HWND>(hwnd), &pid);
+            bool same = false;
+            if (!path.empty()) {
+                fsw::Handle h = fsw::openRoot(path);
+                fsw::FileId id;
+                same = h && fsw::fileIdOf(h.get(), id) && fsw::sameId(id, want.volume, want.id);
+            }
+            const std::wstring image = imageOf(pid);
+            std::printf("  window %ld: pid %lu %ls integrity=0x%lx%s\n", i, (unsigned long)pid, image.c_str(),
+                        (unsigned long)integrityOf(pid), same ? "  <- the send folder" : "");
+            if (same && !found) {
+                found = true;
+                CHECK(pid != 0 && pid != GetCurrentProcessId());
+                CHECK(_wcsicmp(image.c_str(), L"explorer.exe") == 0);
+                if (app) app->Quit();   // the window this run opened
+            }
+            if (app) app->Release();
+        }
+        windows->Release();
+    }
+    CHECK(found);
+    if (SUCCEEDED(co)) CoUninitialize();
+    std::printf("  (left for a look: %ls)\n", root.c_str());
+    return finish();
+}
+
 void testBcrypt() {
     auto d = fw::sha256()();
     CHECK(d != nullptr);
@@ -1642,8 +2081,12 @@ void runWindows(bool keep) {
     testDisk();
     testManifestAndPush();
     testClipboardOwnerWindow();
+    testContextToken();
     testUserRights();
     testStagingLedger();
+    testLedgerKey();
+    testLedgerLink();
+    testReveal();
     testPathWalk();
     testPipeTrust();
     if (keep) {
@@ -1688,6 +2131,7 @@ int main() {
         runClipboard();
         return finish();
     }
+    if (mode == L"--reveal" && args.size() == 2) return runReveal();
     if ((mode == L"--pipe-raw" || mode == L"--ask-host") && args.size() == 4) {
         DWORD error = 0;
         const jl::sendto::Reply r =
@@ -1700,7 +2144,7 @@ int main() {
     }
     keep = mode == L"--keep" && args.size() == 2;
     if (!mode.empty() && !keep) {
-        std::printf("usage: JerisLinkHostFileTest [--keep | --clipboard | --pipe-raw <pipe> <path> | "
+        std::printf("usage: JerisLinkHostFileTest [--keep | --clipboard | --reveal | --pipe-raw <pipe> <path> | "
                     "--ask-host <pipe> <path>]\n");
         return 2;
     }

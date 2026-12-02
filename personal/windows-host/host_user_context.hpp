@@ -28,15 +28,18 @@
 //     Windows hands the linked token itself to a process without
 //     SeTcbPrivilege only as an identification token, which cannot be
 //     impersonated for file access, so this is made instead.
-//   - Not split (UAC off, or the built-in Administrator with admin approval
-//     mode off, as win01's test account) ("own"): the user's token is the
-//     host's own, and run() calls f as it is.
-//   - Filter::Force (tests) ("filtered"): as linked, with the admin groups
-//     and Medium, even when there is no linked token.
+//   - Not split ("filtered"): UAC off, or the built-in Administrator
+//     (RID 500) with admin approval mode off, as win01's test account, so
+//     the host's elevated token has no linked token; or the host is not
+//     elevated. The same is made from the host's own token without a linked
+//     one: the admin groups deny-only, every privilege but
+//     SeChangeNotifyPrivilege gone, Medium, owner the user, default DACL
+//     the user and SYSTEM. The host's own token is never used for file work.
 // Every file the host opens, makes, renames or deletes inside run() is then
 // checked against the user's rights, and what it makes belongs to the
 // user. If the token cannot be made or impersonated, run() returns false
-// and does nothing: file work fails rather than run elevated.
+// and does nothing and may() says no: file work fails rather than run with
+// the host's token.
 
 #include <windows.h>
 #include <shlobj.h>
@@ -66,8 +69,7 @@ public:
 // user's own unelevated rights.
 class SelfContext final : public UserContext {
 public:
-    enum class Filter { Auto, Force };
-    explicit SelfContext(Filter filter = Filter::Auto) : filter_(filter) {}
+    SelfContext() = default;
     ~SelfContext() override;
     SelfContext(const SelfContext&) = delete;
     SelfContext& operator=(const SelfContext&) = delete;
@@ -78,9 +80,9 @@ public:
     bool may(HANDLE h, ACCESS_MASK want) override;
 
     // Which token run() and may() use: "linked" (elevated through UAC, the
-    // user's rights as above), "filtered" (Filter::Force), "own" (not
-    // split: the host's own token is the user's), "none" (could not be
-    // made: run() and may() fail).
+    // user's rights as above), "filtered" (not split, made from the host's
+    // own token as above), "none" (could not be made: run() and may()
+    // fail).
     const char* tokenKind();
     // For kind "none": the step that failed and its Win32 error
     // ("restrict err=5"); "" otherwise.
@@ -90,9 +92,7 @@ private:
     void build();
     std::mutex m_;
     bool tried_ = false;
-    const Filter filter_;
-    HANDLE impersonate_ = nullptr;  // linked, filtered: what run() impersonates
-    HANDLE check_ = nullptr;        // own: the token may() asks (AccessCheck); else impersonate_
+    HANDLE impersonate_ = nullptr;  // what run() impersonates and may() asks (AccessCheck)
     const char* kind_ = "none";
     std::string failure_;
 };

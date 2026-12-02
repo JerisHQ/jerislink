@@ -10,11 +10,17 @@
 //     stays until the next one.
 //   - Staging is removed only through the handle the host made it with
 //     (cancel, failure, the paste before the kept one), and at start only
-//     what the ledger (.jlledger, next to the staging) says this host made,
-//     still the same folder (volume and file id), older than a day.
+//     what the ledger (.jlledger, next to the staging) says this host made:
+//     a line signed with the host's key (HMAC-SHA256, the key where the
+//     user's programs cannot read it), still the same folder (volume and
+//     file id), older than a day. A ledger that is a link (reparse point or
+//     a second hard link) is never read or written.
 //   - A send from the viewer (drop, Send to on the viewer PC) stages in
 //     Downloads\JerisLink\.jlstaging (hidden, same volume) and moves into
-//     Downloads\JerisLink, "name (2).ext" on a clash, then Explorer opens it.
+//     Downloads\JerisLink, "name (2).ext" on a clash; then the user's own
+//     shell (Explorer, not the host) opens it, after the host checked it
+//     is still that folder (file id, no link) and while it holds it so it
+//     cannot be renamed or replaced.
 //   - An Explorer copy is announced from CF_HDROP: a manifest walked without
 //     following any reparse point, each item read later only if it is still
 //     the same file (volume, file id, size).
@@ -33,6 +39,7 @@
 #include "host_fs_win.hpp"
 #include "host_user_context.hpp"
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -66,14 +73,21 @@ std::vector<std::wstring> readFiles();
 bool writeFiles(const std::vector<std::wstring>& paths);
 }  // namespace clip
 
+// A folder a send landed in: its path when it landed and its volume and
+// file id (it is shown again only while it is still that folder).
+struct SentFolder {
+    std::wstring path;
+    fsw::FileId id;
+};
+
 // What outlives one file session: where sends went (REVEAL), the paste kept
 // for Explorer, and this host's own clipboard file write (not announced
 // back to the viewer).
 class Memory {
 public:
-    void rememberSend(uint32_t transfer, const std::wstring& folder);
+    void rememberSend(uint32_t transfer, const SentFolder& folder);
     // The folder of `transfer`'s send (known = true), else the last one.
-    std::optional<std::wstring> sendFolder(uint32_t transfer, bool& known);
+    std::optional<SentFolder> sendFolder(uint32_t transfer, bool& known);
     // The kept paste becomes `top`, its staging folder as the host made and
     // holds it open; returns the one before, to remove through its handle.
     fsw::Handle keepPaste(fsw::Handle top);
@@ -86,14 +100,33 @@ public:
 
 private:
     std::mutex m_;
-    std::map<uint32_t, std::wstring> sends_;
+    std::map<uint32_t, SentFolder> sends_;
     std::vector<uint32_t> order_;
-    std::optional<std::wstring> last_;
+    std::optional<SentFolder> last_;
     fsw::Handle kept_;
     fsw::FileId keptId_;
     std::atomic<DWORD> ownWrite_{0};
     std::vector<std::string> swept_;
 };
+
+// The key the host signs its staging ledger lines with (HMAC-SHA256).
+struct LedgerKey {
+    std::array<uint8_t, 32> bytes{};
+    // "machine": the value Key of HKLM\SOFTWARE\JerisLinkHost\Ledger, made
+    // by the elevated host with a DACL of Administrators and SYSTEM only and
+    // checked unopenable from the user context, so the user's programs can
+    // neither read nor change it; lines stay valid across runs.
+    // "run": random for this run only (the host is not elevated, or the
+    // machine key is not as it must be): lines of earlier runs do not
+    // verify, so their folders are left alone.
+    std::string source = "run";
+    // For "run": why not the machine key ("open err=5", "user_can_open").
+    std::string why;
+};
+// The host's key, loaded or made on first use and kept for the run; `user`
+// is the context it must be hidden from. Registry, not file work: it runs
+// with the host's token.
+const LedgerKey& ledgerKey(UserContext& user);
 
 struct DiskConfig {
     // Where pastes stage: "" means %LOCALAPPDATA%\JerisLinkHost\incoming.
@@ -104,11 +137,15 @@ struct DiskConfig {
     // Puts the paste on the clipboard (default clip::writeFiles); returns
     // the clipboard sequence after the write, 0 when it failed.
     std::function<DWORD(const std::vector<std::wstring>&)> setClipboardFiles;
-    // Opens a folder for the user (default Explorer, on its own thread).
+    // Opens a folder for the user, called once the folder is checked and
+    // while it is held (default: the user's shell, Explorer, asked on its
+    // own thread to explore it; never the host itself).
     std::function<void(const std::wstring&)> openFolder;
     // Unix seconds for the ledger and its sweep (default the system clock;
     // tests move it on).
     std::function<int64_t()> now;
+    // The ledger's key (default ledgerKey(ctx); tests set one).
+    std::optional<LedgerKey> ledgerKey;
 };
 
 // The disk side of uploads, one per file session.
@@ -134,17 +171,28 @@ public:
     }
 
     // The ledger in `base` gets the staging folder `name` (file id `id`)
-    // this host just made there.
+    // this host just made there, signed. False (and logged) when the
+    // ledger cannot be written or is not the plain file it must be.
     bool record(HANDLE base, const std::wstring& name, const fsw::FileId& id);
     int64_t now() const;
+    // Shows the folder a send landed in, inside the user context: opened
+    // again by its path without following a link, it must be a folder with
+    // the id `id`; it is held (no FILE_SHARE_DELETE: neither it nor a folder
+    // above it can be renamed or replaced) while openFolder is called.
+    // Returns "ok" or why not ("link", "not_folder", "other_folder",
+    // "missing", "busy", "failed").
+    const char* showFolder(const SentFolder& folder, uint32_t transfer);
 
 private:
-    // Once per run and purpose: removes what the ledger in `base` lists that
-    // is still the folder recorded (same volume and file id, opened without
-    // following a link), older than a day and not the kept paste; drops
+    // Once per run and purpose: removes what the ledger in `base` lists,
+    // signed with the host's key, that is still the folder recorded (same
+    // volume and file id, opened without following a link), older than a
+    // day and not the kept paste. Drops, without opening anything, lines
+    // that do not verify (edited, forged, an earlier format or key), and
     // lines for names that are gone or now another folder (those are left
     // alone).
     void sweep(HANDLE base, const char* key);
+    const LedgerKey& key();
     UserContext& ctx_;
     Memory& mem_;
     DiskConfig cfg_;

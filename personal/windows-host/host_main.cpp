@@ -3050,6 +3050,12 @@ int main(int argc, char** argv) {
     st.pushBroker = &pushBroker;
     logf("files.user_context token=%s%s%s", user.tokenKind(), user.failure().empty() ? "" : " failed=",
          user.failure().c_str());
+    {
+        // The staging ledger's key: "machine" when the elevated host keeps
+        // it in HKLM out of the user's reach, else "run" and why.
+        const jlh::fileswin::LedgerKey& key = jlh::fileswin::ledgerKey(user);
+        logf("files.ledger_key=%s%s%s", key.source.c_str(), key.why.empty() ? "" : " why=", key.why.c_str());
+    }
     // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
     // The pipe is owned by Administrators (the client checks that), and a
     // request is taken only from this user in this session.
