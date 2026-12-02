@@ -3363,7 +3363,7 @@ int main(int argc, char** argv) {
     // H6: NACK repairs, ABR and the pacer they share (host_netq.hpp); the
     // test link only when a --test-* flag asked for it.
     static jlh::netq::Retransmitter netq(o.nack, uint32_t(o.bitrateMbps) * 1000U, 1000.0 / o.fps);
-    static jlh::netq::AbrHost abr(o.abr, uint32_t(o.bitrateMbps) * 1000U);
+    static jlh::netq::AbrHost abr(o.abr, uint32_t(o.bitrateMbps) * 1000U, 1000.0 / o.fps);
     static SharedPacer pacer(jlh::netq::paceBitrateMbps(uint32_t(o.bitrateMbps) * 1000U));
     static std::unique_ptr<jlh::netq::TestLink> testLink;
     if (o.testDropPct > 0 || o.testLinkMbps > 0) {

@@ -4737,6 +4737,43 @@ static void testAbrHostSlopeGate() {
     }
 }
 
+// The Windows default (--fps 30) against the default viewer (--fps 60,
+// gaps counted up to 29.2 ms): the viewer's slope is unknown on every
+// report. With the host's own cadence window valid such a report counts as
+// flat and the bitrate climbs back after a loss step. A host at 35 fps or
+// more (the Mac's rule) and a report without a valid host window stay down.
+static void testAbrHostSlowHost() {
+    jl::ReceiverReport r;
+    r.windowMs = 250;
+    r.expected = 400;
+    r.slopeValid = false;
+    struct Case { double fps; bool hostValid; bool slow; bool climbs; };
+    for (const Case c : {Case{30, true, true, true}, Case{34, true, true, true}, Case{35, true, false, false},
+                         Case{60, true, false, false}, Case{30, false, true, false}}) {
+        jl::ArrivalSlope::Window w;
+        w.valid = c.hostValid;
+        w.samples = c.hostValid ? 7 : 2;
+        jlh::netq::AbrHost abr(true, 18000, 1000.0 / c.fps);
+        CHECK(abr.slowHost() == c.slow);
+        jl::AbrChange ch;
+        auto lossy = r;
+        lossy.lostRaw = lossy.lostAfterNack = 12;
+        CHECK(abr.onReport(1, lossy, 0, 0, std::optional(w), 250, ch) && abr.currentKbps() == 14400);
+        for (int k = 0; k < 24; ++k) abr.onReport(1, r, 0, 0, std::optional(w), uint64_t(500 + 250 * k), ch);
+        const auto f = abr.statsFields();
+        if (c.climbs) {
+            CHECK(abr.ups() >= 1 && abr.currentKbps() > 14400);
+            CHECK(f.find("abr_slope_eff=flat") != std::string::npos);
+            CHECK(f.find("abr_slope_viewer_unmeasured=25") != std::string::npos);
+        } else {
+            CHECK(abr.ups() == 0 && abr.currentKbps() == 14400);
+            CHECK(f.find("abr_slope_eff=na") != std::string::npos);
+            CHECK((f.find("abr_slope_viewer_unmeasured=0") != std::string::npos) == c.slow);
+        }
+        CHECK(abr.downs() == 1);
+    }
+}
+
 static void testTestLink() {
     jlh::netq::TestLink none(0, 0, 1);
     CHECK(!none.enabled());
@@ -4792,6 +4829,9 @@ struct H6Loop {
     };
 
     int frames = 60;
+    // The host's frame rate (its frames, Retransmitter and AbrHost) and the
+    // viewer's --fps (its ArrivalSlope nominal; 60 by default).
+    double hostFps = 60, viewerFps = 60;
     double oneWayMs = 5;
     bool hostNack = true;
     bool abr = false;
@@ -4804,9 +4844,9 @@ struct H6Loop {
 
     Result run() {
         Result res;
-        const double T = 1000.0 / 60;
+        const double T = 1000.0 / hostFps;
         jlh::netq::Retransmitter netq(hostNack, 18000, T);
-        jlh::netq::AbrHost abrHost(abr, 18000);
+        jlh::netq::AbrHost abrHost(abr, 18000, T);
         const uint64_t gen = 1;
         std::multimap<double, Ev> q;
         std::map<uint64_t, std::vector<uint8_t>> sentAu;
@@ -4842,7 +4882,7 @@ struct H6Loop {
         cfg.nack = true;
         jl::VideoReceiver rx(cfg, h);
         rx.setRttMs(2 * oneWayMs);
-        jl::ArrivalSlope arrival(T);
+        jl::ArrivalSlope arrival(1000.0 / viewerFps);
         uint64_t repExpected = 0, repRaw = 0, repAfter = 0;
         double lastReport = 0;
         res.minKbps = abrHost.currentKbps();
@@ -5053,14 +5093,18 @@ static void testNackLoopbackRandomLoss() {
 
 // ABR through the same loop: 18 Mbit/s ceiling, 10 s behind an 8 Mbit/s
 // policer (TestLink, as --test-link-mbps 8), then 25 s without it. The
-// bitrate steps down under the limit and climbs back to the ceiling.
-static void testAbrLoopbackLimit() {
+// bitrate steps down under the limit and climbs back to the ceiling. At a
+// 60 fps host, and at the Windows default 30 fps against the default viewer
+// (--fps 60, its slope unknown: AbrHost slow-host rule) or a --fps 30 one.
+static void abrLoopbackLimit(int hostFps, int viewerFps) {
     jlh::netq::TestLink limit(0, 8, 7);
     H6Loop l;
-    l.frames = 35 * 60;
+    l.hostFps = hostFps;
+    l.viewerFps = viewerFps;
+    l.frames = 35 * hostFps;
     l.abr = true;
     l.abrCheckAtMs = 10'000;
-    l.frameBytes = [](uint64_t, uint32_t videoKbps) { return size_t(videoKbps) * 1000 / 8 / 60; };
+    l.frameBytes = [hostFps](uint64_t, uint32_t videoKbps) { return size_t(videoKbps) * 1000 / 8 / size_t(hostFps); };
     l.lose = [&](uint64_t, uint16_t, bool, int, double at, const std::vector<uint8_t>& p) {
         return at < 10'000 && !limit.pass(int64_t(at * 1000), p.size() + jlh::auth::kTagBytes);
     };
@@ -5076,12 +5120,17 @@ static void testAbrLoopbackLimit() {
     CHECK(downsPhase1 >= 1 && r.minKbps <= 9000 && r.kbpsAt < 18000);
     CHECK(upsPhase2 >= 1 && r.finalKbps == 18000);
     CHECK(limit.policed() > 0);
-    std::printf("H6 ABR loopback, 8 Mbit/s for 10 s: reports=%llu downs=%llu ups=%llu min=%ukbps at_10s=%ukbps "
-                "final=%ukbps policed=%llu\n  trace (s:kbps):",
-                (unsigned long long)r.reports, (unsigned long long)r.downs, (unsigned long long)r.ups, r.minKbps,
+    std::printf("H6 ABR loopback, host %d fps, viewer --fps %d, 8 Mbit/s for 10 s: reports=%llu downs=%llu ups=%llu "
+                "min=%ukbps at_10s=%ukbps final=%ukbps policed=%llu\n  trace (s:kbps):",
+                hostFps, viewerFps, (unsigned long long)r.reports, (unsigned long long)r.downs, (unsigned long long)r.ups, r.minKbps,
                 r.kbpsAt, r.finalKbps, (unsigned long long)limit.policed());
     for (const auto& [t, k] : r.trace) std::printf(" %.2f:%u", t / 1000.0, k);
     std::printf("\n");
+}
+static void testAbrLoopbackLimit() {
+    abrLoopbackLimit(60, 60);
+    abrLoopbackLimit(30, 60);
+    abrLoopbackLimit(30, 30);
 }
 
 #ifdef _WIN32
@@ -5266,6 +5315,7 @@ int main() {
     testAbrGoldenOnHost();
     testAbrHostSessions();
     testAbrHostSlopeGate();
+    testAbrHostSlowHost();
     testTestLink();
     testNackLoopback();
     testNackLoopbackRandomLoss();

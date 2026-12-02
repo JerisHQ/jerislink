@@ -341,11 +341,27 @@ private:
 // out. Thread-safe. Each report belongs to a session generation; the first
 // report of another session, or newSession() for it, starts again at the
 // ceiling (Swift: reset() on the new-session handler).
+//
+// Windows only: the viewer measures its arrival slope against its own frame
+// time (viewer --fps, 60 by default; not on the wire) and counts a gap only
+// up to 1.75x that (abr.hpp ArrivalSlope), 29.2 ms at 60. A host slower than
+// that (--fps 30, the Windows default: 33.3 ms gaps) leaves the default
+// viewer's slope unknown on every report, so the controller never sees
+// "clear" and a bitrate that stepped down never climbs back. For such a host,
+// a report with no viewer slope while the host's own cadence window is valid
+// counts as "flat" (no delay measurement, clear for the climb), as the relay
+// jitter gate does. Loss, NACK budget and send queue still apply. A host at
+// 60 fps (the Mac's cadence) keeps the Mac's rule: unknown stays unknown.
 class AbrHost {
 public:
-    AbrHost(bool enabled, uint32_t ceilingKbps) : enabled_(enabled), controller_(ceilingKbps) {
+    static constexpr double kViewerDefaultFrameMs = 1000.0 / 60;  // viewer_options.hpp fps = 60
+    // hostFrameMs: the host's own frame time (1000 / --fps).
+    AbrHost(bool enabled, uint32_t ceilingKbps, double hostFrameMs = kViewerDefaultFrameMs)
+        : enabled_(enabled), controller_(ceilingKbps), slowHost_(hostFrameMs > 1.75 * kViewerDefaultFrameMs) {
         current_ = controller_.current();
     }
+    // True when the default viewer cannot measure this host's cadence.
+    bool slowHost() const { return slowHost_; }
 
     bool enabled() const { return enabled_; }
     // Lock-free for the encode thread, which reads it each frame.
@@ -410,7 +426,11 @@ public:
         i.slopeValid = r.slopeValid;
         i.slope01Ms = r.slope01Ms;
         if (sendSlope) {
-            const auto e = slopeFilter_.onReport(r.slopeValid, r.slope01Ms, *sendSlope);
+            auto e = slopeFilter_.onReport(r.slopeValid, r.slope01Ms, *sendSlope);
+            if (slowHost_ && !r.slopeValid && sendSlope->valid) {
+                e.flat = true;
+                ++viewerSlopeUnmeasured_;
+            }
             i.slopeValid = e.valid;
             i.slope01Ms = e.slope01Ms;
             i.slopeFlat = e.flat;
@@ -465,6 +485,7 @@ public:
             s += " abr_slope_host=" + ms(haveHostSlope_, hostSlope01Ms_);
             s += " abr_slope_eff=" + (effective_.flat ? std::string("flat") : ms(effective_.valid, effective_.slope01Ms));
             s += " abr_slope_noise=" + ms(true, slopeFilter_.noise01Ms());
+            if (slowHost_) s += " abr_slope_viewer_unmeasured=" + std::to_string(viewerSlopeUnmeasured_);
         }
         return s;
     }
@@ -486,6 +507,8 @@ private:
     const bool enabled_;
     mutable std::mutex m_;
     jl::AbrController controller_;
+    const bool slowHost_;
+    uint64_t viewerSlopeUnmeasured_ = 0;  // reports counted as flat by the slow-host rule
     jl::SlopeFilter slopeFilter_;
     std::atomic<uint32_t> current_{0};
     uint64_t gen_ = 0;

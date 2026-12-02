@@ -646,6 +646,16 @@ field, and nothing changes in the viewer.
   most. The ceiling is the bitrate VIDEO_CONFIG asked for
   (`--bitrate` until then); a new viewer, a takeover or a new ceiling
   starts at the ceiling again.
+- Slope at 30 fps (Windows only): the viewer measures its delay slope
+  against its own `--fps` (60 by default, not on the wire) and counts a
+  frame gap only up to 1.75 x that, 29.2 ms. At `--fps` under 35 (the
+  default 30 sends 33.3 ms gaps) the default viewer's slope is unknown on
+  every report, and "3 s with none of that" would never start: a bitrate
+  that went down would stay down. So at such a rate a report with no
+  viewer slope, while the host's own cadence was even, counts as flat (as
+  the relay jitter gate's): no delay step down, and clear for the climb.
+  Loss, raw loss and the repair budget still apply. At 35 fps or more the
+  Mac's rule stays: an unknown slope never counts as clear.
 - The encoder runs at ABR's bitrate less 170 kbit/s for the sound (the
   Mac's Opus reservation, never below half; nothing with `--no-audio`),
   changed on the open encoder with no IDR
@@ -675,7 +685,9 @@ Log lines (each is the Mac's name where it has one):
   `rate_set_errors`, `abr_reports_rejected`, `abr_reports_ignored`
   (`--abr off`), then `abr=on abr_bitrate abr_ceiling abr_down abr_up
   abr_reports abr_slope abr_loss_after_nack abr_slope_host abr_slope_eff
-  abr_slope_noise` (`abr=off` when off), and the test link's
+  abr_slope_noise` (`abr=off` when off; under 35 fps also
+  `abr_slope_viewer_unmeasured`, the reports counted as flat by the rule
+  above), and the test link's
   `test_drop_pct test_link_mbps test_dropped test_policed` when one is on.
 
 Seeing it work: on a clean tailnet path there is next to nothing to
