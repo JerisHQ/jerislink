@@ -4522,9 +4522,10 @@ static void testRetransmitter() {
     size_t n = 0;
     CHECK(r.onNack(5, 10, {{1, 2}}, 1000, false, &n) == NackResult::Sent && n == 2);
     Resend out;
-    CHECK(r.takeResend(out) && out.gen == 5 && out.packet == jlh::netq::retransmitCopy((*pk)[1]));
-    CHECK(r.takeResend(out) && out.gen == 5 && out.packet == jlh::netq::retransmitCopy((*pk)[2]));
-    CHECK(!r.takeResend(out));
+    CHECK(r.takeResend(out, 1000) && out.gen == 5 && out.packet == jlh::netq::retransmitCopy((*pk)[1]));
+    CHECK(out.queuedUs == 1000);
+    CHECK(r.takeResend(out, 1000) && out.gen == 5 && out.packet == jlh::netq::retransmitCopy((*pk)[2]));
+    CHECK(!r.takeResend(out, 1000));
     auto s = r.stats();
     CHECK(s.nackRx == 1 && s.packetsResent == 2 && s.bytesResent == (*pk)[1].size() + (*pk)[2].size());
     CHECK(s.cacheFrames == 1 && s.budgetBytes == 45000);
@@ -4534,20 +4535,27 @@ static void testRetransmitter() {
     CHECK(r.onNack(5, 10, {{0, 1}}, 2000, true) == NackResult::Held);
     CHECK(r.onNack(5, 10, {{0, 0xFFFF}}, 3000, false, &n) == NackResult::Sent && n == 5);
     CHECK(r.stats().pending == 5);
-    CHECK(r.waitResend(out, std::chrono::milliseconds(0)) && out.packet == jlh::netq::retransmitCopy((*pk)[0]));
+    CHECK(r.waitResend(out, std::chrono::milliseconds(0), [] { return uint64_t(3000); }) &&
+          out.packet == jlh::netq::retransmitCopy((*pk)[0]));
     CHECK(r.onNack(5, 10, {{0, 1}}, 300'000) == NackResult::Miss);  // past 250 ms
     s = r.stats();
     CHECK(s.miss == 3 && s.held == 1 && s.nackRx == 6 && s.cacheFrames == 0);
-    // A session that went away: its waiting resends go with it.
+    // The 4 of session 5 still waiting were queued at 3 ms: 398 ms later the
+    // next NACK finds them past 250 ms, and they go (Pepper's r1 item 3).
     r.noteFrame(7, 20, h6Packets(20, 3000, false), 400'000);
+    r.noteFrame(5, 21, h6Packets(21, 3000, false), 400'000);
     CHECK(r.onNack(7, 20, {{0, 2}}, 401'000) == NackResult::Sent);
-    r.dropSession(5);  // the 4 of session 5 still waiting, and the one in hand
     s = r.stats();
-    CHECK(s.pending == 2 && s.pendingDropped == 5);
-    CHECK(r.takeResend(out) && out.gen == 7);
+    CHECK(s.pending == 2 && s.pendingExpired == 4 && s.pendingDropped == 0);
+    // A session that went away: its waiting resends go with it.
+    CHECK(r.onNack(5, 21, {{0, 3}}, 401'000) == NackResult::Sent && r.stats().pending == 5);
+    r.dropSession(5);  // the 3 of session 5 still waiting, and the one in hand
+    s = r.stats();
+    CHECK(s.pending == 2 && s.pendingDropped == 4);
+    CHECK(r.takeResend(out, 401'000) && out.gen == 7);
     r.clear();
-    CHECK(r.stats().pending == 0 && r.stats().cacheFrames == 0);
-    CHECK(!r.waitResend(out, std::chrono::milliseconds(0)));
+    CHECK(r.stats().pending == 0 && r.stats().pendingBytes == 0 && r.stats().cacheFrames == 0);
+    CHECK(!r.waitResend(out, std::chrono::milliseconds(0), [] { return uint64_t(401'000); }));
 
     // Over budget: the whole NACK is refused (the caller asks for a keyframe).
     jlh::netq::Retransmitter tight(true, 600, T);  // 1500 bytes per 100 ms
@@ -4570,6 +4578,153 @@ static void testRetransmitter() {
     cad.captureRestarted();
     for (uint64_t f = 1; f <= 3; ++f) cad.noteFrameCadence(f, 1000 + double(f) * T);
     CHECK(!cad.abrWindow().sendSlope.valid);
+}
+
+// Pepper's H6 r1 review, item 3: a sender that stalls (nothing taken) does
+// not pile up repairs. A resend queued more than 250 ms ago (the cache's
+// age) is dropped at dequeue (takeResend, waitResend) and when the next
+// NACK comes; the queue holds at most 2048 packets and 2 MiB, and a NACK
+// past either is refused whole (QueueFull: the caller asks for a keyframe)
+// without taking budget.
+static void testResendQueueLimits() {
+    using jlh::netq::NackResult;
+    using jlh::netq::Resend;
+    using jlh::netq::Retransmitter;
+    const double T = 1000.0 / 60;
+    Resend out;
+    {
+        // Age at dequeue: 250 ms old still goes, a microsecond more does not.
+        Retransmitter r(true, 18000, T);
+        r.noteFrame(1, 1, h6Packets(1, 5000, false), 0);
+        CHECK(r.onNack(1, 1, {{0, 2}}, 10'000) == NackResult::Sent);
+        CHECK(r.takeResend(out, 10'000 + 250'000) && out.queuedUs == 10'000);
+        CHECK(!r.takeResend(out, 10'000 + 250'001));
+        auto s = r.stats();
+        CHECK(s.pending == 0 && s.pendingBytes == 0 && s.pendingExpired == 1);
+        // The resend thread's wait drops them the same way.
+        CHECK(r.onNack(1, 1, {{0, 3}}, 20'000) == NackResult::Sent);
+        CHECK(r.stats().pending == 3 && r.stats().pendingBytes > 3000);
+        CHECK(!r.waitResend(out, std::chrono::milliseconds(0), [] { return uint64_t(20'000 + 250'001); }));
+        s = r.stats();
+        CHECK(s.pending == 0 && s.pendingBytes == 0 && s.pendingExpired == 4);
+        // A fresh one behind stale ones: the stale go, the fresh one is taken.
+        r.noteFrame(1, 2, h6Packets(2, 5000, false), 200'000);
+        CHECK(r.onNack(1, 2, {{0, 2}}, 200'000) == NackResult::Sent);
+        CHECK(r.onNack(1, 2, {{3, 1}}, 400'000) == NackResult::Sent);
+        CHECK(r.takeResend(out, 460'000) && out.queuedUs == 400'000 && r.stats().pendingExpired == 6);
+    }
+    {
+        // Packets: 1500 of 100 bytes in one frame; the cap is 2048.
+        Retransmitter r(true, 400'000, T);
+        auto tiny = std::make_shared<jlh::netq::Packets>(1500, std::vector<uint8_t>(100, 0x55));
+        r.noteFrame(1, 1, tiny, 0);
+        r.noteFrame(1, 2, tiny, 0);
+        size_t n = 0;
+        CHECK(r.onNack(1, 1, {{0, 0xFFFF}}, 1000, false, &n) == NackResult::Sent && n == 1500);
+        CHECK(r.onNack(1, 2, {{0, 0xFFFF}}, 1000, false, &n) == NackResult::QueueFull && n == 0);
+        CHECK(r.onNack(1, 2, {{0, 548}}, 1000) == NackResult::Sent);  // exactly 2048
+        CHECK(r.onNack(1, 2, {{600, 1}}, 1000) == NackResult::QueueFull);
+        auto s = r.stats();
+        CHECK(s.pending == 2048 && s.queueFull == 2 && s.overBudget == 0 && s.packetsResent == 2048);
+        CHECK(r.takeResend(out, 2000) && r.onNack(1, 2, {{600, 1}}, 2000) == NackResult::Sent);
+    }
+    {
+        // Bytes: at 400 Mbit/s the budget is 1 MB per 100 ms, so the cap is
+        // what stops it. Two NACKs of ~900 kB fit (under 2 MiB), a third does
+        // not, and takes no budget: a small one right after still goes.
+        Retransmitter r(true, 400'000, T);
+        for (uint64_t f = 1; f <= 3; ++f) r.noteFrame(1, f, h6Packets(f, 900'000, false), 0);
+        CHECK(r.onNack(1, 1, {{0, 0xFFFF}}, 1000) == NackResult::Sent);
+        CHECK(r.onNack(1, 2, {{0, 0xFFFF}}, 101'000) == NackResult::Sent);
+        CHECK(r.onNack(1, 3, {{0, 0xFFFF}}, 201'000) == NackResult::QueueFull);
+        auto s = r.stats();
+        CHECK(s.pendingBytes > 1'800'000 && s.pendingBytes <= Retransmitter::kMaxPendingBytes && s.queueFull == 1);
+        CHECK(r.onNack(1, 3, {{0, 10}}, 201'000) == NackResult::Sent);
+        // 250 ms after the first: it ages out when the next NACK comes, and
+        // that one fits again.
+        r.noteFrame(1, 4, h6Packets(4, 900'000, false), 252'000);
+        CHECK(r.onNack(1, 4, {{0, 0xFFFF}}, 252'000) == NackResult::Sent);
+        s = r.stats();
+        CHECK(s.pendingExpired > 700 && s.pendingBytes <= Retransmitter::kMaxPendingBytes);
+    }
+    {
+        // A sender stalled for 10 s while a NACK of a whole 300 kB frame comes
+        // every 20 ms (the budget allows 1 MB per 100 ms): the queue stays
+        // within both caps, nothing older than 250 ms is ever handed out,
+        // and the NACKs the cap refuses ask for keyframes.
+        Retransmitter r(true, 400'000, T);
+        size_t maxPending = 0, maxBytes = 0;
+        uint64_t full = 0;
+        for (uint64_t k = 1; k <= 500; ++k) {
+            const uint64_t now = k * 20'000;
+            r.noteFrame(1, k, h6Packets(k, 300'000, false), now);
+            if (r.onNack(1, k, {{0, 0xFFFF}}, now) == NackResult::QueueFull) ++full;
+            const auto s = r.stats();
+            maxPending = std::max(maxPending, s.pending);
+            maxBytes = std::max(maxBytes, s.pendingBytes);
+        }
+        CHECK(maxPending <= Retransmitter::kMaxPendingPackets && maxBytes <= Retransmitter::kMaxPendingBytes);
+        CHECK(full > 0 && r.stats().queueFull == full);
+        const uint64_t end = 500 * 20'000 + 1000;
+        size_t taken = 0;
+        while (r.takeResend(out, end)) {
+            CHECK(end - out.queuedUs <= Retransmitter::kMaxPendingAgeUs);
+            ++taken;
+        }
+        CHECK(taken > 0 && taken <= Retransmitter::kMaxPendingPackets && r.stats().pendingBytes == 0);
+        std::printf("H6 resend queue, sender stalled 10 s: max_waiting=%zu max_bytes=%zu queue_full=%llu expired=%llu\n",
+                    maxPending, maxBytes, (unsigned long long)full, (unsigned long long)r.stats().pendingExpired);
+    }
+}
+
+// Pepper's H6 r1 review, item 2 (the Mac's drainRetransmits): a resend is
+// asked about again after its pacing wait, right before it leaves. A block
+// that lands while it waits at the pacer stops it, and every resend of that
+// session still queued; another session's go on. A NACK from a refused
+// viewer (held) drops that session's waiting resends as well.
+static void testResendRefusal() {
+    using jlh::netq::NackResult;
+    using jlh::netq::Resend;
+    jlh::netq::Retransmitter r(true, 18000, 1000.0 / 60);
+    r.noteFrame(5, 10, h6Packets(10, 5000, false), 0);
+    r.noteFrame(6, 11, h6Packets(11, 3000, false), 0);
+    CHECK(r.onNack(5, 10, {{0, 4}}, 1000) == NackResult::Sent);
+    CHECK(r.onNack(6, 11, {{0, 2}}, 1000) == NackResult::Sent);
+    std::set<uint64_t> blocked;  // the guard: sessions whose viewer is refused now
+    std::vector<std::string> steps;
+    std::vector<uint64_t> sent;
+    auto one = [&](uint64_t blockDuringWait) {
+        Resend rs;
+        if (!r.takeResend(rs, 2000)) return false;
+        return jlh::netq::paceThenSend(
+            r, rs,
+            [&](size_t) {
+                steps.push_back("pace");
+                if (blockDuringWait) blocked.insert(blockDuringWait);
+            },
+            [&] {
+                steps.push_back("ask");
+                return blocked.count(rs.gen) > 0;
+            },
+            [&](const Resend& x) {
+                steps.push_back("send");
+                sent.push_back(x.gen);
+            });
+    };
+    // Session 5's first resend: the viewer is blocked during the wait.
+    CHECK(!one(5));
+    CHECK(sent.empty() && (steps == std::vector<std::string>{"pace", "ask"}));
+    auto s = r.stats();
+    CHECK(s.pendingRefused == 4 && s.pending == 2);  // the one in hand and its 3 behind; session 6's stay
+    steps.clear();
+    CHECK(one(0) && one(0) && !one(0));
+    CHECK((sent == std::vector<uint64_t>{6, 6}));
+    CHECK((steps == std::vector<std::string>{"pace", "ask", "send", "pace", "ask", "send"}));
+    // A held NACK (the viewer refused when it asked) drops the waiting ones.
+    CHECK(r.onNack(6, 11, {{0, 2}}, 3000) == NackResult::Sent && r.stats().pending == 2);
+    CHECK(r.onNack(6, 11, {{0, 1}}, 3000, true) == NackResult::Held);
+    s = r.stats();
+    CHECK(s.pending == 0 && s.pendingBytes == 0 && s.held == 1 && s.pendingRefused == 6);
 }
 
 // The ABR golden trace (video_receiver_test.cpp kAbrGolden, the same rows
@@ -4737,40 +4892,124 @@ static void testAbrHostSlopeGate() {
     }
 }
 
+// The viewer's rtt_ms as viewer.cpp keeps it: a 0x43 ping each second, the
+// RTT of its 0x44 echo smoothed by 1/8 (the first one as it is), the report
+// carrying it rounded, 0 before the first echo.
+struct H6ViewerRtt {
+    double ewma = 0;
+    uint64_t pongs = 0;
+    void pong(double rttMs) {
+        ewma = pongs++ == 0 ? rttMs : ewma + (rttMs - ewma) / 8.0;
+    }
+    uint16_t report() const { return pongs ? uint16_t(std::min(65535.0, ewma + 0.5)) : 0; }
+};
+
 // The Windows default (--fps 30) against the default viewer (--fps 60,
 // gaps counted up to 29.2 ms): the viewer's slope is unknown on every
-// report. With the host's own cadence window valid such a report counts as
-// flat and the bitrate climbs back after a loss step. A host at 35 fps or
-// more (the Mac's rule) and a report without a valid host window stay down.
+// report, so the delay evidence is the viewer's rtt_ms (RttTrend; Pepper's
+// H6 r1 review, item 1). After a loss step (18000 -> 14400) and with zero
+// loss from then on:
+//   flat RTT, pings echoed: climbs back;
+//   rtt_ms 0, or pings not echoed (stale), or reports from a new session
+//   before its first echo: unknown, stays down (the Mac's unknown slope);
+//   RTT rising 8 ms/s (2 ms a report): never climbs, and no step down (the
+//   Mac's viewer slope would be 2 ms per 250 ms: not clear, under 4 ms);
+//   RTT rising 24 ms/s (6 ms a report): steps down ("delay"), never climbs;
+//   RTT 300 ms for 3 s, then 20: the smoothed RTT falls for tens of
+//   seconds (it could hide a new build-up): no climb while it falls, a
+//   climb once it holds still.
+// A host at 35 fps or more keeps the Mac's rule: unknown stays unknown and
+// rtt_ms is not looked at.
 static void testAbrHostSlowHost() {
-    jl::ReceiverReport r;
-    r.windowMs = 250;
-    r.expected = 400;
-    r.slopeValid = false;
-    struct Case { double fps; bool hostValid; bool slow; bool climbs; };
-    for (const Case c : {Case{30, true, true, true}, Case{34, true, true, true}, Case{35, true, false, false},
-                         Case{60, true, false, false}, Case{30, false, true, false}}) {
-        jl::ArrivalSlope::Window w;
-        w.valid = c.hostValid;
-        w.samples = c.hostValid ? 7 : 2;
+    struct Case {
+        const char* name;
+        double fps;
+        bool slow;
+        bool echo;            // the host echoes the pings (notePing)
+        bool reportRtt;       // the viewer has an RTT (pongs reach it)
+        double (*trueRtt)(double tMs);
+        int reports;
+        bool climbs;
+        bool delayDown;
+        const char* trend;    // abr_rtt_trend at the end
+    };
+    auto flat = [](double) { return 20.0; };
+    auto ramp8 = [](double t) { return 20.0 + 8.0 * t / 1000.0; };
+    auto ramp24 = [](double t) { return 20.0 + 24.0 * t / 1000.0; };
+    auto drained = [](double t) { return t < 3000 ? 300.0 : 20.0; };
+    const Case cases[] = {
+        {"flat", 30, true, true, true, flat, 40, true, false, "flat"},
+        {"flat_34fps", 34, true, true, true, flat, 40, true, false, "flat"},
+        {"rtt_0", 30, true, true, false, flat, 40, false, false, "unknown"},
+        {"not_echoed", 30, true, false, true, flat, 40, false, false, "unknown"},
+        {"rising_8ms_per_s", 30, true, true, true, ramp8, 120, false, false, "rising"},
+        {"rising_24ms_per_s", 30, true, true, true, ramp24, 80, false, true, "rising"},
+        {"falling", 30, true, true, true, drained, 120, false, false, "falling"},
+        {"falling_then_still", 30, true, true, true, drained, 240, true, false, "flat"},
+        {"mac_rule_35fps", 35, false, true, true, flat, 40, false, false, nullptr},
+        {"mac_rule_60fps", 60, false, true, true, flat, 40, false, false, nullptr},
+    };
+    jl::ArrivalSlope::Window w;
+    w.valid = true;
+    w.samples = 7;
+    for (const Case& c : cases) {
         jlh::netq::AbrHost abr(true, 18000, 1000.0 / c.fps);
         CHECK(abr.slowHost() == c.slow);
-        jl::AbrChange ch;
-        auto lossy = r;
-        lossy.lostRaw = lossy.lostAfterNack = 12;
-        CHECK(abr.onReport(1, lossy, 0, 0, std::optional(w), 250, ch) && abr.currentKbps() == 14400);
-        for (int k = 0; k < 24; ++k) abr.onReport(1, r, 0, 0, std::optional(w), uint64_t(500 + 250 * k), ch);
+        H6ViewerRtt v;
+        uint64_t delayDowns = 0;
+        auto report = [&](uint64_t t, bool lossy, uint64_t gen = 1) {
+            if (t % 1000 == 0) {
+                if (c.echo) abr.notePing(gen, t);
+                if (c.reportRtt) v.pong(c.trueRtt(double(t)));
+            }
+            jl::ReceiverReport r;
+            r.windowMs = 250;
+            r.expected = 400;
+            r.slopeValid = false;
+            r.lostRaw = r.lostAfterNack = lossy ? 12 : 0;
+            r.rttMs = v.report();
+            jl::AbrChange ch;
+            const bool changed = abr.onReport(gen, r, 0, 0, std::optional(w), t, ch);
+            if (changed && ch.reason == "delay") ++delayDowns;
+            return changed;
+        };
+        CHECK(!report(0, false) && report(250, true) && abr.currentKbps() == 14400);
+        for (int k = 0; k < c.reports; ++k) report(uint64_t(500 + 250 * k), false);
         const auto f = abr.statsFields();
         if (c.climbs) {
             CHECK(abr.ups() >= 1 && abr.currentKbps() > 14400);
             CHECK(f.find("abr_slope_eff=flat") != std::string::npos);
-            CHECK(f.find("abr_slope_viewer_unmeasured=25") != std::string::npos);
         } else {
-            CHECK(abr.ups() == 0 && abr.currentKbps() == 14400);
-            CHECK(f.find("abr_slope_eff=na") != std::string::npos);
-            CHECK((f.find("abr_slope_viewer_unmeasured=0") != std::string::npos) == c.slow);
+            CHECK(abr.ups() == 0 && abr.currentKbps() <= 14400);
         }
-        CHECK(abr.downs() == 1);
+        CHECK((delayDowns > 0) == c.delayDown && abr.downs() == 1 + delayDowns);
+        if (c.trend) {
+            CHECK(f.find(std::string("abr_rtt_trend=") + c.trend) != std::string::npos);
+            CHECK(f.find("abr_slope_viewer_unmeasured=" + std::to_string(c.reports + 2)) != std::string::npos);
+        } else {
+            CHECK(f.find("abr_rtt") == std::string::npos && f.find("abr_slope_eff=na") != std::string::npos);
+        }
+        std::printf("H6 ABR slow host %s: downs=%llu (delay %llu) ups=%llu final=%ukbps %s\n", c.name,
+                    (unsigned long long)abr.downs(), (unsigned long long)delayDowns, (unsigned long long)abr.ups(),
+                    abr.currentKbps(), f.c_str());
+        if (std::string(c.name) == "flat") {
+            // A new session: its reports are unknown until one of its pings
+            // is echoed and 3 s of its RTT are in.
+            jl::AbrChange ch;
+            const uint64_t t0 = uint64_t(500 + 250 * c.reports);
+            report(t0 + 250, true, 2);
+            CHECK(abr.currentKbps() == 14400);
+            CHECK(abr.statsFields().find("abr_rtt_trend=unknown") != std::string::npos);
+            const uint64_t upsBefore = abr.ups();
+            for (uint64_t t = t0 + 500; t < t0 + 3000; t += 250) {
+                jl::ReceiverReport r;
+                r.windowMs = 250;
+                r.expected = 400;
+                r.rttMs = v.report();
+                abr.onReport(2, r, 0, 0, std::optional(w), t, ch);  // no echo for session 2 yet
+            }
+            CHECK(abr.ups() == upsBefore && abr.statsFields().find("abr_rtt_trend=unknown") != std::string::npos);
+        }
     }
 }
 
@@ -4806,10 +5045,14 @@ static void testTestLink() {
 // strict + NACK mode, its NACKs (encodeNack) and 250 ms receiver reports
 // (encodeReceiverReport, ArrivalSlope, as viewer.cpp builds them) going
 // back over MRM1 and through the host's parser. Simulated time on a 1 ms
-// tick plus the exact event times; one-way delay 5 ms each way.
+// tick plus the exact event times; one-way delay 5 ms each way. With ABR on
+// the viewer also pings each second (0x43, as viewer.cpp with keepAlive);
+// the host echoes it (0x44) on the video's path and notes it (notePing), and
+// the viewer's smoothed RTT goes in each report's rtt_ms. The host -> viewer
+// path can hold a bottleneck (a FIFO that drops nothing) and a growing delay.
 struct H6Loop {
     struct Ev {
-        int kind = 0;  // 0 MR02 to the viewer, 1 MRM1 to the host
+        int kind = 0;  // 0 MR02 to the viewer, 1 MRM1 to the host, 2 0x44 pong to the viewer
         std::vector<uint8_t> bytes;
     };
     struct Result {
@@ -4826,6 +5069,12 @@ struct H6Loop {
         uint64_t reports = 0, downs = 0, ups = 0;
         uint32_t minKbps = 0, kbpsAt = 0, finalKbps = 0;
         std::vector<std::pair<double, uint32_t>> trace;
+        std::vector<std::string> reasons;  // of each change in trace
+        // The bottleneck: the longest a packet waited, and the wait at the end.
+        double maxQueueMs = 0, endQueueMs = 0;
+        uint64_t pongs = 0;
+        int lastRttMs = 0;
+        std::string abrFields;
     };
 
     int frames = 60;
@@ -4841,6 +5090,10 @@ struct H6Loop {
     std::function<bool(uint64_t fid, uint16_t idx, bool resend, int nth, double nowMs, const std::vector<uint8_t>& p)> lose;
     // Bytes of frame fid's access unit at `kbps` (ABR: the video share).
     std::function<size_t(uint64_t fid, uint32_t videoKbps)> frameBytes;
+    // Host -> viewer (video and pongs): a bottleneck in Mbit/s from that
+    // time (0 or unset: none), and a one-way delay on top of oneWayMs.
+    std::function<double(double atMs)> bottleneckMbps;
+    std::function<double(double atMs)> extraDelayMs;
 
     Result run() {
         Result res;
@@ -4885,8 +5138,23 @@ struct H6Loop {
         jl::ArrivalSlope arrival(1000.0 / viewerFps);
         uint64_t repExpected = 0, repRaw = 0, repAfter = 0;
         double lastReport = 0;
+        double lastPing = -1000;
+        H6ViewerRtt viewerRtt;
         res.minKbps = abrHost.currentKbps();
 
+        double linkFreeAt = 0;
+        auto toViewer = [&](Ev e, double at) {
+            double out = at;
+            const double mbps = bottleneckMbps ? bottleneckMbps(at) : 0;
+            if (mbps > 0) {
+                const double start = std::max(at, linkFreeAt);
+                res.maxQueueMs = std::max(res.maxQueueMs, start - at);
+                linkFreeAt = start + double(e.bytes.size() + jlh::auth::kTagBytes) * 8.0 / (mbps * 1000.0);
+                out = linkFreeAt;
+            }
+            if (extraDelayMs) out += extraDelayMs(at);
+            q.emplace(out + oneWayMs, std::move(e));
+        };
         auto wire = [&](uint64_t fid, uint16_t idx, bool resend, const std::vector<uint8_t>& p, double at) {
             const int nth = sends[{fid, idx}]++;
             if (lose && lose(fid, idx, resend, nth, at, p)) {
@@ -4894,7 +5162,7 @@ struct H6Loop {
                 return;
             }
             if (resend) ++res.resendsDelivered;
-            q.emplace(at + oneWayMs, Ev{0, p});
+            toViewer(Ev{0, p}, at);
         };
         auto packetOf = [](const std::vector<uint8_t>& p, uint64_t& fid, uint16_t& idx) {
             fid = jl::receiverBe64(p.data() + 6);
@@ -4904,16 +5172,24 @@ struct H6Loop {
             const auto m = jlh::parseMrm1(b.data(), b.size());
             if (!m) { ++res.mrm1Rejected; return; }
             if (m->type == jlh::kMrm1KeyframeRequest) { hostKey = true; return; }
+            if (m->type == jlh::kMrm1Ping) {
+                // host_main: the echo, then notePing.
+                toViewer(Ev{2, jlh::mrm1Pong(b.data(), b.size())}, now);
+                abrHost.notePing(gen, uint64_t(now));
+                ++res.pongs;
+                return;
+            }
             if (m->type == jlh::kMrm1Nack) {
                 ++res.nackParsed;
                 const auto r = netq.onNack(gen, m->nackFrameId, m->nackRanges, uint64_t(now * 1000));
-                if (r == jlh::netq::NackResult::Miss || r == jlh::netq::NackResult::OverBudget) {
+                if (r == jlh::netq::NackResult::Miss || r == jlh::netq::NackResult::OverBudget ||
+                    r == jlh::netq::NackResult::QueueFull) {
                     ++res.nackMissOrBudget;
                     hostKey = true;  // as host_main: the fallback is a keyframe
                 }
                 jlh::netq::Resend rs;
                 double at = now;
-                while (netq.takeResend(rs)) {
+                while (netq.takeResend(rs, uint64_t(now * 1000))) {
                     uint64_t fid;
                     uint16_t idx;
                     packetOf(rs.packet, fid, idx);
@@ -4929,6 +5205,7 @@ struct H6Loop {
                 if (abrHost.onReport(gen, m->report, w.overBudgetTotal, w.queueMax, w.sendSlope, uint64_t(now), ch)) {
                     netq.setTotalKbps(abrHost.currentKbps());
                     res.trace.emplace_back(now, abrHost.currentKbps());
+                    res.reasons.push_back(ch.reason);
                 }
                 res.minKbps = std::min(res.minKbps, abrHost.currentKbps());
             }
@@ -4953,6 +5230,12 @@ struct H6Loop {
                 q.erase(q.begin());
                 if (e.kind == 1) {
                     hostMrm1(e.bytes);
+                } else if (e.kind == 2) {
+                    // viewer.cpp: the echo's send time back, an RTT sample.
+                    uint64_t sentUs = 0;
+                    for (int i = 0; i < 8; ++i) sentUs = (sentUs << 8) | e.bytes[10 + i];
+                    viewerRtt.pong(now - double(sentUs) / 1000.0);
+                    rx.setRttMs(viewerRtt.ewma);
                 } else {
                     uint64_t fid;
                     uint16_t idx;
@@ -4987,6 +5270,15 @@ struct H6Loop {
             // 1 ms tick: the viewer's timers, and its 250 ms report.
             nextTick = now + 1;
             rx.tick(now);
+            if (abr && now - lastPing >= 1000) {
+                const uint32_t seq = ++mrm1Seq;
+                const uint64_t sentUs = uint64_t(now * 1000);
+                std::vector<uint8_t> p{'M', 'R', 'M', '1', 1, 0x43, uint8_t(seq >> 24), uint8_t(seq >> 16),
+                                       uint8_t(seq >> 8), uint8_t(seq)};
+                for (int i = 0; i < 8; ++i) p.push_back(uint8_t(sentUs >> (56 - 8 * i)));
+                toHost(std::move(p));
+                lastPing = now;
+            }
             if (abr && now - lastReport >= 250) {
                 const auto& st = rx.stats();
                 const auto w = arrival.take();
@@ -4997,7 +5289,7 @@ struct H6Loop {
                 r.expected = uint32_t(st.lossExpected - repExpected);
                 r.lostRaw = uint32_t(st.lossRaw - repRaw);
                 r.lostAfterNack = uint32_t(st.lossAfterNack - repAfter);
-                r.rttMs = uint16_t(2 * oneWayMs);
+                r.rttMs = viewerRtt.report();
                 toHost(jl::encodeReceiverReport(++mrm1Seq, r));
                 repExpected = st.lossExpected;
                 repRaw = st.lossRaw;
@@ -5011,7 +5303,9 @@ struct H6Loop {
         res.downs = abrHost.downs();
         res.ups = abrHost.ups();
         res.finalKbps = abrHost.currentKbps();
-
+        res.endQueueMs = std::max(0.0, linkFreeAt - now);
+        res.lastRttMs = viewerRtt.report();
+        res.abrFields = abrHost.statsFields();
         return res;
     }
 };
@@ -5131,6 +5425,96 @@ static void testAbrLoopbackLimit() {
     abrLoopbackLimit(60, 60);
     abrLoopbackLimit(30, 60);
     abrLoopbackLimit(30, 30);
+}
+
+static void h6PrintTrace(const H6Loop::Result& r) {
+    std::printf("  trace (s:kbps:reason):");
+    for (size_t i = 0; i < r.trace.size(); ++i)
+        std::printf(" %.2f:%u:%s", r.trace[i].first / 1000.0, r.trace[i].second, r.reasons[i].c_str());
+    std::printf("\n");
+}
+
+// Pepper's H6 r1 review, item 1, through the loop: delay that builds with
+// zero loss. The 8 Mbit/s policer for the first 10 s takes the bitrate
+// down; from then on nothing is lost, but the host -> viewer one-way delay
+// grows 8 ms a second the whole run (2 ms a 250 ms report: the 60 fps
+// viewer's slope reads 2.0 ms, not clear, under the 4 ms step down). The
+// bitrate must not climb back: at 60/60 by the Mac's rule, at 30/60 by
+// RttTrend (rising). 7701843 climbed at 30/60 (the host's cadence as flat).
+static void abrLoopbackDelayRamp(int hostFps, int viewerFps) {
+    jlh::netq::TestLink limit(0, 8, 7);
+    H6Loop l;
+    l.hostFps = hostFps;
+    l.viewerFps = viewerFps;
+    l.frames = 35 * hostFps;
+    l.abr = true;
+    l.frameBytes = [hostFps](uint64_t, uint32_t videoKbps) { return size_t(videoKbps) * 1000 / 8 / size_t(hostFps); };
+    l.lose = [&](uint64_t, uint16_t, bool, int, double at, const std::vector<uint8_t>& p) {
+        return at < 10'000 && !limit.pass(int64_t(at * 1000), p.size() + jlh::auth::kTagBytes);
+    };
+    l.extraDelayMs = [](double at) { return at * 0.008; };
+    const auto r = l.run();
+    uint64_t downsPhase1 = 0, upsPhase2 = 0;
+    uint32_t prev = 18000;
+    for (const auto& [t, k] : r.trace) {
+        if (t < 10'000 && k < prev) ++downsPhase1;
+        if (t >= 10'000 && k > prev) ++upsPhase2;
+        prev = k;
+    }
+    CHECK(r.mrm1Rejected == 0 && r.reports > 130 && r.pongs >= 34);
+    CHECK(downsPhase1 >= 1 && r.finalKbps < 18000);
+    CHECK(r.ups == 0 && upsPhase2 == 0);
+    if (hostFps < 35 && viewerFps == 60) CHECK(r.abrFields.find("abr_rtt_trend=rising") != std::string::npos);
+    std::printf("H6 ABR loopback, delay +8 ms/s, host %d fps, viewer --fps %d: reports=%llu downs=%llu ups=%llu "
+                "min=%ukbps final=%ukbps rtt=%dms\n  %s\n",
+                hostFps, viewerFps, (unsigned long long)r.reports, (unsigned long long)r.downs,
+                (unsigned long long)r.ups, r.minKbps, r.finalKbps, r.lastRttMs, r.abrFields.c_str());
+    h6PrintTrace(r);
+}
+
+// The same, as a queue: an 18 Mbit/s ceiling into a 12 Mbit/s bottleneck
+// that drops nothing, from the start, 25 s, zero loss. The queue (and the
+// RTT) grows about half a second a second until the bitrate is under 12
+// Mbit/s. At 60/60 the viewer's slope steps it down ("delay") within half a
+// second, as the Mac, and then it climbs and steps down around the
+// bottleneck. While the queue builds, a 30 fps host's frames leave the
+// bottleneck 50 ms apart: under 6 gaps a report, no slope for either
+// viewer. At 30/60 and 30/30 the RTT steps it down, after its first 3 s of
+// history: the queue gets to about 2 s before it drains. Then the 30/30
+// viewer measures its slope again and goes on as at 60/60; at 30/60 the
+// smoothed RTT is still coming down at the end of the run (falling:
+// unknown), so it stays at the floor. 7701843 at 30 fps never stepped down
+// and the queue grew all run.
+static void abrLoopbackQueue(int hostFps, int viewerFps, double maxQueueMs) {
+    H6Loop l;
+    l.hostFps = hostFps;
+    l.viewerFps = viewerFps;
+    l.frames = 25 * hostFps;
+    l.abr = true;
+    l.frameBytes = [hostFps](uint64_t, uint32_t videoKbps) { return size_t(videoKbps) * 1000 / 8 / size_t(hostFps); };
+    l.bottleneckMbps = [](double) { return 12.0; };
+    const auto r = l.run();
+    uint64_t delayDowns = 0, firstDelayMs = 0;
+    for (size_t i = 0; i < r.trace.size(); ++i)
+        if (r.reasons[i] == "delay" && delayDowns++ == 0) firstDelayMs = uint64_t(r.trace[i].first);
+    // Packets still queued when the run stops count as lost in the viewer's
+    // last report; the path itself dropped none.
+    CHECK(r.mrm1Rejected == 0 && r.reports > 90 && r.originalsLost == 0 && r.pongs >= 24);
+    CHECK(delayDowns >= 1 && r.minKbps < 12000);
+    CHECK(r.maxQueueMs < maxQueueMs && r.endQueueMs < maxQueueMs);
+    std::printf("H6 ABR loopback, 12 Mbit/s queue, host %d fps, viewer --fps %d: reports=%llu downs=%llu (delay %llu, "
+                "first at %.2fs) ups=%llu min=%ukbps final=%ukbps max_queue=%.0fms end_queue=%.0fms lost=%llu\n  %s\n",
+                hostFps, viewerFps, (unsigned long long)r.reports, (unsigned long long)r.downs,
+                (unsigned long long)delayDowns, firstDelayMs / 1000.0, (unsigned long long)r.ups, r.minKbps,
+                r.finalKbps, r.maxQueueMs, r.endQueueMs, (unsigned long long)r.rx.lossRaw, r.abrFields.c_str());
+    h6PrintTrace(r);
+}
+static void testAbrLoopbackDelay() {
+    abrLoopbackDelayRamp(60, 60);
+    abrLoopbackDelayRamp(30, 60);
+    abrLoopbackQueue(60, 60, 1000);
+    abrLoopbackQueue(30, 60, 3000);
+    abrLoopbackQueue(30, 30, 3000);
 }
 
 #ifdef _WIN32
@@ -5312,6 +5696,8 @@ int main() {
     testRetransmitCache();
     testRetransmitBudget();
     testRetransmitter();
+    testResendQueueLimits();
+    testResendRefusal();
     testAbrGoldenOnHost();
     testAbrHostSessions();
     testAbrHostSlopeGate();
@@ -5320,6 +5706,7 @@ int main() {
     testNackLoopback();
     testNackLoopbackRandomLoss();
     testAbrLoopbackLimit();
+    testAbrLoopbackDelay();
 #ifdef _WIN32
     testEncoderLoopback();
     testEncoderLiveBitrate();  // H6

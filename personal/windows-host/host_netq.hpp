@@ -172,36 +172,55 @@ inline uint32_t videoKbps(uint32_t totalKbps, bool audio) {
 // 4 x bitrate (40 to 400 Mbit/s) of the total, rounded up to whole Mbit/s.
 inline int paceBitrateMbps(uint32_t totalKbps) { return int(std::max<uint32_t>(1, (totalKbps + 999) / 1000)); }
 
-// What one NACK did. Swift: UDPFrameSender.RetransmitResult.
-enum class NackResult { Disabled, Held, Miss, OverBudget, Sent };
+// What one NACK did. Swift: UDPFrameSender.RetransmitResult. QueueFull
+// (Windows only): the resends already waiting fill the queue's cap; the
+// caller asks for a keyframe, as for OverBudget.
+enum class NackResult { Disabled, Held, Miss, OverBudget, QueueFull, Sent };
 inline const char* nackResultName(NackResult r) {
     switch (r) {
     case NackResult::Disabled: return "disabled";
     case NackResult::Held: return "held";
     case NackResult::Miss: return "miss";
     case NackResult::OverBudget: return "over_budget";
+    case NackResult::QueueFull: return "queue_full";
     case NackResult::Sent: return "sent";
     }
     return "?";
 }
 
 // A resend waiting for the pacer: the packet (flag 0x04 already set, no tag
-// yet) and the session generation it may go to.
+// yet), the session generation it may go to, and when it was queued.
 struct Resend {
     uint64_t gen = 0;
     std::vector<uint8_t> packet;
+    uint64_t queuedUs = 0;
 };
 
 // The state the video sender (encode thread), the MRM1 thread (NACKs,
 // receiver reports) and the resend thread share, under one lock. Swift:
 // the cache, budget, pending queue and send-cadence slope of
 // UDPFrameSender.
+//
+// Pepper's H6 r1 review, item 3: the waiting resends are copies of their
+// own, and the budget only limits how fast they are queued, so a sender
+// that stalls must not pile them up. The queue holds at most 2048 packets
+// and 2 MiB (a NACK that would pass either is refused whole: QueueFull),
+// and a resend queued more than 250 ms ago (the cache's age) is dropped
+// when the queue is next touched, at the latest when a sender takes it.
 class Retransmitter {
 public:
+    static constexpr size_t kMaxPendingPackets = 2048;
+    static constexpr size_t kMaxPendingBytes = 2 * 1024 * 1024;
+    static constexpr uint64_t kMaxPendingAgeUs = RetransmitCache::kMaxAgeUs;
+
     struct Stats {
         uint64_t nackRx = 0, packetsResent = 0, bytesResent = 0, miss = 0, overBudget = 0, held = 0, disabled = 0;
-        size_t cacheFrames = 0, cacheBytes = 0, budgetBytes = 0, pending = 0;
+        size_t cacheFrames = 0, cacheBytes = 0, budgetBytes = 0, pending = 0, pendingBytes = 0;
         uint64_t cacheResets = 0, pendingDropped = 0;
+        // NACKs refused by the queue's cap; resends dropped as too old; and
+        // resends dropped because their viewer was refused (refuseSession,
+        // or a held NACK), the one in hand included.
+        uint64_t queueFull = 0, pendingExpired = 0, pendingRefused = 0;
     };
     struct AbrWindow {
         int queueMax = 0;
@@ -230,23 +249,35 @@ public:
 
     // MRM1 thread, for a NACK of session `gen` the listener accepted (tag,
     // format, anti-replay). Sent: the packets wait for the pacer
-    // (takeResend). Miss and OverBudget: the caller asks for a keyframe.
-    // `held`: the viewer is blocked (the Mac's streamOpen gate); nothing goes.
+    // (takeResend). Miss, OverBudget and QueueFull: the caller asks for a
+    // keyframe. `held`: the viewer is refused (blocked, or the lockdown; the
+    // Mac's streamOpen gate): nothing goes, and the resends of that session
+    // still waiting are dropped too.
     NackResult onNack(uint64_t gen, uint64_t frameId, const std::vector<NackRange>& ranges, uint64_t nowUs,
                       bool held = false, size_t* packetsOut = nullptr) {
         std::lock_guard<std::mutex> g(m_);
         ++stats_.nackRx;
         if (packetsOut) *packetsOut = 0;
         if (!enabled_) { ++stats_.disabled; return NackResult::Disabled; }
-        if (held) { ++stats_.held; return NackResult::Held; }
+        if (held) {
+            ++stats_.held;
+            stats_.pendingRefused += purgeLocked(gen);
+            return NackResult::Held;
+        }
         cache_.evict(nowUs);
         const auto* e = cache_.lookup(gen, frameId, nowUs);
         if (!e) { ++stats_.miss; return NackResult::Miss; }
         const auto idx = packetIndices(ranges, e->packets->size());
         size_t bytes = 0;
         for (size_t i : idx) bytes += (*e->packets)[i].size();
+        expireLocked(nowUs);
+        if (pending_.size() + idx.size() > kMaxPendingPackets || pendingBytes_ + bytes > kMaxPendingBytes) {
+            ++stats_.queueFull;
+            return NackResult::QueueFull;
+        }
         if (!budget_.take(bytes, nowUs)) { ++stats_.overBudget; return NackResult::OverBudget; }
-        for (size_t i : idx) pending_.push_back(Resend{gen, retransmitCopy((*e->packets)[i])});
+        for (size_t i : idx) pending_.push_back(Resend{gen, retransmitCopy((*e->packets)[i]), nowUs});
+        pendingBytes_ += bytes;
         stats_.packetsResent += idx.size();
         stats_.bytesResent += bytes;
         if (packetsOut) *packetsOut = idx.size();
@@ -254,31 +285,37 @@ public:
         return NackResult::Sent;
     }
 
-    // Senders: the oldest resend waiting, if any.
-    bool takeResend(Resend& out) {
+    // Senders: the oldest resend waiting that is not too old at `nowUs`
+    // (the clock onNack was given), if any.
+    bool takeResend(Resend& out, uint64_t nowUs) {
         std::lock_guard<std::mutex> g(m_);
-        if (pending_.empty()) return false;
-        out = std::move(pending_.front());
-        pending_.pop_front();
-        return true;
+        expireLocked(nowUs);
+        return popLocked(out);
     }
-    // The resend thread: waits up to `timeout` for one.
-    template <class Rep, class Period>
-    bool waitResend(Resend& out, std::chrono::duration<Rep, Period> timeout) {
+    // The resend thread: waits up to `timeout` for one; `nowUs()` is that
+    // clock, read when one is there.
+    template <class Rep, class Period, class Now>
+    bool waitResend(Resend& out, std::chrono::duration<Rep, Period> timeout, Now&& nowUs) {
+        const auto until = std::chrono::steady_clock::now() + timeout;
         std::unique_lock<std::mutex> g(m_);
-        if (!cv_.wait_for(g, timeout, [&] { return !pending_.empty(); })) return false;
-        out = std::move(pending_.front());
-        pending_.pop_front();
-        return true;
+        for (;;) {
+            if (!cv_.wait_until(g, until, [&] { return !pending_.empty(); })) return false;
+            expireLocked(nowUs());
+            if (popLocked(out)) return true;
+        }
     }
     // A sender found a resend's session gone: it and every other waiting
     // resend of that session are dropped.
     void dropSession(uint64_t gen) {
         std::lock_guard<std::mutex> g(m_);
-        const size_t before = pending_.size();
-        pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const Resend& r) { return r.gen == gen; }),
-                       pending_.end());
-        stats_.pendingDropped += before - pending_.size() + 1;
+        stats_.pendingDropped += purgeLocked(gen) + 1;
+    }
+    // A sender found the viewer of a resend refused right before it would
+    // have left (paceThenSend): it and every waiting resend of that session
+    // are dropped. The Mac's drainRetransmits: removeAll on a refusal.
+    void refuseSession(uint64_t gen) {
+        std::lock_guard<std::mutex> g(m_);
+        stats_.pendingRefused += purgeLocked(gen) + 1;
     }
     void wake() { cv_.notify_all(); }
 
@@ -304,6 +341,7 @@ public:
         std::lock_guard<std::mutex> g(m_);
         cache_.clear();
         pending_.clear();
+        pendingBytes_ = 0;
     }
     // Capture restart (another size): as a new session, and the send
     // cadence starts again (Swift: captureRestarted).
@@ -311,6 +349,7 @@ public:
         std::lock_guard<std::mutex> g(m_);
         cache_.clear();
         pending_.clear();
+        pendingBytes_ = 0;
         sendSlope_.reset();
     }
 
@@ -322,18 +361,139 @@ public:
         s.cacheResets = cache_.resets();
         s.budgetBytes = budget_.bytesPerWindow();
         s.pending = pending_.size();
+        s.pendingBytes = pendingBytes_;
         return s;
     }
 
 private:
+    bool popLocked(Resend& out) {
+        if (pending_.empty()) return false;
+        pendingBytes_ -= pending_.front().packet.size();
+        out = std::move(pending_.front());
+        pending_.pop_front();
+        return true;
+    }
+    // Oldest first: they were queued in clock order.
+    void expireLocked(uint64_t nowUs) {
+        while (!pending_.empty() && nowUs > pending_.front().queuedUs &&
+               nowUs - pending_.front().queuedUs > kMaxPendingAgeUs) {
+            pendingBytes_ -= pending_.front().packet.size();
+            pending_.pop_front();
+            ++stats_.pendingExpired;
+        }
+    }
+    // Drops every waiting resend of session `gen`; how many.
+    size_t purgeLocked(uint64_t gen) {
+        const size_t before = pending_.size();
+        for (const auto& r : pending_)
+            if (r.gen == gen) pendingBytes_ -= r.packet.size();
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const Resend& r) { return r.gen == gen; }),
+                       pending_.end());
+        return before - pending_.size();
+    }
+
     const bool enabled_;
     std::mutex m_;
     std::condition_variable cv_;
     RetransmitCache cache_;
     RetransmitBudget budget_;
     std::deque<Resend> pending_;
+    size_t pendingBytes_ = 0;
     jl::ArrivalSlope sendSlope_;
     Stats stats_;
+};
+
+// One resend a sender took, in the order the Mac's drainRetransmits keeps
+// (Pepper's H6 r1 review, item 2): the pacing wait first; then the viewer
+// is asked again (`refused()`, the guard's answer at that moment), so a
+// block or lockdown that came in while the resend waited in the queue or
+// at the pacer stops it; then `send(r)`. A refusal drops it and every
+// resend of its session still waiting. False when it did not go to send.
+template <class Pace, class Refused, class Send>
+bool paceThenSend(Retransmitter& q, const Resend& r, Pace&& pace, Refused&& refused, Send&& send) {
+    pace(r.packet.size());
+    if (refused()) {
+        q.refuseSession(r.gen);
+        return false;
+    }
+    send(r);
+    return true;
+}
+
+// Windows only: the delay evidence for a host the viewer cannot measure
+// (AbrHost, slow host). The viewer's 0x42 already carries rtt_ms (offset
+// 27): its ping RTT (0x43 every second, the host's 0x44 echo), smoothed by
+// 1/8 a ping, 0 until the first echo. The echo leaves on the same path as
+// the video, so a queue that builds on that path raises it. Over the last
+// 4 s of reports (at least 3 s):
+//   flat:    highest and lowest in the window at most 2 ms apart (the
+//            rounding of the smoothed value and a little jitter): the RTT
+//            holds, no queue builds. Counts as clear, as the relay jitter
+//            gate's flat.
+//   rising:  the RTT now more than 2 ms over the window's lowest. The rise
+//            over the window becomes a slope in the controller's unit (0.1
+//            ms per 250 ms), at least 1.1 ms so it is never clear; above
+//            4 ms twice it steps down ("delay").
+//   falling: neither: the smoothed RTT is coming down from an earlier
+//            queue. It lags the real RTT by seconds, so a new build-up can
+//            hide under it: no evidence either way, unknown.
+//   unknown: rtt_ms 0, no ping of this session echoed in the last 2.5 s (a
+//            stale RTT is no evidence), or under 3 s of history: neither
+//            clear nor delay, as the Mac's unknown slope.
+// The smoothing makes this slower than the viewer's own slope: a steady
+// build-up shows at 1/8 of its size after a second, so a step down comes
+// seconds after the Mac's would; and after a queue the smoothed RTT takes
+// tens of seconds to hold still again, so the climb back waits that long.
+class RttTrend {
+public:
+    static constexpr uint64_t kWindowMs = 4000;     // as SlopeFilter's 16 reports
+    static constexpr uint64_t kMinSpanMs = 3000;
+    static constexpr uint64_t kPingFreshMs = 2500;  // a ping a second; one may be lost
+    static constexpr int kFlatRiseMs = 2;
+    static constexpr int kNotClear01Ms = 11;        // AbrController: clear only up to 1 ms per 250 ms
+
+    enum class State { Unknown, Flat, Rising, Falling };
+    struct Reading {
+        State state = State::Unknown;
+        int riseMs = 0, slope01Ms = 0;
+        // As the controller's slope input.
+        jl::SlopeEstimate estimate() const {
+            if (state == State::Flat) return {false, 0, true};
+            if (state == State::Rising) return {true, slope01Ms, false};
+            return {};
+        }
+    };
+
+    Reading onReport(uint64_t nowMs, uint16_t rttMs, bool pingFresh) {
+        if (rttMs == 0 || !pingFresh || (!h_.empty() && nowMs < h_.back().first)) {
+            reset();
+            return {};
+        }
+        h_.emplace_back(nowMs, int(rttMs));
+        while (nowMs - h_.front().first > kWindowMs) h_.pop_front();
+        const uint64_t span = nowMs - h_.front().first;
+        if (span < kMinSpanMs) return {};
+        int lowest = h_.front().second, highest = lowest;
+        for (const auto& s : h_) {
+            lowest = std::min(lowest, s.second);
+            highest = std::max(highest, s.second);
+        }
+        Reading r;
+        r.riseMs = int(rttMs) - lowest;
+        if (r.riseMs <= kFlatRiseMs) {
+            r.state = highest - lowest <= kFlatRiseMs ? State::Flat : State::Falling;
+            return r;
+        }
+        r.state = State::Rising;
+        const int64_t slope = (int64_t(r.riseMs) * 10 * int64_t(jl::kReceiverReportIntervalMs) + int64_t(span / 2)) /
+                              int64_t(span);
+        r.slope01Ms = int(std::clamp<int64_t>(slope, kNotClear01Ms, 32767));
+        return r;
+    }
+    void reset() { h_.clear(); }
+
+private:
+    std::deque<std::pair<uint64_t, int>> h_;  // (report ms, rtt_ms), oldest first
 };
 
 // The macOS host's AbrHost (AbrController.swift) over the shared
@@ -346,12 +506,15 @@ private:
 // time (viewer --fps, 60 by default; not on the wire) and counts a gap only
 // up to 1.75x that (abr.hpp ArrivalSlope), 29.2 ms at 60. A host slower than
 // that (--fps 30, the Windows default: 33.3 ms gaps) leaves the default
-// viewer's slope unknown on every report, so the controller never sees
-// "clear" and a bitrate that stepped down never climbs back. For such a host,
-// a report with no viewer slope while the host's own cadence window is valid
-// counts as "flat" (no delay measurement, clear for the climb), as the relay
-// jitter gate does. Loss, NACK budget and send queue still apply. A host at
-// 60 fps (the Mac's cadence) keeps the Mac's rule: unknown stays unknown.
+// viewer's slope unknown on every report, so the controller would never see
+// "clear" and a bitrate that stepped down would never climb back. Pepper's
+// H6 r1 review, item 1: the host's own cadence window says nothing about a
+// queue on the path, so it is no evidence for a climb. For such a host a
+// report with no viewer slope takes RttTrend's reading instead: flat counts
+// as clear, rising as a measured slope (not clear; a step down when it is
+// steep), falling and unknown stay unknown. Loss, NACK budget and send queue apply as
+// always. A host at 35 fps or more keeps the Mac's rule: unknown stays
+// unknown.
 class AbrHost {
 public:
     static constexpr double kViewerDefaultFrameMs = 1000.0 / 60;  // viewer_options.hpp fps = 60
@@ -362,6 +525,15 @@ public:
     }
     // True when the default viewer cannot measure this host's cadence.
     bool slowHost() const { return slowHost_; }
+
+    // The MRM1 thread echoed a ping (0x44) of session `gen` at `nowMs`: the
+    // viewer's rtt_ms is being kept up (RttTrend's freshness).
+    void notePing(uint64_t gen, uint64_t nowMs) {
+        std::lock_guard<std::mutex> g(m_);
+        havePing_ = true;
+        pingGen_ = gen;
+        pingMs_ = nowMs;
+    }
 
     bool enabled() const { return enabled_; }
     // Lock-free for the encode thread, which reads it each frame.
@@ -425,11 +597,16 @@ public:
         i.lostAfterNack = r.lostAfterNack;
         i.slopeValid = r.slopeValid;
         i.slope01Ms = r.slope01Ms;
+        // Every report, so the history is there when the viewer's slope is not.
+        const bool pingFresh = havePing_ && pingGen_ == gen_ && (nowMs < pingMs_ || nowMs - pingMs_ <= RttTrend::kPingFreshMs);
+        rtt_ = rttTrend_.onReport(nowMs, r.rttMs, pingFresh);
+        lastRttMs_ = r.rttMs;
         if (sendSlope) {
             auto e = slopeFilter_.onReport(r.slopeValid, r.slope01Ms, *sendSlope);
-            if (slowHost_ && !r.slopeValid && sendSlope->valid) {
-                e.flat = true;
+            if (slowHost_ && !r.slopeValid) {
+                e = rtt_.estimate();
                 ++viewerSlopeUnmeasured_;
+                ++rttReadings_[int(rtt_.state)];
             }
             i.slopeValid = e.valid;
             i.slope01Ms = e.slope01Ms;
@@ -485,7 +662,15 @@ public:
             s += " abr_slope_host=" + ms(haveHostSlope_, hostSlope01Ms_);
             s += " abr_slope_eff=" + (effective_.flat ? std::string("flat") : ms(effective_.valid, effective_.slope01Ms));
             s += " abr_slope_noise=" + ms(true, slopeFilter_.noise01Ms());
-            if (slowHost_) s += " abr_slope_viewer_unmeasured=" + std::to_string(viewerSlopeUnmeasured_);
+            if (slowHost_) {
+                static const char* const kState[] = {"unknown", "flat", "rising", "falling"};
+                s += " abr_slope_viewer_unmeasured=" + std::to_string(viewerSlopeUnmeasured_);
+                s += " abr_rtt=" + std::to_string(lastRttMs_) + "ms abr_rtt_trend=" + kState[int(rtt_.state)];
+                if (rtt_.state != RttTrend::State::Unknown) s += " abr_rtt_rise=" + std::to_string(rtt_.riseMs) + "ms";
+                s += " abr_rtt_flat=" + std::to_string(rttReadings_[1]) + " abr_rtt_rising=" +
+                     std::to_string(rttReadings_[2]) + " abr_rtt_falling=" + std::to_string(rttReadings_[3]) +
+                     " abr_rtt_unknown=" + std::to_string(rttReadings_[0]);
+            }
         }
         return s;
     }
@@ -496,6 +681,8 @@ private:
         const uint32_t from = controller_.current();
         controller_.reset();
         slopeFilter_.reset();
+        rttTrend_.reset();
+        rtt_ = {};
         haveEffective_ = false;
         haveHostSlope_ = false;
         current_ = controller_.current();
@@ -508,7 +695,13 @@ private:
     mutable std::mutex m_;
     jl::AbrController controller_;
     const bool slowHost_;
-    uint64_t viewerSlopeUnmeasured_ = 0;  // reports counted as flat by the slow-host rule
+    uint64_t viewerSlopeUnmeasured_ = 0;  // slow host: reports that took RttTrend's reading
+    uint64_t rttReadings_[4] = {0, 0, 0, 0};  // of those: unknown, flat, rising, falling
+    RttTrend rttTrend_;
+    RttTrend::Reading rtt_;
+    int lastRttMs_ = 0;
+    bool havePing_ = false;
+    uint64_t pingGen_ = 0, pingMs_ = 0;
     jl::SlopeFilter slopeFilter_;
     std::atomic<uint32_t> current_{0};
     uint64_t gen_ = 0;

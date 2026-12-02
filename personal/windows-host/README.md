@@ -635,7 +635,17 @@ field, and nothing changes in the viewer.
   cache cannot serve (too old, another session, a new capture size) or
   one over the repair budget (20% of the bitrate in any 100 ms) is not
   served: the host makes the next frame an IDR instead. A NACK from a
-  viewer the blacklist or the pending journal holds gets nothing.
+  viewer the blacklist or the pending journal holds gets nothing, and the
+  repairs already waiting for that session are dropped.
+- Repairs wait in a queue of their own copies for the pacer: 2048 packets
+  and 2 MiB at most (a NACK that would go over is not served: an IDR
+  instead, `result=queue_full`), and one that has waited over 250 ms (the
+  cache's age) is dropped when it comes out, not sent. Right before each
+  repair goes out, after the pacer's wait, the host asks the blacklist and
+  the pending journal again: if that viewer is held now, the repair and
+  every other one waiting for its session are dropped (the Mac drops its
+  waiting retransmits the same way). The budget limits how fast repairs
+  are queued, the caps how many can wait when the sender stalls.
 - ABR (MRM1 0x42, one every 250 ms): the report's loss before and after
   repairs and its delay slope, with the host's own repair-budget misses
   and send cadence, go into the viewer's own controller
@@ -650,12 +660,29 @@ field, and nothing changes in the viewer.
   against its own `--fps` (60 by default, not on the wire) and counts a
   frame gap only up to 1.75 x that, 29.2 ms. At `--fps` under 35 (the
   default 30 sends 33.3 ms gaps) the default viewer's slope is unknown on
-  every report, and "3 s with none of that" would never start: a bitrate
-  that went down would stay down. So at such a rate a report with no
-  viewer slope, while the host's own cadence was even, counts as flat (as
-  the relay jitter gate's): no delay step down, and clear for the climb.
-  Loss, raw loss and the repair budget still apply. At 35 fps or more the
-  Mac's rule stays: an unknown slope never counts as clear.
+  nearly every report, and "3 s with none of that" would never start: a
+  bitrate that went down would stay down. An even host cadence is no
+  evidence that the path is not queueing, so for a report with no viewer
+  slope the host reads the report's `rtt_ms` (already on the wire: the
+  viewer's 0x43 ping each second, the host's 0x44 echo, smoothed by 1/8 a
+  ping) over the last 4 s (3 s at least):
+  - flat (highest and lowest at most 2 ms apart): no queue builds; clear
+    for the climb, no delay step down.
+  - rising (now more than 2 ms over the lowest): never clear; a rise over
+    4 ms per 250 ms, twice, steps down (`reason=delay`).
+  - falling (the smoothed RTT still coming down from an earlier queue) and
+    unknown (`rtt_ms` 0, no echo of this session in the last 2.5 s, under
+    3 s of history): neither, as the Mac's unknown slope.
+
+  A report with the viewer's own slope uses it, as the Mac. Loss, raw loss
+  and the repair budget apply as always. At 35 fps or more the Mac's rule
+  stays: an unknown slope never counts as clear. Limits (tests, not a real
+  network): the smoothed RTT shows a build-up at 1/8 of its size after a
+  second, so the step down comes seconds after the Mac's (12 Mbit/s queue
+  test at 30 fps: first step down after 3.5 s, queue up to about 2 s,
+  then drained); after a queue the RTT takes some 30 s to hold still, so
+  the climb back waits that long; and on a path whose RTT jitters by more
+  than 2 ms the host does not climb.
 - The encoder runs at ABR's bitrate less 170 kbit/s for the sound (the
   Mac's Opus reservation, never below half; nothing with `--no-audio`),
   changed on the open encoder with no IDR
@@ -667,9 +694,13 @@ Log lines (each is the Mac's name where it has one):
 
 - `encoder.open ... video_kbps=N abr_kbps=N`: the encoder's rate and
   ABR's.
-- `mrm1.nack frame=N ranges=N result=sent|miss|over_budget|held|disabled
-  packets=N nacks=N keyframe_fallbacks=N`: the first three, then every
-  500th; a miss or over budget, the first three, then every 50th.
+- `mrm1.nack frame=N ranges=N
+  result=sent|miss|over_budget|queue_full|held|disabled packets=N nacks=N
+  keyframe_fallbacks=N`: the first three, then every 500th; a miss, over
+  budget or queue full, the first three, then every 50th.
+- `nack.resend_refused reason=R gen=N total=N`: a repair stopped right
+  before it went out (the viewer is held now); the first three, then every
+  100th.
 - `abr.change from=Nkbps to=Nkbps reason=R ...`: R is `heavy_loss`,
   `nack_budget`, `loss`, `raw_loss`, `delay` or `send_queue` going down,
   `clear` going up (with the report's `expected`, `lost_raw`,
@@ -679,15 +710,20 @@ Log lines (each is the Mac's name where it has one):
 - `stats.net`, after each `stats` line (totals since the start): `nack`
   (on/off), `nack_rx`, `nack_packets_resent`, `nack_bytes`, `nack_miss`,
   `nack_over_budget`, `nack_held`, `nack_rejected` (malformed),
-  `nack_keyframes`, `nack_pace_waits`, `resend_sent`, `resend_fail`,
-  `resend_dropped` (the session went), `cache_frames`, `cache_bytes`,
+  `nack_keyframes`, `nack_pace_waits`, `nack_queue_full`, `resend_sent`,
+  `resend_fail`, `resend_dropped` (the session went), `resend_expired`
+  (waited over 250 ms), `resend_refused` (dropped right before sending,
+  with the session's waiting ones), `resend_waiting` and
+  `resend_waiting_bytes` (in the queue now), `cache_frames`, `cache_bytes`,
   `cache_resets`, `budget_bytes`, `pace_live`, `rate_kbps`, `rate_set`,
   `rate_set_errors`, `abr_reports_rejected`, `abr_reports_ignored`
   (`--abr off`), then `abr=on abr_bitrate abr_ceiling abr_down abr_up
   abr_reports abr_slope abr_loss_after_nack abr_slope_host abr_slope_eff
   abr_slope_noise` (`abr=off` when off; under 35 fps also
-  `abr_slope_viewer_unmeasured`, the reports counted as flat by the rule
-  above), and the test link's
+  `abr_slope_viewer_unmeasured` (reports with no viewer slope),
+  `abr_rtt` and `abr_rtt_trend` (the last report's, with `abr_rtt_rise`
+  when known), and `abr_rtt_flat`, `abr_rtt_rising`, `abr_rtt_falling`,
+  `abr_rtt_unknown` (how those reports were read)), and the test link's
   `test_drop_pct test_link_mbps test_dropped test_policed` when one is on.
 
 Seeing it work: on a clean tailnet path there is next to nothing to
@@ -1080,7 +1116,12 @@ the DXGI error names and the wait before capture opens again, (H6) the
 network quality: the 0x41/0x42 wire against the viewer's own encoders
 (`jl::encodeNack`, `jl::encodeReceiverReport`), the resent copy (flag
 0x04, byte for byte), the cache (age, frame and byte limits, sessions),
-the repair budget, the audio reserve, the pace rate and the ACK flags,
+the repair budget, the repair queue (2048 packets and 2 MiB at most,
+250 ms age at dequeue, a sender stalled for 10 s), the refusal asked
+again after the pacer's wait (the repair and the session's waiting ones
+dropped, another session's kept; a held NACK drops them too), the RTT
+trend at under 35 fps (flat climbs; zero, not echoed, rising, falling
+and a new session do not), the audio reserve, the pace rate and the ACK flags,
 the viewer's ABR golden trace (`kAbrGolden`) on the shared controller and
 through the host's own report path, the session reset and the
 send-cadence slope gate, the test link, and three loopbacks through the
@@ -1090,7 +1131,11 @@ frame, a repair lost too, two in a row) all repaired, with no keyframe
 asked for after the first and no loss left (with the host's NACK off,
 the same losses end in keyframe requests), 3% random loss over 600
 frames, and an 8 Mbit/s limit for 10 s where ABR steps down and then
-back up to the ceiling. On Windows it also runs a loopback through the
+back up to the ceiling; and, with the viewer's ping and the host's echo
+on the simulated path, zero loss with a delay that only grows (no climb
+at 60 or 30 fps) and a 12 Mbit/s bottleneck that queues without loss
+(ABR steps down on the delay, the queue drains, at 60/60, 30/60 and
+30/30 fps). On Windows it also runs a loopback through the
 real MF encoder and (H6) a live rate change on it (16 to 4 Mbit/s, no IDR,
 smaller P-frames). It injects no input and opens no sound
 device.

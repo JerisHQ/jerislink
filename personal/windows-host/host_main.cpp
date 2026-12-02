@@ -497,6 +497,7 @@ struct State {
     SharedPacer* pacer = nullptr;
     std::atomic<uint64_t> nackRejected{0}, nackKeyframes{0}, abrReportsRejected{0}, abrReportsIgnored{0};
     std::atomic<uint64_t> resendSent{0}, resendFail{0}, resendPaceWaits{0};
+    std::atomic<uint64_t> resendRefused{0};  // H6 r2: refusals right before a repair left (log rate)
 };
 State* gState = nullptr;
 
@@ -1482,6 +1483,10 @@ void mrm1Listener(State& st, SOCKET u) {
                 sent != jlh::auth::DatagramSend::Sent) {
                 ++st.pongDrops;
                 if (sent == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("pong", err);
+            } else {
+                // H6 r2: the viewer's rtt_ms (0x42) is kept up; ABR's
+                // RttTrend takes it as evidence only while this goes on.
+                st.abr->notePing(sv.s->generation, uint64_t(msSinceStart()));
             }
         } else if (m->type == jlh::kMrm1Nack) {
             // H6 (the Mac UDPFrameSender.handleNack): the packets asked for
@@ -1493,7 +1498,8 @@ void mrm1Listener(State& st, SOCKET u) {
             const bool held = st.guard->inputRefusal(peer).has_value();
             const auto r = st.netq->onNack(sv.s->generation, m->nackFrameId, m->nackRanges, uint64_t(usSinceStart()),
                                            held, &packets);
-            const bool fallback = r == jlh::netq::NackResult::Miss || r == jlh::netq::NackResult::OverBudget;
+            const bool fallback = r == jlh::netq::NackResult::Miss || r == jlh::netq::NackResult::OverBudget ||
+                                  r == jlh::netq::NackResult::QueueFull;
             uint64_t k = 0;
             if (fallback) {
                 st.keyframeRequested = true;
@@ -2123,31 +2129,50 @@ int runProbe(const Options& o) {
 // H6: one NACK repair (MR02 flag 0x04, H6 Retransmitter) to the viewer of
 // the session it was asked in, paced with the frames (SharedPacer) and sent
 // under the broker's send gate. A repair of a session that has gone is
-// dropped, with every other one of that session. The test link (--test-*)
-// may lose it as it may lose a frame packet.
+// dropped, with every other one of that session. H6 r2 (Pepper's r1 review,
+// item 2; the Mac's drainRetransmits): after the pacing wait, right before
+// it leaves, the guard is asked again; a blocked viewer or a lockdown drops
+// it and every repair of that session still waiting (paceThenSend). The
+// test link (--test-*) may lose it as it may lose a frame packet.
 void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& viewer, const jlh::netq::Resend& r) {
     if (!sess || sess->generation != r.gen) {
         st.netq->dropSession(r.gen);
         return;
     }
-    if (st.pacer->take(r.packet.size())) ++st.resendPaceWaits;
-    if (st.testLink && !st.testLink->pass(usSinceStart(), r.packet.size() + jlh::auth::kTagBytes)) return;
-    sockaddr_in to{};
-    to.sin_family = AF_INET;
-    to.sin_port = htons(kVideoPort);
-    to.sin_addr = viewer;
-    auto d = jlh::auth::DatagramSend::Failed;
-    int err = 0;
-    if (!st.broker->sendIfCurrent(r.gen, [&] { d = sendSealed(st.videoSock, *sess, r.packet.data(), r.packet.size(), to, &err); })) {
-        st.netq->dropSession(r.gen);
-        return;
-    }
-    if (d == jlh::auth::DatagramSend::Sent) {
-        ++st.resendSent;
-    } else {
-        ++st.resendFail;
-        if (d == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("video_resend", err);
-    }
+    jlh::netq::paceThenSend(
+        *st.netq, r,
+        [&](size_t bytes) {
+            if (st.pacer->take(bytes)) ++st.resendPaceWaits;
+        },
+        [&] {
+            const auto why = st.guard->inputRefusal(sess->peerIp);
+            if (!why) return false;
+            const uint64_t k = ++st.resendRefused;
+            if (k <= 3 || k % 100 == 0)
+                logf("nack.resend_refused reason=%s gen=%llu total=%llu (it and the session's waiting repairs dropped)",
+                     why->c_str(), (unsigned long long)r.gen, (unsigned long long)k);
+            return true;
+        },
+        [&](const jlh::netq::Resend& rs) {
+            if (st.testLink && !st.testLink->pass(usSinceStart(), rs.packet.size() + jlh::auth::kTagBytes)) return;
+            sockaddr_in to{};
+            to.sin_family = AF_INET;
+            to.sin_port = htons(kVideoPort);
+            to.sin_addr = viewer;
+            auto d = jlh::auth::DatagramSend::Failed;
+            int err = 0;
+            if (!st.broker->sendIfCurrent(
+                    rs.gen, [&] { d = sendSealed(st.videoSock, *sess, rs.packet.data(), rs.packet.size(), to, &err); })) {
+                st.netq->dropSession(rs.gen);
+                return;
+            }
+            if (d == jlh::auth::DatagramSend::Sent) {
+                ++st.resendSent;
+            } else {
+                ++st.resendFail;
+                if (d == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("video_resend", err);
+            }
+        });
 }
 
 // H6: sends the repairs the MRM1 thread queued while the encode thread is
@@ -2156,7 +2181,7 @@ void resendLoop(State& st) {
     SessionView sv;
     jlh::netq::Resend r;
     while (st.running) {
-        if (!st.netq->waitResend(r, std::chrono::milliseconds(200))) continue;
+        if (!st.netq->waitResend(r, std::chrono::milliseconds(200), [] { return uint64_t(usSinceStart()); })) continue;
         sv.refresh(*st.broker);
         sendResend(st, sv.s.get(), sv.addr, r);
     }
@@ -2203,7 +2228,7 @@ public:
             broker, sess.generation, packets.size(),
             [&](size_t i) {
                 jlh::netq::Resend rs;
-                while (st_.netq->takeResend(rs)) sendResend(st_, &sess, viewer, rs);
+                while (st_.netq->takeResend(rs, uint64_t(usSinceStart()))) sendResend(st_, &sess, viewer, rs);
                 st_.pacer->take(packets[i].size());
             },
             [&](size_t i, int& err) {
@@ -2709,15 +2734,18 @@ void logNetStats(State& st, uint32_t rateKbps, uint64_t rateSets, uint64_t rateS
                       (unsigned long long)st.testLink->policed());
     logf("stats.net nack=%s nack_rx=%llu nack_packets_resent=%llu nack_bytes=%llu nack_miss=%llu "
          "nack_over_budget=%llu nack_held=%llu nack_rejected=%llu nack_keyframes=%llu nack_pace_waits=%llu "
-         "resend_sent=%llu resend_fail=%llu resend_dropped=%llu cache_frames=%zu cache_bytes=%zu cache_resets=%llu "
+         "nack_queue_full=%llu resend_sent=%llu resend_fail=%llu resend_dropped=%llu resend_expired=%llu "
+         "resend_refused=%llu resend_waiting=%zu resend_waiting_bytes=%zu cache_frames=%zu cache_bytes=%zu cache_resets=%llu "
          "budget_bytes=%zu pace_live=%.0fMbps rate_kbps=%u rate_set=%llu rate_set_errors=%llu "
          "abr_reports_rejected=%llu abr_reports_ignored=%llu %s%s",
          st.netq->enabled() ? "on" : "off", (unsigned long long)n.nackRx, (unsigned long long)n.packetsResent,
          (unsigned long long)n.bytesResent, (unsigned long long)n.miss, (unsigned long long)n.overBudget,
          (unsigned long long)n.held, (unsigned long long)st.nackRejected.load(),
          (unsigned long long)st.nackKeyframes.load(), (unsigned long long)st.resendPaceWaits.load(),
-         (unsigned long long)st.resendSent.load(), (unsigned long long)st.resendFail.load(),
-         (unsigned long long)n.pendingDropped, n.cacheFrames, n.cacheBytes, (unsigned long long)n.cacheResets,
+         (unsigned long long)n.queueFull, (unsigned long long)st.resendSent.load(),
+         (unsigned long long)st.resendFail.load(), (unsigned long long)n.pendingDropped,
+         (unsigned long long)n.pendingExpired, (unsigned long long)n.pendingRefused, n.pending, n.pendingBytes,
+         n.cacheFrames, n.cacheBytes, (unsigned long long)n.cacheResets,
          n.budgetBytes, st.pacer->mbps(), unsigned(rateKbps), (unsigned long long)rateSets,
          (unsigned long long)rateSetErrors, (unsigned long long)st.abrReportsRejected.load(),
          (unsigned long long)st.abrReportsIgnored.load(), st.abr->statsFields().c_str(), test);
