@@ -1,4 +1,4 @@
-// JerisLink Windows host, H1 to H4 tests.
+// JerisLink Windows host, H1 to H6 tests.
 //
 // Wire formats against the viewer's own parsers (video_receiver.hpp,
 // h264_nal_summary.hpp, host_info.hpp, H4: audio_jitter.hpp) and key codes
@@ -10,6 +10,9 @@
 // its takeover rule (SessionFeed) and the percentile its stats use; DDA's
 // output choice (--capture-output), the DXGI error names, the wait before
 // capture opens again, and the repeat of a still desktop for a new session.
+// H6: the NACK cache, retransmit budget, ABR (the shared golden trace) and
+// test link (host_netq.hpp), and a simulated link between the host sender
+// and the viewer's own receiver: NACK repair and ABR down and up.
 // Nothing here injects input, captures the screen or opens a sound device.
 
 #include "color_convert.hpp"
@@ -17,6 +20,8 @@
 #include "control_read.hpp"  // r10; its Winsock headers before any windows.h
 #include "frame_slot.hpp"     // 2026-11-29: the capture pipeline's one-frame hand-off
 #include "capture_output.hpp" // 2026-11-29: --capture-output and its pin, DXGI error names, reopen backoff
+#include "host_netq.hpp"      // H6: NACK cache, retransmit budget, ABR, test link
+#include "host_auth.hpp"      // H6: kTagBytes, the tag each MR02 datagram carries
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -40,7 +45,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -227,7 +235,9 @@ static void testMrm1() {
     m = jlh::parseMrm1(ping, 18);
     CHECK(m && m->type == 0x43);
     CHECK(!jlh::parseMrm1(ping, 17));
-    // Types the host does not handle never reach host state, whatever their size.
+    // Types the host does not handle never reach host state, whatever their
+    // size; nor do H6's 0x41 and 0x42 with an empty body (no range, window
+    // 0: testNetqWire).
     for (uint8_t type : {uint8_t(0x41), uint8_t(0x42), uint8_t(0x44), uint8_t(0x99)}) {
         uint8_t other[32] = {'M', 'R', 'M', '1', 1, type, 0, 0, 0, 1};
         for (size_t n : {size_t(10), size_t(18), size_t(32)}) CHECK(!jlh::parseMrm1(other, n));
@@ -4296,6 +4306,784 @@ static void testCaptureStop() {
           n == 1);  // stopped: one try, no wait
 }
 
+// ------------------------------------------------------------------- H6
+// NACK retransmit cache, ABR and the pacing that follows it
+// (host_netq.hpp), against the viewer's own NACK and report encoders
+// (video_receiver.hpp encodeNack, abr.hpp encodeReceiverReport) and its
+// receiver (jl::VideoReceiver, strict + NACK as Store v0.4.1 runs it).
+
+static std::vector<uint8_t> h6Frame(uint64_t fid, size_t n) {
+    std::vector<uint8_t> au(n);
+    for (size_t i = 0; i < n; ++i) au[i] = uint8_t(fid * 31 + i * 7 + 1);
+    return au;
+}
+static std::shared_ptr<const jlh::netq::Packets> h6Packets(uint64_t fid, size_t n, bool key, uint64_t captureUs = 0) {
+    const auto au = h6Frame(fid, n);
+    return std::make_shared<const jlh::netq::Packets>(
+        jlh::packetizeMr02ToSeal(fid, au.data(), au.size(), key, jlh::auth::kTagBytes, captureUs));
+}
+
+// 0x41 and 0x42 as the viewer writes them, read by the host's parser.
+static void testNetqWire() {
+    using jlh::NackRange;
+    // NACK: the viewer's encoder, the host's parser (the Mac's checks).
+    const std::vector<jl::NackRange> vr{{0, 1}, {5, 3}};
+    auto p = jl::encodeNack(7, 0x0102030405060708ULL, vr);
+    auto m = jlh::parseMrm1(p.data(), p.size());
+    CHECK(m && m->type == jlh::kMrm1Nack && m->seq == 7 && m->nackFrameId == 0x0102030405060708ULL);
+    CHECK(m && m->nackRanges.size() == 2 && m->nackRanges[0] == (NackRange{0, 1}) && m->nackRanges[1] == (NackRange{5, 3}));
+    p = jl::encodeNack(8, 42, {{0, 0xFFFF}});
+    m = jlh::parseMrm1(p.data(), p.size());
+    CHECK(m && m->nackRanges.size() == 1 && m->nackRanges[0].wholeFrame());
+    std::vector<jl::NackRange> many;
+    for (uint16_t i = 0; i < 32; ++i) many.push_back({uint16_t(i * 2), 1});
+    p = jl::encodeNack(9, 43, many);
+    m = jlh::parseMrm1(p.data(), p.size());
+    CHECK(m && m->nackRanges.size() == 32 && p.size() == 19 + 4 * 32);
+    // Malformed: no range, 33 ranges, a byte too many or too few, an empty range.
+    auto bad = jl::encodeNack(1, 2, {{1, 1}});
+    bad[18] = 0;
+    CHECK(!jlh::parseMrm1(bad.data(), 19));
+    bad = jl::encodeNack(1, 2, many);
+    bad[18] = 33;
+    bad.insert(bad.end(), {0, 70, 0, 1});
+    CHECK(!jlh::parseMrm1(bad.data(), bad.size()));
+    bad = jl::encodeNack(1, 2, {{1, 1}});
+    bad.push_back(0);
+    CHECK(!jlh::parseMrm1(bad.data(), bad.size()));
+    CHECK(!jlh::parseMrm1(bad.data(), bad.size() - 2));
+    bad = jl::encodeNack(1, 2, {{1, 0}});
+    CHECK(!jlh::parseMrm1(bad.data(), bad.size()));
+    uint64_t fid = 0;
+    std::vector<NackRange> ranges;
+    p = jl::encodeNack(1, 2, {{1, 1}});
+    p[5] = 0x42;
+    CHECK(!jlh::parseNack(p.data(), p.size(), fid, ranges));
+
+    // Receiver report: every field through, and the Mac's refusals.
+    jl::ReceiverReport r;
+    r.slopeValid = true;
+    r.windowMs = 250;
+    r.expected = 400;
+    r.lostRaw = 12;
+    r.lostAfterNack = 3;
+    r.slope01Ms = -25;
+    r.rttMs = 18;
+    p = jl::encodeReceiverReport(9, r);
+    CHECK(p.size() == jl::kReceiverReportBytes);
+    m = jlh::parseMrm1(p.data(), p.size());
+    CHECK(m && m->type == jlh::kMrm1ReceiverReport && m->seq == 9);
+    if (m) {
+        const auto& g = m->report;
+        CHECK(g.slopeValid && g.windowMs == 250 && g.expected == 400 && g.lostRaw == 12 && g.lostAfterNack == 3 &&
+              g.slope01Ms == -25 && g.rttMs == 18);
+    }
+    auto longer = p;
+    longer.push_back(0xAA);  // trailing bytes: ignored, as the Mac
+    CHECK(jlh::parseMrm1(longer.data(), longer.size()));
+    CHECK(!jlh::parseMrm1(p.data(), p.size() - 1));
+    auto r2 = r;
+    r2.windowMs = 0;
+    p = jl::encodeReceiverReport(1, r2);
+    CHECK(!jlh::parseMrm1(p.data(), p.size()));
+    r2 = r;
+    r2.lostAfterNack = 13;  // more than lost_raw
+    p = jl::encodeReceiverReport(1, r2);
+    CHECK(!jlh::parseMrm1(p.data(), p.size()));
+    r2 = r;
+    r2.lostRaw = 401;  // more than expected
+    r2.lostAfterNack = 0;
+    p = jl::encodeReceiverReport(1, r2);
+    CHECK(!jlh::parseMrm1(p.data(), p.size()));
+}
+
+static void testNetqHelpers() {
+    using jlh::NackRange;
+    using jlh::netq::packetIndices;
+    CHECK(packetIndices({{2, 3}}, 10) == (std::vector<size_t>{2, 3, 4}));
+    CHECK(packetIndices({{1, 2}, {2, 2}}, 10) == (std::vector<size_t>{1, 2, 3}));
+    CHECK(packetIndices({{5, 1}, {0, 1}}, 10) == (std::vector<size_t>{0, 5}));
+    CHECK(packetIndices({{8, 5}}, 10) == (std::vector<size_t>{8, 9}));
+    CHECK(packetIndices({{12, 1}}, 10).empty());
+    CHECK(packetIndices({{0, 0xFFFF}}, 4) == (std::vector<size_t>{0, 1, 2, 3}));
+    CHECK(packetIndices({{3, 1}, {0, 0xFFFF}}, 4).size() == 4);
+    CHECK(packetIndices({{0, 0xFFFF}}, 0).empty());
+
+    // The resent copy: byte for byte the original, flag 0x04 added; the
+    // key, last and capture-time flags and the capture time stay.
+    const auto pk = h6Packets(77, 3000, true, 123456789);
+    CHECK(pk->size() == 3);
+    for (const auto& o : *pk) {
+        const auto c = jlh::netq::retransmitCopy(o);
+        CHECK(c.size() == o.size());
+        CHECK(c[5] == (o[5] | 0x04) && (o[5] & 0x04) == 0 && (c[5] & 0x09) == 0x09);
+        CHECK(std::equal(c.begin() + 6, c.end(), o.begin() + 6) && std::equal(c.begin(), c.begin() + 5, o.begin()));
+    }
+    CHECK(jlh::netq::kMr02Retransmit == 0x04);
+
+    // Audio reserve and pacing (the Mac's videoBps and udpPaceAuto).
+    using jlh::netq::videoKbps;
+    CHECK(videoKbps(18000, true) == 17830 && videoKbps(18000, false) == 18000);
+    CHECK(videoKbps(6000, true) == 5830);
+    CHECK(videoKbps(200, true) == 100 && videoKbps(0, true) == 0);
+    using jlh::netq::paceBitrateMbps;
+    CHECK(paceBitrateMbps(18000) == 18 && paceBitrateMbps(17001) == 18 && paceBitrateMbps(6000) == 6);
+    CHECK(paceBitrateMbps(0) == 1 && paceBitrateMbps(1) == 1);
+    CHECK(jlh::Pacer(paceBitrateMbps(18000)).mbps() > 71.9 && jlh::Pacer(paceBitrateMbps(18000)).mbps() < 72.1);
+    CHECK(jlh::Pacer(paceBitrateMbps(6000)).mbps() > 39.9 && jlh::Pacer(paceBitrateMbps(6000)).mbps() < 40.1);
+
+    // VIDEO_CONFIG: 0x20 and 0x40 only when on, only when accepted; the
+    // viewer reads them as hostSupportsNack / hostSupportsAbr
+    // (control_channel.hpp).
+    const uint8_t autoReq[6] = {1, 0, 0x03, 0, 0, 0};
+    auto d = jlh::decideVideoConfig(autoReq, 6, 25, 1920, 1080);
+    CHECK(d.accepted && d.ack[3] == 0x08);
+    d = jlh::decideVideoConfig(autoReq, 6, 25, 1920, 1080, true, true, true);
+    CHECK(d.accepted && d.ack[3] == (0x08 | 0x20 | 0x40 | 0x80));
+    d = jlh::decideVideoConfig(autoReq, 6, 25, 1920, 1080, false, true, false);
+    CHECK(d.accepted && d.ack[3] == (0x08 | 0x20));
+    d = jlh::decideVideoConfig(autoReq, 6, 25, 1920, 1080, false, false, true);
+    CHECK(d.accepted && d.ack[3] == (0x08 | 0x40));
+    const uint8_t badRate[6] = {1, 1, 0x01, 0, 0, 101};
+    d = jlh::decideVideoConfig(badRate, 6, 25, 1920, 1080, true, true, true);
+    CHECK(!d.accepted && d.ack[3] == 0);
+}
+
+static void testRetransmitCache() {
+    using jlh::netq::RetransmitCache;
+    RetransmitCache c;
+    c.insert(1, 1, h6Packets(1, 2000, true), 0);
+    c.insert(1, 2, h6Packets(2, 2000, false), 100'000);
+    c.insert(1, 3, h6Packets(3, 2000, false), 200'000);
+    CHECK(c.frames() == 3 && c.bytes() == 3 * (2000 + 2 * 20));
+    CHECK(c.lookup(1, 2, 200'000) != nullptr);
+    CHECK(c.lookup(2, 2, 200'000) == nullptr);  // another session's frame 2
+    CHECK(c.lookup(1, 9, 200'000) == nullptr);
+    // 250 ms: still there at exactly 250 ms, gone after.
+    CHECK(c.lookup(1, 1, 250'000) != nullptr);
+    CHECK(c.lookup(1, 1, 250'001) == nullptr);
+    c.evict(250'001);
+    CHECK(c.frames() == 2 && c.lookup(1, 2, 250'001) != nullptr);
+    // A frame id that goes backwards (another stream) empties it.
+    c.insert(1, 2, h6Packets(2, 500, true), 260'000);
+    CHECK(c.resets() == 1 && c.frames() == 1 && c.bytes() == 520);
+    const auto* e = c.lookup(1, 2, 260'000);
+    CHECK(e && e->packets->size() == 1 && e->bytes == 520);
+    // 32 frames at most, oldest out first.
+    RetransmitCache n;
+    for (uint64_t f = 1; f <= 40; ++f) n.insert(3, f, h6Packets(f, 100, false), 1000);
+    CHECK(n.frames() == 32 && !n.lookup(3, 8, 1000) && n.lookup(3, 9, 1000) && n.lookup(3, 40, 1000));
+    // 4 MiB at most.
+    RetransmitCache b;
+    auto big = std::make_shared<jlh::netq::Packets>(600, std::vector<uint8_t>(1024, 0x5A));
+    for (uint64_t f = 1; f <= 8; ++f) b.insert(4, f, big, 1000);
+    CHECK(b.frames() == 6 && b.bytes() == 6 * 600 * 1024 && b.bytes() <= RetransmitCache::kMaxBytes);
+    CHECK(!b.lookup(4, 2, 1000) && b.lookup(4, 3, 1000));
+    b.clear();
+    CHECK(b.frames() == 0 && b.bytes() == 0);
+    b.insert(4, 1, nullptr, 0);
+    CHECK(b.frames() == 0);
+}
+
+static void testRetransmitBudget() {
+    jlh::netq::RetransmitBudget b(18000);
+    CHECK(b.bytesPerWindow() == 45000);  // 18 Mbit/s: 225 kB per 100 ms, 20% of that
+    CHECK(b.take(40000, 0));
+    CHECK(!b.take(6000, 1000));
+    CHECK(b.take(5000, 1000) && b.used() == 45000);
+    CHECK(!b.take(1, 50'000));
+    CHECK(b.take(40000, 100'000));  // the send at 0 left the window
+    CHECK(!b.take(1, 100'500));
+    CHECK(b.take(1, 10));  // clock went backwards: window emptied
+    b.setKbps(6000);
+    CHECK(b.bytesPerWindow() == 15000);
+    b.setKbps(0);
+    CHECK(b.bytesPerWindow() >= 1);
+}
+
+static void testRetransmitter() {
+    using jlh::netq::NackResult;
+    using jlh::netq::Resend;
+    const double T = 1000.0 / 60;
+    {
+        jlh::netq::Retransmitter off(false, 18000, T);
+        off.noteFrame(1, 1, h6Packets(1, 3000, true), 0);
+        size_t n = 9;
+        CHECK(off.onNack(1, 1, {{0, 1}}, 1000, false, &n) == NackResult::Disabled && n == 0);
+        const auto s = off.stats();
+        CHECK(s.nackRx == 1 && s.disabled == 1 && s.cacheFrames == 0 && s.pending == 0);
+        CHECK(!off.enabled());
+    }
+    jlh::netq::Retransmitter r(true, 18000, T);
+    CHECK(r.enabled());
+    const auto pk = h6Packets(10, 5000, false, 4242);
+    CHECK(pk->size() == 5);
+    r.noteFrame(5, 10, pk, 0);
+    size_t n = 0;
+    CHECK(r.onNack(5, 10, {{1, 2}}, 1000, false, &n) == NackResult::Sent && n == 2);
+    Resend out;
+    CHECK(r.takeResend(out) && out.gen == 5 && out.packet == jlh::netq::retransmitCopy((*pk)[1]));
+    CHECK(r.takeResend(out) && out.gen == 5 && out.packet == jlh::netq::retransmitCopy((*pk)[2]));
+    CHECK(!r.takeResend(out));
+    auto s = r.stats();
+    CHECK(s.nackRx == 1 && s.packetsResent == 2 && s.bytesResent == (*pk)[1].size() + (*pk)[2].size());
+    CHECK(s.cacheFrames == 1 && s.budgetBytes == 45000);
+    // Misses: another session, an unknown frame, an expired one. Held: nothing goes.
+    CHECK(r.onNack(6, 10, {{0, 1}}, 2000, false, &n) == NackResult::Miss && n == 0);
+    CHECK(r.onNack(5, 11, {{0, 1}}, 2000) == NackResult::Miss);
+    CHECK(r.onNack(5, 10, {{0, 1}}, 2000, true) == NackResult::Held);
+    CHECK(r.onNack(5, 10, {{0, 0xFFFF}}, 3000, false, &n) == NackResult::Sent && n == 5);
+    CHECK(r.stats().pending == 5);
+    CHECK(r.waitResend(out, std::chrono::milliseconds(0)) && out.packet == jlh::netq::retransmitCopy((*pk)[0]));
+    CHECK(r.onNack(5, 10, {{0, 1}}, 300'000) == NackResult::Miss);  // past 250 ms
+    s = r.stats();
+    CHECK(s.miss == 3 && s.held == 1 && s.nackRx == 6 && s.cacheFrames == 0);
+    // A session that went away: its waiting resends go with it.
+    r.noteFrame(7, 20, h6Packets(20, 3000, false), 400'000);
+    CHECK(r.onNack(7, 20, {{0, 2}}, 401'000) == NackResult::Sent);
+    r.dropSession(5);  // the 4 of session 5 still waiting, and the one in hand
+    s = r.stats();
+    CHECK(s.pending == 2 && s.pendingDropped == 5);
+    CHECK(r.takeResend(out) && out.gen == 7);
+    r.clear();
+    CHECK(r.stats().pending == 0 && r.stats().cacheFrames == 0);
+    CHECK(!r.waitResend(out, std::chrono::milliseconds(0)));
+
+    // Over budget: the whole NACK is refused (the caller asks for a keyframe).
+    jlh::netq::Retransmitter tight(true, 600, T);  // 1500 bytes per 100 ms
+    tight.noteFrame(1, 1, h6Packets(1, 5000, false), 0);
+    CHECK(tight.onNack(1, 1, {{0, 2}}, 1000, false, &n) == NackResult::OverBudget && n == 0);
+    CHECK(tight.stats().pending == 0 && tight.abrWindow().overBudgetTotal == 1);
+    CHECK(tight.onNack(1, 1, {{0, 1}}, 1000) == NackResult::Sent);
+    tight.setTotalKbps(18000);
+    CHECK(tight.stats().budgetBytes == 45000);
+    CHECK(tight.onNack(1, 1, {{1, 2}}, 2000) == NackResult::Sent);
+
+    // The send cadence ABR compensates for: on time, then slow (20 ms at 60 fps).
+    jlh::netq::Retransmitter cad(true, 18000, T);
+    for (uint64_t f = 1; f <= 16; ++f) cad.noteFrameCadence(f, double(f) * T);
+    auto w = cad.abrWindow();
+    CHECK(w.queueMax == 0 && w.sendSlope.valid && std::fabs(w.sendSlope.slopeMs) < 0.01);
+    for (uint64_t f = 17; f <= 32; ++f) cad.noteFrameCadence(f, 16 * T + double(f - 16) * 20.0);
+    w = cad.abrWindow();
+    CHECK(w.sendSlope.valid && w.sendSlope.slopeMs > 49 && w.sendSlope.slopeMs < 51);
+    cad.captureRestarted();
+    for (uint64_t f = 1; f <= 3; ++f) cad.noteFrameCadence(f, 1000 + double(f) * T);
+    CHECK(!cad.abrWindow().sendSlope.valid);
+}
+
+// The ABR golden trace (video_receiver_test.cpp kAbrGolden, the same rows
+// AbrSelfTest.swift runs): the host runs the same controller.
+struct H6AbrGolden { jl::AbrInput in; uint32_t kbps; };
+static const H6AbrGolden kH6AbrGolden[] = {
+    {{250, 400, 0, 0, true, 0, 0, 0}, 18000},
+    {{500, 400, 12, 12, true, 0, 0, 0}, 14400},
+    {{750, 400, 12, 12, true, 0, 0, 0}, 14400},
+    {{1000, 400, 50, 50, true, 0, 0, 0}, 7200},
+    {{1250, 400, 0, 0, true, 0, 0, 3}, 7200},
+    {{1500, 400, 0, 0, true, 0, 0, 3}, 6000},
+    {{1750, 400, 0, 0, true, 50, 0, 0}, 6000},
+    {{2000, 400, 0, 0, true, 50, 0, 0}, 6000},
+    {{2250, 400, 0, 0, true, 0, 0, 0}, 6000},
+    {{5250, 400, 0, 0, true, 0, 0, 0}, 6900},
+    {{5750, 400, 0, 0, true, 0, 0, 0}, 6900},
+    {{6250, 400, 0, 0, true, 0, 0, 0}, 7800},
+    {{6500, 400, 0, 0, true, 0, 1, 0}, 7800},
+    {{6750, 400, 0, 0, true, 0, 1, 0}, 6000},
+    {{7000, 400, 24, 0, true, 0, 0, 0}, 6000},
+    {{7250, 20, 10, 10, false, 0, 0, 0, true}, 6000},
+    {{10250, 400, 0, 0, false, 0, 0, 0, true}, 6000},
+    {{10500, 400, 0, 0, false, 0, 0, 0, true}, 6000},
+    {{13500, 400, 0, 0, false, 0, 0, 0, true}, 6900},
+    {{13750, 400, 0, 0, true, 50, 0, 0}, 6900},
+    {{14000, 400, 0, 0, false, 0, 0, 0}, 6900},
+    {{17000, 400, 0, 0, false, 0, 0, 0}, 6900},
+    {{17250, 400, 0, 0, false, 0, 0, 0, true}, 6900},
+    {{20250, 400, 0, 0, false, 0, 0, 0, true}, 7800},
+};
+
+static void testAbrGoldenOnHost() {
+    jl::AbrController c(18000);
+    CHECK(c.current() == 18000 && c.floor() == 6000);
+    for (const auto& g : kH6AbrGolden) {
+        jl::AbrChange ch;
+        const uint32_t before = c.current();
+        const bool changed = c.onReport(g.in, ch);
+        CHECK(c.current() == g.kbps);
+        CHECK(changed == (before != g.kbps));
+    }
+    CHECK(c.downs() == 4 && c.ups() == 4);
+
+    // The same rows through the host's AbrHost, each one as the viewer's
+    // 0x42 on the wire, read by the host's parser. Rows 1 to 15: the rest
+    // need the jitter gate's "flat", which only the host's slope filter
+    // gives (testAbrHostSlopeGate). The NACK over-budget count is the
+    // sender's running total, as Retransmitter::abrWindow gives it.
+    jlh::netq::AbrHost abr(true, 18000);
+    CHECK(abr.currentKbps() == 18000 && abr.ceilingKbps() == 18000);
+    uint64_t overBudgetTotal = 0;
+    uint32_t seq = 0;
+    for (size_t k = 0; k < 15; ++k) {
+        const auto& g = kH6AbrGolden[k];
+        jl::ReceiverReport r;
+        r.slopeValid = g.in.slopeValid;
+        r.slope01Ms = int16_t(g.in.slope01Ms);
+        r.windowMs = 250;
+        r.expected = g.in.expected;
+        r.lostRaw = g.in.lostRaw;
+        r.lostAfterNack = g.in.lostAfterNack;
+        const auto wire = jl::encodeReceiverReport(++seq, r);
+        const auto m = jlh::parseMrm1(wire.data(), wire.size());
+        CHECK(m && m->type == jlh::kMrm1ReceiverReport);
+        if (!m) continue;
+        overBudgetTotal += g.in.overBudgetDelta;
+        jl::AbrChange ch;
+        const uint32_t before = abr.currentKbps();
+        bool reset = false;
+        const bool changed =
+            abr.onReport(1, m->report, overBudgetTotal, g.in.queueMax, std::nullopt, g.in.nowMs, ch, &reset);
+        CHECK(abr.currentKbps() == g.kbps);
+        CHECK(changed == (before != g.kbps));
+        if (changed) CHECK(ch.fromKbps == before && ch.toKbps == g.kbps && !ch.reason.empty());
+        CHECK(!reset);
+    }
+    CHECK(abr.downs() == 4 && abr.ups() == 2 && abr.reports() == 15);
+    const auto f = abr.statsFields();
+    CHECK(f.find("abr=on abr_bitrate=6000kbps abr_ceiling=18000kbps abr_down=4 abr_up=2 abr_reports=15") == 0);
+    CHECK(f.find("abr_slope_eff") == std::string::npos);  // no sender slope given
+
+    // Ceiling under the 6 Mbit/s floor: nothing moves.
+    jlh::netq::AbrHost low(true, 4000);
+    jl::ReceiverReport heavy;
+    heavy.windowMs = 250;
+    heavy.expected = 400;
+    heavy.lostRaw = heavy.lostAfterNack = 100;
+    heavy.slopeValid = true;
+    jl::AbrChange ch;
+    CHECK(!low.onReport(1, heavy, 0, 0, std::nullopt, 500, ch) && low.currentKbps() == 4000);
+}
+
+// AbrHost per session, ceiling and off.
+static void testAbrHostSessions() {
+    jl::ReceiverReport clean, light, heavy;
+    for (auto* r : {&clean, &light, &heavy}) {
+        r->windowMs = 250;
+        r->expected = 400;
+        r->slopeValid = true;
+    }
+    light.lostRaw = light.lostAfterNack = 12;
+    heavy.lostRaw = heavy.lostAfterNack = 50;
+    jlh::netq::AbrHost abr(true, 18000);
+    jl::AbrChange ch;
+    CHECK(!abr.onReport(1, clean, 0, 0, std::nullopt, 250, ch));
+    CHECK(abr.onReport(1, heavy, 0, 0, std::nullopt, 500, ch) && abr.currentKbps() == 9000);
+    // The encode thread's newSession for the session it has: nothing.
+    CHECK(!abr.newSession(1, ch) && abr.currentKbps() == 9000);
+    // A new session: back to the ceiling.
+    CHECK(abr.newSession(2, ch) && ch.fromKbps == 9000 && ch.toKbps == 18000 && ch.reason == "new_session");
+    CHECK(abr.currentKbps() == 18000);
+    CHECK(!abr.newSession(2, ch));
+    CHECK(abr.onReport(2, light, 0, 0, std::nullopt, 1000, ch) && abr.currentKbps() == 14400);
+    // The first report of a new session comes before the encode thread saw it.
+    bool reset = false;
+    jl::AbrChange rc;
+    CHECK(!abr.onReport(3, clean, 0, 0, std::nullopt, 1250, ch, &reset, &rc));
+    CHECK(reset && rc.fromKbps == 14400 && rc.toKbps == 18000 && abr.currentKbps() == 18000);
+    CHECK(!abr.newSession(3, ch));
+    CHECK(abr.downs() == 2 && abr.ups() == 0 && abr.reports() == 4);
+    // VIDEO_CONFIG moves the ceiling: a new controller there; counts stay.
+    CHECK(abr.setCeiling(10000, ch) && ch.fromKbps == 18000 && ch.toKbps == 10000 && ch.reason == "ceiling");
+    CHECK(abr.ceilingKbps() == 10000 && abr.currentKbps() == 10000 && abr.downs() == 2);
+    CHECK(!abr.setCeiling(10000, ch));
+    CHECK(abr.onReport(3, heavy, 0, 0, std::nullopt, 1500, ch) && abr.currentKbps() == 6000 && abr.downs() == 3);
+    // Off: the reports change nothing.
+    jlh::netq::AbrHost off(false, 18000);
+    CHECK(!off.onReport(1, heavy, 0, 0, std::nullopt, 500, ch) && off.currentKbps() == 18000);
+    CHECK(off.statsFields() == "abr=off" && off.reports() == 0 && !off.enabled());
+}
+
+// The relay jitter gate (abr.hpp SlopeFilter): a viewer slope that swings
+// +-3 ms each report while the sender's cadence is even is "flat", which
+// counts as clear, so the bitrate climbs back. Without the sender's window
+// (nullopt) the same reports keep it down.
+static void testAbrHostSlopeGate() {
+    jl::ReceiverReport r;
+    r.windowMs = 250;
+    r.expected = 400;
+    r.slopeValid = true;
+    jl::ArrivalSlope::Window even;
+    even.valid = true;
+    even.samples = 15;
+    for (int gated = 1; gated >= 0; --gated) {
+        jlh::netq::AbrHost abr(true, 18000);
+        jl::AbrChange ch;
+        auto lossy = r;
+        lossy.lostRaw = lossy.lostAfterNack = 12;
+        CHECK(abr.onReport(1, lossy, 0, 0, gated ? std::optional(even) : std::nullopt, 250, ch));
+        CHECK(abr.currentKbps() == 14400);
+        for (int k = 0; k < 24; ++k) {
+            auto x = r;
+            x.slope01Ms = int16_t(k % 2 ? -30 : 30);
+            abr.onReport(1, x, 0, 0, gated ? std::optional(even) : std::nullopt, uint64_t(500 + 250 * k), ch);
+        }
+        const auto f = abr.statsFields();
+        if (gated) {
+            CHECK(abr.ups() >= 1 && abr.currentKbps() > 14400);
+            CHECK(f.find("abr_slope_host=0.0ms abr_slope_eff=flat abr_slope_noise=6.0ms") != std::string::npos);
+        } else {
+            CHECK(abr.ups() == 0 && abr.currentKbps() == 14400);
+        }
+        CHECK(abr.downs() == 1);
+    }
+}
+
+static void testTestLink() {
+    jlh::netq::TestLink none(0, 0, 1);
+    CHECK(!none.enabled());
+    for (int i = 0; i < 1000; ++i) CHECK(none.pass(i, 1200));
+    CHECK(none.passed() == 1000 && none.dropped() == 0 && none.policed() == 0);
+
+    jlh::netq::TestLink drop(10, 0, 42);
+    CHECK(drop.enabled() && drop.dropPct() == 10);
+    for (int i = 0; i < 100000; ++i) drop.pass(i, 1200);
+    CHECK(drop.dropped() > 9000 && drop.dropped() < 11000 && drop.passed() + drop.dropped() == 100000);
+
+    // 8 Mbit/s: 1 byte per us, 100 kB of burst.
+    jlh::netq::TestLink link(0, 8, 1);
+    CHECK(link.enabled() && link.linkMbps() == 8);
+    size_t passed = 0;
+    for (int i = 0; i < 100; ++i) passed += link.pass(0, 1200) ? 1200 : 0;
+    CHECK(passed == 83 * 1200 && link.policed() == 17);
+    // 9.6 Mbit/s offered for 1 s: about 8 Mbit/s goes through.
+    size_t second = 0;
+    for (int i = 1; i <= 1000; ++i) second += link.pass(int64_t(i) * 1000, 1200) ? 1200 : 0;
+    CHECK(second <= 1'000'000 + 400 && second > 950'000);
+
+    jlh::netq::TestLink clamp(150, -5, 1);
+    CHECK(clamp.dropPct() == 100 && clamp.linkMbps() == 0);
+    CHECK(!clamp.pass(0, 10) && !clamp.pass(1, 10));
+}
+
+// A simulated link between the host's sender (Retransmitter, AbrHost, the
+// MR02 packetizer) and the viewer's own receiver code: VideoReceiver in
+// strict + NACK mode, its NACKs (encodeNack) and 250 ms receiver reports
+// (encodeReceiverReport, ArrivalSlope, as viewer.cpp builds them) going
+// back over MRM1 and through the host's parser. Simulated time on a 1 ms
+// tick plus the exact event times; one-way delay 5 ms each way.
+struct H6Loop {
+    struct Ev {
+        int kind = 0;  // 0 MR02 to the viewer, 1 MRM1 to the host
+        std::vector<uint8_t> bytes;
+    };
+    struct Result {
+        std::vector<uint64_t> ids;
+        bool contentOk = true;
+        bool captureOk = true;
+        int viewerKeyframeRequests = 0;
+        int hostKeyframesSent = 0;
+        uint64_t resendsDelivered = 0, originalsLost = 0, nackParsed = 0, mrm1Rejected = 0;
+        uint64_t nackMissOrBudget = 0;
+        jl::ReceiverStats rx;
+        jlh::netq::Retransmitter::Stats host;
+        // ABR
+        uint64_t reports = 0, downs = 0, ups = 0;
+        uint32_t minKbps = 0, kbpsAt = 0, finalKbps = 0;
+        std::vector<std::pair<double, uint32_t>> trace;
+    };
+
+    int frames = 60;
+    double oneWayMs = 5;
+    bool hostNack = true;
+    bool abr = false;
+    double abrCheckAtMs = 0;  // kbpsAt: the bitrate at this time
+    // Lost on the link: frame, index, a resend, and which send of that
+    // packet it is (0 the original, 1 the first resend ...).
+    std::function<bool(uint64_t fid, uint16_t idx, bool resend, int nth, double nowMs, const std::vector<uint8_t>& p)> lose;
+    // Bytes of frame fid's access unit at `kbps` (ABR: the video share).
+    std::function<size_t(uint64_t fid, uint32_t videoKbps)> frameBytes;
+
+    Result run() {
+        Result res;
+        const double T = 1000.0 / 60;
+        jlh::netq::Retransmitter netq(hostNack, 18000, T);
+        jlh::netq::AbrHost abrHost(abr, 18000);
+        const uint64_t gen = 1;
+        std::multimap<double, Ev> q;
+        std::map<uint64_t, std::vector<uint8_t>> sentAu;
+        std::map<std::pair<uint64_t, uint16_t>, int> sends;
+        bool hostKey = true;
+        double now = 0;
+        uint32_t mrm1Seq = 0;
+
+        auto toHost = [&](std::vector<uint8_t> b) { q.emplace(now + oneWayMs, Ev{1, std::move(b)}); };
+        jl::ReceiverHooks h;
+
+        h.submit = [&](uint64_t fid, const std::vector<uint8_t>& f, bool, bool) {
+            res.ids.push_back(fid);
+            auto it = sentAu.find(fid);
+            if (it == sentAu.end() || it->second != f) res.contentOk = false;
+
+        };
+        h.captureTime = [&](uint64_t fid, uint64_t us) {
+            if (us != fid * 1000) res.captureOk = false;
+        };
+        h.resetForNewStream = [] {};
+        h.requestKeyframe = [&] {
+            ++res.viewerKeyframeRequests;
+            const uint8_t kf[10] = {'M', 'R', 'M', '1', 1, 0x40, 0, 0, 0, uint8_t(++mrm1Seq)};
+            toHost(std::vector<uint8_t>(kf, kf + 10));
+        };
+        h.sendNack = [&](uint64_t fid, const std::vector<jl::NackRange>& ranges) {
+            toHost(jl::encodeNack(++mrm1Seq, fid, ranges));
+        };
+        h.log = [](const std::string&) {};
+        jl::ReceiverConfig cfg;
+        cfg.strict = true;
+        cfg.nack = true;
+        jl::VideoReceiver rx(cfg, h);
+        rx.setRttMs(2 * oneWayMs);
+        jl::ArrivalSlope arrival(T);
+        uint64_t repExpected = 0, repRaw = 0, repAfter = 0;
+        double lastReport = 0;
+        res.minKbps = abrHost.currentKbps();
+
+        auto wire = [&](uint64_t fid, uint16_t idx, bool resend, const std::vector<uint8_t>& p, double at) {
+            const int nth = sends[{fid, idx}]++;
+            if (lose && lose(fid, idx, resend, nth, at, p)) {
+                if (!resend) ++res.originalsLost;
+                return;
+            }
+            if (resend) ++res.resendsDelivered;
+            q.emplace(at + oneWayMs, Ev{0, p});
+        };
+        auto packetOf = [](const std::vector<uint8_t>& p, uint64_t& fid, uint16_t& idx) {
+            fid = jl::receiverBe64(p.data() + 6);
+            idx = jl::receiverBe16(p.data() + 14);
+        };
+        auto hostMrm1 = [&](const std::vector<uint8_t>& b) {
+            const auto m = jlh::parseMrm1(b.data(), b.size());
+            if (!m) { ++res.mrm1Rejected; return; }
+            if (m->type == jlh::kMrm1KeyframeRequest) { hostKey = true; return; }
+            if (m->type == jlh::kMrm1Nack) {
+                ++res.nackParsed;
+                const auto r = netq.onNack(gen, m->nackFrameId, m->nackRanges, uint64_t(now * 1000));
+                if (r == jlh::netq::NackResult::Miss || r == jlh::netq::NackResult::OverBudget) {
+                    ++res.nackMissOrBudget;
+                    hostKey = true;  // as host_main: the fallback is a keyframe
+                }
+                jlh::netq::Resend rs;
+                double at = now;
+                while (netq.takeResend(rs)) {
+                    uint64_t fid;
+                    uint16_t idx;
+                    packetOf(rs.packet, fid, idx);
+                    wire(fid, idx, true, rs.packet, at);
+                    at += 0.02;
+                }
+                return;
+            }
+            if (m->type == jlh::kMrm1ReceiverReport) {
+                ++res.reports;
+                const auto w = netq.abrWindow();
+                jl::AbrChange ch;
+                if (abrHost.onReport(gen, m->report, w.overBudgetTotal, w.queueMax, w.sendSlope, uint64_t(now), ch)) {
+                    netq.setTotalKbps(abrHost.currentKbps());
+                    res.trace.emplace_back(now, abrHost.currentKbps());
+                }
+                res.minKbps = std::min(res.minKbps, abrHost.currentKbps());
+            }
+        };
+
+        rx.start();
+        uint64_t nextFid = 1;
+        double nextFrameAt = 0, nextTick = 0;
+        const double endAt = (frames - 1) * T + 300;
+        bool checked = false;
+        while (now <= endAt) {
+            double t = nextTick;
+            if (nextFid <= uint64_t(frames)) t = std::min(t, nextFrameAt);
+            if (!q.empty()) t = std::min(t, q.begin()->first);
+            now = t;
+            if (!checked && abrCheckAtMs > 0 && now >= abrCheckAtMs) {
+                res.kbpsAt = abrHost.currentKbps();
+                checked = true;
+            }
+            if (!q.empty() && q.begin()->first <= now) {
+                Ev e = std::move(q.begin()->second);
+                q.erase(q.begin());
+                if (e.kind == 1) {
+                    hostMrm1(e.bytes);
+                } else {
+                    uint64_t fid;
+                    uint16_t idx;
+                    packetOf(e.bytes, fid, idx);
+                    arrival.onPacket(fid, (e.bytes[5] & 0x04) != 0, now);
+                    rx.onPacket(e.bytes.data(), e.bytes.size(), now, 0);
+                }
+                continue;
+            }
+            if (nextFid <= uint64_t(frames) && nextFrameAt <= now) {
+                const uint64_t fid = nextFid++;
+                nextFrameAt = double(fid) * T;
+                const uint32_t total = abrHost.currentKbps();
+                const auto au = h6Frame(fid, frameBytes(fid, jlh::netq::videoKbps(total, true)));
+                sentAu[fid] = au;
+                const bool key = hostKey;
+                if (key) ++res.hostKeyframesSent;
+                hostKey = false;
+                auto kept = std::make_shared<jlh::netq::Packets>(
+                    jlh::packetizeMr02ToSeal(fid, au.data(), au.size(), key, jlh::auth::kTagBytes, fid * 1000));
+                netq.noteFrameCadence(fid, now);
+                netq.noteFrame(gen, fid, kept, uint64_t(now * 1000));
+                // The pacer at 4x the bitrate (at least 40 Mbit/s).
+                const double usPerByte = 8.0 / jlh::Pacer(jlh::netq::paceBitrateMbps(total)).mbps();
+                double at = now;
+                for (size_t i = 0; i < kept->size(); ++i) {
+                    wire(fid, uint16_t(i), false, (*kept)[i], at);
+                    at += ((*kept)[i].size() + jlh::auth::kTagBytes) * usPerByte / 1000.0;
+                }
+                continue;
+            }
+            // 1 ms tick: the viewer's timers, and its 250 ms report.
+            nextTick = now + 1;
+            rx.tick(now);
+            if (abr && now - lastReport >= 250) {
+                const auto& st = rx.stats();
+                const auto w = arrival.take();
+                jl::ReceiverReport r;
+                r.slopeValid = w.valid;
+                r.slope01Ms = w.valid ? jl::abrSlopeTo01Ms(w.slopeMs) : 0;
+                r.windowMs = uint16_t(now - lastReport);
+                r.expected = uint32_t(st.lossExpected - repExpected);
+                r.lostRaw = uint32_t(st.lossRaw - repRaw);
+                r.lostAfterNack = uint32_t(st.lossAfterNack - repAfter);
+                r.rttMs = uint16_t(2 * oneWayMs);
+                toHost(jl::encodeReceiverReport(++mrm1Seq, r));
+                repExpected = st.lossExpected;
+                repRaw = st.lossRaw;
+                repAfter = st.lossAfterNack;
+                lastReport = now;
+            }
+        }
+        rx.flushLoss();
+        res.rx = rx.stats();
+        res.host = netq.stats();
+        res.downs = abrHost.downs();
+        res.ups = abrHost.ups();
+        res.finalKbps = abrHost.currentKbps();
+
+        return res;
+    }
+};
+
+static size_t h6SmallFrame(uint64_t fid, uint32_t) { return 2500 + size_t((fid * 977) % 6000); }
+
+// Single packets, a frame's tail, a whole frame, a packet whose first
+// resend is lost too, two packets in a row, holes in two frames in a row:
+// the viewer gets every frame back, in order, byte for byte, with no
+// keyframe past the startup ones. With the host's NACK off the same loss
+// costs keyframes.
+static void testNackLoopback() {
+    const std::set<std::pair<uint64_t, uint16_t>> lostOriginals = {{5, 1}, {20, 0}, {27, 0}, {27, 1}, {40, 1}, {41, 1}};
+    auto lose = [&](uint64_t fid, uint16_t idx, bool resend, int nth, double, const std::vector<uint8_t>& p) {
+        if (fid == 14) return nth == 0;             // every original of the frame
+        if (fid == 20 && idx == 0) return nth <= 1;  // the original and its first resend
+        if (resend) return false;
+        if (fid == 9) return (p[5] & 0x02) != 0;    // the frame's last packet
+        return lostOriginals.count({fid, idx}) > 0;
+    };
+    H6Loop on;
+    on.lose = lose;
+    on.frameBytes = h6SmallFrame;
+    const auto r = on.run();
+    std::vector<uint64_t> all;
+    for (uint64_t f = 1; f <= 60; ++f) all.push_back(f);
+    CHECK(r.ids == all);
+    CHECK(r.contentOk && r.captureOk);
+    // The viewer's startup request only; the host's first frame and the
+    // one that request asked for are the only keyframes.
+    CHECK(r.viewerKeyframeRequests == 1 && r.hostKeyframesSent == 2);
+    CHECK(r.rx.nackDeadlineMiss == 0 && r.rx.strictRecoveryEvents == 0);
+    CHECK(r.rx.framesRepaired == 7 && r.rx.nackWholeFrames == 1);
+    CHECK(r.rx.nackTx == 8);  // frame 20 asked twice
+    CHECK(r.nackParsed == r.rx.nackTx && r.mrm1Rejected == 0 && r.nackMissOrBudget == 0);
+    CHECK(r.host.miss == 0 && r.host.overBudget == 0 && r.host.nackRx == r.rx.nackTx);
+    CHECK(r.rx.retransmitRx == r.resendsDelivered && r.resendsDelivered + 1 == r.host.packetsResent);
+    CHECK(r.rx.lossRaw == r.originalsLost && r.rx.lossAfterNack == 0);
+    std::printf("H6 NACK loopback: frames=%zu nack_tx=%llu resent=%llu repaired=%llu lost_raw=%llu "
+                "lost_after_nack=%llu deadline_miss=%llu keyframe_requests=%d\n",
+                r.ids.size(), (unsigned long long)r.rx.nackTx, (unsigned long long)r.host.packetsResent,
+                (unsigned long long)r.rx.framesRepaired, (unsigned long long)r.rx.lossRaw,
+                (unsigned long long)r.rx.lossAfterNack, (unsigned long long)r.rx.nackDeadlineMiss,
+                r.viewerKeyframeRequests);
+
+    // Control: the same loss with the host's NACK off.
+    H6Loop off;
+    off.hostNack = false;
+    off.lose = lose;
+    off.frameBytes = h6SmallFrame;
+    const auto o = off.run();
+    CHECK(o.rx.nackDeadlineMiss > 0 && o.viewerKeyframeRequests > 1 && o.ids.size() < 60);
+    CHECK(o.rx.retransmitRx == 0 && o.host.disabled == o.host.nackRx && o.host.nackRx > 0);
+    std::printf("H6 NACK loopback, host NACK off: frames=%zu deadline_miss=%llu keyframe_requests=%d\n", o.ids.size(),
+                (unsigned long long)o.rx.nackDeadlineMiss, o.viewerKeyframeRequests);
+}
+
+// 3% random loss on every MR02 packet (originals and resends) for 10 s:
+// almost all of it repaired.
+static void testNackLoopbackRandomLoss() {
+    jlh::netq::TestLink link(3.0, 0, 20261202);
+    H6Loop l;
+    l.frames = 600;
+    l.frameBytes = h6SmallFrame;
+    l.lose = [&](uint64_t, uint16_t, bool, int, double at, const std::vector<uint8_t>& p) {
+        return !link.pass(int64_t(at * 1000), p.size() + jlh::auth::kTagBytes);
+    };
+    const auto r = l.run();
+    CHECK(r.rx.lossRaw > 50);
+    CHECK(r.rx.lossAfterNack * 20 <= r.rx.lossRaw);
+    CHECK(r.ids.size() >= 590 && r.contentOk && r.captureOk);
+    CHECK(r.host.miss == 0 && r.mrm1Rejected == 0);
+    std::printf("H6 NACK loopback, 3%% loss: frames=%zu/600 expected=%llu lost_raw=%llu lost_after_nack=%llu "
+                "resent=%llu deadline_miss=%llu keyframe_requests=%d\n",
+                r.ids.size(), (unsigned long long)r.rx.lossExpected, (unsigned long long)r.rx.lossRaw,
+                (unsigned long long)r.rx.lossAfterNack, (unsigned long long)r.host.packetsResent,
+                (unsigned long long)r.rx.nackDeadlineMiss, r.viewerKeyframeRequests);
+}
+
+// ABR through the same loop: 18 Mbit/s ceiling, 10 s behind an 8 Mbit/s
+// policer (TestLink, as --test-link-mbps 8), then 25 s without it. The
+// bitrate steps down under the limit and climbs back to the ceiling.
+static void testAbrLoopbackLimit() {
+    jlh::netq::TestLink limit(0, 8, 7);
+    H6Loop l;
+    l.frames = 35 * 60;
+    l.abr = true;
+    l.abrCheckAtMs = 10'000;
+    l.frameBytes = [](uint64_t, uint32_t videoKbps) { return size_t(videoKbps) * 1000 / 8 / 60; };
+    l.lose = [&](uint64_t, uint16_t, bool, int, double at, const std::vector<uint8_t>& p) {
+        return at < 10'000 && !limit.pass(int64_t(at * 1000), p.size() + jlh::auth::kTagBytes);
+    };
+    const auto r = l.run();
+    uint64_t downsPhase1 = 0, upsPhase2 = 0;
+    uint32_t prev = 18000;
+    for (const auto& [t, k] : r.trace) {
+        if (t < 10'000 && k < prev) ++downsPhase1;
+        if (t >= 10'000 && k > prev) ++upsPhase2;
+        prev = k;
+    }
+    CHECK(r.mrm1Rejected == 0 && r.reports > 130);
+    CHECK(downsPhase1 >= 1 && r.minKbps <= 9000 && r.kbpsAt < 18000);
+    CHECK(upsPhase2 >= 1 && r.finalKbps == 18000);
+    CHECK(limit.policed() > 0);
+    std::printf("H6 ABR loopback, 8 Mbit/s for 10 s: reports=%llu downs=%llu ups=%llu min=%ukbps at_10s=%ukbps "
+                "final=%ukbps policed=%llu\n  trace (s:kbps):",
+                (unsigned long long)r.reports, (unsigned long long)r.downs, (unsigned long long)r.ups, r.minKbps,
+                r.kbpsAt, r.finalKbps, (unsigned long long)limit.policed());
+    for (const auto& [t, k] : r.trace) std::printf(" %.2f:%u", t / 1000.0, k);
+    std::printf("\n");
+}
+
 #ifdef _WIN32
 // The real encoder, the real packetizer and the viewer's receiver.
 static void testEncoderLoopback() {
@@ -4351,6 +5139,63 @@ static void testEncoderLoopback() {
         for (int t : s.nalTypes) CHECK(t == 1 || t == 5 || t == 6 || t == 7 || t == 8 || t == 9);
         if (s.idr()) CHECK(s.spsWidth == w);  // every keyframe carries its SPS
     }
+}
+
+// H6: ABR's rate change on the real MF encoder (setBitrateKbps, CODECAPI_
+// AVEncCommonMeanBitRate while open). A noisy picture the encoder cannot
+// fit at either rate, 16 Mbit/s for 45 frames, then 4 Mbit/s: the P-frames
+// after the change must be clearly smaller, with no IDR until the GOP's own.
+static void testEncoderLiveBitrate() {
+    const int w = 640, h = 360, fps = 30;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    jlh::MfH264Encoder enc;
+    std::string err;
+    if (!enc.open(jlh::EncoderConfig{w, h, fps, 16, fps}, err)) {
+        std::printf("FAIL encoder.open %s\n", err.c_str());
+        ++gFailures;
+        MFShutdown();
+        return;
+    }
+    std::vector<uint8_t> bgra(size_t(w) * h * 4), nv12(size_t(w) * h * 3 / 2), au;
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    double beforeSum = 0, afterSum = 0;
+    int beforeN = 0, afterN = 0, idrAfterChange = 0, empty = 0;
+    bool setOk = false;
+    for (int i = 0; i < 90; ++i) {
+        if (i == 45) {
+            setOk = enc.setBitrateKbps(4000, err);
+            if (!setOk) std::printf("FAIL encoder.setBitrateKbps %s\n", err.c_str());
+        }
+        for (size_t k = 0; k < bgra.size(); k += 4) {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            const uint64_t v = rng * 0x2545F4914F6CDD1DULL;
+            bgra[k] = uint8_t(v); bgra[k + 1] = uint8_t(v >> 8); bgra[k + 2] = uint8_t(v >> 16); bgra[k + 3] = 255;
+        }
+        jlh::bgraToNv12(bgra.data(), w, h, size_t(w) * 4, nv12.data(), w, h);
+        bool key = false;
+        if (!enc.encode(nv12.data(), int64_t(i) * 10'000'000 / fps, i == 0, au, key, err)) {
+            std::printf("FAIL encoder.encode frame=%d %s\n", i, err.c_str());
+            ++gFailures;
+            break;
+        }
+        if (au.empty()) { ++empty; continue; }
+        if (key && i >= 45 && i < 60) ++idrAfterChange;
+        if (key) continue;
+        if (i >= 15 && i < 45) { beforeSum += double(au.size()); ++beforeN; }
+        if (i >= 55) { afterSum += double(au.size()); ++afterN; }
+    }
+    const int cfgKbps = enc.config().bitrateKbps;
+    enc.close();
+    MFShutdown();
+    const double before = beforeN ? beforeSum / beforeN : 0, after = afterN ? afterSum / afterN : 0;
+    std::printf("H6 encoder live bitrate: p_frame_bytes_avg 16000kbps=%.0f (n=%d) 4000kbps=%.0f (n=%d) "
+                "idr_after_change=%d empty=%d\n", before, beforeN, after, afterN, idrAfterChange, empty);
+    CHECK(setOk);
+    CHECK(cfgKbps == 4000);
+    CHECK(idrAfterChange == 0);  // the change itself makes no IDR
+    CHECK(beforeN >= 20 && afterN >= 20);
+    CHECK(after > 0 && after * 10 < before * 6);  // well under the old rate's frames
 }
 #endif
 
@@ -4412,8 +5257,22 @@ int main() {
     testRepeatOnNewSession();
     testOutputPin();
     testCaptureStop();
+    // H6
+    testNetqWire();
+    testNetqHelpers();
+    testRetransmitCache();
+    testRetransmitBudget();
+    testRetransmitter();
+    testAbrGoldenOnHost();
+    testAbrHostSessions();
+    testAbrHostSlopeGate();
+    testTestLink();
+    testNackLoopback();
+    testNackLoopbackRandomLoss();
+    testAbrLoopbackLimit();
 #ifdef _WIN32
     testEncoderLoopback();
+    testEncoderLiveBitrate();  // H6
 #endif
     if (gFailures) {
         std::printf("JerisLinkHostTest: %d failure(s)\n", gFailures);

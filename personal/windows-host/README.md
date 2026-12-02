@@ -1,4 +1,4 @@
-# JerisLink Windows host (H1 to H5, dev only)
+# JerisLink Windows host (H1 to H6, dev only)
 
 Phase H1 of the Windows host design (2026-11-27): capture the screen, encode
 H.264 with the Media Foundation software encoder and send it as MR02 to one
@@ -21,10 +21,15 @@ Phase H5: the clipboard (text both ways) and files: a paste or a send from
 the viewer, a copy in Explorer pasted on the viewer PC, and Explorer's Send
 to (see Clipboard and files below).
 
-Not in H1 to H5: secure desktop (UAC prompts, lock screen, sign-in screen),
-NACK/retransmit, ABR, HEVC, hardware encoders, service/installer. The
-viewer's requests for those are refused or ignored the way an older macOS
-host would.
+Phase H6: network quality, as the macOS host does it and on the same wire:
+lost video packets the viewer asks for again (MRM1 0x41) are resent from
+a short cache, and the viewer's receiver reports (MRM1 0x42) move the
+bitrate up and down (ABR), with the pacing following it (see Network
+quality below). Nothing changes in the viewer.
+
+Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen),
+HEVC, hardware encoders, service/installer. The viewer's requests for
+those are refused or ignored the way an older macOS host would.
 
 ## Running (H4)
 
@@ -35,7 +40,8 @@ JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--capture auto|dda|gdi] [--capture-output N|\\.\DISPLAYn]
                   [--gdi-captureblt on|off]
                   [--log host.log] [--seconds N] [--snapshot frame.bmp]
-                  [--no-audio]
+                  [--no-audio] [--nack on|off] [--abr on|off]
+                  [--test-drop-pct P] [--test-link-mbps M]
 JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--capture-output ...]
                   [--snapshot frame.bmp]
 JerisLinkHost.exe --video-bench N [--capture auto|dda|gdi]
@@ -116,6 +122,12 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   Sound). `--no-audio` sends no sound. `--probe`, `--audio-probe`,
   `--video-bench` and `--connection-settings` go one at a time, and
   `--audio-probe` not with `--no-audio` (exit 64).
+- `--nack on|off` and `--abr on|off` (H6, both on by default) turn NACK
+  repairs and ABR off on their own; see Network quality.
+  `--test-drop-pct P` (above 0, at most 50) and `--test-link-mbps M` (1 to
+  1000) are TEST ONLY and off unless given: they lose video packets on
+  purpose so the repairs and ABR can be watched (see Network quality).
+  Never leave them on a host in use.
 - `--snapshot` writes the captured frame as BMP (after 10 s of streaming,
   or at once with `--probe`).
 - Exit codes: 64 bad arguments, 77 not elevated, 78 no password, or the
@@ -337,7 +349,10 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
   1920x1080).
 - Encode: `CLSID_CMSH264EncoderMFT`, CBR, no B-frames, low latency, GOP =
   fps, SPS/PPS on every IDR. Keyframe requests (MRM1 0x40) force an IDR.
-- Send: MR02 packets paced at min(400, max(40, 4 x bitrate)) Mbit/s.
+  (H6) ABR changes the rate of the open encoder, with no IDR.
+- Send: MR02 packets paced at min(400, max(40, 4 x bitrate)) Mbit/s; (H6)
+  the bitrate there is ABR's, so the pace rate follows it, and NACK
+  resends go through the same pacer.
 - A static screen is re-sent once a second so a late viewer gets a picture.
 
 ## Capture time for A/V sync (2026-11-30)
@@ -576,7 +591,9 @@ reconnect (`testLegacyTcpMoves` in `host_test.cpp`). The cost: with tcp a
 0.4.x viewer opens no MRM1 socket (`udp_plan.hpp`), so it gets no cursor
 shape and sends no keyframe requests (the host sends a keyframe every
 second, so a broken picture heals within about 1 s), and it never asks
-for sound (H4; see Sound). NACK and ABR are not in the host either way. A viewer from this
+for sound (H4; see Sound). With no MRM1 socket it sends no NACKs and no
+receiver reports either, so (H6) nothing is resent and ABR stays at the
+bitrate it was given (see Network quality). A viewer from this
 build does not need the option: it names its socket with 0x27. This is
 the Windows host only; nothing changes for the macOS host.
 
@@ -598,6 +615,85 @@ paced send), `gap_ms_p50`, `gap_ms_p90`, `gap_ms_max` (time between
 frames sent in that second, a host-side number) and `capture_dropped`
 (grabs replaced before the video thread took them). `capture_fps`
 counts the capture thread's grabs.
+
+## Network quality (H6)
+
+What the macOS host does, on the wire it uses (`host_netq.hpp`; Swift:
+`UDPFrameSender.swift`, `AbrController.swift`). No new message, cap or
+field, and nothing changes in the viewer.
+
+- VIDEO_CONFIG's ACK sets flag 0x20 (NACK) and 0x40 (ABR), unless
+  `--nack off` or `--abr off`. The viewer then logs `loss.nack=on ...
+  host_nack=yes` and `abr=on ... host_abr=yes`; it needs its MRM1 socket
+  for both (UDP mouse moves, the default; see Input) and strict loss
+  recovery for NACK (the default).
+- NACK (MRM1 0x41): every frame's MR02 packets (before the tag) are kept
+  for the session that was sent them, 250 ms, 32 frames and 4 MiB at
+  most. A NACK names a frame and up to 32 ranges of packets ((0, 0xFFFF):
+  the whole frame); the host resends those packets byte for byte with MR02
+  flag 0x04, newly tagged, through the pacer the frames use. A NACK the
+  cache cannot serve (too old, another session, a new capture size) or
+  one over the repair budget (20% of the bitrate in any 100 ms) is not
+  served: the host makes the next frame an IDR instead. A NACK from a
+  viewer the blacklist or the pending journal holds gets nothing.
+- ABR (MRM1 0x42, one every 250 ms): the report's loss before and after
+  repairs and its delay slope, with the host's own repair-budget misses
+  and send cadence, go into the viewer's own controller
+  (`../windows-client/abr.hpp`, the Swift one's C++ copy): heavy loss or
+  two budget misses in a row halve the bitrate, loss, raw loss or a rising
+  delay take 20% off, never below 6 Mbit/s (or the ceiling, if lower);
+  3 s with none of that brings back 5% of the ceiling, once a second at
+  most. The ceiling is the bitrate VIDEO_CONFIG asked for
+  (`--bitrate` until then); a new viewer, a takeover or a new ceiling
+  starts at the ceiling again.
+- The encoder runs at ABR's bitrate less 170 kbit/s for the sound (the
+  Mac's Opus reservation, never below half; nothing with `--no-audio`),
+  changed on the open encoder with no IDR
+  (`CODECAPI_AVEncCommonMeanBitRate`); if the encoder refuses, it is
+  opened again at the new rate. The pace rate (4 x, 40 to 400 Mbit/s) and
+  the repair budget follow the whole bitrate.
+
+Log lines (each is the Mac's name where it has one):
+
+- `encoder.open ... video_kbps=N abr_kbps=N`: the encoder's rate and
+  ABR's.
+- `mrm1.nack frame=N ranges=N result=sent|miss|over_budget|held|disabled
+  packets=N nacks=N keyframe_fallbacks=N`: the first three, then every
+  500th; a miss or over budget, the first three, then every 50th.
+- `abr.change from=Nkbps to=Nkbps reason=R ...`: R is `heavy_loss`,
+  `nack_budget`, `loss`, `raw_loss`, `delay` or `send_queue` going down,
+  `clear` going up (with the report's `expected`, `lost_raw`,
+  `lost_after_nack` and `slope`), or `new_session` / `ceiling`.
+- `encoder.rate total_kbps=N video_kbps=N from_kbps=N pace_mbps=N`: the
+  new rate is on the encoder (`encoder.rate FAIL ...; reopening` if not).
+- `stats.net`, after each `stats` line (totals since the start): `nack`
+  (on/off), `nack_rx`, `nack_packets_resent`, `nack_bytes`, `nack_miss`,
+  `nack_over_budget`, `nack_held`, `nack_rejected` (malformed),
+  `nack_keyframes`, `nack_pace_waits`, `resend_sent`, `resend_fail`,
+  `resend_dropped` (the session went), `cache_frames`, `cache_bytes`,
+  `cache_resets`, `budget_bytes`, `pace_live`, `rate_kbps`, `rate_set`,
+  `rate_set_errors`, `abr_reports_rejected`, `abr_reports_ignored`
+  (`--abr off`), then `abr=on abr_bitrate abr_ceiling abr_down abr_up
+  abr_reports abr_slope abr_loss_after_nack abr_slope_host abr_slope_eff
+  abr_slope_noise` (`abr=off` when off), and the test link's
+  `test_drop_pct test_link_mbps test_dropped test_policed` when one is on.
+
+Seeing it work: on a clean tailnet path there is next to nothing to
+repair and ABR stays at the ceiling. `--test-drop-pct P` loses each video
+packet (frames and repairs) with chance P% and `--test-link-mbps M` loses
+the ones over a policer of M Mbit/s (100 ms of burst), right before they
+would be sent; the host logs `test.link ... TEST ONLY` at the start.
+Nothing is queued or delayed, and sound, MRM1 and the control connection
+are not touched. With a few percent dropped the viewer's `stats.5s`
+shows `nack_tx` and `frames_repaired` going up, `loss_raw_pct` above
+`loss_after_nack_pct`, and the host's `stats.net` `nack_packets_resent`.
+With a link under the bitrate (say `--bitrate 25 --test-link-mbps 8`) the
+host logs `abr.change ... reason=loss` (or `raw_loss`, `heavy_loss`) and
+`encoder.rate` going down, then `reason=clear` steps of 5% of the ceiling
+back up while the link has room, and down again when it is full: a saw
+tooth under M. `stats.net` `abr_down` and `abr_up` count them. On a real
+link the steps go on up to the ceiling once the link has room again.
+Restart the host without the test flags afterwards.
 
 ## Sound (H4)
 
@@ -968,9 +1064,23 @@ which output it picks on a two-display list, the `dda.no_output` text,
 the pin: output removed and another in its index, reordered, plugged back,
 the same name on another adapter, (2026-11-30) the same name and adapter
 showing another monitor, on no monitor or cloned),
-the DXGI error names and the wait before capture opens again, and on
-Windows a loopback through the real MF
-encoder. It injects no input and opens no sound
+the DXGI error names and the wait before capture opens again, (H6) the
+network quality: the 0x41/0x42 wire against the viewer's own encoders
+(`jl::encodeNack`, `jl::encodeReceiverReport`), the resent copy (flag
+0x04, byte for byte), the cache (age, frame and byte limits, sessions),
+the repair budget, the audio reserve, the pace rate and the ACK flags,
+the viewer's ABR golden trace (`kAbrGolden`) on the shared controller and
+through the host's own report path, the session reset and the
+send-cadence slope gate, the test link, and three loopbacks through the
+viewer's own receiver (`video_receiver.hpp`, strict recovery with NACK)
+on a simulated link: chosen packets lost (one, a frame's tail, a whole
+frame, a repair lost too, two in a row) all repaired, with no keyframe
+asked for after the first and no loss left (with the host's NACK off,
+the same losses end in keyframe requests), 3% random loss over 600
+frames, and an 8 Mbit/s limit for 10 s where ABR steps down and then
+back up to the ceiling. On Windows it also runs a loopback through the
+real MF encoder and (H6) a live rate change on it (16 to 4 Mbit/s, no IDR,
+smaller P-frames). It injects no input and opens no sound
 device.
 
 The `windows-host` workflow runs `--video-bench` and `--probe` with

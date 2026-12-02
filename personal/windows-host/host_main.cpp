@@ -33,7 +33,18 @@
 // --send-to, over a named pipe) pushes files to the viewer. Every file
 // action runs through one user context and never follows a link
 // (host_files_win.hpp, host_fs_win.hpp, host_user_context.hpp).
-// No NACK or ABR yet.
+// H6: network quality, as the macOS host does it, on the same wire
+// (host_netq.hpp). VIDEO_CONFIG's ACK sets flags 0x20 and 0x40; the
+// viewer's MRM1 0x41 NACKs are answered from a 250 ms cache of sent
+// packets (resent byte for byte with MR02 flag 0x04, within 20% of the
+// bitrate per 100 ms; a NACK the cache or budget cannot serve becomes a
+// keyframe), and its MRM1 0x42 receiver reports drive the shared ABR
+// controller (../windows-client/abr.hpp): the encoder rate changes live,
+// with no IDR, and the retransmit budget and pace rate follow it. The
+// encoder gets the bitrate less 170 kbit/s for audio (the Mac's Opus
+// reservation). --nack off and --abr off turn each off; --test-drop-pct and
+// --test-link-mbps (test only, off by default) lose video packets on
+// purpose so both can be seen working.
 // GDI pipeline (2026-11-29): with GDI capture the grabs run on their own
 // thread and the encode thread takes the newest one (CaptureThread);
 // --gdi-captureblt off leaves CAPTUREBLT out of the BitBlt; --video-bench N
@@ -47,7 +58,8 @@
 //                     [--max-size 1920x1080] [--capture auto|dda|gdi]
 //                     [--capture-output N|\\.\DISPLAYn] [--gdi-captureblt on|off]
 //                     [--log file] [--seconds N] [--snapshot file.bmp]
-//                     [--no-audio]
+//                     [--no-audio] [--nack on|off] [--abr on|off]
+//                     [--test-drop-pct P] [--test-link-mbps M]
 //   JerisLinkHost.exe --connection-settings
 //   JerisLinkHost.exe --probe [--capture ...] [--capture-output ...]
 //                     [--snapshot file.bmp]
@@ -72,6 +84,7 @@
 #include "color_convert.hpp"
 #include "encoder_mf.hpp"
 #include "frame_slot.hpp"
+#include "host_netq.hpp"
 #include "host_protocol.hpp"
 #include "input_win.hpp"
 
@@ -164,6 +177,11 @@ struct Options {
     // Pepper's H4 review, item 1: --audio-probe-keepalive-fault FROM-TO,
     // seconds into the probe while the silent render stream acts as broken.
     int audioFaultFrom = -1, audioFaultTo = -1;
+    // H6: NACK retransmit and ABR (each on unless turned off), and the
+    // test-only lossy link (off unless given; jlh::netq::TestLink).
+    bool nack = true, abr = true;
+    double testDropPct = 0;
+    int testLinkMbps = 0;
 };
 
 std::mutex gLogMutex;
@@ -172,6 +190,12 @@ const Clock::time_point gStart = Clock::now();
 
 int64_t msSinceStart() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - gStart).count();
+}
+
+// H6: the microsecond clock of the shared pacer, the retransmit cache and
+// the test link.
+int64_t usSinceStart() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - gStart).count();
 }
 
 void logf(const char* fmt, ...) {
@@ -265,6 +289,27 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
                 err = "--video-bench must be 1..120 seconds";
                 return false;
             }
+        } else if (k == "--nack" || k == "--abr") {
+            if (!val(v)) return false;
+            bool& on = k == "--nack" ? o.nack : o.abr;
+            if (v == "on") on = true;
+            else if (v == "off") on = false;
+            else { err = k + " takes on or off"; return false; }
+        } else if (k == "--test-drop-pct") {
+            if (!val(v)) return false;
+            char* end = nullptr;
+            o.testDropPct = std::strtod(v.c_str(), &end);
+            if (!end || *end || !(o.testDropPct > 0 && o.testDropPct <= 50)) {
+                err = "--test-drop-pct must be above 0 and at most 50";
+                return false;
+            }
+        } else if (k == "--test-link-mbps") {
+            if (!val(v)) return false;
+            o.testLinkMbps = std::atoi(v.c_str());
+            if (o.testLinkMbps < 1 || o.testLinkMbps > 1000) {
+                err = "--test-link-mbps must be 1..1000";
+                return false;
+            }
         } else { err = "unknown option " + k; return false; }
     }
     if (o.fps < 1 || o.fps > 240) { err = "--fps must be 1..240"; return false; }
@@ -320,6 +365,49 @@ bool writeBmp(const std::string& path, const jlh::CapturedFrame& f) {
 }
 
 // ------------------------------------------------------------- shared state
+
+// H6 (the Mac UDPFrameSender's one Pacer): the pacer the encode thread
+// (frame packets) and the resend thread (NACK repairs) share, so a repair
+// never adds a burst of its own. Its rate follows ABR (paceBitrateMbps).
+class SharedPacer {
+public:
+    explicit SharedPacer(int bitrateMbps) : p_(bitrateMbps) {}
+    void setBitrate(int bitrateMbps) {
+        std::lock_guard<std::mutex> g(m_);
+        p_.setBitrate(bitrateMbps);
+    }
+    double mbps() {
+        std::lock_guard<std::mutex> g(m_);
+        return p_.mbps();
+    }
+    // Waits until `bytes` may leave, then spends them and the tag. True
+    // when it had to wait.
+    bool take(size_t bytes) {
+        bool waited = false;
+        for (;;) {
+            int64_t until;
+            {
+                std::lock_guard<std::mutex> g(m_);
+                const int64_t now = usSinceStart();
+                const int64_t wait = p_.waitUs(now, bytes);
+                if (wait <= 0) {
+                    p_.spend(now, bytes + jlh::auth::kTagBytes);
+                    return waited;
+                }
+                until = now + wait;
+            }
+            waited = true;
+            while (usSinceStart() < until) {
+                if (until - usSinceStart() > 2000) Sleep(1);
+                else std::this_thread::yield();
+            }
+        }
+    }
+
+private:
+    std::mutex m_;
+    jlh::Pacer p_;
+};
 
 struct State {
     Options opt;
@@ -399,6 +487,16 @@ struct State {
     jlh::UserContext* user = nullptr;
     std::atomic<uint32_t> pushCounter{0};
     std::atomic<uint64_t> fileSessions{0}, fileRefused{0}, clipboardSessions{0};
+    // H6 (host_netq.hpp): main() makes these before anything listens. The
+    // retransmitter is shared by the encode thread (cache, cadence), the
+    // MRM1 thread (NACKs, ABR windows) and the resend thread; testLink is
+    // null unless a --test-* flag asked for it.
+    jlh::netq::Retransmitter* netq = nullptr;
+    jlh::netq::AbrHost* abr = nullptr;
+    jlh::netq::TestLink* testLink = nullptr;
+    SharedPacer* pacer = nullptr;
+    std::atomic<uint64_t> nackRejected{0}, nackKeyframes{0}, abrReportsRejected{0}, abrReportsIgnored{0};
+    std::atomic<uint64_t> resendSent{0}, resendFail{0}, resendPaceWaits{0};
 };
 State* gState = nullptr;
 
@@ -1020,8 +1118,10 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
         case jlh::kMsgVideoConfig: {
             if (!isControl) break;
             // H4: flag 0x80 tells the viewer it may ask for audio (0x45).
+            // H6: flags 0x20 (NACK) and 0x40 (ABR) unless turned off.
             const auto d = jlh::decideVideoConfig(payload.data(), payload.size(), st.bitrateMbps.load(),
-                                                  st.streamW.load(), st.streamH.load(), st.opt.audio);
+                                                  st.streamW.load(), st.streamH.load(), st.opt.audio, st.opt.nack,
+                                                  st.opt.abr);
             if (d.accepted && d.bitrateChanged) st.bitrateMbps = d.bitrateMbps;
             // HOST_INFO rides behind the ACK, in the same send, only when this
             // VIDEO_CONFIG said the viewer reads it (host_protocol.hpp says
@@ -1241,7 +1341,7 @@ jlh::auth::DatagramSend sendSealed(SOCKET s, const jlh::auth::UdpSession& sess, 
 // a recorded datagram cannot be replayed from another port.
 void mrm1Listener(State& st, SOCKET u) {
     uint8_t b[2048];
-    uint64_t lastLoggedKfr = 0;
+    uint64_t lastLoggedKfr = 0, nacksLogged = 0;
     SessionView sv;
     uint64_t windowGen = 0;  // the generation `window` belongs to (0: none yet)
     jlh::auth::SeqReplayWindow window;
@@ -1274,12 +1374,15 @@ void mrm1Listener(State& st, SOCKET u) {
         const bool newGen = sv.s->generation != windowGen;
         const auto m = jlh::parseMrm1(b, size_t(n));
         if (!m) {
-            // 0x41 NACK, 0x42 receiver report: not yet, not counted.
-            // Anything else is malformed (H4: a 0x45 of the wrong size, or
-            // asking for audio to port 0, too).
-            const bool known = n >= 10 && std::memcmp(b, "MRM1", 4) == 0 && b[4] == 1 &&
-                               (b[5] == 0x41 || b[5] == 0x42);
-            if (!known) ++st.udpBad;
+            // Malformed (H4: a 0x45 of the wrong size, or asking for audio
+            // to port 0, too). H6: a 0x41 NACK or 0x42 report the Mac would
+            // not take (MRM1Packet), as well; those are counted on their own
+            // too (stats.net nack_rejected, abr_reports_rejected).
+            ++st.udpBad;
+            if (n >= 6 && std::memcmp(b, "MRM1", 4) == 0) {
+                if (b[5] == jlh::kMrm1Nack) ++st.nackRejected;
+                else if (b[5] == jlh::kMrm1ReceiverReport) ++st.abrReportsRejected;
+            }
             continue;
         }
         jlh::auth::SeqReplayWindow w = newGen ? jlh::auth::SeqReplayWindow{} : window;
@@ -1379,6 +1482,50 @@ void mrm1Listener(State& st, SOCKET u) {
                 sent != jlh::auth::DatagramSend::Sent) {
                 ++st.pongDrops;
                 if (sent == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("pong", err);
+            }
+        } else if (m->type == jlh::kMrm1Nack) {
+            // H6 (the Mac UDPFrameSender.handleNack): the packets asked for
+            // go again (flag 0x04) from the cache of this session, paced
+            // with the frames. Not to a blocked viewer (the Mac's
+            // streamOpen gate). A frame no longer cached, or a repair over
+            // the 20 % budget, asks the encoder for a keyframe instead.
+            size_t packets = 0;
+            const bool held = st.guard->inputRefusal(peer).has_value();
+            const auto r = st.netq->onNack(sv.s->generation, m->nackFrameId, m->nackRanges, uint64_t(usSinceStart()),
+                                           held, &packets);
+            const bool fallback = r == jlh::netq::NackResult::Miss || r == jlh::netq::NackResult::OverBudget;
+            uint64_t k = 0;
+            if (fallback) {
+                st.keyframeRequested = true;
+                k = ++st.nackKeyframes;
+            }
+            if (++nacksLogged <= 3 || nacksLogged % 500 == 0 || (fallback && (k <= 3 || k % 50 == 0)))
+                logf("mrm1.nack frame=%llu ranges=%zu result=%s packets=%zu nacks=%llu keyframe_fallbacks=%llu",
+                     (unsigned long long)m->nackFrameId, m->nackRanges.size(), jlh::netq::nackResultName(r), packets,
+                     (unsigned long long)nacksLogged, (unsigned long long)st.nackKeyframes.load());
+        } else if (m->type == jlh::kMrm1ReceiverReport) {
+            // H6 (the Mac AbrHost.onReport): the viewer's loss and delay
+            // slope, with the sender's own cadence and repair budget, move
+            // the bitrate; the encode thread applies it on its next frame.
+            if (!st.opt.abr) {
+                ++st.abrReportsIgnored;
+                continue;
+            }
+            const auto win = st.netq->abrWindow();
+            jl::AbrChange change, reset;
+            bool sessionReset = false;
+            const bool changed =
+                st.abr->onReport(sv.s->generation, m->report, win.overBudgetTotal, win.queueMax, win.sendSlope,
+                                 uint64_t(msSinceStart()), change, &sessionReset, &reset);
+            if (sessionReset)
+                logf("abr.change from=%ukbps to=%ukbps reason=%s gen=%llu", unsigned(reset.fromKbps),
+                     unsigned(reset.toKbps), reset.reason.c_str(), (unsigned long long)sv.s->generation);
+            if (changed) {
+                char slope[32] = "na";
+                if (m->report.slopeValid) std::snprintf(slope, sizeof(slope), "%.1fms", double(m->report.slope01Ms) / 10.0);
+                logf("abr.change from=%ukbps to=%ukbps reason=%s expected=%u lost_raw=%u lost_after_nack=%u slope=%s",
+                     unsigned(change.fromKbps), unsigned(change.toKbps), change.reason.c_str(),
+                     unsigned(m->report.expected), unsigned(m->report.lostRaw), unsigned(m->report.lostAfterNack), slope);
             }
         } else if (m->type == jlh::kMrm1AudioRequest) {
             // H4 (the Mac AudioStreamer): the request belongs to the session
@@ -1973,16 +2120,58 @@ int runProbe(const Options& o) {
 
 // -------------------------------------------------------------------- video
 
+// H6: one NACK repair (MR02 flag 0x04, H6 Retransmitter) to the viewer of
+// the session it was asked in, paced with the frames (SharedPacer) and sent
+// under the broker's send gate. A repair of a session that has gone is
+// dropped, with every other one of that session. The test link (--test-*)
+// may lose it as it may lose a frame packet.
+void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& viewer, const jlh::netq::Resend& r) {
+    if (!sess || sess->generation != r.gen) {
+        st.netq->dropSession(r.gen);
+        return;
+    }
+    if (st.pacer->take(r.packet.size())) ++st.resendPaceWaits;
+    if (st.testLink && !st.testLink->pass(usSinceStart(), r.packet.size() + jlh::auth::kTagBytes)) return;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(kVideoPort);
+    to.sin_addr = viewer;
+    auto d = jlh::auth::DatagramSend::Failed;
+    int err = 0;
+    if (!st.broker->sendIfCurrent(r.gen, [&] { d = sendSealed(st.videoSock, *sess, r.packet.data(), r.packet.size(), to, &err); })) {
+        st.netq->dropSession(r.gen);
+        return;
+    }
+    if (d == jlh::auth::DatagramSend::Sent) {
+        ++st.resendSent;
+    } else {
+        ++st.resendFail;
+        if (d == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("video_resend", err);
+    }
+}
+
+// H6: sends the repairs the MRM1 thread queued while the encode thread is
+// between frames (it sends any waiting before each packet of a frame).
+void resendLoop(State& st) {
+    SessionView sv;
+    jlh::netq::Resend r;
+    while (st.running) {
+        if (!st.netq->waitResend(r, std::chrono::milliseconds(200))) continue;
+        sv.refresh(*st.broker);
+        sendResend(st, sv.s.get(), sv.addr, r);
+    }
+}
+
 class VideoSender {
 public:
     // H3 r3: st.videoSock, opened by main() (bound to bindAddr: the viewer
     // checks the source is the host it connected to; 4 MiB SO_SNDBUF;
-    // non-blocking).
-    explicit VideoSender(State& st) : pacer_(st.bitrateMbps), s_(st.videoSock), drops_(st.sendDrops) {
+    // non-blocking). H6: paced with the repairs (st.pacer, its rate set by
+    // the encode loop as ABR moves).
+    explicit VideoSender(State& st) : st_(st), s_(st.videoSock), drops_(st.sendDrops) {
         to_.sin_family = AF_INET;
         to_.sin_port = htons(kVideoPort);
     }
-    void setBitrate(int mbps) { pacer_.setBitrate(mbps); }
 
     // A datagram the socket refused is counted in takeFailed() (design
     // §8.4: H1 counted only what went out). H3: to the session's viewer,
@@ -1994,6 +2183,9 @@ public:
     // udp.send_dropped after the frame); the frame goes on, no retry.
     // H3 r4: udp.send_dropped carries the drop's own error; send_err is
     // only for other send failures (takeFailError).
+    // H6 (the Mac UDPFrameSender): the frame's packets, as sealed but for
+    // the tag, are kept for NACKs of this session before the first leaves,
+    // and repairs waiting go before each packet.
     jlh::auth::FrameSend send(const std::vector<uint8_t>& au, bool key, jlh::auth::SessionBroker& broker,
                               const jlh::auth::UdpSession& sess, const in_addr& viewer, uint64_t captureUs = 0) {
         to_.sin_addr = viewer;
@@ -2001,22 +2193,25 @@ public:
         // flag 0x08), only to a viewer that asked (CaptureTimeOptIn). Those
         // packets leave room for the tag: at most 1200 bytes sealed (#87 r1
         // item 1). Without it, the 1200 + 8 of before.
-        const auto packets =
-            jlh::packetizeMr02ToSeal(nextFrameId_++, au.data(), au.size(), key, jlh::auth::kTagBytes, captureUs);
+        const uint64_t frameId = nextFrameId_++;
+        const auto kept = std::make_shared<const jlh::netq::Packets>(
+            jlh::packetizeMr02ToSeal(frameId, au.data(), au.size(), key, jlh::auth::kTagBytes, captureUs));
+        const auto& packets = *kept;
+        st_.netq->noteFrameCadence(frameId, double(usSinceStart()) / 1000.0);
+        st_.netq->noteFrame(sess.generation, frameId, kept, uint64_t(usSinceStart()));
         const auto r = jlh::auth::sendFrameWhileCurrent(
             broker, sess.generation, packets.size(),
             [&](size_t i) {
-                const size_t n = packets[i].size();
-                int64_t now = nowUs();
-                const int64_t wait = pacer_.waitUs(now, n);
-                if (wait > 0) {
-                    spinUntil(now + wait);
-                    now = nowUs();
-                }
-                pacer_.spend(now, n + jlh::auth::kTagBytes);
+                jlh::netq::Resend rs;
+                while (st_.netq->takeResend(rs)) sendResend(st_, &sess, viewer, rs);
+                st_.pacer->take(packets[i].size());
             },
             [&](size_t i, int& err) {
                 const auto& p = packets[i];
+                if (st_.testLink && !st_.testLink->pass(usSinceStart(), p.size() + jlh::auth::kTagBytes)) {
+                    bytes_ += p.size() + jlh::auth::kTagBytes;  // it left; the test link lost it
+                    return jlh::auth::DatagramSend::Sent;
+                }
                 const auto d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
                 if (d == jlh::auth::DatagramSend::Sent) bytes_ += p.size() + jlh::auth::kTagBytes;
                 return d;
@@ -2044,7 +2239,7 @@ public:
     }
 
 private:
-    jlh::Pacer pacer_;
+    State& st_;
     SOCKET s_ = INVALID_SOCKET;
     jlh::auth::SendDropLog* drops_ = nullptr;
     sockaddr_in to_{};
@@ -2502,6 +2697,32 @@ void logFileStats(State& st) {
          (unsigned long long)v[12]);
 }
 
+// H6: the network-quality numbers, a line of their own after each stats
+// line (one line would pass logf's 2048 bytes). The Mac's names where it has
+// them (nack_*, cache_*, pace_live, abr_*); all are totals since start.
+void logNetStats(State& st, uint32_t rateKbps, uint64_t rateSets, uint64_t rateSetErrors) {
+    const auto n = st.netq->stats();
+    char test[160] = "";
+    if (st.testLink)
+        std::snprintf(test, sizeof(test), " test_drop_pct=%.1f test_link_mbps=%d test_dropped=%llu test_policed=%llu",
+                      st.testLink->dropPct(), st.testLink->linkMbps(), (unsigned long long)st.testLink->dropped(),
+                      (unsigned long long)st.testLink->policed());
+    logf("stats.net nack=%s nack_rx=%llu nack_packets_resent=%llu nack_bytes=%llu nack_miss=%llu "
+         "nack_over_budget=%llu nack_held=%llu nack_rejected=%llu nack_keyframes=%llu nack_pace_waits=%llu "
+         "resend_sent=%llu resend_fail=%llu resend_dropped=%llu cache_frames=%zu cache_bytes=%zu cache_resets=%llu "
+         "budget_bytes=%zu pace_live=%.0fMbps rate_kbps=%u rate_set=%llu rate_set_errors=%llu "
+         "abr_reports_rejected=%llu abr_reports_ignored=%llu %s%s",
+         st.netq->enabled() ? "on" : "off", (unsigned long long)n.nackRx, (unsigned long long)n.packetsResent,
+         (unsigned long long)n.bytesResent, (unsigned long long)n.miss, (unsigned long long)n.overBudget,
+         (unsigned long long)n.held, (unsigned long long)st.nackRejected.load(),
+         (unsigned long long)st.nackKeyframes.load(), (unsigned long long)st.resendPaceWaits.load(),
+         (unsigned long long)st.resendSent.load(), (unsigned long long)st.resendFail.load(),
+         (unsigned long long)n.pendingDropped, n.cacheFrames, n.cacheBytes, (unsigned long long)n.cacheResets,
+         n.budgetBytes, st.pacer->mbps(), unsigned(rateKbps), (unsigned long long)rateSets,
+         (unsigned long long)rateSetErrors, (unsigned long long)st.abrReportsRejected.load(),
+         (unsigned long long)st.abrReportsIgnored.load(), st.abr->statsFields().c_str(), test);
+}
+
 void videoLoop(State& st) {
     const Options& o = st.opt;
     VideoSender sender(st);
@@ -2511,6 +2732,12 @@ void videoLoop(State& st) {
     int srcW = 0, srcH = 0;
     bool streaming = false, needKey = true, snapshotDone = o.snapshotPath.empty();
     int encodedBitrate = 0;
+    // H6: the ABR bitrate (video plus the audio reserve) the encoder and
+    // the pacer run at, the ceiling ABR was last given, and per stats line
+    // the live rate changes and the ones the encoder refused.
+    uint32_t appliedKbps = 0;
+    int ceilingMbps = st.bitrateMbps.load();
+    uint64_t rateSets = 0, rateSetErrors = 0;
     const auto interval = std::chrono::microseconds(1'000'000 / o.fps);
     auto lastSend = Clock::now() - std::chrono::hours(1), lastKey = lastSend;
     auto statsAt = Clock::now() + std::chrono::seconds(1);
@@ -2587,6 +2814,13 @@ void videoLoop(State& st) {
                 pipe->newSession();
             }
             streamGen = sv.s->generation;
+            // H6 (the Mac newSessionHandler): the new viewer cannot ask for
+            // the frames of the one before, and ABR starts at the ceiling.
+            st.netq->clear();
+            jl::AbrChange c;
+            if (st.abr->newSession(streamGen, c))
+                logf("abr.change from=%ukbps to=%ukbps reason=%s gen=%llu", unsigned(c.fromKbps), unsigned(c.toKbps),
+                     c.reason.c_str(), (unsigned long long)streamGen);
             logf("stream.start viewer=%s:%u gen=%llu udp=%s", sv.s->peerIp.c_str(), unsigned(kVideoPort),
                  (unsigned long long)streamGen, sv.s->tags ? "tagged" : "no_taggers");
         }
@@ -2643,6 +2877,10 @@ void videoLoop(State& st) {
                 srcW = f.width;
                 srcH = f.height;
                 enc.close();
+                // H6 (the Mac captureRestarted): no repairs from the picture
+                // size before, and the send cadence starts again.
+                st.netq->captureRestarted();
+                st.abr->captureRestarted();
             }
             int w = 0, h = 0;
             jlh::fitEven(srcW, srcH, o.maxW, o.maxH, w, h);
@@ -2667,10 +2905,40 @@ void videoLoop(State& st) {
         if (r != 1 && !keyAsked && !stale && !needKey) continue;
 
         const int bitrate = st.bitrateMbps.load();
-        if (!enc.isOpen() || encodedBitrate != bitrate) {
+        if (bitrate != ceilingMbps) {
+            // H6: VIDEO_CONFIG moved the bitrate: that is ABR's ceiling now
+            // (the Mac restarts its video service with it).
+            ceilingMbps = bitrate;
+            jl::AbrChange c;
+            if (st.abr->setCeiling(uint32_t(bitrate) * 1000U, c))
+                logf("abr.change from=%ukbps to=%ukbps reason=%s", unsigned(c.fromKbps), unsigned(c.toKbps),
+                     c.reason.c_str());
+        }
+        // H6: the encoder runs at ABR's bitrate less the audio reserve; the
+        // pacer and the repair budget follow the whole (the Mac
+        // VideoStreamService.applyBitrate).
+        const uint32_t totalKbps = st.abr->currentKbps();
+        const uint32_t videoKbps = jlh::netq::videoKbps(totalKbps, o.audio);
+        bool reopenEnc = !enc.isOpen() || encodedBitrate != bitrate;
+        if (!reopenEnc && totalKbps != appliedKbps) {
+            if (enc.setBitrateKbps(int(videoKbps), err)) {
+                ++rateSets;
+                st.pacer->setBitrate(jlh::netq::paceBitrateMbps(totalKbps));
+                st.netq->setTotalKbps(totalKbps);
+                logf("encoder.rate total_kbps=%u video_kbps=%u from_kbps=%u pace_mbps=%.0f", unsigned(totalKbps),
+                     unsigned(videoKbps), unsigned(appliedKbps), st.pacer->mbps());
+                appliedKbps = totalKbps;
+            } else {
+                ++rateSetErrors;
+                logf("encoder.rate FAIL %s total_kbps=%u; reopening", err.c_str(), unsigned(totalKbps));
+                reopenEnc = true;
+            }
+        }
+        if (reopenEnc) {
             int w = 0, h = 0;
             jlh::fitEven(srcW, srcH, o.maxW, o.maxH, w, h);
             jlh::EncoderConfig ec{w, h, o.fps, bitrate, o.fps};
+            ec.bitrateKbps = int(videoKbps);
             captureTimes.clear();  // nothing the encoder held comes back from a new one
             if (!enc.open(ec, err)) {
                 logf("encoder.open FAIL %s", err.c_str());
@@ -2678,10 +2946,13 @@ void videoLoop(State& st) {
                 continue;
             }
             encodedBitrate = bitrate;
-            sender.setBitrate(bitrate);
+            appliedKbps = totalKbps;
+            st.pacer->setBitrate(jlh::netq::paceBitrateMbps(totalKbps));
+            st.netq->setTotalKbps(totalKbps);
             needKey = true;
-            logf("encoder.open mf_software_h264 size=%dx%d (source %dx%d) fps=%d bitrate_mbps=%d gop=%d", w, h, srcW,
-                 srcH, o.fps, bitrate, o.fps);
+            logf("encoder.open mf_software_h264 size=%dx%d (source %dx%d) fps=%d bitrate_mbps=%d gop=%d "
+                 "video_kbps=%u abr_kbps=%u",
+                 w, h, srcW, srcH, o.fps, bitrate, o.fps, unsigned(videoKbps), unsigned(totalKbps));
         }
         bool forceKey = needKey || keyAsked;
         if (keyAsked) st.keyframeRequested = false;
@@ -2798,6 +3069,7 @@ void videoLoop(State& st) {
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
+            logNetStats(st, appliedKbps, rateSets, rateSetErrors);  // H6
             logFileStats(st);  // H5
         }
     }
@@ -3088,16 +3360,32 @@ int main(int argc, char** argv) {
     if (ctl == INVALID_SOCKET || mrm1 == INVALID_SOCKET || video == INVALID_SOCKET) return 2;
     st.mrm1Sock = mrm1;
     st.videoSock = video;
+    // H6: NACK repairs, ABR and the pacer they share (host_netq.hpp); the
+    // test link only when a --test-* flag asked for it.
+    static jlh::netq::Retransmitter netq(o.nack, uint32_t(o.bitrateMbps) * 1000U, 1000.0 / o.fps);
+    static jlh::netq::AbrHost abr(o.abr, uint32_t(o.bitrateMbps) * 1000U);
+    static SharedPacer pacer(jlh::netq::paceBitrateMbps(uint32_t(o.bitrateMbps) * 1000U));
+    static std::unique_ptr<jlh::netq::TestLink> testLink;
+    if (o.testDropPct > 0 || o.testLinkMbps > 0) {
+        testLink = std::make_unique<jlh::netq::TestLink>(o.testDropPct, o.testLinkMbps, uint64_t(GetTickCount64()));
+        logf("test.link drop_pct=%.1f link_mbps=%d TEST ONLY: video packets are lost on purpose", o.testDropPct,
+             o.testLinkMbps);
+    }
+    st.netq = &netq;
+    st.abr = &abr;
+    st.pacer = &pacer;
+    st.testLink = testLink.get();
     // Settings changes (the window, regedit): the password or whitelist
     // voids every connection, a blacklisted address loses its own at once.
     static jlh::config::PolicyWatcher watcher(loc, [] { holder.tick(); });
     logf("listening control=tcp:%s:%u mrm1=udp:%s:%u video_to=<session viewer>:%u mode=%s auth=password "
-         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s",
+         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s nack=%s abr=%s",
          st.bindIp.c_str(), unsigned(kControlPort), st.bindIp.c_str(), unsigned(kMrm1Port), unsigned(kVideoPort),
          plan.mode.c_str(), settings.whitelist.size(), o.fps, o.bitrateMbps, o.maxW, o.maxH,
-         o.audio ? "on_request" : "off");
+         o.audio ? "on_request" : "off", o.nack ? "on" : "off", o.abr ? "on" : "off");
     std::thread(controlListener, std::ref(st), ctl).detach();
     std::thread(mrm1Listener, std::ref(st), mrm1).detach();
+    std::thread(resendLoop, std::ref(st)).detach();  // H6
     std::thread(cursorLoop, std::ref(st)).detach();
     std::thread(inputRetryLoop, std::ref(st)).detach();
     if (o.audio) std::thread(audioLoop, std::ref(st)).detach();
