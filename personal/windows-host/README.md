@@ -721,6 +721,14 @@ text or file names.
   above it can be renamed or replaced. A link, a file, another folder or
   nothing at that path is refused (`file.send_open=` and
   `file.reveal=refused reason=link|not_folder|other_folder|missing`).
+  Explorer is asked only when the desktop shell's process runs as the
+  host's user, in the host's session, and not elevated (not High
+  integrity, no administrators group enabled), and only while the desktop
+  window still belongs to that very process; otherwise the open and
+  REVEAL are skipped (`file.send_open=skipped` and `file.reveal=skipped
+  reason=shell_elevated|shell_unverified`) and the files stay where they
+  landed. On the built-in Administrator (Explorer at High) that is
+  always the case. The viewer is not told (no new message or cap).
 - Host to viewer, Explorer copy: copying files in Explorer announces them
   (OFFER purpose=announce and one ENTRY per item, no data). Bytes move
   only when the viewer PC pastes, read in order with a SHA-256 per file.
@@ -764,14 +772,20 @@ text or file names.
   can rename it away and put another folder under its name, and it is
   removed only through that handle (cancel, failure, the paste before the
   kept one). Each staging folder the host makes goes into a ledger next to
-  it (`.jlledger`, hidden: name, volume, file id, time and an HMAC-SHA256
-  of those and of the ledger's own folder). The key is the host's: the
-  elevated host keeps it in `HKLM\SOFTWARE\JerisLinkHost\Ledger` (value
-  `Key`), readable and writable only by Administrators and SYSTEM, and
-  uses it only after checking that the user context cannot open that key
+  it (`.jlledger-<16 hex from the key>`, hidden: name, volume, file id,
+  time and an HMAC-SHA256 of those and of the ledger's own folder). The
+  key is the host's: the elevated host keeps it in
+  `HKLM\SOFTWARE\JerisLinkHost\Ledger` (value `Key`) and uses it only
+  while that key is owned by Administrators or SYSTEM, its DACL allows
+  nobody else (deny entries aside), and the user context cannot open it
   at all; otherwise (not elevated, or the key is not as it must be) the
-  key is this run's own, so lines from earlier runs do not verify.
-  `files.ledger_key=machine|run [why=...]` at start says which. A line
+  key is this run's own. `files.ledger_key=machine|run [why=...]` at
+  start says which (`why=untrusted_owner|untrusted_dacl|open err=...`).
+  With a run key nothing is written to a ledger and no ledger is read or
+  changed (`file.ledger=kept reason=run_key`): the lines signed with the
+  machine key stay as they are, and what they list is swept once the
+  machine key is back; staging of that run is still removed through its
+  handle, and one a crash leaves behind is not swept. A line
   that does not verify (written or edited by a program, copied from
   another ledger, signed with another key, or of r2's unsigned format) is
   dropped without anything being opened for it. When the host first
@@ -780,11 +794,20 @@ text or file names.
   file id), is older than a day and is not the kept paste; a line whose
   name is gone or is now another folder or a link is dropped and the
   folder left alone. A folder the ledger does not list is never removed.
-  The ledger itself is used only as the plain file the host keeps: a
-  link, a folder, a file being deleted, or a file with a second name (a
-  hard link, which would let the host write into another file) is refused
-  (`file.ledger=refused reason=link|folder|deleting|links`), and then
-  nothing is staged.
+  The ledger itself is used only as the very file the host made for this
+  folder. It is made under a temporary name with a first line of its own
+  (`jlledger2`, the file's own volume and file id, and an HMAC-SHA256 with
+  the key over those and the folder's) and renamed into place, never over
+  anything there; before every append or rewrite the host opens it, holds
+  it (read sharing only) and checks that line against the file it has
+  open. A link, a folder, a file being deleted, a file with a second name
+  (a hard link, which would let the host write into another file), or a
+  file whose first line does not fit (a plain file put under the name, a
+  byte copy of the ledger, another folder's ledger moved here) is refused
+  and left exactly as it is
+  (`file.ledger=refused reason=link|folder|deleting|links|other_file`),
+  and then nothing is staged. The r3 ledger (`.jlledger`) is no longer
+  read: its staging folders stay until removed by hand.
 - The clipboard is opened with the host's own message-only window
   (class `JerisLinkHostClipboard`, on one thread), so after
   EmptyClipboard the host's window owns what it writes.
@@ -807,15 +830,18 @@ Limits in H5:
   Ctrl+V with Shift, Alt or Win as well (Ctrl+Shift+V, Ctrl+Alt+V for
   AltGr, Ctrl+Win+V), Win+V, Shift+Insert and right-click Paste are never
   held and go through as they are, also while a paste is held or a
-  transfer runs, so a file paste does not start from those. No host
-  change.
+  transfer runs, so a file paste does not start from those. While a press
+  is held or refused, only that press's repeats and key-up and a new
+  Ctrl+V are eaten: Ctrl let go and then a plain V, or Win+V, goes
+  through. No host change.
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for
   identification). With the built-in Administrator or UAC off it is
   made from the host's own token (filtered), so file actions there are
   refused what only administrators may do; Explorer itself then runs as
-  the user's shell runs (on such an account, High integrity).
+  the user's shell runs (on such an account, High integrity), so a send
+  is not opened and REVEAL does nothing there (`reason=shell_elevated`).
 - No NOTICE paste_busy: the host does not hold Ctrl+V in Explorer while a
   transfer runs (the macOS host does for Cmd+V in Finder).
 - Send to is a console program: a console window may flash briefly.
@@ -828,9 +854,12 @@ Other lines: `clipboard.session=open|closed`, `clipboard.tx|rx bytes=...`,
 cancelled|rejected`, `file.announce`, `file.pull`, `file.push`,
 `file.push_route`, `file.stage` (`swept where=... removed=... dropped=...
 unverified=... failed=...`, `refused reason=user_may_not_write`,
-`cleanup_failed`), `file.ledger` (`refused [where=...] reason=...`),
-`file.send_open=ok|<reason>`, `file.reveal=ok|unknown|none|refused
-reason=...`, `file.open_folder=failed step=... hr=...`,
+`cleanup_failed`), `file.ledger` (`refused [where=...] reason=...`,
+`kept where=... reason=run_key|none_key`, `failed transfer=...`),
+`file.send_open=ok|skipped reason=shell_...|<reason>`,
+`file.reveal=ok|unknown|none|skipped|refused reason=...`,
+`file.open_folder=failed step=... hr=...` (`step=shell_changed`: the
+desktop shell is no longer the process that was checked),
 `files.user_context`, `files.ledger_key`, `sendto.pipe=on|off`,
 `sendto.request items=... result=...`, `sendto.refused reason=client`.
 
@@ -869,8 +898,21 @@ removes only its own folder, leaving one put under the name, a junction,
 a folder it never recorded, and the folders of lines it did not sign for
 this ledger with its key (a made-up mac, an unsigned line, another key,
 a line moved from another ledger); a hard-linked ledger is refused and
-its other file left as it was; elevated, the ledger key is the machine's
-and the user context cannot open it; a send folder is shown only while
+its other file left as it was; a plain file, a byte copy of the ledger,
+another folder's ledger or a folder under the ledger's name is refused
+by the sweep and by staging, keeps every byte and its file id, and the
+real ledger renamed back is used again; with a run key or no key the
+machine key's ledger is left byte for byte and no ledger is made, and
+the machine key sweeps it later; the key's owner and DACL are checked
+(SDDL cases, and elevated, real keys under a scratch
+`HKLM\SOFTWARE\JerisLinkHostTest\<pid>` that the test removes: a key
+readable by Users or Everyone, owned by the user, or widened after it was
+made is not used and its value is not written or changed); elevated, the
+ledger key is the machine's and the user context cannot open it; the
+shell check (no token, another user or session: unverified; elevated:
+elevated; the desktop shell as the host asks, never yes while
+impersonating) and a skipped send and REVEAL (the file lands, nothing is
+opened); a send folder is shown only while
 it is that folder and held (swapped for a junction, a file or another
 folder, or gone: refused); a junction anywhere on a copied path or Send
 to item is refused, also when swapped in after the copy; a file only
@@ -880,8 +922,11 @@ the test writes the host's own ledger key in
 `HKLM\SOFTWARE\JerisLinkHost\Ledger` if there is none yet. The clipboard
 owner window is checked without touching the clipboard. By hand:
 `--clipboard` checks the real clipboard (it puts the text back),
-`--reveal` lands a send with nothing injected and lists the shell's
-windows (the folder's must be explorer.exe's; it closes it), `--keep`
+`--reveal` lands three sends and lists the shell's windows: one the host's
+own way (opened and revealed only when the desktop shell is fit, else
+both skipped and no window), one told another process than the shell
+(`step=shell_changed`, no window), and one told the desktop shell's own
+pid (the folder's window must be explorer.exe's; it closes it), `--keep`
 leaves the test folder, `--pipe-raw <pipe> <path>` and `--ask-host <pipe>
 <path>` send one request (from another session, the running host must
 answer `not_trusted`). The portable part builds and runs on Linux:

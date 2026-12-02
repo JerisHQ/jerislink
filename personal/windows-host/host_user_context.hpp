@@ -50,6 +50,11 @@
 
 namespace jlh {
 
+// One of the well-known admin groups the user context makes deny-only
+// (BUILTIN Administrators and the other BUILTIN operator groups,
+// S-1-5-114, a domain's admin groups).
+bool isAdminGroup(PSID sid);
+
 class UserContext {
 public:
     virtual ~UserContext() = default;

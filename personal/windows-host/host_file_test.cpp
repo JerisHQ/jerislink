@@ -736,6 +736,21 @@ namespace fw = jlh::fileswin;
 
 std::wstring gRoot;  // this run's folder under %TEMP%
 
+// A machine-kind ledger key of the tests' own: the host's real key stays
+// out of them, and the ledger is used the same with or without elevation.
+fw::LedgerKey testKey(uint8_t fill) {
+    fw::LedgerKey k;
+    k.bytes.fill(fill);
+    k.source = "machine";
+    return k;
+}
+
+// The shell is fit (pid 0: openFolder is injected and never uses it).
+const char* shellFit(DWORD& pid) {
+    pid = 0;
+    return nullptr;
+}
+
 bool writeFileW(const std::wstring& path, const std::string& content) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -757,6 +772,17 @@ std::optional<std::string> readFileW(const std::wstring& path) {
 }
 
 bool exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+// The volume and file id of the file or folder at `path` (not followed).
+std::optional<fsw::FileId> fileIdAt(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    fsw::FileId id;
+    const bool ok = fsw::fileIdOf(h, id);
+    CloseHandle(h);
+    return ok ? std::optional<fsw::FileId>(id) : std::nullopt;
+}
 
 // A junction (mount point) at `link` to the folder `target`: no privilege needed.
 bool makeJunction(const std::wstring& link, const std::wstring& target) {
@@ -858,6 +884,8 @@ struct WinFixture {
             return DWORD(4242);
         };
         c.openFolder = [this](const std::wstring& f) { opened.push_back(f); };
+        c.shellCheck = shellFit;
+        c.ledgerKey = testKey(0x42);
         return c;
     }
 };
@@ -939,7 +967,7 @@ void testDisk() {
         CHECK(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN));
         fsw::Handle st = fsw::openRoot(gRoot + L"\\send\\.jlstaging");
         std::vector<fsw::Child> kids;
-        CHECK(st && fsw::list(st.get(), kids) && kids.size() == 1 && kids[0].name == L".jlledger");
+        CHECK(st && fsw::list(st.get(), kids) && kids.size() == 1 && kids[0].name == fw::ledgerName(testKey(0x42)));
         rx.reveal(107);
         CHECK(fx.opened.size() == 3);
     }
@@ -1174,6 +1202,8 @@ fw::DiskConfig quietConfig(const std::wstring& incoming, const std::wstring& sen
     c.sendFolder = sendFolder;
     c.setClipboardFiles = [](const std::vector<std::wstring>&) { return DWORD(77); };
     c.openFolder = [](const std::wstring&) {};
+    c.shellCheck = shellFit;
+    c.ledgerKey = testKey(0x42);
     return c;
 }
 
@@ -1304,6 +1334,12 @@ void testStagingLedger() {
     const auto logTo = [&log](const std::string& s) { log.push_back(s); };
     fw::DiskConfig c = quietConfig(inc, gRoot + L"\\send");
     c.now = [&clock] { return clock; };
+    const std::wstring ledgerFile = inc + L"\\" + fw::ledgerName(*c.ledgerKey);
+    // A ledger's lines: all but its header.
+    const auto bodyOf = [](const std::optional<std::string>& text) {
+        const size_t cut = text ? text->find('\n') : std::string::npos;
+        return cut == std::string::npos ? std::string() : text->substr(cut + 1);
+    };
     fw::Memory first;
     fw::Disk d1(user, first, c, [] { return true; }, logTo);
 
@@ -1370,8 +1406,7 @@ void testStagingLedger() {
     // An edited ledger: lines naming paths or streams are never used; a
     // line naming the decoy with an id it does not have is dropped.
     {
-        HANDLE h = CreateFileW((inc + L"\\.jlledger").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               0, nullptr);
+        HANDLE h = CreateFileW(ledgerFile.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         CHECK(h != INVALID_HANDLE_VALUE);
         if (h != INVALID_HANDLE_VALUE) {
             const std::string bad =
@@ -1405,8 +1440,7 @@ void testStagingLedger() {
         return s;
     };
     const auto appendLedger = [&](const std::string& text) {
-        HANDLE h = CreateFileW((inc + L"\\.jlledger").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(ledgerFile.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         CHECK(h != INVALID_HANDLE_VALUE);
         if (h == INVALID_HANDLE_VALUE) return;
         DWORD wrote = 0;
@@ -1434,6 +1468,13 @@ void testStagingLedger() {
         CHECK(h && fsw::fileIdOf(h.get(), id) && dOther.record(base.get(), L"t6-600", id));
         h.reset();
         CHECK(writeFileW(inc + L"\\t6-600\\x.txt", "x"));
+        // That key keeps a ledger of its own here; its line copied into
+        // this one.
+        const std::wstring otherFile = inc + L"\\" + fw::ledgerName(*other.ledgerKey);
+        CHECK(otherFile != ledgerFile);
+        const std::string line6 = bodyOf(readFileW(otherFile));
+        CHECK(line6.find("t6-600\t") == 0);
+        appendLedger(line6);
     }
     {
         // Signed by this host with its key, for another ledger: the line
@@ -1448,9 +1489,9 @@ void testStagingLedger() {
         CHECK(writeFileW(inc6 + L"\\t5-500\\x.txt", "x"));
         CHECK(MoveFileW((inc6 + L"\\t5-500").c_str(), (inc + L"\\t5-500").c_str()));
         CHECK(idOf(inc + L"\\t5-500").volume == id.volume);
-        const auto there = readFileW(inc6 + L"\\.jlledger");
-        CHECK(there && there->find("t5-500\t") == 0);
-        if (there) appendLedger(*there);
+        const std::string there = bodyOf(readFileW(inc6 + L"\\" + fw::ledgerName(*c.ledgerKey)));
+        CHECK(there.find("t5-500\t") == 0);
+        appendLedger(there);
     }
 
     // Two days later, the next run (the sweep runs once per run).
@@ -1480,8 +1521,14 @@ void testStagingLedger() {
     // link) dropped; the lines of t99-1, t4-400 (twice), t5-500 and t6-600
     // do not verify and are dropped unopened.
     CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=3 unverified=5 failed=0"));
-    const auto ledger = readFileW(inc + L"\\.jlledger");
+    const auto ledger = readFileW(ledgerFile);
     CHECK(ledger && ledger->find(fsw::narrow(kept)) != std::string::npos);
+    // Rewritten after its header, which stays: the file's own id, signed.
+    {
+        const auto selfId = fileIdAt(ledgerFile);
+        CHECK(selfId.has_value());
+        if (selfId) CHECK(ledger && ledger->rfind("jlledger2\t" + idText(*selfId) + "\t", 0) == 0 && ledger->find('\n') == 124);
+    }
     CHECK(ledger && ledger->find("t1-100") == std::string::npos && ledger->find("t2-200") == std::string::npos &&
           ledger->find("t3-300") == std::string::npos && ledger->find("t99-1") == std::string::npos &&
           ledger->find("t4-400") == std::string::npos && ledger->find("t5-500") == std::string::npos &&
@@ -1566,12 +1613,13 @@ void testLedgerLink() {
     const std::wstring inc7 = gRoot + L"\\inc7";
     CHECK(CreateDirectoryW(inc7.c_str(), nullptr));
     CHECK(writeFileW(gRoot + L"\\target7.txt", "target"));
-    CHECK(CreateHardLinkW((inc7 + L"\\.jlledger").c_str(), (gRoot + L"\\target7.txt").c_str(), nullptr));
+    const fw::DiskConfig c = quietConfig(inc7, gRoot + L"\\send");
+    CHECK(CreateHardLinkW((inc7 + L"\\" + fw::ledgerName(*c.ledgerKey)).c_str(), (gRoot + L"\\target7.txt").c_str(),
+                          nullptr));
     jlh::SelfContext user;
     std::vector<std::string> log;
     fw::Memory mem;
-    fw::Disk d(user, mem, quietConfig(inc7, gRoot + L"\\send"), [] { return true; },
-               [&log](const std::string& s) { log.push_back(s); });
+    fw::Disk d(user, mem, c, [] { return true; }, [&log](const std::string& s) { log.push_back(s); });
     CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
     uint8_t status = 0;
     auto stg = d.begin(701, wire::purpose::kPaste, {}, status);
@@ -1581,6 +1629,389 @@ void testLedgerLink() {
     CHECK(logHas(log, "file.ledger=refused reason=links"));
     CHECK(readFileW(gRoot + L"\\target7.txt") == std::optional<std::string>("target"));
     CHECK(startingWith(namesIn(inc7), L"t701-").empty());
+}
+
+// r4 Point 1: the ledger is used only while it is the very file the host
+// made for this folder: its header gives the file's own volume and file id,
+// signed with the key for this folder. Any other file under its name (a
+// plain one, a byte copy of the real one, another folder's real ledger
+// moved here, a folder) is never written, truncated or read past the
+// header: it keeps every byte, and nothing is staged while it is there.
+void testLedgerIdentity() {
+    const std::wstring inc = gRoot + L"\\inc8", other = gRoot + L"\\inc8b";
+    CHECK(CreateDirectoryW(inc.c_str(), nullptr) && CreateDirectoryW(other.c_str(), nullptr));
+    jlh::SelfContext user;
+    int64_t clock = systemUnixNow();
+    std::vector<std::string> log;
+    const auto logTo = [&log](const std::string& s) { log.push_back(s); };
+    fw::DiskConfig c = quietConfig(inc, gRoot + L"\\send");
+    c.now = [&clock] { return clock; };
+    const std::wstring name = fw::ledgerName(*c.ledgerKey);
+    const std::wstring ledgerFile = inc + L"\\" + name;
+    // Named from the key: ".jlledger-" and 16 hex digits; another key,
+    // another name; no key, no name.
+    CHECK(name.size() == 26 && name.rfind(L".jlledger-", 0) == 0 &&
+          name.find_first_not_of(L"0123456789abcdef", 10) == std::wstring::npos);
+    CHECK(fw::ledgerName(testKey(0x5a)) != name && fw::ledgerName(testKey(0x5a)).size() == 26);
+    {
+        fw::LedgerKey none;
+        none.source = "none";
+        CHECK(fw::ledgerName(none).empty());
+    }
+    fsw::Handle base = fsw::openRoot(inc), base2 = fsw::openRoot(other);
+    CHECK(base && base2);
+    if (!base || !base2) return;
+    {
+        fw::Memory mem;
+        fw::Disk d(user, mem, c, [] { return true; }, nullptr);
+        const auto made = [&](HANDLE b, const std::wstring& dir, const std::wstring& n) {
+            fsw::Handle h = fsw::dir(b, n, fsw::Make::Create);
+            fsw::FileId id;
+            CHECK(h && fsw::fileIdOf(h.get(), id) && d.record(b, n, id));
+            h.reset();
+            CHECK(writeFileW(dir + L"\\" + n + L"\\x.txt", "x"));
+        };
+        made(base.get(), inc, L"t1-100");
+        made(base2.get(), other, L"t2-200");   // the other folder's ledger, same key
+    }
+    const auto real = readFileW(ledgerFile);
+    CHECK(real && real->size() > 125 && real->find("t1-100\t") == 125);
+    if (!real) return;
+    // Made under a temporary name and renamed: hidden, nothing left behind.
+    const DWORD attrs = GetFileAttributesW(ledgerFile.c_str());
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN));
+    for (const auto& n : namesIn(inc)) CHECK(n.find(L".new-") == std::wstring::npos);
+    for (const auto& n : namesIn(other)) CHECK(n.find(L".new-") == std::wstring::npos);
+    // The real one is kept aside under another name (a rename keeps its id).
+    const std::wstring aside = inc + L"\\ledger-aside";
+    CHECK(MoveFileW(ledgerFile.c_str(), aside.c_str()));
+
+    // A run two days later with `what` under the ledger's name: refused by
+    // the sweep and by record; the file is the same file with the same bytes.
+    const auto refusedWith = [&](const char* what, const char* reason) {
+        std::printf("  (ledger replaced by %s)\n", what);
+        const auto bytesBefore = readFileW(ledgerFile);
+        const auto idBefore = fileIdAt(ledgerFile);
+        CHECK(idBefore.has_value());
+        clock += 2 * 86400;
+        log.clear();
+        {
+            fw::Memory mem;
+            fw::Disk d(user, mem, c, [] { return true; }, logTo);
+            CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
+            uint8_t status = 0;
+            auto stg = d.begin(801, wire::purpose::kPaste, {}, status);
+            CHECK(stg == nullptr);
+            if (stg) stg->discard();
+        }
+        printLog(log);
+        CHECK(logHas(log, std::string("file.ledger=refused where=incoming reason=") + reason));
+        CHECK(logHas(log, std::string("file.ledger=refused reason=") + reason));
+        CHECK(logHas(log, "file.ledger=failed transfer=801"));
+        CHECK(!logHas(log, "file.stage=swept"));
+        CHECK(readFileW(ledgerFile) == bytesBefore);
+        const auto idAfter = fileIdAt(ledgerFile);
+        CHECK(idBefore && idAfter && fsw::sameId(*idAfter, idBefore->volume, idBefore->id));
+        CHECK(exists(inc + L"\\t1-100\\x.txt"));
+        CHECK(startingWith(namesIn(inc), L"t801-").empty());
+        for (const auto& n : namesIn(inc)) CHECK(n.find(L".new-") == std::wstring::npos);
+    };
+    // A plain file holding the real ledger's lines (each signed for this
+    // folder): were it read past its first line, t1-100 would go.
+    const std::string plain = "a file of the user's own\n" + real->substr(125);
+    CHECK(writeFileW(ledgerFile, plain));
+    refusedWith("a plain file", "other_file");
+    CHECK(readFileW(ledgerFile) == std::optional<std::string>(plain));
+    CHECK(MoveFileW(ledgerFile.c_str(), (inc + L"\\replaced-plain").c_str()));
+    // A byte copy of the real one: the same header, but another file.
+    CHECK(CopyFileW(aside.c_str(), ledgerFile.c_str(), TRUE));
+    refusedWith("a byte copy", "other_file");
+    CHECK(readFileW(ledgerFile) == real);
+    CHECK(MoveFileW(ledgerFile.c_str(), (inc + L"\\replaced-copy").c_str()));
+    // The other folder's real ledger, moved here (same key, same file id,
+    // made for that folder).
+    const std::wstring otherFile = other + L"\\" + name;
+    const auto otherBytes = readFileW(otherFile);
+    CHECK(otherBytes && otherBytes->find("t2-200\t") == 125);
+    CHECK(MoveFileW(otherFile.c_str(), ledgerFile.c_str()));
+    refusedWith("another folder's ledger", "other_file");
+    CHECK(readFileW(ledgerFile) == otherBytes);
+    CHECK(MoveFileW(ledgerFile.c_str(), otherFile.c_str()));
+    // A folder under the name.
+    CHECK(CreateDirectoryW(ledgerFile.c_str(), nullptr));
+    CHECK(writeFileW(ledgerFile + L"\\in.txt", "in"));
+    clock += 2 * 86400;
+    log.clear();
+    {
+        fw::Memory mem;
+        fw::Disk d(user, mem, c, [] { return true; }, logTo);
+        CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
+        uint8_t status = 0;
+        auto stg = d.begin(802, wire::purpose::kPaste, {}, status);
+        CHECK(stg == nullptr);
+        if (stg) stg->discard();
+    }
+    printLog(log);
+    CHECK(logHas(log, "file.ledger=refused where=incoming reason=folder"));
+    CHECK(logHas(log, "file.ledger=refused reason=folder"));
+    CHECK(readFileW(ledgerFile + L"\\in.txt") == std::optional<std::string>("in"));
+    CHECK(MoveFileW(ledgerFile.c_str(), (inc + L"\\replaced-folder").c_str()));
+
+    // The real ledger back under its name: it is the host's again, and the
+    // old line is swept.
+    CHECK(MoveFileW(aside.c_str(), ledgerFile.c_str()));
+    clock += 2 * 86400;
+    log.clear();
+    {
+        fw::Memory mem;
+        fw::Disk d(user, mem, c, [] { return true; }, logTo);
+        CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
+        uint8_t status = 0;
+        auto stg = d.begin(803, wire::purpose::kPaste, {}, status);
+        CHECK(stg != nullptr);
+        if (stg) stg->discard();
+    }
+    printLog(log);
+    CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=0 unverified=0 failed=0"));
+    CHECK(!exists(inc + L"\\t1-100"));
+    CHECK(!logHas(log, "file.ledger=refused") && !logHas(log, "file.ledger=failed"));
+    // The other folder's ledger, back in its folder, is that folder's again.
+    log.clear();
+    {
+        fw::Memory mem;
+        fw::Disk d(user, mem, quietConfig(other, gRoot + L"\\send"), [] { return true; }, logTo);
+        uint8_t status = 0;
+        auto stg = d.begin(804, wire::purpose::kPaste, {}, status);
+        CHECK(stg != nullptr);
+        if (stg) stg->discard();
+    }
+    printLog(log);
+    CHECK(!logHas(log, "file.ledger=refused") && !logHas(log, "file.ledger=failed"));
+    // What was put under the name, renamed away, is as it was put.
+    CHECK(readFileW(inc + L"\\replaced-plain") == std::optional<std::string>(plain));
+    CHECK(readFileW(inc + L"\\replaced-copy") == real);
+}
+
+// r4 Point 2: while the key is this run's own (the machine key cannot be
+// used), the machine key's ledger is left exactly as it is: not read,
+// dropped from, rewritten or made, and no ledger of the run key's own is
+// made. Staging still works (removed through its handle). Once the machine
+// key is back, what it recorded is swept. Without any key nothing is staged.
+void testLedgerRunKey() {
+    const std::wstring inc = gRoot + L"\\inc9";
+    CHECK(CreateDirectoryW(inc.c_str(), nullptr));
+    jlh::SelfContext user;
+    int64_t clock = systemUnixNow();
+    std::vector<std::string> log;
+    const auto logTo = [&log](const std::string& s) { log.push_back(s); };
+    fw::DiskConfig m = quietConfig(inc, gRoot + L"\\send");
+    m.now = [&clock] { return clock; };
+    const std::wstring ledgerFile = inc + L"\\" + fw::ledgerName(*m.ledgerKey);
+    fsw::Handle base = fsw::openRoot(inc);
+    CHECK(bool(base));
+    if (!base) return;
+    {
+        fw::Memory mem;
+        fw::Disk d(user, mem, m, [] { return true; }, nullptr);
+        fsw::Handle h = fsw::dir(base.get(), L"t1-100", fsw::Make::Create);
+        fsw::FileId id;
+        CHECK(h && fsw::fileIdOf(h.get(), id) && d.record(base.get(), L"t1-100", id));
+        h.reset();
+        CHECK(writeFileW(inc + L"\\t1-100\\x.txt", "x"));
+    }
+    const auto before = readFileW(ledgerFile);
+    const auto beforeId = fileIdAt(ledgerFile);
+    CHECK(before && before->find("t1-100\t") == 125 && beforeId.has_value());
+    // Runs two days later with a key of their own: the run key, and none.
+    fw::DiskConfig r = m;
+    r.ledgerKey = testKey(0x77);
+    r.ledgerKey->source = "run";
+    fw::DiskConfig n = m;
+    n.ledgerKey = fw::LedgerKey{};
+    n.ledgerKey->source = "none";
+    n.ledgerKey->why = "test";
+    clock += 2 * 86400;
+    for (const fw::DiskConfig* cfg : {&r, &n}) {
+        const bool run = cfg == &r;
+        std::printf("  (ledger key source=%s)\n", cfg->ledgerKey->source.c_str());
+        log.clear();
+        {
+            fw::Memory mem;
+            fw::Disk d(user, mem, *cfg, [] { return true; }, logTo);
+            CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
+            uint8_t status = 0;
+            auto stg = d.begin(run ? 901 : 902, wire::purpose::kPaste, {}, status);
+            CHECK(run == (stg != nullptr));
+            if (run) CHECK(!startingWith(namesIn(inc), L"t901-").empty());
+            if (stg) stg->discard();
+        }
+        printLog(log);
+        CHECK(logHas(log, run ? "file.ledger=kept where=incoming reason=run_key"
+                              : "file.ledger=kept where=incoming reason=none_key"));
+        if (!run) CHECK(logHas(log, "file.ledger=refused reason=no_key"));
+        CHECK(!logHas(log, "file.stage=swept"));
+        CHECK(readFileW(ledgerFile) == before);
+        const auto id = fileIdAt(ledgerFile);
+        CHECK(id && beforeId && fsw::sameId(*id, beforeId->volume, beforeId->id));
+        CHECK(!exists(inc + L"\\" + fw::ledgerName(testKey(0x77))));
+        CHECK(exists(inc + L"\\t1-100\\x.txt"));
+        CHECK(startingWith(namesIn(inc), L"t901-").empty() && startingWith(namesIn(inc), L"t902-").empty());
+        for (const auto& f : namesIn(inc)) CHECK(f.find(L".new-") == std::wstring::npos);
+    }
+    // The machine key back.
+    log.clear();
+    {
+        fw::Memory mem;
+        fw::Disk d(user, mem, m, [] { return true; }, logTo);
+        CHECK(d.freeBytes(wire::purpose::kPaste).has_value());
+    }
+    printLog(log);
+    CHECK(logHas(log, "file.stage=swept where=incoming removed=1 dropped=0 unverified=0 failed=0"));
+    CHECK(!exists(inc + L"\\t1-100"));
+}
+
+// The trust verdict for the security descriptor `sddl`.
+const char* trustOfSddl(const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        std::printf("  bad sddl %ls\n", sddl);
+        return "bad_sddl";
+    }
+    const char* v = fw::ledgerKeyTrust(sd);
+    LocalFree(sd);
+    return v;
+}
+
+bool sameVerdict(const char* got, const char* want) {
+    return got == want || (got && want && std::strcmp(got, want) == 0);
+}
+
+const char* orOk(const char* v) { return v ? v : "ok"; }
+
+// A registry key made with `sddl` (the value Key left out).
+bool makeKeySddl(const std::wstring& path, const std::wstring& sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return false;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    HKEY h = nullptr;
+    DWORD disposition = 0;
+    const LSTATUS made = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                         KEY_READ, &sa, &h, &disposition);
+    LocalFree(sd);
+    if (h) RegCloseKey(h);
+    return made == ERROR_SUCCESS && disposition == REG_CREATED_NEW_KEY;
+}
+
+// The value Key of HKLM\`path`: its bytes, or the error.
+std::optional<std::vector<uint8_t>> keyValue(const std::wstring& path, LSTATUS& error) {
+    HKEY h = nullptr;
+    error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_QUERY_VALUE, &h);
+    if (error != ERROR_SUCCESS) return std::nullopt;
+    std::vector<uint8_t> v(64);
+    DWORD type = 0, size = DWORD(v.size());
+    error = RegQueryValueExW(h, L"Key", nullptr, &type, v.data(), &size);
+    RegCloseKey(h);
+    if (error != ERROR_SUCCESS) return std::nullopt;
+    v.resize(size);
+    return v;
+}
+
+// r4 Point 2: the machine key is used only while its owner is
+// Administrators or SYSTEM and its DACL allows nobody else, not merely while
+// the user context cannot open it. Otherwise the key is this run's own
+// (why=untrusted_owner / untrusted_dacl) and nothing is written to it.
+void testLedgerKeyTrust() {
+    struct Case {
+        const wchar_t* sddl;
+        const char* want;
+    };
+    const Case cases[] = {
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", nullptr},
+        {L"O:SYG:SYD:P(A;;KA;;;SY)", nullptr},
+        {L"O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)", nullptr},
+        {L"O:BAG:BAD:P(D;;KA;;;WD)(A;;KA;;;BA)(A;;KA;;;SY)", nullptr},
+        {L"O:BUG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
+        {L"O:S-1-5-21-1-2-3-500G:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
+        {L"O:WDG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
+        {L"G:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;BU)", "untrusted_dacl"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;IU)", "untrusted_dacl"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KQ;;;S-1-5-21-1-2-3-1001)", "untrusted_dacl"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;WD;;;CO)", "untrusted_dacl"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;CIIO;KA;;;BU)", "untrusted_dacl"},
+        {L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;WD)", "untrusted_dacl"},
+        {L"O:BAG:BAD:NO_ACCESS_CONTROL", "untrusted_dacl"},
+        {L"O:BAG:BA", "untrusted_dacl"},
+    };
+    for (const Case& t : cases) {
+        const char* got = trustOfSddl(t.sddl);
+        if (!sameVerdict(got, t.want)) std::printf("  FAIL trust %ls: %s, want %s\n", t.sddl, orOk(got), orOk(t.want));
+        CHECK(sameVerdict(got, t.want));
+    }
+    CHECK(sameVerdict(fw::ledgerKeyTrust(nullptr), "untrusted_owner"));
+
+    // Real keys, made by this (elevated) test under a scratch key of its own
+    // and removed at the end.
+    if (!gElevated) {
+        std::printf("  (ledger key trust on real keys skipped: not elevated)\n");
+        return;
+    }
+    jlh::SelfContext user;
+    const std::wstring top = L"SOFTWARE\\JerisLinkHostTest", scratch = top + L"\\" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring me = processUserSid();
+    CHECK(!me.empty());
+    // Made by loadLedgerKey: the machine kind, the same key again next time.
+    const fw::LedgerKey good = fw::loadLedgerKey(user, scratch + L"\\good");
+    std::printf("  (good: source=%s why=%s)\n", good.source.c_str(), good.why.c_str());
+    CHECK(good.source == "machine");
+    const fw::LedgerKey again = fw::loadLedgerKey(user, scratch + L"\\good");
+    CHECK(again.source == "machine" && again.bytes == good.bytes);
+    // Not as the host makes it: run, and the value is not written.
+    struct Bad {
+        const wchar_t* leaf;
+        std::wstring sddl;
+        const char* why;
+    };
+    const Bad bad[] = {
+        {L"users", L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;BU)", "untrusted_dacl"},
+        {L"world", L"O:BAG:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KQ;;;WD)", "untrusted_dacl"},
+        {L"owner", L"O:" + me + L"G:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)", "untrusted_owner"},
+    };
+    for (const Bad& b : bad) {
+        const std::wstring path = scratch + L"\\" + b.leaf;
+        CHECK(makeKeySddl(path, b.sddl));
+        const fw::LedgerKey k = fw::loadLedgerKey(user, path);
+        std::printf("  (%ls: source=%s why=%s)\n", b.leaf, k.source.c_str(), k.why.c_str());
+        CHECK(k.source == "run" && k.why == b.why);
+        LSTATUS e = ERROR_SUCCESS;
+        CHECK(!keyValue(path, e) && e == ERROR_FILE_NOT_FOUND);
+    }
+    // The machine key, then its DACL widened: run, and the value stays.
+    {
+        const std::wstring path = scratch + L"\\widened";
+        const fw::LedgerKey first = fw::loadLedgerKey(user, path);
+        CHECK(first.source == "machine");
+        HKEY h = nullptr;
+        CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, WRITE_DAC, &h) == ERROR_SUCCESS);
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;IU)",
+                                                                    SDDL_REVISION_1, &sd, nullptr));
+        if (h && sd) CHECK(RegSetKeySecurity(h, DACL_SECURITY_INFORMATION, sd) == ERROR_SUCCESS);
+        if (sd) LocalFree(sd);
+        if (h) RegCloseKey(h);
+        const fw::LedgerKey later = fw::loadLedgerKey(user, path);
+        std::printf("  (widened: source=%s why=%s)\n", later.source.c_str(), later.why.c_str());
+        CHECK(later.source == "run" && later.why == "untrusted_dacl" && later.bytes != first.bytes);
+        LSTATUS e = ERROR_SUCCESS;
+        const auto v = keyValue(path, e);
+        CHECK(v && v->size() == 32 && std::memcmp(v->data(), first.bytes.data(), 32) == 0);
+    }
+    CHECK(RegDeleteTreeW(HKEY_LOCAL_MACHINE, scratch.c_str()) == ERROR_SUCCESS);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, scratch.c_str());   // in case the tree call left the key itself
+    HKEY gone = nullptr;
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, scratch.c_str(), 0, KEY_READ, &gone) == ERROR_FILE_NOT_FOUND);
+    if (gone) RegCloseKey(gone);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, top.c_str());   // only when no other run's is in it
 }
 
 // r3 Point 3: a send folder is shown only while it is still the folder the
@@ -1965,95 +2396,284 @@ std::wstring shellWindowPath(IDispatch* d) {
     return out;
 }
 
+// r4 Point 3: a send folder is handed to the desktop shell only when that
+// shell runs as this user, in this session and not elevated (not High, no
+// administrators group enabled); otherwise the open and REVEAL are skipped
+// (reason=shell_elevated / shell_unverified) and the files stay where they
+// landed.
+void testShellVerdict() {
+    DWORD session = DWORD(-1);
+    CHECK(ProcessIdToSessionId(GetCurrentProcessId(), &session));
+    HANDLE self = nullptr;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self));
+    fsw::Handle holdSelf(self);
+    std::vector<uint8_t> userBuf(512);
+    DWORD got = 0;
+    CHECK(GetTokenInformation(self, TokenUser, userBuf.data(), DWORD(userBuf.size()), &got));
+    const PSID me = reinterpret_cast<TOKEN_USER*>(userBuf.data())->User.Sid;
+    uint8_t systemBuf[SECURITY_MAX_SID_SIZE];
+    DWORD systemSize = sizeof(systemBuf);
+    CHECK(CreateWellKnownSid(WinLocalSystemSid, nullptr, systemBuf, &systemSize));
+    // Not this user, not this session, no token: unverified.
+    CHECK(sameVerdict(fw::shellTokenVerdict(nullptr, me, session), "shell_unverified"));
+    CHECK(sameVerdict(fw::shellTokenVerdict(self, nullptr, session), "shell_unverified"));
+    CHECK(sameVerdict(fw::shellTokenVerdict(self, me, session + 1), "shell_unverified"));
+    CHECK(sameVerdict(fw::shellTokenVerdict(self, me, DWORD(-1)), "shell_unverified"));
+    CHECK(sameVerdict(fw::shellTokenVerdict(self, systemBuf, session), "shell_unverified"));
+    // This process: elevated, or a plain user's.
+    const char* mine = fw::shellTokenVerdict(self, me, session);
+    std::printf("  (this process: elevated=%d integrity=0x%lx verdict=%s)\n", int(gElevated),
+                (unsigned long)integrityOf(GetCurrentProcessId()), orOk(mine));
+    CHECK(sameVerdict(mine, gElevated ? "shell_elevated" : nullptr));
+    // The user context's token (administrators deny-only, Medium): this
+    // user, this session.
+    jlh::SelfContext user;
+    HANDLE ctx = nullptr;
+    CHECK(user.run([&] {
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &ctx)) ctx = nullptr;
+    }));
+    CHECK(ctx != nullptr);
+    if (ctx) {
+        fsw::Handle holdCtx(ctx);
+        TOKEN_ELEVATION e{};
+        GetTokenInformation(ctx, TokenElevation, &e, sizeof(e), &got);
+        const char* v = fw::shellTokenVerdict(ctx, me, session);
+        std::printf("  (user context token=%s: TokenIsElevated=%lu verdict=%s)\n", user.tokenKind(),
+                    (unsigned long)e.TokenIsElevated, orOk(v));
+        CHECK(!sameVerdict(v, "shell_unverified"));
+        if (!e.TokenIsElevated) CHECK(v == nullptr);
+    }
+    // The desktop shell of this session, as the host asks.
+    DWORD pid = 0;
+    const char* desk = fw::desktopShellVerdict(pid);
+    std::printf("  (desktop shell: pid %lu %ls integrity=0x%lx verdict=%s)\n", (unsigned long)pid, imageOf(pid).c_str(),
+                (unsigned long)integrityOf(pid), orOk(desk));
+    CHECK(desk == nullptr || sameVerdict(desk, "shell_elevated") || sameVerdict(desk, "shell_unverified"));
+    if (!desk) CHECK(pid != 0 && integrityOf(pid) < SECURITY_MANDATORY_HIGH_RID);
+    if (pid != 0 && integrityOf(pid) >= SECURITY_MANDATORY_HIGH_RID) CHECK(desk != nullptr);
+    // Never yes while impersonating.
+    DWORD inPid = 1;
+    const char* inside = nullptr;
+    CHECK(user.run([&] { inside = fw::desktopShellVerdict(inPid); }));
+    CHECK(sameVerdict(inside, "shell_unverified") && inPid == 0);
+
+    // A skip: the send lands, its folder is neither opened nor revealed.
+    for (const char* forced : {"shell_elevated", "shell_unverified"}) {
+        const std::wstring send = gRoot + L"\\send10-" + fsw::widen(forced + 6);
+        CHECK(CreateDirectoryW(send.c_str(), nullptr));
+        std::vector<std::string> log;
+        int opened = 0;
+        fw::DiskConfig c = quietConfig(gRoot + L"\\inc", send);
+        c.openFolder = [&opened](const std::wstring&) { ++opened; };
+        c.shellCheck = [forced](DWORD& p) {
+            p = 0;
+            return forced;
+        };
+        fw::Memory mem;
+        fw::Disk disk(user, mem, c, [] { return true; }, [&log](const std::string& s) { log.push_back(s); });
+        jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
+        const auto out = upload(rx, 611, wire::purpose::kSend, "s.txt", "skipped");
+        const auto* res = find<wire::Result>(out);
+        CHECK(res && res->status == wire::status::kOk);
+        disk.reveal(611);
+        printLog(log);
+        CHECK(logHas(log, std::string("file.send_open=skipped transfer=611 reason=") + forced));
+        CHECK(logHas(log, std::string("file.reveal=skipped transfer=611 reason=") + forced));
+        CHECK(readFileW(send + L"\\s.txt") == std::optional<std::string>("skipped"));
+        CHECK(opened == 0);
+        // A folder that is not the send's is still refused for what it is.
+        CHECK(MoveFileW(send.c_str(), (send + L"-real").c_str()) && CreateDirectoryW(send.c_str(), nullptr));
+        log.clear();
+        disk.reveal(611);
+        printLog(log);
+        CHECK(logHas(log, "file.reveal=refused transfer=611 reason=other_folder"));
+    }
+}
+
 int finish();
 
-// --reveal (r3 Point 3 by hand, on a real desktop).
-int runReveal() {
-    gElevated = processElevated();
-    const std::wstring root = tempRoot();
-    CHECK(!root.empty());
-    if (root.empty()) return finish();
-    const std::wstring send = root + L"\\send";
-    CHECK(CreateDirectoryW(send.c_str(), nullptr));
-    jlh::SelfContext user;
-    std::mutex m;
-    std::vector<std::string> log;
-    fw::DiskConfig c;
-    c.incoming = root;
-    c.sendFolder = send;
-    c.setClipboardFiles = [](const std::vector<std::wstring>&) { return DWORD(77); };
-    // openFolder not set: the host's own way.
-    fw::Memory mem;
-    fw::Disk disk(user, mem, c, [] { return true; }, [&](const std::string& s) {
-        std::lock_guard<std::mutex> lock(m);
-        log.push_back(s);
-    });
-    jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
-    const auto out = upload(rx, 801, wire::purpose::kSend, "reveal.txt", "reveal");
-    const auto* res = find<wire::Result>(out);
-    CHECK(res && res->status == wire::status::kOk);
-    Sleep(5000);   // the window opens; the folder is held for 3 s
-    {
-        std::lock_guard<std::mutex> lock(m);
-        printLog(log);
-        CHECK(logHas(log, "file.send_open=ok transfer=801"));
-        CHECK(!logHas(log, "file.open_folder=failed"));
-    }
-    fsw::FileId want;
-    {
-        fsw::Handle h = fsw::openRoot(send);
-        CHECK(h && fsw::fileIdOf(h.get(), want));
-    }
-    DWORD session = 0;
-    ProcessIdToSessionId(GetCurrentProcessId(), &session);
-    std::printf("  (this process: pid %lu session %lu integrity=0x%lx elevated=%d; user context token=%s)\n",
-                (unsigned long)GetCurrentProcessId(), (unsigned long)session,
-                (unsigned long)integrityOf(GetCurrentProcessId()), int(gElevated), user.tokenKind());
-    bool found = false;
-    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+// The desktop's shell windows, listed; those showing the folder `want` are
+// marked and, with `quit`, closed. How many show it, and the process of the
+// first (`pid`).
+int shellWindowsOn(const fsw::FileId& want, bool quit, DWORD& shownBy, std::wstring& image) {
+    int shown = 0;
+    shownBy = 0;
     const CLSID kShellWindows = {0x9ba05972, 0xf6a8, 0x11cf, {0xa4, 0x42, 0x00, 0xa0, 0xc9, 0x0a, 0x8f, 0x39}};
     IShellWindows* windows = nullptr;
     const HRESULT made =
         CoCreateInstance(kShellWindows, nullptr, CLSCTX_ALL, __uuidof(IShellWindows), reinterpret_cast<void**>(&windows));
     CHECK(SUCCEEDED(made) && windows);
-    if (SUCCEEDED(made) && windows) {
-        long n = 0;
-        windows->get_Count(&n);
-        for (long i = 0; i < n; ++i) {
-            VARIANT at;
-            VariantInit(&at);
-            at.vt = VT_I4;
-            at.lVal = i;
-            IDispatch* d = nullptr;
-            if (windows->Item(at, &d) != S_OK || !d) continue;
-            const std::wstring path = shellWindowPath(d);
-            IWebBrowserApp* app = nullptr;
-            SHANDLE_PTR hwnd = 0;
-            if (SUCCEEDED(d->QueryInterface(__uuidof(IWebBrowserApp), reinterpret_cast<void**>(&app))) && app)
-                app->get_HWND(&hwnd);
-            d->Release();
-            DWORD pid = 0;
-            GetWindowThreadProcessId(reinterpret_cast<HWND>(hwnd), &pid);
-            bool same = false;
-            if (!path.empty()) {
-                fsw::Handle h = fsw::openRoot(path);
-                fsw::FileId id;
-                same = h && fsw::fileIdOf(h.get(), id) && fsw::sameId(id, want.volume, want.id);
-            }
-            const std::wstring image = imageOf(pid);
-            std::printf("  window %ld: pid %lu %ls integrity=0x%lx%s\n", i, (unsigned long)pid, image.c_str(),
-                        (unsigned long)integrityOf(pid), same ? "  <- the send folder" : "");
-            if (same && !found) {
-                found = true;
-                CHECK(pid != 0 && pid != GetCurrentProcessId());
-                CHECK(_wcsicmp(image.c_str(), L"explorer.exe") == 0);
-                if (app) app->Quit();   // the window this run opened
-            }
-            if (app) app->Release();
+    if (FAILED(made) || !windows) return 0;
+    long n = 0;
+    windows->get_Count(&n);
+    for (long i = 0; i < n; ++i) {
+        VARIANT at;
+        VariantInit(&at);
+        at.vt = VT_I4;
+        at.lVal = i;
+        IDispatch* d = nullptr;
+        if (windows->Item(at, &d) != S_OK || !d) continue;
+        const std::wstring path = shellWindowPath(d);
+        IWebBrowserApp* app = nullptr;
+        SHANDLE_PTR hwnd = 0;
+        if (SUCCEEDED(d->QueryInterface(__uuidof(IWebBrowserApp), reinterpret_cast<void**>(&app))) && app)
+            app->get_HWND(&hwnd);
+        d->Release();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(reinterpret_cast<HWND>(hwnd), &pid);
+        bool same = false;
+        if (!path.empty()) {
+            fsw::Handle h = fsw::openRoot(path);
+            fsw::FileId id;
+            same = h && fsw::fileIdOf(h.get(), id) && fsw::sameId(id, want.volume, want.id);
         }
-        windows->Release();
+        std::printf("  window %ld: pid %lu %ls integrity=0x%lx%s\n", i, (unsigned long)pid, imageOf(pid).c_str(),
+                    (unsigned long)integrityOf(pid), same ? "  <- this send's folder" : "");
+        if (same) {
+            if (++shown == 1) {
+                shownBy = pid;
+                image = imageOf(pid);
+            }
+            if (quit && app) app->Quit();   // a window this run opened
+        }
+        if (app) app->Release();
     }
-    CHECK(found);
+    windows->Release();
+    return shown;
+}
+
+// --reveal (r3/r4 Point 3 by hand, on a real desktop). Three sends, each
+// to a folder of its own:
+//   801 the host's own way: opened and revealed by the desktop shell only
+//       when desktopShellVerdict says it is fit (this user, this session,
+//       not elevated); otherwise both are skipped with its reason and no
+//       window shows the folder (win01: Explorer at High, shell_elevated).
+//   802 told the shell is fit but given another process (pid 4): the shell
+//       is not asked (open_folder failed step=shell_changed), no window.
+//   803 told the shell is fit, given the desktop shell's own pid (a test
+//       override, whatever its verdict): Explorer opens the folder, not this
+//       process. The window is closed again.
+int runReveal() {
+    gElevated = processElevated();
+    const std::wstring root = tempRoot();
+    CHECK(!root.empty());
+    if (root.empty()) return finish();
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    jlh::SelfContext user;
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    std::printf("  (this process: pid %lu session %lu integrity=0x%lx elevated=%d; user context token=%s)\n",
+                (unsigned long)GetCurrentProcessId(), (unsigned long)session,
+                (unsigned long)integrityOf(GetCurrentProcessId()), int(gElevated), user.tokenKind());
+    DWORD shellPid = 0;
+    const char* verdict = fw::desktopShellVerdict(shellPid);
+    std::printf("  (desktop shell: pid %lu %ls integrity=0x%lx verdict=%s)\n", (unsigned long)shellPid,
+                imageOf(shellPid).c_str(), (unsigned long)integrityOf(shellPid), orOk(verdict));
+    std::mutex m;
+    std::vector<std::string> log;
+    const auto logged = [&] {
+        std::lock_guard<std::mutex> lock(m);
+        printLog(log);
+        return log;
+    };
+    // A send of its own to `leaf`, with `check` (empty: the host's own);
+    // `andReveal` asks for REVEAL too. The send folder's id.
+    const auto sendOnce = [&](const wchar_t* leaf, uint32_t transfer, std::function<const char*(DWORD&)> check,
+                              bool andReveal) {
+        const std::wstring send = root + L"\\" + leaf;
+        CHECK(CreateDirectoryW(send.c_str(), nullptr));
+        fw::DiskConfig c;
+        c.incoming = root;
+        c.sendFolder = send;
+        c.setClipboardFiles = [](const std::vector<std::wstring>&) { return DWORD(77); };
+        c.ledgerKey = testKey(0x42);
+        c.shellCheck = std::move(check);
+        // openFolder not set: the host's own way.
+        fw::Memory mem;
+        fw::Disk disk(user, mem, c, [] { return true; }, [&](const std::string& s) {
+            std::lock_guard<std::mutex> lock(m);
+            log.push_back(s);
+        });
+        jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
+        const auto out = upload(rx, transfer, wire::purpose::kSend, "reveal.txt", "reveal");
+        const auto* res = find<wire::Result>(out);
+        CHECK(res && res->status == wire::status::kOk);
+        if (andReveal) disk.reveal(transfer);
+        CHECK(readFileW(send + L"\\reveal.txt") == std::optional<std::string>("reveal"));
+        fsw::FileId id;
+        fsw::Handle h = fsw::openRoot(send);
+        CHECK(h && fsw::fileIdOf(h.get(), id));
+        return id;
+    };
+    DWORD by = 0;
+    std::wstring image;
+
+    std::printf(" 801: the host's own way\n");
+    const fsw::FileId id801 = sendOnce(L"send801", 801, nullptr, true);
+    Sleep(5000);   // a window would open; the folder is held for 3 s
+    {
+        const auto l = logged();
+        if (verdict) {
+            CHECK(logHas(l, std::string("file.send_open=skipped transfer=801 reason=") + verdict));
+            CHECK(logHas(l, std::string("file.reveal=skipped transfer=801 reason=") + verdict));
+        } else {
+            CHECK(logHas(l, "file.send_open=ok transfer=801"));
+            CHECK(logHas(l, "file.reveal=ok transfer=801"));
+        }
+        CHECK(!logHas(l, "file.open_folder=failed"));
+    }
+    const int shown801 = shellWindowsOn(id801, true, by, image);
+    if (verdict) {
+        CHECK(shown801 == 0);
+    } else {
+        CHECK(shown801 >= 1 && by != 0 && by != GetCurrentProcessId() && _wcsicmp(image.c_str(), L"explorer.exe") == 0);
+    }
+
+    std::printf(" 802: another process than the shell\n");
+    {
+        std::lock_guard<std::mutex> lock(m);
+        log.clear();
+    }
+    const fsw::FileId id802 = sendOnce(
+        L"send802", 802,
+        [](DWORD& p) -> const char* {
+            p = 4;
+            return nullptr;
+        },
+        false);
+    Sleep(3000);
+    {
+        const auto l = logged();
+        CHECK(logHas(l, "file.send_open=ok transfer=802"));
+        CHECK(logHas(l, "file.open_folder=failed transfer=802 step=shell_changed hr=0x80070005"));
+    }
+    CHECK(shellWindowsOn(id802, true, by, image) == 0);
+
+    if (shellPid != 0) {
+        std::printf(" 803: the desktop shell's own pid (test override)\n");
+        {
+            std::lock_guard<std::mutex> lock(m);
+            log.clear();
+        }
+        const DWORD pid = shellPid;
+        const fsw::FileId id803 = sendOnce(
+            L"send803", 803,
+            [pid](DWORD& p) -> const char* {
+                p = pid;
+                return nullptr;
+            },
+            false);
+        Sleep(5000);
+        {
+            const auto l = logged();
+            CHECK(logHas(l, "file.send_open=ok transfer=803"));
+            CHECK(!logHas(l, "file.open_folder=failed"));
+        }
+        CHECK(shellWindowsOn(id803, true, by, image) >= 1);
+        CHECK(by != 0 && by != GetCurrentProcessId() && _wcsicmp(image.c_str(), L"explorer.exe") == 0);
+    } else {
+        std::printf("  (803 skipped: no desktop shell)\n");
+    }
     if (SUCCEEDED(co)) CoUninitialize();
     std::printf("  (left for a look: %ls)\n", root.c_str());
     return finish();
@@ -2085,8 +2705,12 @@ void runWindows(bool keep) {
     testUserRights();
     testStagingLedger();
     testLedgerKey();
+    testLedgerKeyTrust();
     testLedgerLink();
+    testLedgerIdentity();
+    testLedgerRunKey();
     testReveal();
+    testShellVerdict();
     testPathWalk();
     testPipeTrust();
     if (keep) {

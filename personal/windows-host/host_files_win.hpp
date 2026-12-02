@@ -10,17 +10,23 @@
 //     stays until the next one.
 //   - Staging is removed only through the handle the host made it with
 //     (cancel, failure, the paste before the kept one), and at start only
-//     what the ledger (.jlledger, next to the staging) says this host made:
-//     a line signed with the host's key (HMAC-SHA256, the key where the
-//     user's programs cannot read it), still the same folder (volume and
-//     file id), older than a day. A ledger that is a link (reparse point or
-//     a second hard link) is never read or written.
+//     what the ledger (.jlledger-<hex>, next to the staging) says this host
+//     made: a line signed with the host's key (HMAC-SHA256, the key where
+//     the user's programs cannot read it), still the same folder (volume
+//     and file id), older than a day. The ledger is used only while it is
+//     the very file this host made for that folder: its first line, signed,
+//     holds the folder's and its own volume and file id. Any other file
+//     under its name (a copy, a replacement, another folder's ledger), a
+//     link or a second hard link is never written or truncated. Without
+//     the machine key (a key for this run only) the ledger is not touched.
 //   - A send from the viewer (drop, Send to on the viewer PC) stages in
 //     Downloads\JerisLink\.jlstaging (hidden, same volume) and moves into
 //     Downloads\JerisLink, "name (2).ext" on a clash; then the user's own
 //     shell (Explorer, not the host) opens it, after the host checked it
 //     is still that folder (file id, no link) and while it holds it so it
-//     cannot be renamed or replaced.
+//     cannot be renamed or replaced. Only a shell that runs as the user,
+//     in this session and not elevated is asked; otherwise nothing is
+//     opened (the files are still there).
 //   - An Explorer copy is announced from CF_HDROP: a manifest walked without
 //     following any reparse point, each item read later only if it is still
 //     the same file (volume, file id, size).
@@ -113,20 +119,47 @@ private:
 struct LedgerKey {
     std::array<uint8_t, 32> bytes{};
     // "machine": the value Key of HKLM\SOFTWARE\JerisLinkHost\Ledger, made
-    // by the elevated host with a DACL of Administrators and SYSTEM only and
-    // checked unopenable from the user context, so the user's programs can
-    // neither read nor change it; lines stay valid across runs.
+    // by the elevated host with a DACL of Administrators and SYSTEM only.
+    // Used only while the key's owner is Administrators or SYSTEM, its DACL
+    // allows nobody else (ledgerKeyTrust) and the user context cannot open
+    // it, so the user's programs can neither read nor change it; lines
+    // stay valid across runs.
     // "run": random for this run only (the host is not elevated, or the
-    // machine key is not as it must be): lines of earlier runs do not
-    // verify, so their folders are left alone.
+    // machine key is not as it must be). Nothing is written to a ledger
+    // with it and no ledger is read or changed, so the machine key's
+    // ledger is as it was when the key is back.
+    // "none": no key at all; nothing is staged.
     std::string source = "run";
-    // For "run": why not the machine key ("open err=5", "user_can_open").
+    // For "run": why not the machine key ("open err=5", "untrusted_dacl",
+    // "user_can_open err=0").
     std::string why;
 };
 // The host's key, loaded or made on first use and kept for the run; `user`
 // is the context it must be hidden from. Registry, not file work: it runs
 // with the host's token.
 const LedgerKey& ledgerKey(UserContext& user);
+// ledgerKey's work for the key at HKLM\`path` (tests use their own path).
+LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path);
+// Whether a key with this owner and DACL may hold the ledger key: nullptr
+// when its owner is Administrators or SYSTEM and every ACE of its DACL
+// either denies or allows only Administrators or SYSTEM;
+// "untrusted_owner" or "untrusted_dacl" otherwise (no DACL, a NULL DACL,
+// another kind of ACE included).
+const char* ledgerKeyTrust(PSECURITY_DESCRIPTOR sd);
+// The ledger's file name for `key`: ".jlledger-" and 16 hex of an HMAC of
+// the key, so each key has a ledger of its own ("" for no key).
+std::wstring ledgerName(const LedgerKey& key);
+
+// Whether the process with `token` may be handed a path to open for the
+// user: nullptr when it runs as `user`, in `session`, and is not elevated
+// (not TokenIsElevated, below High integrity, no admin group enabled
+// (isAdminGroup)). "shell_elevated" when it is the user's in that session
+// but elevated; "shell_unverified" when it is another user's or session's,
+// or anything cannot be read.
+const char* shellTokenVerdict(HANDLE token, PSID user, DWORD session);
+// shellTokenVerdict for the session's desktop shell (GetShellWindow's
+// process) against this process's user and session; `pid` gets its pid.
+const char* desktopShellVerdict(DWORD& pid);
 
 struct DiskConfig {
     // Where pastes stage: "" means %LOCALAPPDATA%\JerisLinkHost\incoming.
@@ -141,6 +174,9 @@ struct DiskConfig {
     // while it is held (default: the user's shell, Explorer, asked on its
     // own thread to explore it; never the host itself).
     std::function<void(const std::wstring&)> openFolder;
+    // Who would open it: nullptr (and its pid) when it may, else why not
+    // (default desktopShellVerdict; tests set one).
+    std::function<const char*(DWORD& pid)> shellCheck;
     // Unix seconds for the ledger and its sweep (default the system clock;
     // tests move it on).
     std::function<int64_t()> now;
@@ -171,16 +207,22 @@ public:
     }
 
     // The ledger in `base` gets the staging folder `name` (file id `id`)
-    // this host just made there, signed. False (and logged) when the
-    // ledger cannot be written or is not the plain file it must be.
+    // this host just made there, signed; the ledger is made when there is
+    // none. False (and logged) when the ledger cannot be written or is not
+    // the file this host made for `base` (other_file, link, links, ...):
+    // then nothing is written to it. With a key for this run only, nothing
+    // is written anywhere and it returns true (a later run could not
+    // verify the line).
     bool record(HANDLE base, const std::wstring& name, const fsw::FileId& id);
     int64_t now() const;
     // Shows the folder a send landed in, inside the user context: opened
     // again by its path without following a link, it must be a folder with
     // the id `id`; it is held (no FILE_SHARE_DELETE: neither it nor a folder
-    // above it can be renamed or replaced) while openFolder is called.
+    // above it can be renamed or replaced) while openFolder is called, and
+    // only when the shell is fit (shellCheck).
     // Returns "ok" or why not ("link", "not_folder", "other_folder",
-    // "missing", "busy", "failed").
+    // "missing", "busy", "failed"; "shell_elevated", "shell_unverified":
+    // nothing was opened, the folder is as it is).
     const char* showFolder(const SentFolder& folder, uint32_t transfer);
 
 private:
@@ -190,7 +232,9 @@ private:
     // day and not the kept paste. Drops, without opening anything, lines
     // that do not verify (edited, forged, an earlier format or key), and
     // lines for names that are gone or now another folder (those are left
-    // alone).
+    // alone). The ledger is rewritten only when it is the file this host
+    // made for `base` with the machine key; with a key for this run only it
+    // is not opened at all.
     void sweep(HANDLE base, const char* key);
     const LedgerKey& key();
     UserContext& ctx_;

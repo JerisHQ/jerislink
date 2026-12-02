@@ -392,14 +392,25 @@ struct Var {
     ~Var() { VariantClear(&v); }
 };
 
+DWORD windowPid(HWND w) {
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return pid;
+}
+
+// A showFolder answer that means the shell was not asked (it is not the
+// user's own unelevated one), not that the folder is wrong.
+bool shellSkip(const char* why) { return why && std::strncmp(why, "shell_", 6) == 0; }
+
 // Asks the session's shell (Explorer, which runs with the user's own token
 // and not the host's) to explore `folder`: the desktop window's shell view
 // gives Explorer's IShellDispatch2, whose ShellExecute runs inside
 // Explorer (Raymond Chen's way of starting something unelevated from an
 // elevated process). "explore" is a verb only folders have. Nothing here
-// opens the folder with the host's token. The failing step (and `hr`), or
-// nullptr.
-const char* exploreAsUser(const std::wstring& folder, HRESULT& hr) {
+// opens the folder with the host's token. Only while the desktop shell is
+// still the process `pid` that was checked (shellTokenVerdict): not one
+// started since. The failing step (and `hr`), or nullptr.
+const char* exploreAsUser(const std::wstring& folder, DWORD pid, HRESULT& hr) {
     Com<IShellWindows> windows;
     hr = CoCreateInstance(kShellWindows, nullptr, CLSCTX_LOCAL_SERVER, __uuidof(IShellWindows), windows.pv());
     if (FAILED(hr) || !windows) return "shell_windows";
@@ -412,6 +423,11 @@ const char* exploreAsUser(const std::wstring& folder, HRESULT& hr) {
     if (hr != S_OK || !desktop) {
         if (SUCCEEDED(hr)) hr = E_FAIL;
         return "desktop";
+    }
+    if (pid == 0 || windowPid(GetShellWindow()) != pid ||
+        (hwnd != 0 && windowPid(reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd))) != pid)) {
+        hr = E_ACCESSDENIED;
+        return "shell_changed";
     }
     Com<IServiceProvider> services;
     hr = desktop->QueryInterface(__uuidof(IServiceProvider), services.pv());
@@ -451,11 +467,11 @@ const char* exploreAsUser(const std::wstring& folder, HRESULT& hr) {
 // folder above it from being renamed or replaced; Explorer looks the path
 // up after ShellExecute returns, so the folder stays held a little longer.
 // A failure is logged; the host never opens it itself instead.
-void openInUserShell(const std::wstring& folder, fsw::Handle held, files::LogFn log, uint32_t transfer) {
-    std::thread([folder, h = std::move(held), log, transfer]() mutable {
+void openInUserShell(const std::wstring& folder, fsw::Handle held, DWORD pid, files::LogFn log, uint32_t transfer) {
+    std::thread([folder, h = std::move(held), pid, log, transfer]() mutable {
         const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         HRESULT hr = S_OK;
-        const char* failed = exploreAsUser(folder, hr);
+        const char* failed = exploreAsUser(folder, pid, hr);
         if (failed && log)
             log(fmt("file.open_folder=failed transfer=%u step=%s hr=0x%08lx", transfer, failed, (unsigned long)hr));
         if (!failed) Sleep(3000);
@@ -464,22 +480,44 @@ void openInUserShell(const std::wstring& folder, fsw::Handle held, files::LogFn 
     }).detach();
 }
 
-// The staging ledger (.jlledger in the folder staging goes in): one line
-// per staging folder this host made,
-// "<name>\t<volume>\t<file id>\t<made>\t<mac>" (hex, hex, Unix seconds,
-// hex). mac is HMAC-SHA256 with the host's ledger key (ledgerKey) over the
-// rest of the line and the volume and file id of the folder the ledger is
-// in. The ledger lives where the user's programs can write, but they can
-// neither read nor change the key: a line they write or edit, one copied
-// from another ledger, one of an earlier format or key does not verify and
-// is dropped without anything being opened. A line that verifies is still
-// only a candidate: the sweep removes its folder only when it is still the
-// very folder recorded (same volume and file id, opened without following
-// a link), and does it with the user's rights.
-const wchar_t kLedgerName[] = L".jlledger";
+bool writeAll(HANDLE h, const std::string& s) {
+    size_t at = 0;
+    while (at < s.size()) {
+        DWORD wrote = 0;
+        const DWORD step = DWORD(std::min<size_t>(s.size() - at, 1u << 20));
+        if (!WriteFile(h, s.data() + at, step, &wrote, nullptr) || wrote == 0) return false;
+        at += wrote;
+    }
+    return true;
+}
+
+// The staging ledger (ledgerName(key), in the folder staging goes in): a
+// header line, then one line per staging folder this host made there.
+//   header "jlledger2\t<volume>\t<file id>\t<mac>": the ledger file's own
+//   volume and file id (hex); mac is HMAC-SHA256 with the host's ledger
+//   key (ledgerKey) over them and the volume and file id of the folder the
+//   ledger is in. Only the host can make it (the user's programs can
+//   neither read nor change the key) and it fits only the one file the
+//   host made for the one folder: a copy has another file id, another
+//   folder's ledger moved here was made for another folder, anything else
+//   has no valid mac. A file under the ledger's name without the header
+//   it must have is never written, truncated or read past the header.
+//   lines "<name>\t<volume>\t<file id>\t<made>\t<mac>" (hex, hex, Unix
+//   seconds, hex): mac is HMAC-SHA256 with the key over the rest of the
+//   line and the folder's volume and file id. A line the user's programs
+//   write or edit, one copied from another ledger, one of an earlier
+//   format or key does not verify and is dropped without anything being
+//   opened. A line that verifies is still only a candidate: the sweep
+//   removes its folder only when it is still the very folder recorded
+//   (same volume and file id, opened without following a link), and does
+//   it with the user's rights.
+// The name comes from the key, so a new key starts a ledger of its own
+// rather than meet one it cannot verify (r3's ".jlledger" is left alone).
 const wchar_t kLedgerKeyPath[] = L"SOFTWARE\\JerisLinkHost\\Ledger";
 const wchar_t kLedgerKeyValue[] = L"Key";
 constexpr size_t kMaxLedgerBytes = 4u << 20;
+// "jlledger2" \t 16 hex \t 32 hex \t 64 hex \n
+constexpr size_t kHeaderBytes = 9 + 1 + 16 + 1 + 32 + 1 + 64 + 1;
 // While a staging folder is in use it is held open without
 // FILE_SHARE_DELETE: nobody else can rename or delete it, so the handle the
 // host removes it through is the folder it made, still at its name.
@@ -535,12 +573,10 @@ BCRYPT_ALG_HANDLE hmacAlgorithm() {
     return alg;
 }
 
-// The mac of `l` in the ledger of the folder `where` ("" when it cannot be
-// made).
-std::string ledgerMac(const LedgerKey& key, const fsw::FileId& where, const LedgerLine& l) {
+// HMAC-SHA256 of `msg` with the ledger key, hex ("" with no key or when it
+// cannot be made).
+std::string hmacHex(const LedgerKey& key, const std::string& msg) {
     if (key.source == "none") return {};
-    const std::string msg =
-        "jlledger1\n" + idText(where) + "\n" + fsw::narrow(l.name) + "\t" + idText(l.id) + "\t" + std::to_string(l.made);
     BCRYPT_ALG_HANDLE alg = hmacAlgorithm();
     BCRYPT_HASH_HANDLE h = nullptr;
     if (!alg || BCryptCreateHash(alg, &h, nullptr, 0, const_cast<PUCHAR>(key.bytes.data()), ULONG(key.bytes.size()), 0) < 0)
@@ -550,6 +586,21 @@ std::string ledgerMac(const LedgerKey& key, const fsw::FileId& where, const Ledg
                     BCryptFinishHash(h, mac, sizeof(mac), 0) >= 0;
     BCryptDestroyHash(h);
     return ok ? hexOf(mac, sizeof(mac)) : std::string();
+}
+
+// The same bytes, compared in constant time.
+bool sameText(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= unsigned(uint8_t(a[i]) ^ uint8_t(b[i]));
+    return diff == 0;
+}
+
+// The mac of `l` in the ledger of the folder `where` ("" when it cannot be
+// made).
+std::string ledgerMac(const LedgerKey& key, const fsw::FileId& where, const LedgerLine& l) {
+    return hmacHex(key, "jlledger1\n" + idText(where) + "\n" + fsw::narrow(l.name) + "\t" + idText(l.id) + "\t" +
+                            std::to_string(l.made));
 }
 
 // The line as the ledger holds it, signed ("" when it cannot be signed).
@@ -562,10 +613,15 @@ std::string ledgerText(const LedgerKey& key, const fsw::FileId& where, const Led
 // `l` was written by this host, in this very ledger, with this key.
 bool ledgerVerified(const LedgerKey& key, const fsw::FileId& where, const LedgerLine& l) {
     const std::string mac = ledgerMac(key, where, l);
-    if (mac.empty() || l.mac.size() != mac.size()) return false;
-    unsigned diff = 0;
-    for (size_t i = 0; i < mac.size(); ++i) diff |= unsigned(uint8_t(mac[i]) ^ uint8_t(l.mac[i]));
-    return diff == 0;
+    return !mac.empty() && sameText(mac, l.mac);
+}
+
+// The header of the ledger file `self` made for the folder `where` ("" when
+// it cannot be signed).
+std::string ledgerHeader(const LedgerKey& key, const fsw::FileId& where, const fsw::FileId& self) {
+    const std::string mac = hmacHex(key, "jlledger2 file\n" + idText(where) + "\n" + idText(self));
+    if (mac.empty()) return {};
+    return "jlledger2\t" + idText(self) + "\t" + mac + "\n";
 }
 
 // Lines that do not parse (one cut short by a crash, an edit) are left out.
@@ -605,36 +661,39 @@ std::vector<LedgerLine> parseLedger(const std::string& text) {
     return out;
 }
 
-// The ledger in `base`, made when missing; a few tries while another
-// transfer of this host has it open. Only the plain file this host keeps
-// is used: a reparse point (openFile), a folder, a file being deleted or
-// one with a second name (a hard link: what is written would change the
-// other file too) is refused, `refused` says why, and nothing in it is
-// read or written. `refused` is "open" when it could not be opened at all.
-fsw::Handle openLedger(HANDLE base, ACCESS_MASK access, const char*& refused) {
-    refused = nullptr;
-    fsw::Handle h;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        h = fsw::openFile(base, kLedgerName, access, true);
-        if (h || fsw::lastStatus() != kSharingViolation) break;
-        Sleep(10);
-    }
-    if (!h) {
-        refused = fsw::lastStatus() == fsw::kRefusedLink ? "link" : "open";
-        return {};
-    }
-    FILE_STANDARD_INFO si{};
-    if (!GetFileInformationByHandleEx(h.get(), FileStandardInfo, &si, sizeof(si))) refused = "info";
-    else if (si.Directory) refused = "folder";
-    else if (si.DeletePending) refused = "deleting";
-    else if (si.NumberOfLinks != 1) refused = "links";
-    if (refused) return {};
-    return h;
+}  // namespace
+
+std::wstring ledgerName(const LedgerKey& key) {
+    const std::string mac = hmacHex(key, "jlledger2 name");
+    if (mac.size() < 16) return {};
+    return L".jlledger-" + fsw::widen(mac.substr(0, 16));
 }
 
-// The ledger key as ledgerKey describes it. Runs with the host's token:
-// called outside UserContext::run (Disk's constructor).
-LedgerKey loadLedgerKey(UserContext& user) {
+const char* ledgerKeyTrust(PSECURITY_DESCRIPTOR sd) {
+    const auto adminOrSystem = [](PSID sid) {
+        return sid && IsValidSid(sid) && (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid));
+    };
+    PSID owner = nullptr;
+    BOOL defaulted = FALSE;
+    if (!sd || !IsValidSecurityDescriptor(sd) || !GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !adminOrSystem(owner))
+        return "untrusted_owner";
+    BOOL present = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return "untrusted_dacl";
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(dacl, i, &ace) || !ace) return "untrusted_dacl";
+        const auto* head = static_cast<const ACE_HEADER*>(ace);
+        if (head->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (head->AceType != ACCESS_ALLOWED_ACE_TYPE) return "untrusted_dacl";
+        if (!adminOrSystem(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart)) return "untrusted_dacl";
+    }
+    return nullptr;
+}
+
+// Runs with the host's token: called outside UserContext::run (Disk's
+// constructor, tests).
+LedgerKey loadLedgerKey(UserContext& user, const std::wstring& path) {
     LedgerKey k;
     if (BCryptGenRandom(nullptr, k.bytes.data(), ULONG(k.bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
         k.source = "none";   // no key: nothing is recorded, so nothing is swept
@@ -656,19 +715,39 @@ LedgerKey loadLedgerKey(UserContext& user) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
     HKEY h = nullptr;
     DWORD disposition = 0;
-    const LSTATUS made = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kLedgerKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                                         KEY_QUERY_VALUE | KEY_SET_VALUE, &sa, &h, &disposition);
+    const LSTATUS made = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                         KEY_QUERY_VALUE | KEY_SET_VALUE | READ_CONTROL, &sa, &h, &disposition);
     LocalFree(sd);
     if (made != ERROR_SUCCESS) {
         k.why = "open err=" + std::to_string(made);
         return k;
     }
-    // The user context must not be able to open the key at all (not to
+    // Made now or long ago, by the host or not: used only while its owner
+    // and DACL are what the host gives it (Administrators or SYSTEM own
+    // it; nobody else is allowed anything).
+    std::vector<uint8_t> desc;
+    DWORD descSize = 0;
+    LSTATUS got = RegGetKeySecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, nullptr, &descSize);
+    if (got == ERROR_INSUFFICIENT_BUFFER && descSize > 0) {
+        desc.resize(descSize);
+        got = RegGetKeySecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, desc.data(), &descSize);
+    }
+    if (got != ERROR_SUCCESS || desc.empty()) {
+        RegCloseKey(h);
+        k.why = "security err=" + std::to_string(got);
+        return k;
+    }
+    if (const char* bad = ledgerKeyTrust(desc.data())) {
+        RegCloseKey(h);
+        k.why = bad;
+        return k;
+    }
+    // And the user context must not be able to open the key at all (not to
     // read it, not to change it or its DACL).
     LSTATUS asUser = ERROR_SUCCESS;
     const bool ran = user.run([&] {
         HKEY u = nullptr;
-        asUser = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kLedgerKeyPath, 0, MAXIMUM_ALLOWED, &u);
+        asUser = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, MAXIMUM_ALLOWED, &u);
         if (asUser == ERROR_SUCCESS && u) RegCloseKey(u);
     });
     if (!ran || asUser != ERROR_ACCESS_DENIED) {
@@ -695,15 +774,97 @@ LedgerKey loadLedgerKey(UserContext& user) {
     return k;
 }
 
-bool writeAll(HANDLE h, const std::string& s) {
-    size_t at = 0;
-    while (at < s.size()) {
-        DWORD wrote = 0;
-        const DWORD step = DWORD(std::min<size_t>(s.size() - at, 1u << 20));
-        if (!WriteFile(h, s.data() + at, step, &wrote, nullptr) || wrote == 0) return false;
-        at += wrote;
+namespace {
+
+// Why the open `h` is not the ledger this host made for the folder `where`
+// with `key` (nullptr when it is). Only its header is read.
+const char* ledgerRefusal(HANDLE h, const LedgerKey& key, const fsw::FileId& where) {
+    if (fsw::isReparse(h)) return "link";
+    FILE_STANDARD_INFO si{};
+    if (!GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof(si))) return "info";
+    if (si.Directory) return "folder";
+    if (si.DeletePending) return "deleting";
+    // A second name: what is written would change the other file too.
+    if (si.NumberOfLinks != 1) return "links";
+    fsw::FileId self;
+    if (!fsw::fileIdOf(h, self)) return "info";
+    const std::string want = ledgerHeader(key, where, self);
+    if (want.empty()) return "no_key";
+    std::string got(want.size(), '\0');
+    DWORD n = 0;
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) || !ReadFile(h, got.data(), DWORD(got.size()), &n, nullptr))
+        return "info";
+    if (n != got.size() || !sameText(want, got)) return "other_file";
+    return nullptr;
+}
+
+// A ledger for the folder `base` (`where`) under `name`: made under a
+// temporary name with its header, then renamed to `name`, never over
+// anything there. True when it is in place or something else already took
+// the name (the caller opens and checks what is there).
+bool makeLedger(HANDLE base, const std::wstring& name, const LedgerKey& key, const fsw::FileId& where) {
+    const std::wstring temp =
+        name + L".new-" + std::to_wstring(GetCurrentThreadId()) + L"-" + std::to_wstring(GetTickCount64());
+    fsw::Handle h = fsw::newFile(base, temp);
+    if (!h) return false;
+    fsw::FileId self;
+    const std::string header = fsw::fileIdOf(h.get(), self) ? ledgerHeader(key, where, self) : std::string();
+    bool placed = false, taken = false;
+    if (!header.empty() && writeAll(h.get(), header)) {
+        FILE_BASIC_INFO bi{};
+        bi.FileAttributes = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE;
+        SetFileInformationByHandle(h.get(), FileBasicInfo, &bi, sizeof(bi));   // hidden: nice to have
+        placed = fsw::renameTo(h.get(), base, name);
+        taken = !placed && fsw::lastStatus() == fsw::kNameCollision;
     }
-    return true;
+    if (!placed) fsw::removeOpen(h.get());
+    return placed || taken;
+}
+
+// The ledger of the folder `base` (file id `where`) for `key`, open with
+// `access` and held (FILE_SHARE_READ only: nobody else writes, renames or
+// deletes it while it is open), its header read and checked: only the file
+// this host made for `base` with `key` is returned, positioned after the
+// header. When `make`, a missing ledger is made first. Otherwise nullptr and
+// `refused` says why; nothing past the header was read and nothing written:
+//   "missing" (none, and not `make`), "open" (could not be opened: see
+//   fsw::lastStatus), "link", "folder", "deleting", "links", "other_file"
+//   (the header is not this host's for this file and folder: a
+//   replacement, a copy, another folder's ledger), "info", "make",
+//   "no_key".
+fsw::Handle openLedger(HANDLE base, const LedgerKey& key, const fsw::FileId& where, ACCESS_MASK access, bool make,
+                       const char*& refused) {
+    refused = nullptr;
+    const std::wstring name = ledgerName(key);
+    if (name.empty()) {
+        refused = "no_key";
+        return {};
+    }
+    for (int attempt = 0; attempt < 24; ++attempt) {
+        fsw::Handle h = fsw::openName(base, name, access | FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ);
+        if (h) {
+            refused = ledgerRefusal(h.get(), key, where);
+            if (refused) return {};
+            return h;
+        }
+        const long st = fsw::lastStatus();
+        if (st == kSharingViolation) {   // another transfer of this host has it
+            Sleep(10);
+            continue;
+        }
+        if (st != fsw::kNameNotFound) break;
+        if (!make) {
+            refused = "missing";
+            return {};
+        }
+        if (!makeLedger(base, name, key, where)) {
+            refused = "make";
+            return {};
+        }
+    }
+    refused = "open";
+    return {};
 }
 
 int64_t systemNow() {
@@ -799,6 +960,7 @@ public:
     size_t landSend(const std::vector<std::string>& tops, size_t& renamed, const std::function<bool()>& live) override {
         size_t moved = 0;
         renamed = 0;
+        std::optional<SentFolder> landed;
         disk_.ctx().run([&] {
             part_.reset();
             for (const std::string& top : tops) {
@@ -827,11 +989,17 @@ public:
                 f.path = fsw::pathOf(send_.get());
                 if (!f.path.empty() && fsw::fileIdOf(send_.get(), f.id)) {
                     disk_.memory().rememberSend(transfer_, f);
-                    if (!live || live())
-                        disk_.log(fmt("file.send_open=%s transfer=%u", disk_.showFolder(f, transfer_), transfer_));
+                    landed = f;
                 }
             }
         });
+        // Out of the user context: showFolder enters it for the folder and
+        // asks about the shell with the host's token.
+        if (landed && (!live || live())) {
+            const char* shown = disk_.showFolder(*landed, transfer_);
+            disk_.log(shellSkip(shown) ? fmt("file.send_open=skipped transfer=%u reason=%s", transfer_, shown)
+                                       : fmt("file.send_open=%s transfer=%u", shown, transfer_));
+        }
         return moved;
     }
 
@@ -880,7 +1048,7 @@ const LedgerKey& ledgerKey(UserContext& user) {
     static std::mutex m;
     static std::optional<LedgerKey> key;
     std::lock_guard<std::mutex> lock(m);
-    if (!key) key = loadLedgerKey(user);
+    if (!key) key = loadLedgerKey(user, kLedgerKeyPath);
     return *key;
 }
 
@@ -954,19 +1122,29 @@ fsw::Handle Disk::base(uint8_t purpose, fsw::Handle* sendFolder) {
 int64_t Disk::now() const { return cfg_.now ? cfg_.now() : systemNow(); }
 
 bool Disk::record(HANDLE baseDir, const std::wstring& name, const fsw::FileId& id) {
+    const LedgerKey& k = key();
+    if (k.source == "none") {
+        log("file.ledger=refused reason=no_key");
+        return false;
+    }
+    // A key for this run only: a later run could not verify the line, and
+    // the machine key's ledger is not this run's to change. Nothing is
+    // written; this run's staging is still removed through its handle.
+    if (k.source != "machine") return true;
     fsw::FileId where;
     if (!fsw::fileIdOf(baseDir, where)) return false;
     LedgerLine l;
     l.name = name;
     l.id = id;
     l.made = now();
-    const std::string line = ledgerText(key(), where, l);
+    const std::string line = ledgerText(k, where, l);
     if (line.empty()) {
         log("file.ledger=refused reason=no_key");
         return false;
     }
     const char* refused = nullptr;
-    fsw::Handle ledger = openLedger(baseDir, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, refused);
+    // Appended (FILE_APPEND_DATA: always at the end, never over the header).
+    fsw::Handle ledger = openLedger(baseDir, k, where, FILE_APPEND_DATA, true, refused);
     if (!ledger) {
         log(fmt("file.ledger=refused reason=%s", refused ? refused : "open"));
         return false;
@@ -976,20 +1154,36 @@ bool Disk::record(HANDLE baseDir, const std::wstring& name, const fsw::FileId& i
 
 void Disk::sweep(HANDLE baseDir, const char* key) {
     if (!mem_.firstSweep(key)) return;
-    const char* refused = nullptr;
-    fsw::Handle ledger = openLedger(baseDir, GENERIC_READ | GENERIC_WRITE, refused);
-    if (!ledger && refused && std::strcmp(refused, "open") != 0) {
-        log(fmt("file.ledger=refused where=%s reason=%s", key, refused));
+    const LedgerKey& k = this->key();
+    if (k.source != "machine") {
+        // Without the machine key no line can be verified: the ledger is
+        // neither read nor rewritten, so what it lists is still swept once
+        // the key is back.
+        log(fmt("file.ledger=kept where=%s reason=%s_key", key, k.source.c_str()));
         return;
     }
     fsw::FileId where;
-    const auto size = ledger ? fsw::sizeOf(ledger.get()) : std::nullopt;
-    if (!ledger || !size || *size > kMaxLedgerBytes || !fsw::fileIdOf(baseDir, where)) {
+    if (!fsw::fileIdOf(baseDir, where)) {
         log(fmt("file.ledger=unreadable where=%s status=0x%08lx", key, (unsigned long)fsw::lastStatus()));
         return;
     }
-    const LedgerKey& k = this->key();
-    std::string text(size_t(*size), '\0');
+    const char* refused = nullptr;
+    fsw::Handle ledger = openLedger(baseDir, k, where, GENERIC_READ | GENERIC_WRITE, false, refused);
+    if (!ledger) {
+        if (std::strcmp(refused, "missing") == 0) return;   // nothing staged here yet
+        if (std::strcmp(refused, "open") == 0)
+            log(fmt("file.ledger=unreadable where=%s status=0x%08lx", key, (unsigned long)fsw::lastStatus()));
+        else
+            log(fmt("file.ledger=refused where=%s reason=%s", key, refused));
+        return;
+    }
+    const auto size = fsw::sizeOf(ledger.get());
+    if (!size || *size > kMaxLedgerBytes || *size < kHeaderBytes) {
+        log(fmt("file.ledger=unreadable where=%s status=0x%08lx", key, (unsigned long)fsw::lastStatus()));
+        return;
+    }
+    // The lines after the header (openLedger left it read).
+    std::string text(size_t(*size - kHeaderBytes), '\0');
     DWORD got = 0;
     if (!text.empty() && (!ReadFile(ledger.get(), text.data(), DWORD(text.size()), &got, nullptr) || got != text.size())) {
         log(fmt("file.ledger=unreadable where=%s", key));
@@ -1037,10 +1231,11 @@ void Disk::sweep(HANDLE baseDir, const char* key) {
         // Still the one plain file (a second name made since it was opened
         // would be written through too).
         FILE_STANDARD_INFO si{};
-        LARGE_INTEGER zero{};
+        LARGE_INTEGER body{};
+        body.QuadPart = LONGLONG(kHeaderBytes);
         if (!GetFileInformationByHandleEx(ledger.get(), FileStandardInfo, &si, sizeof(si)) || si.NumberOfLinks != 1) {
             log(fmt("file.ledger=refused where=%s reason=links", key));
-        } else if (!SetFilePointerEx(ledger.get(), zero, nullptr, FILE_BEGIN) || !writeAll(ledger.get(), keepText) ||
+        } else if (!SetFilePointerEx(ledger.get(), body, nullptr, FILE_BEGIN) || !writeAll(ledger.get(), keepText) ||
                    !SetEndOfFile(ledger.get())) {
             log(fmt("file.ledger=write_failed where=%s", key));
         }
@@ -1115,6 +1310,7 @@ std::unique_ptr<files::Staging> Disk::begin(uint32_t transfer, uint8_t purpose,
 
 const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
     const char* why = nullptr;
+    fsw::Handle held;
     const bool ran = ctx_.run([&] {
         // By its path again, every component as itself: a link anywhere on
         // the way is refused, never followed.
@@ -1134,12 +1330,19 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
         else if (!fsw::isDirectory(h.get())) why = "not_folder";
         else if (!fsw::fileIdOf(h.get(), id)) why = "failed";
         else if (!fsw::sameId(id, f.id.volume, f.id.id)) why = "other_folder";
-        if (why) return;
-        why = "ok";
-        if (cfg_.openFolder) cfg_.openFolder(f.path);   // h still held
-        else openInUserShell(f.path, std::move(h), log_, transfer);
+        if (!why) held = std::move(h);
     });
-    return ran ? why : "user_context";
+    if (!ran) return "user_context";
+    if (why) return why;
+    // Handed only to the user's own shell in this session, not elevated
+    // (win01's built-in Administrator: Explorer at High, so skipped). Asked
+    // with the host's token, out of the user context: reading another
+    // process's token is not file work. The files stay where they landed.
+    DWORD pid = 0;
+    if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid)) return shell;
+    if (cfg_.openFolder) cfg_.openFolder(f.path);   // still held
+    else openInUserShell(f.path, std::move(held), pid, log_, transfer);
+    return "ok";
 }
 
 void Disk::reveal(uint32_t transfer) {
@@ -1169,6 +1372,7 @@ void Disk::reveal(uint32_t transfer) {
     }
     const char* shown = showFolder(*folder, transfer);
     if (std::strcmp(shown, "ok") == 0) log(fmt("file.reveal=%s transfer=%u", known ? "ok" : "unknown", transfer));
+    else if (shellSkip(shown)) log(fmt("file.reveal=skipped transfer=%u reason=%s", transfer, shown));
     else log(fmt("file.reveal=refused transfer=%u reason=%s", transfer, shown));
 }
 
@@ -1384,15 +1588,19 @@ jl::sendto::Reply pipeReply(files::PushReply r) {
 
 namespace {
 
-// TOKEN_USER of a token, as raw bytes ({} when it cannot be read).
-std::vector<uint8_t> tokenUser(HANDLE token) {
+// A token's information of class `cls`, as raw bytes ({} when it cannot be
+// read).
+std::vector<uint8_t> tokenInfo(HANDLE token, TOKEN_INFORMATION_CLASS cls) {
     DWORD size = 0;
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    GetTokenInformation(token, cls, nullptr, 0, &size);
     if (size == 0) return {};
     std::vector<uint8_t> buf(size);
-    if (!GetTokenInformation(token, TokenUser, buf.data(), size, &size)) return {};
+    if (!GetTokenInformation(token, cls, buf.data(), size, &size)) return {};
     return buf;
 }
+
+// TOKEN_USER of a token, as raw bytes ({} when it cannot be read).
+std::vector<uint8_t> tokenUser(HANDLE token) { return tokenInfo(token, TokenUser); }
 
 PSID userSid(std::vector<uint8_t>& user) {
     return user.empty() ? nullptr : reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
@@ -1467,6 +1675,53 @@ const wchar_t* hostMessage(jl::sendto::Reply r) {
 
 
 }  // namespace
+
+const char* shellTokenVerdict(HANDLE token, PSID user, DWORD session) {
+    if (!token || !user || !IsValidSid(user) || session == DWORD(-1)) return "shell_unverified";
+    auto who = tokenUser(token);
+    const PSID sid = userSid(who);
+    DWORD s = DWORD(-1), size = 0;
+    if (!sid || !EqualSid(sid, user) || !GetTokenInformation(token, TokenSessionId, &s, sizeof(s), &size) || s != session)
+        return "shell_unverified";
+    TOKEN_ELEVATION e{};
+    if (!GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size)) return "shell_unverified";
+    if (e.TokenIsElevated) return "shell_elevated";
+    auto il = tokenInfo(token, TokenIntegrityLevel);
+    const PSID label = il.empty() ? nullptr : reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid;
+    if (!label || !IsValidSid(label) || *GetSidSubAuthorityCount(label) == 0) return "shell_unverified";
+    if (*GetSidSubAuthority(label, *GetSidSubAuthorityCount(label) - 1) >= SECURITY_MANDATORY_HIGH_RID)
+        return "shell_elevated";
+    auto g = tokenInfo(token, TokenGroups);
+    if (g.empty()) return "shell_unverified";
+    const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(g.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        const DWORD a = groups->Groups[i].Attributes;
+        if ((a & SE_GROUP_ENABLED) && !(a & SE_GROUP_USE_FOR_DENY_ONLY) && isAdminGroup(groups->Groups[i].Sid))
+            return "shell_elevated";
+    }
+    return nullptr;
+}
+
+const char* desktopShellVerdict(DWORD& pid) {
+    pid = 0;
+    // Asked with the host's own token only: a thread that impersonates is
+    // not told yes.
+    HANDLE t = nullptr;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) {
+        CloseHandle(t);
+        return "shell_unverified";
+    }
+    const HWND shell = GetShellWindow();
+    if (!shell || !GetWindowThreadProcessId(shell, &pid) || pid == 0) return "shell_unverified";
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return "shell_unverified";
+    fsw::Handle holdProcess(process);
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return "shell_unverified";
+    fsw::Handle holdToken(token);
+    auto me = processUser();
+    return shellTokenVerdict(token, userSid(me), mySession());
+}
 
 bool clientIsUser(HANDLE pipe) {
     const DWORD session = mySession();

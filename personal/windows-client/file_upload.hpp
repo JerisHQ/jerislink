@@ -15,6 +15,9 @@
 //   press Cmd+V again" instead, so a late paste never lands elsewhere.
 //   While any transfer runs, a Cmd+V with new files is eaten and the chip
 //   says so (never a stale paste on the Mac, never a second transfer).
+//   While a paste is held or refused, only that V press (its repeats and
+//   its up) and a new Cmd+V are eaten; any other V (Cmd let go, then V;
+//   Win+V) goes out as it is.
 //   A new Cmd+V while a paste upload is held, after something other than
 //   files was copied (text), goes out at once: the text paste is not eaten,
 //   and the held file paste is given up (the chip says the files are on the
@@ -110,14 +113,24 @@ public:
                     out.events.push_back(e);
                     continue;
                 }
-                if (e.down && (holding_ || refusing_)) {  // repeat or a second press while held
-                    swallowUp_ = true;
-                    continue;
-                }
-                if (!e.down && refusing_) refusing_ = false;
                 // A repeat of a held press with Shift, Alt or Win added since
                 // is still no paste key.
                 const bool pasteKey = cmd_ && !(mod_ == keymap::kCtrl && (shift_ || alt_ || ctrl_));
+                if (e.down && (holding_ || refusing_)) {
+                    // While a paste is held or refused, only that press (its
+                    // repeats; V is still down, so swallowUp_) and a new
+                    // paste key press are eaten: never a second paste. Any
+                    // other V (Ctrl let go, then V; Win+V) goes out as it is.
+                    if (swallowUp_) continue;
+                    if (pasteKey) {
+                        swallowUp_ = true;
+                        continue;
+                    }
+                    passing_ = true;
+                    out.events.push_back(e);
+                    continue;
+                }
+                if (!e.down && refusing_) refusing_ = false;
                 if (e.down && pasteKey && eligible && eligible()) {
                     if (busy && busy()) {
                         refusing_ = true;

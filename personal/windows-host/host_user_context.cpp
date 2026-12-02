@@ -90,6 +90,8 @@ struct Active {
 
 }  // namespace
 
+bool isAdminGroup(PSID sid) { return adminGroup(sid); }
+
 SelfContext::~SelfContext() {
     if (impersonate_) CloseHandle(impersonate_);
 }
