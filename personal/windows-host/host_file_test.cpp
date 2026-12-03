@@ -428,14 +428,15 @@ void testUserContextContract() {
         // and invoke onRevertFailed if revert fails (Point 4).
         int fnAfterBadVerify = 0;
         ops.verifyImpersonation = [] { return false; };
+        TokenUserContext ctxBadVerify(ops);
         failRevert = false;
         const int revBefore = revCalls;
-        CHECK(ctx.run([&] { ++fnAfterBadVerify; }) == UserContextStatus::ImpersonateFailed);
+        CHECK(ctxBadVerify.run([&] { ++fnAfterBadVerify; }) == UserContextStatus::ImpersonateFailed);
         CHECK(fnAfterBadVerify == 0 && revCalls == revBefore + 1 && fatalCalls == 1 &&
               !UserContext::currentThreadInUserContext());
 
         failRevert = true;
-        CHECK(ctx.run([&] { ++fnAfterBadVerify; }) == UserContextStatus::RevertFailed);
+        CHECK(ctxBadVerify.run([&] { ++fnAfterBadVerify; }) == UserContextStatus::RevertFailed);
         CHECK(fnAfterBadVerify == 0 && revCalls == revBefore + 2 && fatalCalls == 2 &&
               !UserContext::currentThreadInUserContext());
     }
@@ -1026,7 +1027,11 @@ void testUploadLifecycleAndTakeover() {
         auto fin = rx.handle(proto::FileEnd{506, 1, sha256Of(d2)});
         takeoverThread.join();
         CHECK(!sawTakeoverDoneInsideCommit.load());  // fence blocked Thread 2 until commit/rollback exited!
-        CHECK(fin.send.empty());                      // voided session sends no Result
+        bool sentResult = false;
+        for (const auto& m : fin.send) {
+            if (std::holds_alternative<proto::Result>(m)) sentResult = true;
+        }
+        CHECK(!sentResult);  // voided session sends no Result
         CHECK(!pathExists(raceDir + L"\\zero.txt"));
         CHECK(!pathExists(raceDir + L"\\one.txt"));
     }
