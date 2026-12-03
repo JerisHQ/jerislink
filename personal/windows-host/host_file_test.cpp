@@ -950,10 +950,11 @@ void testLoopbackAllChannels() {
     env.counters = &counters;
     env.wallNow = [] { return int64_t(std::time(nullptr)); };
     env.stopping = [&] { return !running.load(); };
+    env.log = diagLog;
     env.policy = [&] {
         auth::PolicySnapshot ps;
         ps.secret = secret;
-        ps.generation = 1;
+        ps.generation = broker.policyGeneration();
         return ps;
     };
     env.endpoint = "127.0.0.1:0";
