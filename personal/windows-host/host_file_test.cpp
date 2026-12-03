@@ -2121,21 +2121,43 @@ void testLoopbackAllChannels() {
                             FreeSid(medSid);
                         }
                         // Temporarily allow this user's own SID onto the current
-                        // WindowStation & Desktop so user32.dll initializes cleanly
-                        // inside the non-admin Medium-IL child on headless CI desktops
-                        // (restoring original DACLs immediately on scope exit).
+                        // WindowStation & Desktop (opened with READ_CONTROL|WRITE_DAC)
+                        // so user32.dll initializes cleanly inside the non-admin
+                        // Medium-IL child on headless CI desktops (restoring original
+                        // DACLs immediately on scope exit).
+                        auto userObjName = [](HANDLE h) -> std::wstring {
+                            wchar_t buf[256]{};
+                            DWORD needed = 0;
+                            if (h && GetUserObjectInformationW(h, UOI_NAME, buf, sizeof(buf), &needed)) {
+                                return std::wstring(buf);
+                            }
+                            return {};
+                        };
+                        const std::wstring winstaName = userObjName(GetProcessWindowStation());
+                        const std::wstring deskName = userObjName(GetThreadDesktop(GetCurrentThreadId()));
+                        std::wstring desktopSpec = (!winstaName.empty() && !deskName.empty())
+                                                       ? (winstaName + L"\\" + deskName)
+                                                       : std::wstring(L"winsta0\\default");
+
                         struct ScopedWinObjAce {
                             HANDLE obj = nullptr;
+                            bool closeAsWinsta = false;
+                            bool closeAsDesk = false;
                             PSECURITY_DESCRIPTOR origSd = nullptr;
                             PACL origDacl = nullptr;
                             bool modified = false;
-                            void grant(HANDLE h, PSID sid, DWORD access) {
-                                if (!h || !sid) return;
-                                obj = h;
-                                if (GetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
-                                                    &origDacl, nullptr, &origSd) != ERROR_SUCCESS) {
+                            DWORD lastErr = 0;
+                            void grantHandle(HANDLE h, PSID sid, DWORD access, bool isWinsta, bool isDesk) {
+                                if (!h || !sid) {
+                                    lastErr = GetLastError();
                                     return;
                                 }
+                                obj = h;
+                                closeAsWinsta = isWinsta;
+                                closeAsDesk = isDesk;
+                                lastErr = GetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                                          nullptr, &origDacl, nullptr, &origSd);
+                                if (lastErr != ERROR_SUCCESS) return;
                                 EXPLICIT_ACCESS_W ea{};
                                 ea.grfAccessPermissions = access;
                                 ea.grfAccessMode = GRANT_ACCESS;
@@ -2144,11 +2166,11 @@ void testLoopbackAllChannels() {
                                 ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
                                 ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
                                 PACL newDacl = nullptr;
-                                if (SetEntriesInAclW(1, &ea, origDacl, &newDacl) == ERROR_SUCCESS && newDacl) {
-                                    if (SetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                                                        nullptr, newDacl, nullptr) == ERROR_SUCCESS) {
-                                        modified = true;
-                                    }
+                                lastErr = SetEntriesInAclW(1, &ea, origDacl, &newDacl);
+                                if (lastErr == ERROR_SUCCESS && newDacl) {
+                                    lastErr = SetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                                              nullptr, newDacl, nullptr);
+                                    if (lastErr == ERROR_SUCCESS) modified = true;
                                     LocalFree(newDacl);
                                 }
                             }
@@ -2158,18 +2180,29 @@ void testLoopbackAllChannels() {
                                                     origDacl, nullptr);
                                 }
                                 if (origSd) LocalFree(origSd);
+                                if (obj) {
+                                    if (closeAsWinsta) CloseWindowStation(reinterpret_cast<HWINSTA>(obj));
+                                    else if (closeAsDesk) CloseDesktop(reinterpret_cast<HDESK>(obj));
+                                }
                             }
                         };
                         auto myUserBuf = jlh::sendto::detail::tokenUserBytes(nullptr);
                         PSID myUserSid = jlh::sendto::detail::sidFromBuf(myUserBuf);
                         ScopedWinObjAce winstaAce, deskAce;
-                        winstaAce.grant(GetProcessWindowStation(), myUserSid, GENERIC_ALL);
-                        deskAce.grant(GetThreadDesktop(GetCurrentThreadId()), myUserSid, GENERIC_ALL);
+                        if (!winstaName.empty()) {
+                            HWINSTA hw = OpenWindowStationW(winstaName.c_str(), FALSE, READ_CONTROL | WRITE_DAC);
+                            winstaAce.grantHandle(hw, myUserSid, GENERIC_ALL, true, false);
+                        }
+                        if (!deskName.empty()) {
+                            HDESK hd = OpenDesktopW(deskName.c_str(), 0, FALSE, READ_CONTROL | WRITE_DAC);
+                            deskAce.grantHandle(hd, myUserSid, GENERIC_ALL, false, true);
+                        }
 
                         std::wstring cliCmd = L"\"" + protExe + L"\" --pipe-client-test \"" + boundaryPipe + L"\" \"" +
                                               adminFile + L"\" \"" + okFile + L"\"";
                         STARTUPINFOW cliSi{};
                         cliSi.cb = sizeof(cliSi);
+                        cliSi.lpDesktop = desktopSpec.data();
                         PROCESS_INFORMATION cliPi{};
                         const BOOL cliStarted =
                             CreateProcessAsUserW(restricted, protExe.c_str(), cliCmd.data(), nullptr, nullptr, FALSE,
@@ -2183,7 +2216,11 @@ void testLoopbackAllChannels() {
                             CHECK(WaitForSingleObject(cliPi.hProcess, 15000) == WAIT_OBJECT_0);
                             GetExitCodeProcess(cliPi.hProcess, &cliExit);
                             if (cliExit != 0) {
-                                std::printf("  medium-il client exited with code=%lu\n", (unsigned long)cliExit);
+                                std::printf("  medium-il client exited with code=%lu (0x%08lx) desk=%s wMod=%d(err=%lu) dMod=%d(err=%lu)\n",
+                                            (unsigned long)cliExit, (unsigned long)cliExit,
+                                            fileio::wideToUtf8(desktopSpec).c_str(), int(winstaAce.modified),
+                                            (unsigned long)winstaAce.lastErr, int(deskAce.modified),
+                                            (unsigned long)deskAce.lastErr);
                             }
                             CHECK(cliExit == 0);
                             CloseHandle(cliPi.hThread);
