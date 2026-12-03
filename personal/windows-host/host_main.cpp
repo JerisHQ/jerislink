@@ -2632,27 +2632,16 @@ int main(int argc, char** argv) {
     static jlh::WinClipboardBackend clipboard(userCtx);
     st.userCtx = &userCtx;
     st.clipboard = &clipboard;
-    // H5: clean up orphaned .jlstaging directories left by a previous host run.
-    {
-        jlh::UserPaths startupPaths;
-        if (userCtx.resolvePaths(startupPaths) == jlh::UserContextStatus::Ok) {
-            jlh::filexfer::FileUploadReceiver::sweepSendStaging(userCtx, startupPaths.downloadsJerisLink);
-        }
-    }
-    static jlh::sendto::HostSendToServer sendToServer;
-    const bool sendToOk = sendToServer.startForBroker(userCtx, st.pushBroker);
-    logf("file.send_to_pipe=%s error=%lu", sendToOk ? "listening" : "unavailable",
-         sendToOk ? 0ul : (unsigned long)sendToServer.error());
     st.auth = &env;
     st.broker = &broker;
     // A void (a takeover, a password or whitelist change, a block) retires
     // a voided input owner at once: its keys and buttons go up, its MRM1
     // socket is unbound, and an injection of it already past its check
-    // finishes before the void returns (InputClaims::retire). H5: also fences
-    // in-flight clipboard/file commits via commitGate and aborts any Send-to
-    // push belonging to a voided file session immediately.
+    // finishes before the void returns (InputClaims::retire). H5: notifies
+    // commitGate lock-free (never blocking SessionBroker on clipboard/file I/O)
+    // and aborts any Send-to push belonging to a voided file session immediately.
     broker.onVoid([] {
-        st.commitGate.fence();
+        st.commitGate.noteRevoked();
         st.pushBroker.abortRevoked();
         bool retired = false;
         const size_t n = st.claims.retire([](uint64_t o) { return st.broker->live(o); },
@@ -2673,9 +2662,34 @@ int main(int argc, char** argv) {
     int videoErr = 0;
     SOCKET video = jlh::auth::openUdpSocket(st.bindAddr.s_addr, 0, 4 << 20, false, &videoErr);
     if (video == INVALID_SOCKET) logf("net.bind FAIL %s:0 (video) err=%d", st.bindIp.c_str(), videoErr);
-    if (ctl == INVALID_SOCKET || mrm1 == INVALID_SOCKET || video == INVALID_SOCKET) return 2;
+    if (ctl == INVALID_SOCKET || mrm1 == INVALID_SOCKET || video == INVALID_SOCKET) {
+        if (ctl != INVALID_SOCKET) closesocket(ctl);
+        if (mrm1 != INVALID_SOCKET) closesocket(mrm1);
+        if (video != INVALID_SOCKET) closesocket(video);
+        MFShutdown();
+        return 2;
+    }
     st.mrm1Sock = mrm1;
     st.videoSock = video;
+
+    // H5: acquire exclusive per-user staging ownership AFTER sockets bind so a
+    // second host instance that fails to bind ports can never sweep or touch an
+    // active host's `.jlstaging` directories.
+    static jlh::filexfer::HostStagingOwnership stagingOwner;
+    {
+        jlh::UserPaths startupPaths;
+        if (userCtx.resolvePaths(startupPaths) == jlh::UserContextStatus::Ok) {
+            if (stagingOwner.tryAcquire(startupPaths.userSid)) {
+                jlh::filexfer::FileUploadReceiver::sweepSendStaging(userCtx, startupPaths.downloadsJerisLink);
+            } else {
+                logf("file.staging_sweep=skipped reason=instance_lock_held");
+            }
+        }
+    }
+    static jlh::sendto::HostSendToServer sendToServer;
+    const bool sendToOk = sendToServer.startForBroker(userCtx, st.pushBroker);
+    logf("file.send_to_pipe=%s error=%lu", sendToOk ? "listening" : "unavailable",
+         sendToOk ? 0ul : (unsigned long)sendToServer.error());
     // Settings changes (the window, regedit): the password or whitelist
     // voids every connection, a blacklisted address loses its own at once.
     static jlh::config::PolicyWatcher watcher(loc, [] { holder.tick(); });

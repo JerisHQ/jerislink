@@ -227,12 +227,20 @@ public:
     }
 
     std::optional<uint32_t> writeTextUtf8(const std::string& utf8) override {
+        return writeTextUtf8IfLive(utf8, {});
+    }
+
+    std::optional<uint32_t> writeTextUtf8IfLive(const std::string& utf8,
+                                                const std::function<bool()>& isLive) override {
+        if (isLive && !isLive()) return std::nullopt;
         if (!jl::file::path::validUtf8(utf8)) return std::nullopt;
         if (onWriteForTest) onWriteForTest();
+        if (isLive && !isLive()) return std::nullopt;
         std::optional<uint32_t> seq;
         if (ctx_.run([&] {
                 if (!UserContext::currentThreadInUserContext()) return;
                 std::lock_guard<std::mutex> lock(mu_);
+                if (isLive && !isLive()) return;
                 text_ = utf8;
                 files_.reset();
                 seq = ++seq_;
@@ -256,11 +264,20 @@ public:
     }
 
     std::optional<uint32_t> writeFileDropPaths(const std::vector<std::wstring>& paths) override {
+        return writeFileDropPathsIfLive(paths, {});
+    }
+
+    std::optional<uint32_t> writeFileDropPathsIfLive(const std::vector<std::wstring>& paths,
+                                                     const std::function<bool()>& isLive) override {
+        if (isLive && !isLive()) return std::nullopt;
         if (paths.empty()) return std::nullopt;
+        if (onFileWriteForTest) onFileWriteForTest();
+        if (isLive && !isLive()) return std::nullopt;
         std::optional<uint32_t> seq;
         if (ctx_.run([&] {
                 if (!UserContext::currentThreadInUserContext()) return;
                 std::lock_guard<std::mutex> lock(mu_);
+                if (isLive && !isLive()) return;
                 files_ = paths;
                 text_.reset();
                 seq = ++seq_;
@@ -291,6 +308,7 @@ public:
     std::atomic<int> writes{0};
     std::atomic<int> fileWrites{0};
     std::function<void()> onWriteForTest;
+    std::function<void()> onFileWriteForTest;
 
 private:
     UserContext& ctx_;
@@ -962,17 +980,18 @@ void testUploadLifecycleAndTakeover() {
         CHECK(!rx.reveal(505));  // voided session cannot reveal!
     }
 
-    // (d) Point 5: Mid-commit takeover concurrency test (SessionBroker::onVoid + CommitGate).
-    //     Thread 1 moves item 0 of a 2-item Send inside CommitGate, then Thread 2
-    //     takes over via SessionBroker::admit (which calls commitGate.fence()).
-    //     Thread 2 MUST block until Thread 1 detects revocation and rolls back
-    //     item 0, leaving sendDir completely clean when admit() returns!
+    // (d) R2 Point 3: Non-blocking SessionBroker::onVoid() under hung file I/O.
+    //     Thread 1 blocks on a latch inside beforeSendItemMoveForTest(1, ...)
+    //     WAITING for Thread 2's takeover (broker.admit) AND policy revocation
+    //     (broker.voidAll) to finish first. If SessionBroker::onVoid() waited on
+    //     any I/O lock, Thread 2 would deadlock! Once unblocked, Thread 1 sees
+    //     revocation, rolls back item 0, and leaves raceDir completely clean.
     {
         const std::wstring raceDir = root + L"\\send-race";
         CreateDirectoryW(raceDir.c_str(), nullptr);
         CommitGate gate;
         auth::SessionBroker broker(auth::win::tagsFactory(), {});
-        broker.onVoid([&] { gate.fence(); });
+        broker.onVoid([&] { gate.noteRevoked(); });
 
         auth::Key k1{}, k2{};
         k1.fill(0x11);
@@ -987,8 +1006,8 @@ void testUploadLifecycleAndTakeover() {
         CHECK(admFile.refused == auth::SessionBroker::Refusal::None);
 
         std::promise<void> item0Moved;
-        std::atomic<bool> takeoverFinished{false};
-        std::atomic<bool> sawTakeoverDoneInsideCommit{false};
+        std::promise<void> allowUnblock;
+        auto allowFuture = allowUnblock.get_future();
 
         FileUploadReceiver::Config rCfg = cfg;
         rCfg.sendDownloadsDirOverride = raceDir;
@@ -996,9 +1015,9 @@ void testUploadLifecycleAndTakeover() {
         rCfg.beforeSendItemMoveForTest = [&](size_t idx, const std::string&) {
             if (idx == 1) {
                 item0Moved.set_value();
-                // Wait long enough for Thread 2 to mark admFile dead and block on gate.fence().
-                Sleep(120);
-                if (takeoverFinished.load()) sawTakeoverDoneInsideCommit.store(true);
+                // Simulate hung I/O: stay blocked until Thread 2 completes BOTH
+                // takeover and policy revocation without blocking!
+                CHECK(allowFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
             }
         };
 
@@ -1015,18 +1034,20 @@ void testUploadLifecycleAndTakeover() {
 
         std::thread takeoverThread([&] {
             item0Moved.get_future().wait();
+            const uint64_t ep0 = gate.revocationEpoch();
             const auto adm2 = broker.admit("127.0.0.2", auth::Channel::Control, k2, s2, std::nullopt, false,
                                            broker.policyGeneration(), {});
             CHECK(adm2.refused == auth::SessionBroker::Refusal::None);
-            // Immediately after admit() returns, raceDir MUST already be rolled back clean!
-            CHECK(!pathExists(raceDir + L"\\zero.txt"));
-            CHECK(!pathExists(raceDir + L"\\one.txt"));
-            takeoverFinished.store(true);
+            CHECK(gate.revocationEpoch() > ep0);
+            // Policy revocation (voidAll) MUST also complete immediately while Thread 1 is hung!
+            const uint64_t ep1 = gate.revocationEpoch();
+            broker.voidAll("policy_changed");
+            CHECK(gate.revocationEpoch() > ep1);
+            allowUnblock.set_value();
         });
 
         auto fin = rx.handle(proto::FileEnd{506, 1, sha256Of(d2)});
         takeoverThread.join();
-        CHECK(!sawTakeoverDoneInsideCommit.load());  // fence blocked Thread 2 until commit/rollback exited!
         bool sentResult = false;
         for (const auto& m : fin.send) {
             if (std::holds_alternative<proto::Result>(m)) sentResult = true;
@@ -1036,9 +1057,9 @@ void testUploadLifecycleAndTakeover() {
         CHECK(!pathExists(raceDir + L"\\one.txt"));
     }
 
-    // (e) Point 8: Multi-item Send failure rolls back item 0 (filesOk == 0),
-    //     retry lands cleanly with NO "(2)" duplicates; and when item 0 is locked
-    //     so rollback fails, Result reports exact landed count (1, not staged 2).
+    // (e) R2 Point 6: Multi-item Send rollback verifies NTFS FILE_ID_INFO so
+    //     an unrelated replacement file at the same name is NEVER moved/deleted,
+    //     and locked/replaced items report accurate files_ok.
     {
         const std::wstring rbDir = root + L"\\send-rollback";
         CreateDirectoryW(rbDir.c_str(), nullptr);
@@ -1118,29 +1139,222 @@ void testUploadLifecycleAndTakeover() {
         CHECK(sawPartialOne);  // exact landed count = 1, NOT staged 2!
         CHECK(pathExists(partDir + L"\\keep.txt"));
         CHECK(!pathExists(partDir + L"\\drop.txt"));
+
+        // File-ID verified rollback: if an external actor replaces item 0 with an
+        // unrelated file at the same name before item 1 fails, rollback MUST NOT
+        // move or delete the unrelated file!
+        const std::wstring swapDir = root + L"\\send-swap-rb";
+        CreateDirectoryW(swapDir.c_str(), nullptr);
+        FileUploadReceiver::Config swapCfg = cfg;
+        swapCfg.sendDownloadsDirOverride = swapDir;
+        swapCfg.beforeSendItemMoveForTest = [&](size_t idx, const std::string&) {
+            if (idx == 1) {
+                const std::wstring landedPath = swapDir + L"\\victim.txt";
+                const std::wstring movedAway = swapDir + L"\\moved-away.txt";
+                CHECK(MoveFileW(landedPath.c_str(), movedAway.c_str()) != FALSE);
+                CHECK(writeTextFile(landedPath, "unrelated-user-file"));
+            }
+        };
+        swapCfg.failSendItemForTest = [](size_t idx, const std::string&) { return idx == 1; };
+        FileUploadReceiver rxSwap(ctx, clip, tracker, [] { return true; }, diagLog, nullptr, swapCfg);
+        rxSwap.handle(proto::Offer{510, proto::purpose::kSend, 2, aData.size() + bData.size()});
+        rxSwap.handle(proto::Entry{510, 0, proto::kind::kFile, aData.size(), 0, bytesOf("victim.txt")});
+        rxSwap.handle(proto::Entry{510, 1, proto::kind::kFile, bData.size(), 0, bytesOf("fail.txt")});
+        rxSwap.handle(proto::Data{510, 0, 0, aData});
+        rxSwap.handle(proto::FileEnd{510, 0, sha256Of(aData)});
+        rxSwap.handle(proto::Data{510, 1, 0, bData});
+        auto swapStep = rxSwap.handle(proto::FileEnd{510, 1, sha256Of(bData)});
+        bool sawSwapPartial = false;
+        for (const auto& m : swapStep.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m)) {
+                sawSwapPartial = (r->transfer == 510 && r->status == proto::status::kFailed && r->filesOk == 1);
+            }
+        }
+        CHECK(sawSwapPartial);
+        CHECK(readTextFile(swapDir + L"\\victim.txt") == "unrelated-user-file");
+        CHECK(!pathExists(swapDir + L"\\fail.txt"));
     }
 
-    // (f) Point 8: .jlstaging startup/restart cleanup removes orphaned UUID dirs
-    //     while never recursing into junctions placed inside .jlstaging.
+    // (f) R2 Point 7: Exclusive HostStagingOwnership + `.jltransfer.lock`
+    //     orphan-only sweep (deletes ONLY closed recognized UUID orphans,
+    //     NEVER touches live transfers, unrecognized dirs, or junctions).
     {
+        UserPaths up;
+        CHECK(ctx.resolvePaths(up) == UserContextStatus::Ok);
+        const std::wstring lockTag = fileio::nt::randomTransferFolderName();
+        HostStagingOwnership owner1, owner2;
+        CHECK(owner1.tryAcquire(up.userSid, lockTag));
+        CHECK(!owner2.tryAcquire(up.userSid, lockTag));  // second host instance cannot acquire!
+        owner1.release();
+        CHECK(owner2.tryAcquire(up.userSid, lockTag));  // after release, ownership succeeds
+        owner2.release();
+
         const std::wstring sweepDest = root + L"\\send-sweep";
         const std::wstring jlstaging = sweepDest + L"\\.jlstaging";
         const std::wstring orphanDir = jlstaging + L"\\deadbeef000011112222333344445555";
+        const std::wstring unmarkedUuid = jlstaging + L"\\11112222333344445555666677778888";
+        const std::wstring userDir = jlstaging + L"\\user-notes";
         const std::wstring victim = root + L"\\sweep-victim";
         CreateDirectoryW(sweepDest.c_str(), nullptr);
         CreateDirectoryW(jlstaging.c_str(), nullptr);
         CreateDirectoryW(orphanDir.c_str(), nullptr);
         CreateDirectoryW((orphanDir + L"\\parts").c_str(), nullptr);
         CHECK(writeTextFile(orphanDir + L"\\parts\\0.jlpart", "stale-part"));
+        CHECK(writeTextFile(orphanDir + L"\\" + fileio::nt::kTransferLockFileName, fileio::nt::kTransferLockMagic));
+        CreateDirectoryW(unmarkedUuid.c_str(), nullptr);
+        CHECK(writeTextFile(unmarkedUuid + L"\\keep.txt", "no-marker"));
+        CreateDirectoryW(userDir.c_str(), nullptr);
+        CHECK(writeTextFile(userDir + L"\\note.txt", "not-jerislink"));
         CreateDirectoryW(victim.c_str(), nullptr);
         CHECK(writeTextFile(victim + L"\\safe.txt", "keep-me"));
         CHECK(createJunction(jlstaging + L"\\junc-victim", victim));
 
-        FileUploadReceiver::Config swCfg = cfg;
-        swCfg.sendDownloadsDirOverride = sweepDest;
-        FileUploadReceiver rxSw(ctx, clip, tracker, [] { return true; }, {}, nullptr, swCfg);
+        // Start a LIVE transfer in sweepDest (holds `.jltransfer.lock` exclusively).
+        FileUploadReceiver::Config liveCfg = cfg;
+        liveCfg.sendDownloadsDirOverride = sweepDest;
+        FileUploadReceiver rxLive(ctx, clip, tracker, [] { return true; }, {}, nullptr, liveCfg);
+        const auto liveData = bytesOf("active-transfer-payload");
+        auto liveAcc = rxLive.handle(proto::Offer{511, proto::purpose::kSend, 1, liveData.size()});
+        liveAcc = rxLive.handle(proto::Entry{511, 0, proto::kind::kFile, liveData.size(), 0, bytesOf("live.txt")});
+        CHECK(liveAcc.send.size() == 1);
+        rxLive.handle(proto::Data{511, 0, 0, liveData});
+
+        // Explicitly invoke sweepSendStaging WHILE rxLive is active!
+        FileUploadReceiver::sweepSendStaging(ctx, sweepDest);
+
+        // Orphan WITH closed `.jltransfer.lock` is removed; everything else stays intact!
         CHECK(!pathExists(orphanDir));
+        CHECK(pathExists(unmarkedUuid + L"\\keep.txt") && readTextFile(unmarkedUuid + L"\\keep.txt") == "no-marker");
+        CHECK(pathExists(userDir + L"\\note.txt") && readTextFile(userDir + L"\\note.txt") == "not-jerislink");
         CHECK(pathExists(victim + L"\\safe.txt") && readTextFile(victim + L"\\safe.txt") == "keep-me");
+
+        // Live transfer still finishes cleanly because its exclusive lock protected it!
+        auto liveFin = rxLive.handle(proto::FileEnd{511, 0, sha256Of(liveData)});
+        bool liveOk = false;
+        for (const auto& m : liveFin.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m)) {
+                liveOk = (r->transfer == 511 && r->status == proto::status::kOk && r->filesOk == 1);
+            }
+        }
+        CHECK(liveOk);
+        CHECK(readTextFile(sweepDest + L"\\live.txt") == "active-transfer-payload");
+    }
+
+    // (g) R2 Point 5: Concurrent paste uploads update CF_HDROP and keptDir()
+    //     atomically under the same CommitGate so an older completion can NEVER
+    //     delete a newer upload's staged paste directory.
+    {
+        const std::wstring concPasteRoot = root + L"\\paste-concurrent";
+        CreateDirectoryW(concPasteRoot.c_str(), nullptr);
+        FileUploadReceiver::clearKeptPasteDirForTest(ctx);
+        CommitGate pasteGate;
+        FakeClipboardBackend concClip(ctx);
+
+        std::promise<void> bothReady;
+        std::atomic<int> arrived{0};
+        auto readyFuture = bothReady.get_future().share();
+
+        auto runPaste = [&](uint32_t tid, const std::string& name, const std::string& body) {
+            FileUploadReceiver::Config pCfg;
+            pCfg.pasteStagingRootOverride = concPasteRoot;
+            pCfg.sendDownloadsDirOverride = root + L"\\send-unused";
+            pCfg.commitGate = &pasteGate;
+            pCfg.beforeLandForTest = [&](const char*) {
+                if (arrived.fetch_add(1) == 1) bothReady.set_value();
+                readyFuture.wait();
+            };
+            SendFolderTracker localTracker;
+            FileUploadReceiver rxP(ctx, concClip, localTracker, [] { return true; }, {}, nullptr, pCfg);
+            const auto bytes = bytesOf(body);
+            rxP.handle(proto::Offer{tid, proto::purpose::kPaste, 1, bytes.size()});
+            rxP.handle(proto::Entry{tid, 0, proto::kind::kFile, bytes.size(), 0, bytesOf(name)});
+            rxP.handle(proto::Data{tid, 0, 0, bytes});
+            auto fin = rxP.handle(proto::FileEnd{tid, 0, sha256Of(bytes)});
+            bool ok = false;
+            for (const auto& m : fin.send) {
+                if (const auto* r = std::get_if<proto::Result>(&m)) ok = (r->status == proto::status::kOk);
+            }
+            CHECK(ok);
+        };
+
+        std::thread t1(runPaste, 520, "first.txt", "first-paste");
+        std::thread t2(runPaste, 521, "second.txt", "second-paste");
+        t1.join();
+        t2.join();
+
+        const auto drop = concClip.readFileDropPaths();
+        const std::wstring kept = FileUploadReceiver::lastKeptPasteDir();
+        CHECK(drop.has_value() && drop->size() == 1);
+        CHECK(!kept.empty());
+        if (drop && !drop->empty()) {
+            // CF_HDROP path MUST live inside `lastKeptPasteDir()` AND still exist on disk!
+            CHECK(drop->at(0).rfind(kept + L"\\files\\", 0) == 0);
+            CHECK(pathExists(drop->at(0)));
+        }
+        FileUploadReceiver::clearKeptPasteDirForTest(ctx);
+    }
+
+    // (h) R2 Point 4: DevUserContext::openFolderGuarded + SendFolderTracker::reveal
+    //     re-verify session liveness AND destination directory NTFS FILE_ID_INFO
+    //     while holding the verified directory handle open across Explorer handoff.
+    {
+        const std::wstring revDir = root + L"\\reveal-guarded";
+        const std::wstring revVictim = root + L"\\reveal-victim";
+        CreateDirectoryW(revDir.c_str(), nullptr);
+        CreateDirectoryW(revVictim.c_str(), nullptr);
+
+        win::DevUserContext realDev;
+        FILE_ID_INFO origDirId{};
+        bool gotOrigId = false;
+        realDev.run([&] {
+            HANDLE h = fileio::nt::openManagedRootDir(revDir, false);
+            if (h != INVALID_HANDLE_VALUE) {
+                gotOrigId = fileio::nt::fileIdOf(h, origDirId);
+                CloseHandle(h);
+            }
+        });
+        CHECK(gotOrigId);
+
+        std::atomic<int> launchCalls{0};
+        std::wstring launchedPath;
+        bool pinnedMatchedOrigId = false;
+        realDev.setFolderLauncherForTest([&](const std::wstring& path, HANDLE pinnedDir) -> bool {
+            ++launchCalls;
+            launchedPath = path;
+            FILE_ID_INFO pinId{};
+            pinnedMatchedOrigId = (pinnedDir != INVALID_HANDLE_VALUE && fileio::nt::fileIdOf(pinnedDir, pinId) &&
+                                   fileio::nt::sameFileId(pinId, origDirId));
+            return true;
+        });
+
+        SendFolderTracker guardedTracker;
+        guardedTracker.record(601, revDir, origDirId);
+
+        // (1) Live session + matching FILE_ID_INFO -> launches with pinned matching dir handle.
+        std::atomic<bool> sessionLive{true};
+        CHECK(guardedTracker.reveal(601, realDev, [&] { return sessionLive.load(); }));
+        CHECK(launchCalls.load() == 1);
+        CHECK(pinnedMatchedOrigId);
+        CHECK(!launchedPath.empty());
+
+        // (2) Revoked session -> refused, launcher NOT called.
+        sessionLive.store(false);
+        CHECK(!guardedTracker.reveal(601, realDev, [&] { return sessionLive.load(); }));
+        CHECK(launchCalls.load() == 1);
+
+        // (3) Directory swapped with a new directory (different FILE_ID_INFO) -> refused!
+        sessionLive.store(true);
+        const std::wstring revDirOld = root + L"\\reveal-guarded-old";
+        CHECK(MoveFileW(revDir.c_str(), revDirOld.c_str()) != FALSE);
+        CHECK(CreateDirectoryW(revDir.c_str(), nullptr) != FALSE);
+        CHECK(!guardedTracker.reveal(601, realDev, [&] { return sessionLive.load(); }));
+        CHECK(launchCalls.load() == 1);
+
+        // (4) Directory replaced with a junction -> refused!
+        CHECK(RemoveDirectoryW(revDir.c_str()) != FALSE);
+        CHECK(createJunction(revDir, revVictim));
+        CHECK(!guardedTracker.reveal(601, realDev, [&] { return sessionLive.load(); }));
+        CHECK(launchCalls.load() == 1);
     }
 
     ctx.run([&] { fileio::nt::removeTreeNoFollow(root); });
@@ -1306,7 +1520,7 @@ void testLoopbackAllChannels() {
     };
     env.endpoint = "127.0.0.1:0";
     broker.onVoid([&] {
-        commitGate.fence();
+        commitGate.noteRevoked();
         pushBroker.abortRevoked();
     });
 
@@ -1594,8 +1808,13 @@ void testLoopbackAllChannels() {
         jlh::sendto::HostSendToServer pipeServer;
         CHECK(pipeServer.startForBroker(ctx, pushBroker, testPipe, 8000));
 
+        // Build-dir binary may live in a user-writable checkout; disable only
+        // requireProtectedImage for the in-process loopback check, and test
+        // full production defaults (requireProtectedImage=true) immediately below.
+        jlh::sendto::ServerTrustPolicy inProcPolicy;
+        inProcPolicy.requireProtectedImage = false;
         std::future<jlh::sendto::HostReply> sendRes = std::async(std::launch::async, [&] {
-            return jlh::sendto::sendHostItems(testPipe, {pushSrc1, pushSrc2}, 10000);
+            return jlh::sendto::sendHostItems(testPipe, {pushSrc1, pushSrc2}, 10000, inProcPolicy);
         });
 
         auto sinkPtr = std::make_unique<MemoryPushSink>();
@@ -1655,81 +1874,275 @@ void testLoopbackAllChannels() {
         CHECK(sink->delivered[L"push-src-1.txt"] == bytesOf(pushBody));
         CHECK(sink->delivered[L"empty-push.txt"].empty());
 
-        // Point 2 + non-blocking #2: Named pipe security rejections:
-        // (1) Client rejects server whose image path does not match expected JerisLinkHost binary.
+        // R2 Point 1 + Non-blocking #2: Named pipe security hardening & real
+        // separate Medium-IL -> High-IL process boundary verification.
+        // (1) Verify pipe DACL user ACE is strictly narrowed to kPipeClientAccess
+        //     (0x00120183) with NO GA, GENERIC_WRITE, WRITE_DAC, WRITE_OWNER, or
+        //     FILE_CREATE_PIPE_INSTANCE.
         {
-            jlh::sendto::ServerTrustPolicy badPolicy;
-            badPolicy.expectedNativeImage = L"\\Device\\HarddiskVolume1\\NotJerisLinkHost.exe";
-            CHECK(jlh::sendto::sendHostItems(testPipe, {pushSrc1}, 3000, badPolicy) ==
-                  jlh::sendto::HostReply::NotTrusted);
-        }
-        // (2) Server rejects client connecting with only SECURITY_IDENTIFICATION.
-        {
-            CHECK(jlh::sendto::sendHostItems(testPipe, {pushSrc1}, 3000, {},
-                                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION) ==
-                  jlh::sendto::HostReply::NotTrusted);
-        }
-        // (3) Server impersonates pipe client so a restricted/non-elevated client
-        //     cannot coerce an elevated host into reading an Admin-only file!
-        {
-            HANDLE procTok = nullptr;
-            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &procTok) &&
-                procTok) {
-                const bool elevated = jlh::sendto::detail::isTokenElevatedOrHigh(procTok);
-                if (elevated) {
-                    const std::wstring adminFile = root + L"\\admin-only-secret.txt";
-                    PSECURITY_DESCRIPTOR sd = nullptr;
-                    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;BA)(A;;FA;;;SY)",
-                                                                             SDDL_REVISION_1, &sd, nullptr)) {
-                        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
-                        HANDLE hf = CreateFileW(fileio::longPath(adminFile).c_str(), GENERIC_WRITE, 0, &sa,
-                                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                        LocalFree(sd);
-                        CHECK(hf != INVALID_HANDLE_VALUE);
-                        if (hf != INVALID_HANDLE_VALUE) {
-                            const char secretText[] = "admin-secret";
-                            DWORD wrote = 0;
-                            WriteFile(hf, secretText, DWORD(sizeof(secretText) - 1), &wrote, nullptr);
-                            CloseHandle(hf);
-                        }
-                        // Elevated server itself CAN read adminFile directly.
-                        CHECK(readTextFile(adminFile) == "admin-secret");
-
-                        // Build a restricted token with BUILTIN\Administrators disabled (DENY_ONLY),
-                        // matching a non-elevated UAC filtered token of the same user.
-                        BYTE adminSidBuf[SECURITY_MAX_SID_SIZE]{};
-                        DWORD adminSidSz = sizeof(adminSidBuf);
-                        CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSidBuf, &adminSidSz));
-                        SID_AND_ATTRIBUTES disableSid{};
-                        disableSid.Sid = adminSidBuf;
-                        HANDLE restricted = nullptr;
-                        CHECK(CreateRestrictedToken(procTok, DISABLE_MAX_PRIVILEGE, 1, &disableSid, 0, nullptr, 0,
-                                                    nullptr, &restricted) &&
-                              restricted);
-                        if (restricted) {
-                            HANDLE impTok = nullptr;
-                            CHECK(DuplicateTokenEx(restricted, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr,
-                                                   SecurityImpersonation, TokenImpersonation, &impTok) &&
-                                  impTok);
-                            CloseHandle(restricted);
-                            if (impTok) {
-                                // Run pipe client on a dedicated thread impersonating the restricted token.
-                                jlh::sendto::HostReply restrictedReply = jlh::sendto::HostReply::Started;
-                                std::thread unprivClient([&] {
-                                    if (!SetThreadToken(nullptr, impTok)) {
-                                        restrictedReply = jlh::sendto::HostReply::NotTrusted;
-                                        return;
-                                    }
-                                    // Elevated host impersonates our restricted token -> ACCESS_DENIED -> Failed!
-                                    restrictedReply = jlh::sendto::sendHostItems(testPipe, {adminFile}, 5000);
-                                    RevertToSelf();
-                                });
-                                unprivClient.join();
-                                CloseHandle(impTok);
-                                CHECK(restrictedReply == jlh::sendto::HostReply::Failed);
+            UserPaths up;
+            CHECK(ctx.resolvePaths(up) == UserContextStatus::Ok);
+            HANDLE hInspect = CreateFileW(testPipe.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+                                          SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+            CHECK(hInspect != INVALID_HANDLE_VALUE);
+            if (hInspect != INVALID_HANDLE_VALUE) {
+                PACL dacl = nullptr;
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                CHECK(GetSecurityInfo(hInspect, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+                                      nullptr, &sd) == ERROR_SUCCESS &&
+                      dacl != nullptr);
+                bool foundUserAce = false;
+                bool userAceNarrow = false;
+                if (dacl) {
+                    ACL_SIZE_INFORMATION aclInfo{};
+                    if (GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
+                        for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+                            LPVOID rawAce = nullptr;
+                            if (!GetAce(dacl, i, &rawAce) || !rawAce) continue;
+                            const auto* hdr = static_cast<const ACE_HEADER*>(rawAce);
+                            if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+                            const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+                            PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
+                            std::wstring sidStr;
+                            if (jlh::sendto::detail::sidToString(aceSid, sidStr) && sidStr == up.userSid) {
+                                foundUserAce = true;
+                                const DWORD forbidden = FILE_CREATE_PIPE_INSTANCE | WRITE_DAC | WRITE_OWNER | DELETE |
+                                                        GENERIC_WRITE | GENERIC_ALL;
+                                userAceNarrow =
+                                    (ace->Mask == jlh::sendto::kPipeClientAccess) && ((ace->Mask & forbidden) == 0);
                             }
                         }
                     }
+                }
+                if (sd) LocalFree(sd);
+                CloseHandle(hInspect);
+                CHECK(foundUserAce);
+                CHECK(userAceNarrow);
+            }
+        }
+        // (2) Client rejects server whose executable FILE_ID_INFO does not match expected binary.
+        {
+            jlh::sendto::ServerTrustPolicy badPolicy;
+            badPolicy.expectedImagePath = pushSrc1;  // different FILE_ID_INFO!
+            badPolicy.requireProtectedImage = false;
+            CHECK(jlh::sendto::sendHostItems(testPipe, {pushSrc1}, 3000, badPolicy) ==
+                  jlh::sendto::HostReply::NotTrusted);
+        }
+        // (3) Server refuses legacy JLS1 path-only requests (BadRequest) AND refuses
+        //     JLH2 handles opened without FILE_READ_DATA (Failed).
+        {
+            auto sendRawPipe = [&](const std::vector<uint8_t>& payload) -> jlh::sendto::HostReply {
+                HANDLE hp = CreateFileW(testPipe.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+                                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                if (hp == INVALID_HANDLE_VALUE) return jlh::sendto::HostReply::NotRunning;
+                DWORD mode = PIPE_READMODE_MESSAGE;
+                SetNamedPipeHandleState(hp, &mode, nullptr, nullptr);
+                DWORD wrote = 0;
+                const BOOL wok = WriteFile(hp, payload.data(), DWORD(payload.size()), &wrote, nullptr);
+                uint8_t rbuf[16]{};
+                DWORD got = 0;
+                const BOOL rok = wok && ReadFile(hp, rbuf, sizeof(rbuf), &got, nullptr);
+                CloseHandle(hp);
+                jlh::sendto::HostReply r = jlh::sendto::HostReply::Failed;
+                return (rok && jlh::sendto::decodeHostReply(rbuf, got, r)) ? r : jlh::sendto::HostReply::Failed;
+            };
+            const auto legacyJls1 = jl::sendto::encodeRequest({pushSrc1});
+            CHECK(sendRawPipe(legacyJls1) == jlh::sendto::HostReply::BadRequest);
+
+            // Handle opened with ONLY FILE_READ_ATTRIBUTES (no FILE_READ_DATA) MUST fail DuplicateHandle!
+            HANDLE hAttrOnly = CreateFileW(fileio::longPath(pushSrc1).c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(hAttrOnly != INVALID_HANDLE_VALUE);
+            if (hAttrOnly != INVALID_HANDLE_VALUE) {
+                const auto badJlh2 = jlh::sendto::encodeHandleRequest(
+                    {{uint64_t(reinterpret_cast<uintptr_t>(hAttrOnly)), "push-src-1.txt"}});
+                CHECK(sendRawPipe(badJlh2) == jlh::sendto::HostReply::Failed);
+                CloseHandle(hAttrOnly);
+            }
+        }
+        // (4) Protected-executable check + REAL separate Medium-IL child process
+        //     talking to a High-IL server running from a protected-DACL directory
+        //     under default production ServerTrustPolicy{} (requireProtectedImage=true)!
+        {
+            HANDLE procTok = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(),
+                                 TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES,
+                                 &procTok) &&
+                procTok) {
+                const bool elevated = jlh::sendto::detail::isTokenElevatedOrHigh(procTok);
+                if (elevated) {
+                    const std::wstring selfExe = jlh::sendto::detail::processDosImagePath(nullptr);
+                    CHECK(!selfExe.empty());
+
+                    // Unprotected (user-writable) copy MUST fail isExecutablePathProtected.
+                    const std::wstring writableDir = root + L"\\writable-bin";
+                    const std::wstring writableExe = writableDir + L"\\JerisLinkHostFileTest.exe";
+                    CreateDirectoryW(writableDir.c_str(), nullptr);
+                    CHECK(writeTextFile(writableExe, "stub"));
+                    bool writableProtected = true;
+                    ctx.run([&] {
+                        HANDLE hW = fileio::nt::openPathNoReparse(
+                            writableExe, FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, false);
+                        if (hW != INVALID_HANDLE_VALUE) {
+                            writableProtected = jlh::sendto::detail::isExecutablePathProtected(writableExe, hW);
+                            CloseHandle(hW);
+                        }
+                    });
+                    CHECK(!writableProtected);
+
+                    // Protected directory + protected copy of this test binary:
+                    // ONLY SYSTEM & Administrators have write; AU/Users have GRGX.
+                    const std::wstring protDir = root + L"\\protected-bin";
+                    const std::wstring protExe = protDir + L"\\JerisLinkHostFileTest.exe";
+                    PSECURITY_DESCRIPTOR protSd = nullptr;
+                    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                              L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;AU)(A;OICI;GRGX;;;BU)",
+                              SDDL_REVISION_1, &protSd, nullptr) != FALSE);
+                    SECURITY_ATTRIBUTES protSa{sizeof(protSa), protSd, FALSE};
+                    CHECK(CreateDirectoryW(protDir.c_str(), &protSa) != FALSE);
+                    bool copiedExe = false;
+                    {
+                        HANDLE hSrc = CreateFileW(selfExe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        HANDLE hDst = CreateFileW(protExe.c_str(), GENERIC_WRITE, 0, &protSa, CREATE_ALWAYS,
+                                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (hSrc != INVALID_HANDLE_VALUE && hDst != INVALID_HANDLE_VALUE) {
+                            std::vector<uint8_t> buf(65536);
+                            DWORD got = 0;
+                            copiedExe = true;
+                            while (ReadFile(hSrc, buf.data(), DWORD(buf.size()), &got, nullptr) && got > 0) {
+                                DWORD wrote = 0;
+                                if (!WriteFile(hDst, buf.data(), got, &wrote, nullptr) || wrote != got) {
+                                    copiedExe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hSrc != INVALID_HANDLE_VALUE) CloseHandle(hSrc);
+                        if (hDst != INVALID_HANDLE_VALUE) CloseHandle(hDst);
+                    }
+                    LocalFree(protSd);
+                    CHECK(copiedExe);
+
+                    bool protCheckOk = false;
+                    ctx.run([&] {
+                        HANDLE hP = fileio::nt::openPathNoReparse(
+                            protExe, FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, false);
+                        if (hP != INVALID_HANDLE_VALUE) {
+                            protCheckOk = jlh::sendto::detail::isExecutablePathProtected(protExe, hP);
+                            CloseHandle(hP);
+                        }
+                    });
+                    CHECK(protCheckOk);
+
+                    // Create Admin-only file AND normal user-readable file.
+                    const std::wstring adminFile = root + L"\\admin-only-secret.txt";
+                    const std::wstring okFile = root + L"\\medium-ok.txt";
+                    const std::wstring outFile = root + L"\\medium-received.txt";
+                    PSECURITY_DESCRIPTOR adminSd = nullptr;
+                    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                              L"D:P(A;;FA;;;BA)(A;;FA;;;SY)", SDDL_REVISION_1, &adminSd, nullptr) != FALSE);
+                    SECURITY_ATTRIBUTES adminSa{sizeof(adminSa), adminSd, FALSE};
+                    HANDLE hAdm = CreateFileW(fileio::longPath(adminFile).c_str(), GENERIC_WRITE, 0, &adminSa,
+                                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    LocalFree(adminSd);
+                    CHECK(hAdm != INVALID_HANDLE_VALUE);
+                    if (hAdm != INVALID_HANDLE_VALUE) {
+                        const char secretText[] = "admin-secret";
+                        DWORD wrote = 0;
+                        WriteFile(hAdm, secretText, DWORD(sizeof(secretText) - 1), &wrote, nullptr);
+                        CloseHandle(hAdm);
+                    }
+                    CHECK(readTextFile(adminFile) == "admin-secret");
+                    CHECK(writeTextFile(okFile, "medium-il-allowed-body"));
+
+                    // Spawn High-IL server from the protected binary.
+                    const std::wstring boundaryTag = fileio::nt::randomTransferFolderName();
+                    const std::wstring boundaryPipe = L"\\\\.\\pipe\\JerisLinkHost.SendTo.Boundary." + boundaryTag;
+                    const std::wstring readyEvName = L"Local\\JerisLinkTestPipeReady." + boundaryTag;
+                    HANDLE hReady = CreateEventW(nullptr, TRUE, FALSE, readyEvName.c_str());
+                    CHECK(hReady != nullptr);
+
+                    std::wstring srvCmd = L"\"" + protExe + L"\" --pipe-server-test \"" + boundaryPipe + L"\" \"" +
+                                          readyEvName + L"\" \"" + outFile + L"\"";
+                    STARTUPINFOW srvSi{};
+                    srvSi.cb = sizeof(srvSi);
+                    PROCESS_INFORMATION srvPi{};
+                    CHECK(CreateProcessW(protExe.c_str(), srvCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                         nullptr, nullptr, &srvSi, &srvPi) != FALSE);
+                    CHECK(WaitForSingleObject(hReady, 10000) == WAIT_OBJECT_0);
+
+                    // Build a real Medium-IL restricted primary token (Administrators disabled).
+                    LUID quotaLuid{};
+                    if (LookupPrivilegeValueW(nullptr, SE_INCREASE_QUOTA_NAME, &quotaLuid)) {
+                        TOKEN_PRIVILEGES tp{};
+                        tp.PrivilegeCount = 1;
+                        tp.Privileges[0].Luid = quotaLuid;
+                        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                        AdjustTokenPrivileges(procTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+                    }
+                    BYTE adminSidBuf[SECURITY_MAX_SID_SIZE]{};
+                    DWORD adminSidSz = sizeof(adminSidBuf);
+                    CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSidBuf, &adminSidSz));
+                    SID_AND_ATTRIBUTES disableSid{};
+                    disableSid.Sid = adminSidBuf;
+                    HANDLE restricted = nullptr;
+                    CHECK(CreateRestrictedToken(procTok, DISABLE_MAX_PRIVILEGE, 1, &disableSid, 0, nullptr, 0, nullptr,
+                                                &restricted) &&
+                          restricted);
+                    if (restricted) {
+                        SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+                        PSID medSid = nullptr;
+                        CHECK(AllocateAndInitializeSid(&mlAuth, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0,
+                                                       &medSid) &&
+                              medSid);
+                        if (medSid) {
+                            const DWORD tmlBytes = DWORD(sizeof(TOKEN_MANDATORY_LABEL) + GetLengthSid(medSid));
+                            std::vector<uint8_t> tmlBuf(tmlBytes, 0);
+                            auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(tmlBuf.data());
+                            tml->Label.Attributes = SE_GROUP_INTEGRITY;
+                            tml->Label.Sid = medSid;
+                            CHECK(SetTokenInformation(restricted, TokenIntegrityLevel, tml, tmlBytes) != FALSE);
+                            FreeSid(medSid);
+                        }
+                        std::wstring cliCmd = L"\"" + protExe + L"\" --pipe-client-test \"" + boundaryPipe + L"\" \"" +
+                                              adminFile + L"\" \"" + okFile + L"\"";
+                        STARTUPINFOW cliSi{};
+                        cliSi.cb = sizeof(cliSi);
+                        PROCESS_INFORMATION cliPi{};
+                        const BOOL cliStarted =
+                            CreateProcessAsUserW(restricted, protExe.c_str(), cliCmd.data(), nullptr, nullptr, FALSE,
+                                                 CREATE_NO_WINDOW, nullptr, nullptr, &cliSi, &cliPi);
+                        if (!cliStarted) {
+                            std::printf("  CreateProcessAsUserW failed err=%lu\n", (unsigned long)GetLastError());
+                        }
+                        CHECK(cliStarted != FALSE);
+                        if (cliStarted) {
+                            CHECK(WaitForSingleObject(cliPi.hProcess, 15000) == WAIT_OBJECT_0);
+                            DWORD cliExit = 999;
+                            GetExitCodeProcess(cliPi.hProcess, &cliExit);
+                            if (cliExit != 0) {
+                                std::printf("  medium-il client exited with code=%lu\n", (unsigned long)cliExit);
+                            }
+                            CHECK(cliExit == 0);
+                            CloseHandle(cliPi.hThread);
+                            CloseHandle(cliPi.hProcess);
+                        }
+                        CloseHandle(restricted);
+                    }
+                    if (srvPi.hProcess) {
+                        CHECK(WaitForSingleObject(srvPi.hProcess, 15000) == WAIT_OBJECT_0);
+                        DWORD srvExit = 999;
+                        GetExitCodeProcess(srvPi.hProcess, &srvExit);
+                        CHECK(srvExit == 0);
+                        CloseHandle(srvPi.hThread);
+                        CloseHandle(srvPi.hProcess);
+                    }
+                    if (hReady) CloseHandle(hReady);
+                    CHECK(readTextFile(outFile) == "medium-il-allowed-body");
                 }
                 CloseHandle(procTok);
             }
@@ -1850,7 +2263,9 @@ void testLoopbackAllChannels() {
         testFrameTimeoutMs.store(2000);
     }
 
-    // (d3) Point 5: Mid-commit clipboard takeover test over real loopback + CommitGate!
+    // (d3) R2 Point 3: Hung clipboard I/O MUST NOT block SessionBroker takeover
+    //      or policy revocation, and the revoked session MUST NOT clobber the
+    //      new session's clipboard when its blocked call later unblocks!
     {
         SOCKET cb = connectLoopback(port);
         auth::SessionId dummy{};
@@ -1858,47 +2273,56 @@ void testLoopbackAllChannels() {
         CHECK(sendMrc1(cb, kMsgClipboardHello, {}));
 
         std::promise<void> inClipWrite;
+        std::promise<void> allowClipUnblock;
+        auto allowClipFuture = allowClipUnblock.get_future();
         std::atomic<bool> hookedOnce{false};
-        std::atomic<bool> takeoverDoneDuringWrite{false};
-        std::atomic<bool> takeoverDone{false};
         clip.onWriteForTest = [&] {
             if (!hookedOnce.exchange(true)) {
                 inClipWrite.set_value();
-                Sleep(120);
-                if (takeoverDone.load()) takeoverDoneDuringWrite.store(true);
+                // Simulate hung Win32 clipboard call: wait until takeover +
+                // new session's clipboard write finish! Would deadlock if
+                // SessionBroker::onVoid() blocked on clipboard I/O.
+                CHECK(allowClipFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
             }
         };
 
-        // Send frame 1 (enters writeTextUtf8 inside CommitGate) followed immediately by frame 2.
-        CHECK(sendMrc1(cb, kMsgClipboardText, bytesOf("first-before-takeover")));
+        CHECK(sendMrc1(cb, kMsgClipboardText, bytesOf("stale-hung-must-not-write")));
         CHECK(sendMrc1(cb, kMsgClipboardText, bytesOf("second-must-not-write")));
 
         SOCKET newCtl = connectLoopback(port);
         CHECK(newCtl != INVALID_SOCKET);
         auth::SessionId newSid{};
         inClipWrite.get_future().wait();
+        // Takeover completes IMMEDIATELY while old clipboard write is hung!
         CHECK(clientAuth(newCtl, secret->key, auth::Channel::Control, std::nullopt, newSid));
-        takeoverDone.store(true);
-        // Once new Control AUTH_OK arrived, the old clipboard session's in-flight write
-        // already finished and its second frame must NEVER overwrite the clipboard.
         clip.onWriteForTest = nullptr;
-        CHECK(!takeoverDoneDuringWrite.load());
-        const int writesRightAfterTakeover = clip.writes.load();
-        Sleep(100);
-        CHECK(clip.writes.load() == writesRightAfterTakeover);
-        CHECK(clip.readTextUtf8() == "first-before-takeover");
+        // New session writes to the clipboard before old session even unblocks.
+        CHECK(clip.writeTextUtf8("from-new-session").has_value());
+        const int writesAfterNew = clip.writes.load();
+        // Unblock the old hung clipboard session: it MUST see !isLive() and drop both frames!
+        allowClipUnblock.set_value();
+        Sleep(120);
+        CHECK(clip.writes.load() == writesAfterNew);
+        CHECK(clip.readTextUtf8() == "from-new-session");
 
         closesocket(cb);
         closesocket(newCtl);
     }
 
-    // (e) Send to shortcut install, inspect via IShellLinkW, and uninstall.
+    // (e) R2 Point 2: Send to shortcut install via verified open directory
+    //     handle (IPersistStream + handle-relative temp+rename):
+    //     (1) Normal install + overwrite + IShellLinkW verification + uninstall.
+    //     (2) Mid-install directory swap -> junction to victim: shortcut lands
+    //         ONLY in the originally verified directory handle, NEVER victim!
     {
         const std::wstring sendToDir = root + L"\\fake-sendto";
         const std::wstring fakeExe = root + L"\\JerisLinkHost.exe";
         CHECK(writeTextFile(fakeExe, "stub"));
         CHECK(jlh::sendto::installSendToShortcut(ctx, fakeExe, sendToDir));
         const std::wstring lnk = sendToDir + L"\\JerisLink.lnk";
+        CHECK(pathExists(lnk));
+        // Reinstalling over an existing plain shortcut also succeeds cleanly.
+        CHECK(jlh::sendto::installSendToShortcut(ctx, fakeExe, sendToDir));
         CHECK(pathExists(lnk));
 
         // Verify shortcut target and arguments through IShellLinkW.
@@ -1926,6 +2350,20 @@ void testLoopbackAllChannels() {
 
         CHECK(jlh::sendto::uninstallSendToShortcut(ctx, sendToDir));
         CHECK(!pathExists(lnk));
+
+        // Mid-install path swap test: rename sendToDir to sendToMoved and put a
+        // junction at sendToDir -> victim right before publish.
+        const std::wstring swapSendTo = root + L"\\swap-sendto";
+        const std::wstring swapMoved = root + L"\\swap-sendto-moved";
+        const std::wstring swapVictim = root + L"\\swap-sendto-victim";
+        CreateDirectoryW(swapSendTo.c_str(), nullptr);
+        CreateDirectoryW(swapVictim.c_str(), nullptr);
+        CHECK(jlh::sendto::installSendToShortcut(ctx, fakeExe, swapSendTo, [&] {
+            CHECK(MoveFileW(swapSendTo.c_str(), swapMoved.c_str()) != FALSE);
+            CHECK(createJunction(swapSendTo, swapVictim));
+        }));
+        CHECK(!pathExists(swapVictim + L"\\JerisLink.lnk"));
+        CHECK(pathExists(swapMoved + L"\\JerisLink.lnk"));
     }
 
     closesocket(ctl);
@@ -1939,9 +2377,125 @@ void testLoopbackAllChannels() {
     ctx.run([&] { fileio::nt::removeTreeNoFollow(root); });
 }
 
+// Child helper: runs a real High-IL HostSendToServer from a protected binary
+// directory for the Medium-IL -> High-IL cross-process boundary test.
+int runPipeServerChild(const std::wstring& pipeName, const std::wstring& readyEvName, const std::wstring& outFile) {
+    win::DevUserContext devCtx;
+    UserPaths paths;
+    if (devCtx.resolvePaths(paths) != UserContextStatus::Ok) return 2;
+    HANDLE doneEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!doneEv) return 3;
+
+    jlh::sendto::HostSendToServer srv;
+    const bool ok = srv.startWithHandles(
+        pipeName, paths.userSid, paths.sessionId,
+        [&](DWORD clientPid, const std::vector<jlh::sendto::ClientHandleItem>& items) -> jlh::sendto::HostReply {
+            std::shared_ptr<filexfer::PushJob> job;
+            const auto prep = jlh::sendto::preparePushJobFromClientHandles(devCtx, clientPid, paths.userSid,
+                                                                           paths.sessionId, items, job);
+            if (prep != jlh::sendto::HostReply::Started || !job || job->files.empty()) return prep;
+            std::string body(size_t(job->files[0].size), '\0');
+            DWORD got = 0;
+            if (!body.empty() &&
+                (!ReadFile(job->files[0].handle, body.data(), DWORD(body.size()), &got, nullptr) ||
+                 got != body.size())) {
+                return jlh::sendto::HostReply::Failed;
+            }
+            if (!writeTextFile(outFile, body)) return jlh::sendto::HostReply::Failed;
+            SetEvent(doneEv);
+            return jlh::sendto::HostReply::Started;
+        });
+    if (!ok) {
+        CloseHandle(doneEv);
+        return 4;
+    }
+    HANDLE hReady = OpenEventW(EVENT_MODIFY_STATE, FALSE, readyEvName.c_str());
+    if (hReady) {
+        SetEvent(hReady);
+        CloseHandle(hReady);
+    }
+    const DWORD wait = WaitForSingleObject(doneEv, 15000);
+    Sleep(250);  // allow client to read JHR1 reply cleanly before closing pipe
+    srv.stop();
+    CloseHandle(doneEv);
+    return wait == WAIT_OBJECT_0 ? 0 : 5;
+}
+
+// Child helper: runs under a real Medium-IL restricted token (Administrators
+// disabled) and exercises default production ServerTrustPolicy{} against the
+// High-IL server across a real process boundary.
+int runPipeClientChild(const std::wstring& pipeName, const std::wstring& adminFile, const std::wstring& okFile) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) || !tok) return 10;
+    const bool elevated = jlh::sendto::detail::isTokenElevatedOrHigh(tok);
+    CloseHandle(tok);
+    if (elevated) return 11;  // MUST be genuinely non-elevated Medium IL!
+
+    // (1) Narrowed pipe DACL refuses WRITE_DAC and FILE_CREATE_PIPE_INSTANCE.
+    HANDLE hWdac = CreateFileW(pipeName.c_str(), WRITE_DAC, 0, nullptr, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (hWdac != INVALID_HANDLE_VALUE) {
+        CloseHandle(hWdac);
+        return 12;
+    }
+    HANDLE hInst = CreateFileW(pipeName.c_str(), FILE_CREATE_PIPE_INSTANCE, 0, nullptr, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (hInst != INVALID_HANDLE_VALUE) {
+        CloseHandle(hInst);
+        return 13;
+    }
+
+    // (2) Admin-only file cannot be opened by non-elevated client -> Failed!
+    const auto adminReply = jlh::sendto::sendHostItems(pipeName, {adminFile}, 5000);
+    if (adminReply != jlh::sendto::HostReply::Failed) return 14;
+
+    // (3) Raw legacy JLS1 path-only request for adminFile is refused (BadRequest)!
+    {
+        HANDLE hp = CreateFileW(pipeName.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+                                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (hp == INVALID_HANDLE_VALUE) return 15;
+        if (!jlh::sendto::detail::hostServerIsTrusted(hp)) {
+            CloseHandle(hp);
+            return 16;
+        }
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        SetNamedPipeHandleState(hp, &mode, nullptr, nullptr);
+        const auto legacy = jl::sendto::encodeRequest({adminFile});
+        DWORD wrote = 0, got = 0;
+        uint8_t rbuf[16]{};
+        const BOOL ok = WriteFile(hp, legacy.data(), DWORD(legacy.size()), &wrote, nullptr) &&
+                        ReadFile(hp, rbuf, sizeof(rbuf), &got, nullptr);
+        CloseHandle(hp);
+        jlh::sendto::HostReply r = jlh::sendto::HostReply::Failed;
+        if (!ok || !jlh::sendto::decodeHostReply(rbuf, got, r) || r != jlh::sendto::HostReply::BadRequest) return 17;
+    }
+
+    // (4) User-readable file succeeds under default production ServerTrustPolicy{}
+    //     (verifying WTS exact pUserSid + FILE_ID_INFO + protected exe + JLH2)!
+    const auto okReply = jlh::sendto::sendHostItems(pipeName, {okFile}, 5000);
+    if (okReply != jlh::sendto::HostReply::Started) return 20 + int(okReply);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv) {
+        if (wargc == 5 && std::wstring(wargv[1]) == L"--pipe-server-test") {
+            const int rc = runPipeServerChild(wargv[2], wargv[3], wargv[4]);
+            LocalFree(wargv);
+            return rc;
+        }
+        if (wargc == 5 && std::wstring(wargv[1]) == L"--pipe-client-test") {
+            const int rc = runPipeClientChild(wargv[2], wargv[3], wargv[4]);
+            LocalFree(wargv);
+            return rc;
+        }
+        LocalFree(wargv);
+    }
+
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     WSADATA wsa{};

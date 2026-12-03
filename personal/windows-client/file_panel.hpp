@@ -30,22 +30,35 @@ inline Host hostFromCaps(bool answered, bool capable, uint16_t caps) {
 }
 
 // The last Windows->Mac transfer of this session.
-enum class LastKind { None, Done, Failed, Cancelled, MacPermission };
+enum class LastKind { None, Done, Partial, Failed, Cancelled, MacPermission };
 struct Last {
     LastKind kind = LastKind::None;
     bool send = false;    // a drop (purpose=send), else a Cmd+V paste
-    uint64_t files = 0;
+    uint64_t files = 0;   // landed files (Done/Partial) or total files
+    uint64_t totalFiles = 0;
 };
 
-inline Last lastFrom(int state, bool send, uint8_t hostStatus, uint64_t files) {
+inline Last lastFrom(int state, bool send, uint8_t hostStatus, uint64_t files, uint64_t landedFiles = 0) {
     // state: FileSession::UploadState (2 Done, 3 Failed, 4 Cancelled).
     Last l;
     l.send = send;
     l.files = files;
-    if (state == 2) l.kind = LastKind::Done;
-    else if (state == 4) l.kind = LastKind::Cancelled;
-    else if (state == 3) l.kind = hostStatus == jl::file::status::kMacPermission ? LastKind::MacPermission
-                                                                                 : LastKind::Failed;
+    l.totalFiles = files;
+    if (state == 2) {
+        l.kind = LastKind::Done;
+        if (landedFiles > 0) l.files = landedFiles;
+    } else if (state == 4) {
+        l.kind = LastKind::Cancelled;
+    } else if (state == 3) {
+        if (hostStatus == jl::file::status::kMacPermission) {
+            l.kind = LastKind::MacPermission;
+        } else if (send && landedFiles > 0) {
+            l.kind = LastKind::Partial;
+            l.files = landedFiles;
+        } else {
+            l.kind = LastKind::Failed;
+        }
+    }
     return l;
 }
 
@@ -125,6 +138,9 @@ inline std::string lastLine(const Last& l) {
     const std::string n = jl::fileup::plural(l.files, "file", "files");
     switch (l.kind) {
     case LastKind::Done: return l.send ? "Last: " + n + " sent to the Mac" : "Last: " + n + " pasted in Finder";
+    case LastKind::Partial:
+        return l.totalFiles > l.files ? "Last: " + n + " of " + std::to_string(l.totalFiles) + " saved; transfer failed"
+                                      : "Last: " + n + " saved; transfer failed";
     case LastKind::Failed: return l.send ? "Last: sending to the Mac failed" : "Last: paste to the Mac failed";
     case LastKind::Cancelled: return "Last: cancelled";
     case LastKind::MacPermission: return "Last: the Mac asked for access. Click Allow there, then drop again.";
@@ -145,6 +161,11 @@ inline std::string dropDone(uint64_t files) {
 inline std::string dropMacPermission() {
     return "Allow JerisLink on the Mac to use Downloads, then drop again";
 }
+inline std::string dropPartial(uint64_t landed, uint64_t total) {
+    const std::string n = jl::fileup::plural(landed, "file", "files");
+    return total > landed ? "Partially sent: " + n + " of " + std::to_string(total) + " saved; check folder"
+                          : "Partially sent: " + n + " saved; check folder";
+}
 inline std::string dropFailed() { return "Sending to the Mac failed"; }
 
 enum class Button { None, Cancel, OpenFolder };
@@ -160,7 +181,10 @@ struct State {
 inline std::vector<Button> buttons(const State& s) {
     std::vector<Button> b;
     if (s.uploadRunning) b.push_back(Button::Cancel);
-    if (s.host == Host::Full && s.last.send && s.last.kind == LastKind::Done) b.push_back(Button::OpenFolder);
+    if (s.host == Host::Full && s.last.send &&
+        (s.last.kind == LastKind::Done || s.last.kind == LastKind::Partial)) {
+        b.push_back(Button::OpenFolder);
+    }
     return b;
 }
 

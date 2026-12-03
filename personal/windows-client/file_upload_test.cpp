@@ -414,6 +414,31 @@ void windowsHostCtrlV() {
                "win-host superseded: file paste dropped");
     }
     {
+        // Alt (and/or Win) held while Windows-host upload finishes: lift before
+        // replaying Ctrl+V and restore afterwards so Ctrl+V is never corrupted.
+        PasteGate g;
+        g.setWindowsHost(true);
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, yes);
+        expect(r.startUpload && g.holding(), "win-host alt-held: Ctrl+V starts upload");
+        r = g.filter({D(kAlt)}, 100, yes);
+        expectEvents(r.events, {D(kAlt)}, "win-host alt-held: Alt down passes");
+        auto f = g.finish(true, 200);
+        expect(f.outcome == PasteGate::Outcome::Paste, "win-host alt-held: completes -> Paste");
+        expectEvents(f.events, {U(kAlt), D(kCtrl), D(V), U(V), U(kCtrl), D(kAlt)},
+                     "win-host alt-held: lifts Alt before Ctrl+V and restores Alt after");
+
+        // Both Win and Alt held while Ctrl stays down.
+        PasteGate g2;
+        g2.setWindowsHost(true);
+        r = g2.filter({D(kCtrl), D(V), U(V)}, 0, yes);
+        expect(r.startUpload && g2.holding(), "win-host win+alt-held: Ctrl+V starts upload");
+        g2.filter({D(kWin), D(kAlt)}, 50, yes);
+        f = g2.finish(true, 150);
+        expect(f.outcome == PasteGate::Outcome::Paste, "win-host win+alt-held: completes -> Paste");
+        expectEvents(f.events, {U(kWin), U(kAlt), D(V), U(V), D(kAlt), D(kWin)},
+                     "win-host win+alt-held: lifts Win+Alt around V and restores both");
+    }
+    {
         // Live switch Windows -> Mac host.
         PasteGate g;
         g.setWindowsHost(true);

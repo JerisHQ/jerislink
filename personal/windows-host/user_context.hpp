@@ -72,6 +72,22 @@ struct UserPaths {
     uint32_t sessionId = 0;           // interactive logon session ID
 };
 
+// Optional pre-launch verification passed to UserContext::openFolderGuarded so
+// session liveness and destination directory identity (no reparse points,
+// matching FILE_ID_INFO, pinned open handle across Explorer handoff) are
+// re-verified right before launching Explorer.
+struct OpenFolderGuard {
+    std::function<bool()> isLive;
+#ifdef _WIN32
+    // Runs inside verified UserContext on the launching thread right before
+    // Explorer handoff. Opens and verifies the destination directory, writes
+    // the canonical path to `resolvedPath`, and returns the open directory
+    // HANDLE (kept open until Explorer handoff finishes; INVALID_HANDLE_VALUE
+    // refuses launch).
+    std::function<HANDLE(const std::wstring& folder, std::wstring& resolvedPath)> verifyAndPinDir;
+#endif
+};
+
 // Abstract user-context layer shared by H5 (DevUserContext) and H7 (TokenUserContext).
 class UserContext {
 public:
@@ -88,6 +104,34 @@ public:
     // Opens a received folder in Explorer under the logged-in user's context
     // (never as SYSTEM).
     virtual UserContextStatus openFolder(const std::wstring& folder) = 0;
+
+    // Opens a received folder in Explorer after verifying `guard` (session
+    // liveness + pinned verified directory handle) immediately before handoff.
+    virtual UserContextStatus openFolderGuarded(const std::wstring& folder, const OpenFolderGuard& guard) {
+        if (guard.isLive && !guard.isLive()) return UserContextStatus::LaunchFailed;
+#ifdef _WIN32
+        std::wstring launchPath = folder;
+        HANDLE hPin = INVALID_HANDLE_VALUE;
+        if (guard.verifyAndPinDir) {
+            const UserContextStatus vs = run([&] { hPin = guard.verifyAndPinDir(folder, launchPath); });
+            if (vs != UserContextStatus::Ok) {
+                if (hPin != INVALID_HANDLE_VALUE) CloseHandle(hPin);
+                return vs;
+            }
+            if (hPin == INVALID_HANDLE_VALUE) return UserContextStatus::LaunchFailed;
+        }
+        struct PinCloser {
+            HANDLE h;
+            ~PinCloser() {
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            }
+        } pinClose{hPin};
+        if (guard.isLive && !guard.isLive()) return UserContextStatus::LaunchFailed;
+        return openFolder(launchPath);
+#else
+        return openFolder(folder);
+#endif
+    }
 
     // Defense-in-depth invariant: true ONLY while this thread is actively
     // inside a verified UserContext::run() scope.
@@ -232,7 +276,12 @@ public:
     }
 
     UserContextStatus openFolder(const std::wstring& folder) override {
+        return openFolderGuarded(folder, {});
+    }
+
+    UserContextStatus openFolderGuarded(const std::wstring& folder, const OpenFolderGuard& guard) override {
         if (folder.empty()) return UserContextStatus::LaunchFailed;
+        if (guard.isLive && !guard.isLive()) return UserContextStatus::LaunchFailed;
         if (!ops_.acquireImpersonationToken || !ops_.isDisallowedAccount || !ops_.closeToken ||
             !ops_.openFolderWithToken) {
             return UserContextStatus::TokenCheckFailed;
@@ -251,7 +300,29 @@ public:
             }
         } holder{ops_, tok};
         if (ops_.isDisallowedAccount(tok)) return UserContextStatus::RefusedSystem;
+#ifdef _WIN32
+        std::wstring launchPath = folder;
+        HANDLE hPin = INVALID_HANDLE_VALUE;
+        if (guard.verifyAndPinDir) {
+            const UserContextStatus vs = run([&] { hPin = guard.verifyAndPinDir(folder, launchPath); });
+            if (vs != UserContextStatus::Ok) {
+                if (hPin != INVALID_HANDLE_VALUE) CloseHandle(hPin);
+                return vs;
+            }
+            if (hPin == INVALID_HANDLE_VALUE) return UserContextStatus::LaunchFailed;
+        }
+        struct PinCloser {
+            HANDLE h;
+            ~PinCloser() {
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            }
+        } pinClose{hPin};
+        if (guard.isLive && !guard.isLive()) return UserContextStatus::LaunchFailed;
+        return ops_.openFolderWithToken(tok, launchPath);
+#else
+        if (guard.isLive && !guard.isLive()) return UserContextStatus::LaunchFailed;
         return ops_.openFolderWithToken(tok, folder);
+#endif
     }
 
 private:
@@ -347,6 +418,13 @@ inline bool isSafeFolderPathForExplorer(const std::wstring& folder) {
 // running as SYSTEM or another service account.
 class DevUserContext final : public UserContext {
 public:
+    // Optional launcher hook for tests so DevUserContext's STA thread,
+    // verifyAndPinDir handle pinning, and pre-launch isLive check can be
+    // verified without spawning Explorer windows on headless CI.
+    using FolderLauncher = std::function<bool(const std::wstring& canonicalPath, HANDLE pinnedDir)>;
+
+    void setFolderLauncherForTest(FolderLauncher fn) { launcher_ = std::move(fn); }
+
     UserContextStatus run(const std::function<void()>& fn) override {
         if (!fn) return UserContextStatus::Ok;
         HANDLE tok = nullptr;
@@ -368,22 +446,93 @@ public:
     }
 
     UserContextStatus openFolder(const std::wstring& folder) override {
+        return openFolderGuarded(folder, {});
+    }
+
+    UserContextStatus openFolderGuarded(const std::wstring& folder, const OpenFolderGuard& guard) override {
         if (!isSafeFolderPathForExplorer(folder)) return UserContextStatus::LaunchFailed;
-        // Verify non-SYSTEM synchronously before spawning the short STA shell thread.
+        if (guard.isLive && !guard.isLive()) return UserContextStatus::LaunchFailed;
         const UserContextStatus check = run([] {});
         if (check != UserContextStatus::Ok) return check;
-        std::thread([folder] {
+
+        UserContextStatus result = UserContextStatus::LaunchFailed;
+        const FolderLauncher launcher = launcher_;
+        // Join the short STA helper thread instead of detaching so session
+        // liveness and directory identity are re-verified right before
+        // ShellExecuteW while the verified directory handle stays pinned open.
+        std::thread([&] {
             HANDLE tok = nullptr;
-            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+                result = UserContextStatus::TokenCheckFailed;
+                return;
+            }
             const bool disallowed = isDisallowedTokenAccount(tok);
             CloseHandle(tok);
-            if (disallowed) return;
+            if (disallowed) {
+                result = UserContextStatus::RefusedSystem;
+                return;
+            }
+            ScopeMark mark;
+            if (guard.isLive && !guard.isLive()) {
+                result = UserContextStatus::LaunchFailed;
+                return;
+            }
+            std::wstring launchPath = folder;
+            HANDLE hPin = INVALID_HANDLE_VALUE;
+            if (guard.verifyAndPinDir) {
+                hPin = guard.verifyAndPinDir(folder, launchPath);
+                if (hPin == INVALID_HANDLE_VALUE) {
+                    result = UserContextStatus::LaunchFailed;
+                    return;
+                }
+            } else {
+                hPin = CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (hPin == INVALID_HANDLE_VALUE) {
+                    result = UserContextStatus::LaunchFailed;
+                    return;
+                }
+                FILE_BASIC_INFO bi{};
+                if (!GetFileInformationByHandleEx(hPin, FileBasicInfo, &bi, sizeof(bi)) ||
+                    (bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                    (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    CloseHandle(hPin);
+                    result = UserContextStatus::LaunchFailed;
+                    return;
+                }
+            }
+            struct PinCloser {
+                HANDLE h;
+                ~PinCloser() {
+                    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                }
+            } pinClose{hPin};
+            if (!isSafeFolderPathForExplorer(launchPath)) {
+                result = UserContextStatus::LaunchFailed;
+                return;
+            }
+            if (guard.isLive && !guard.isLive()) {
+                result = UserContextStatus::LaunchFailed;
+                return;
+            }
             const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            bool launched = false;
+            if (launcher) {
+                launched = launcher(launchPath, hPin);
+            } else {
+                const HINSTANCE ret =
+                    ShellExecuteW(nullptr, L"open", launchPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                launched = reinterpret_cast<INT_PTR>(ret) > 32;
+            }
             if (SUCCEEDED(hr)) CoUninitialize();
-        }).detach();
-        return UserContextStatus::Ok;
+            result = launched ? UserContextStatus::Ok : UserContextStatus::LaunchFailed;
+        }).join();
+        return result;
     }
+
+private:
+    FolderLauncher launcher_;
 };
 
 // H7-ready TokenOps backed by WTSGetActiveConsoleSessionId + WTSQueryUserToken

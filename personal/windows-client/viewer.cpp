@@ -3984,6 +3984,10 @@ static void onFileSendDone(const FileSession::UploadProgress& p) {
     } else if (p.hostStatus == jl::file::status::kMacPermission) {
         fileChipNotice(fp::dropMacPermission(), true, 10000);
         logLine("file.drop=mac_permission");
+    } else if (p.filesOk > 0) {
+        fileChipNotice(fp::dropPartial(p.filesOk, p.files), true, 8000);
+        logLine("file.drop=partial status=" + std::to_string(p.hostStatus) +
+                " files_ok=" + std::to_string(p.filesOk));
     } else {
         fileChipNotice(fp::dropFailed(), true, 6000);
         logLine("file.drop=failed status=" + std::to_string(p.hostStatus));
@@ -3994,7 +3998,7 @@ static void onFileSendDone(const FileSession::UploadProgress& p) {
 static void onFileUploadDone() {
     const auto p = gFileSession ? gFileSession->uploadProgress() : FileSession::UploadProgress{};
     const bool send = p.purpose == FileSession::Purpose::Send;
-    gLastUpload = fp::lastFrom(static_cast<int>(p.state), send, p.hostStatus, p.filesOk ? p.filesOk : p.files);
+    gLastUpload = fp::lastFrom(static_cast<int>(p.state), send, p.hostStatus, p.files, p.filesOk);
     if (gFilePanel) InvalidateRect(gFilePanel, nullptr, FALSE);
     if (send) {
         onFileSendDone(p);

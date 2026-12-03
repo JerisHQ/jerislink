@@ -141,12 +141,15 @@ public:
         }
         f.outcome = Outcome::Paste;
         if (windowsHost_) {
-            // Plain Ctrl+V on the Windows host.
+            // Plain Ctrl+V on the Windows host: lift held Win/Alt first and
+            // put them back afterwards so Ctrl+V is never corrupted by Alt.
             if (cmd_) f.events.push_back({false, keymap::kWin});
+            if (alt_) f.events.push_back({false, keymap::kAlt});
             if (!ctrl_) f.events.push_back({true, keymap::kCtrl});
             f.events.push_back({true, kKeyV});
             f.events.push_back({false, kKeyV});
             if (!ctrl_) f.events.push_back({false, keymap::kCtrl});
+            if (alt_) f.events.push_back({true, keymap::kAlt});
             if (cmd_) f.events.push_back({true, keymap::kWin});
         } else {
             // Plain Cmd+V on the Mac: lift a held Control first (Mac preset

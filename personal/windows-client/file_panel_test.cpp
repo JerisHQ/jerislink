@@ -105,12 +105,22 @@ void texts() {
            "last: mac_permission is its own outcome");
     expect(lastLine(lastFrom(3, true, jl::file::status::kMacPermission, 1)).find("Allow") != std::string::npos,
            "last: mac_permission says click Allow");
+    const Last partial1 = lastFrom(3, true, jl::file::status::kFailed, 3, 1);
+    expect(partial1.kind == LastKind::Partial && partial1.files == 1 && partial1.totalFiles == 3,
+           "last: failed send with files_ok > 0 is Partial");
+    expectEq(lastLine(partial1), "Last: 1 file of 3 saved; transfer failed", "last: partial 1 of 3 text");
+    expectEq(lastLine(lastFrom(3, true, jl::file::status::kFailed, 3, 2)), "Last: 2 files of 3 saved; transfer failed",
+             "last: partial 2 of 3 text");
+    expect(lastFrom(3, false, jl::file::status::kFailed, 3, 1).kind == LastKind::Failed,
+           "last: failed paste stays Failed even if landedFiles nonzero");
 
     expect(dropRefused(Host::Full, true).find("already running") != std::string::npos, "drop: busy");
     expectEq(dropRefused(Host::PasteOnly, false), "Update JerisLink on the Mac to drag files onto this window",
              "drop: F3 host asks for an update");
     expect(dropRefused(Host::None, false).find("no file transfer") != std::string::npos, "drop: old host");
     expectEq(dropDone(2), "Sent 2 files to the Mac \xC2\xB7 Finder shows them", "drop: done");
+    expectEq(dropPartial(1, 3), "Partially sent: 1 file of 3 saved; check folder", "drop: partial 1 of 3");
+    expectEq(dropPartial(2, 2), "Partially sent: 2 files saved; check folder", "drop: partial equal count");
     expectEq(dropMacPermission(), "Allow JerisLink on the Mac to use Downloads, then drop again", "drop: mac permission");
 }
 
@@ -126,8 +136,11 @@ void buttonSets() {
     s.last = lastFrom(2, false, 0, 3);
     expect(buttons(s).empty(), "buttons: no Open folder after a paste");
     s.last = lastFrom(3, true, jl::file::status::kFailed, 3);
-    expect(buttons(s).empty(), "buttons: no Open folder after a failed drop");
+    expect(buttons(s).empty(), "buttons: no Open folder after a failed drop with 0 landed");
+    s.last = lastFrom(3, true, jl::file::status::kFailed, 3, 1);
+    expect(buttons(s) == std::vector<Button>{Button::OpenFolder}, "buttons: Open folder after a partial drop");
     s.host = Host::PasteOnly;
+    expect(buttons(s).empty(), "buttons: no Open folder on partial drop without reveal");
     s.last = lastFrom(2, true, 0, 3);
     expect(buttons(s).empty(), "buttons: no Open folder without reveal");
     s.host = Host::Full;

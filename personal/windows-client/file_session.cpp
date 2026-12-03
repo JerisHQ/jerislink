@@ -787,15 +787,17 @@ std::string FileSession::runUpload(SOCKET s) {
     }
     if (!hostResult) { finish(UploadState::Failed, "failed:no_result"); return "no_result"; }
     upHostStatus_ = hostStatus;
+    upFilesOk_ = filesOk;
     if (hostStatus == status::kOk) {
         upCommitted_ = total;
-        upFilesOk_ = filesOk;
         if (send) lastSend_ = transfer;
         finish(UploadState::Done, "ok files_ok=" + std::to_string(filesOk));
     } else if (hostStatus == status::kCancelled) {
         finish(UploadState::Cancelled, "cancelled");
     } else {
-        finish(UploadState::Failed, std::string("failed:") + statusName(hostStatus));
+        if (send && filesOk > 0) lastSend_ = transfer;
+        finish(UploadState::Failed,
+               std::string("failed:") + statusName(hostStatus) + " files_ok=" + std::to_string(filesOk));
     }
     return "";
 }

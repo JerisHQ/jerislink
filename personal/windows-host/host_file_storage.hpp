@@ -448,9 +448,10 @@ inline HANDLE openForRenameAt(HANDLE parentDir, const std::wstring& leaf) {
 }
 
 // Atomically renames `hItem` (opened with DELETE) into `destDir` under `leafName`
-// without overwriting any existing entry, using NtSetInformationFile so a
-// non-null RootDirectory handle is always honored by the kernel.
-inline bool renameIntoDirNoReplace(HANDLE hItem, HANDLE destDir, const std::wstring& leafName, DWORD* win32Err = nullptr) {
+// using NtSetInformationFile so a non-null RootDirectory handle is always
+// honored by the kernel.
+inline bool renameIntoDir(HANDLE hItem, HANDLE destDir, const std::wstring& leafName, bool replaceIfExists,
+                          DWORD* win32Err = nullptr) {
     if (!UserContext::currentThreadInUserContext()) {
         if (win32Err) *win32Err = ERROR_ACCESS_DENIED;
         SetLastError(ERROR_ACCESS_DENIED);
@@ -482,7 +483,7 @@ inline bool renameIntoDirNoReplace(HANDLE hItem, HANDLE destDir, const std::wstr
         std::max<size_t>(sizeof(NtFileRenameInfo), offsetof(NtFileRenameInfo, FileName) + nameBytes);
     std::vector<uint8_t> buf(infoBytes, 0);
     auto* info = reinterpret_cast<NtFileRenameInfo*>(buf.data());
-    info->ReplaceIfExists = FALSE;
+    info->ReplaceIfExists = replaceIfExists ? TRUE : FALSE;
     info->RootDirectory = destDir;
     info->FileNameLength = ULONG(nameBytes);
     std::memcpy(info->FileName, leafName.data(), nameBytes);
@@ -493,6 +494,10 @@ inline bool renameIntoDirNoReplace(HANDLE hItem, HANDLE destDir, const std::wstr
     if (win32Err) *win32Err = err;
     SetLastError(err);
     return false;
+}
+
+inline bool renameIntoDirNoReplace(HANDLE hItem, HANDLE destDir, const std::wstring& leafName, DWORD* win32Err = nullptr) {
+    return renameIntoDir(hItem, destDir, leafName, /*replaceIfExists=*/false, win32Err);
 }
 
 // Writes and verifies Zone.Identifier (ZoneId=3, Mark of the Web) on `hFile`
@@ -930,9 +935,91 @@ inline std::wstring randomTransferFolderName() {
     return out;
 }
 
-// Removes staging subdirectories under an already-open verified directory
-// handle `hRoot` whose last-write time is older than `maxAgeSeconds` (<= 0
-// removes all plain staging subdirectories), strictly via verified handles.
+inline constexpr wchar_t kTransferLockFileName[] = L".jltransfer.lock";
+inline constexpr char kTransferLockMagic[] = "JLSTG1\n";
+
+inline bool isTransferFolderName(const std::wstring& name) {
+    if (name.size() != 32) return false;
+    for (wchar_t c : name) {
+        const bool ok = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Creates and holds an exclusive (shareMode = 0) staging ownership marker
+// `.jltransfer.lock` inside `dirH`. While held open, no sweeper can delete
+// this transfer directory; if the process crashes, the OS closes the handle
+// and a subsequent host with exclusive startup ownership recognizes it as an
+// orphan and cleans it up safely.
+inline HANDLE createTransferLockAt(HANDLE dirH) {
+    if (!UserContext::currentThreadInUserContext() || dirH == INVALID_HANDLE_VALUE) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    const auto ntCreate = ntCreateFileFn();
+    if (!ntCreate) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+    const std::wstring leaf(kTransferLockFileName);
+    const size_t bytes = leaf.size() * sizeof(wchar_t);
+    UnicodeString us{USHORT(bytes), USHORT(bytes), const_cast<PWSTR>(leaf.data())};
+    ObjectAttributes oa{sizeof(ObjectAttributes), dirH, &us, kObjCaseInsensitive, nullptr, nullptr};
+    IoStatusBlock io{};
+    HANDLE h = nullptr;
+    const LONG st = ntCreate(&h, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, nullptr, FILE_ATTRIBUTE_HIDDEN,
+                             /*ShareAccess=*/0, kFileCreate,
+                             kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint, nullptr, 0);
+    if (st < 0 || !h) {
+        SetLastError(statusToWin32(st));
+        return INVALID_HANDLE_VALUE;
+    }
+    DWORD wrote = 0;
+    const DWORD want = DWORD(sizeof(kTransferLockMagic) - 1);
+    if (!WriteFile(h, kTransferLockMagic, want, &wrote, nullptr) || wrote != want) {
+        const DWORD err = GetLastError();
+        CloseHandle(h);
+        SetLastError(err);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+// Resolves a canonical local Win32 path from an already-open verified handle.
+inline bool finalPathFromHandle(HANDLE h, std::wstring& out) {
+    out.clear();
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) return false;
+    DWORD cap = 512;
+    for (int tries = 0; tries < 6; ++tries) {
+        std::wstring buf(cap, L'\0');
+        const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n == 0) return false;
+        if (n < cap) {
+            buf.resize(n);
+            if (buf.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+                out = L"\\\\" + buf.substr(8);
+            } else if (buf.rfind(L"\\\\?\\", 0) == 0 && buf.size() - 4 < MAX_PATH) {
+                out = buf.substr(4);
+            } else {
+                out = std::move(buf);
+            }
+            return !out.empty();
+        }
+        if (n >= 32768) return false;
+        cap = n + 1;
+    }
+    return false;
+}
+
+// Removes ONLY recognizable, non-active JerisLink staging subdirectories under
+// an already-open verified directory handle `hRoot`:
+//  1. Directory name must be a 32-character lowercase hex transfer UUID.
+//  2. Must be a plain non-reparse directory.
+//  3. Must contain a plain non-reparse `.jltransfer.lock` file that can be
+//     opened EXCLUSIVELY (shareMode = 0 — fails with ERROR_SHARING_VIOLATION
+//     if any live transfer still holds the lock!) and starts with "JLSTG1\n".
+//  4. If `maxAgeSeconds > 0`, last-write time must be older than `maxAgeSeconds`.
 inline void sweepOpenStagingDir(HANDLE hRoot, int64_t maxAgeSeconds) {
     if (!UserContext::currentThreadInUserContext()) return;
     if (!isPlainDirectoryHandle(hRoot)) return;
@@ -945,6 +1032,7 @@ inline void sweepOpenStagingDir(HANDLE hRoot, int64_t maxAgeSeconds) {
     if (!enumDirNames(hRoot, children)) return;
     const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     for (const auto& name : children) {
+        if (!isTransferFolderName(name)) continue;
         HANDLE hChild = openEntryAt(
             hRoot, name, FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
             share);
@@ -955,7 +1043,31 @@ inline void sweepOpenStagingDir(HANDLE hRoot, int64_t maxAgeSeconds) {
             (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
             const uint64_t mod100ns = uint64_t(bi.LastWriteTime.QuadPart);
             if (maxAgeSeconds <= 0 || (now100ns > mod100ns && (now100ns - mod100ns) >= maxAge100ns)) {
-                removeDirContentsAndSelf(hChild);
+                // Exclusively claim `.jltransfer.lock` (shareMode = 0): skips
+                // any active transfer AND any unrecognized user directory.
+                HANDLE hLock = openEntryAt(hChild, kTransferLockFileName,
+                                           FILE_READ_DATA | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+                                               SYNCHRONIZE,
+                                           /*share=*/0, kFileNonDirectoryFile);
+                if (hLock != INVALID_HANDLE_VALUE) {
+                    FILE_BASIC_INFO lbi{};
+                    char magic[16]{};
+                    DWORD got = 0;
+                    const DWORD want = DWORD(sizeof(kTransferLockMagic) - 1);
+                    const bool isOrphanMarker =
+                        GetFileInformationByHandleEx(hLock, FileBasicInfo, &lbi, sizeof(lbi)) &&
+                        (lbi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                        (lbi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                        ReadFile(hLock, magic, want, &got, nullptr) && got == want &&
+                        std::memcmp(magic, kTransferLockMagic, want) == 0;
+                    if (isOrphanMarker) {
+                        deleteByHandle(hLock);
+                    }
+                    CloseHandle(hLock);
+                    if (isOrphanMarker) {
+                        removeDirContentsAndSelf(hChild);
+                    }
+                }
             }
         }
         CloseHandle(hChild);

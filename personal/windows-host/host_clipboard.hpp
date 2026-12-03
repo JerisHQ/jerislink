@@ -52,17 +52,20 @@ inline constexpr size_t kMaxClipboardDropFiles = 10'000;
 inline constexpr size_t kMaxClipboardDropPathChars = 32'767;
 inline constexpr size_t kMaxClipboardDropTotalChars = 4u * 1024u * 1024u;
 
-// Shared commit fence synchronizing session revocation (SessionBroker::onVoid /
-// takeover / policy change) with final side-effecting commits (clipboard text
-// write, CF_HDROP write, Downloads rename, Explorer reveal).
+// Commit serializer for side-effecting clipboard/file commits with
+// lock-free session revocation signaling.
 //
-// Lock ordering (strict DAG, no cycles):
-//   SessionBroker::orderM_ -> CommitGate::mu_ -> SessionBroker::m_
-//   CommitGate::mu_ -> WinClipboardBackend::mu_
+// Design invariant (never blocks SessionBroker::orderM_):
+// - SessionBroker::onVoid() calls noteRevoked(), which ONLY increments an
+//   atomic counter — it NEVER acquires CommitGate::mu_ or waits on OS I/O.
+// - Committers pass `isLive` into both commitIfLive() and the Win32 clipboard
+//   backend so a revoked session aborts before mutating the clipboard or
+//   renaming files even if an earlier OS call was delayed.
 class CommitGate {
 public:
-    // Checks `isLive()` and runs `action()` atomically under `mu_`.
-    // Returns false without running `action()` if `isLive()` is false.
+    // Checks `isLive()` and runs `action()` atomically with respect to other
+    // committers under `mu_`. Returns false without running `action()` if
+    // `isLive()` is false.
     template <class LiveFn, class ActionFn>
     bool commitIfLive(LiveFn&& isLive, ActionFn&& action) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -75,20 +78,15 @@ public:
         return true;
     }
 
-    // Waits for any in-flight commit to finish after the session has been
-    // marked revoked, ensuring no old session can commit after fence() returns.
-    void fence() { std::lock_guard<std::mutex> lock(mu_); }
+    // Lock-free revocation notification called from SessionBroker::onVoid().
+    // Never acquires `mu_` and never waits on clipboard or filesystem I/O.
+    void noteRevoked() noexcept { revocationEpoch_.fetch_add(1, std::memory_order_acq_rel); }
 
-    // Runs `revokeFn()` under the same mutex as commits (useful in tests or
-    // standalone revocation paths).
-    template <class RevokeFn>
-    void revoke(RevokeFn&& revokeFn) {
-        std::lock_guard<std::mutex> lock(mu_);
-        revokeFn();
-    }
+    uint64_t revocationEpoch() const noexcept { return revocationEpoch_.load(std::memory_order_acquire); }
 
 private:
     std::mutex mu_;
+    std::atomic<uint64_t> revocationEpoch_{0};
 };
 
 // Shared coordination between the text clipboard session(s) and file session(s).
@@ -129,8 +127,14 @@ public:
     virtual std::optional<std::string> readTextUtf8(bool* oversize = nullptr) = 0;
 
     // Writes UTF-8 text to the clipboard. Returns the new sequence number on
-    // success, or nullopt if failed or UserContext refused.
+    // success, or nullopt if failed, revoked (`isLive` false), or UserContext
+    // refused.
     virtual std::optional<uint32_t> writeTextUtf8(const std::string& utf8) = 0;
+
+    virtual std::optional<uint32_t> writeTextUtf8IfLive(const std::string& utf8, const std::function<bool()>& isLive) {
+        if (isLive && !isLive()) return std::nullopt;
+        return writeTextUtf8(utf8);
+    }
 
     // Reads CF_HDROP paths if the clipboard currently holds file drops.
     virtual std::optional<std::vector<std::wstring>> readFileDropPaths() = 0;
@@ -138,6 +142,12 @@ public:
     // Writes staged file paths as CF_HDROP (with DROPEFFECT_COPY) and records
     // the resulting sequence number in ownFileWriteSeq().
     virtual std::optional<uint32_t> writeFileDropPaths(const std::vector<std::wstring>& paths) = 0;
+
+    virtual std::optional<uint32_t> writeFileDropPathsIfLive(const std::vector<std::wstring>& paths,
+                                                             const std::function<bool()>& isLive) {
+        if (isLive && !isLive()) return std::nullopt;
+        return writeFileDropPaths(paths);
+    }
 
     // Sequence number of this host's most recent writeFileDropPaths() call
     // (0 if none yet). Used to avoid echoing staged paste paths back.
@@ -318,15 +328,27 @@ public:
     }
 
     std::optional<uint32_t> writeTextUtf8(const std::string& utf8) override {
+        return writeTextUtf8IfLive(utf8, {});
+    }
+
+    std::optional<uint32_t> writeTextUtf8IfLive(const std::string& utf8,
+                                                const std::function<bool()>& isLive) override {
+        if (isLive && !isLive()) return std::nullopt;
         if (utf8.size() > kMaxClipboardBytes || !jl::file::path::validUtf8(utf8)) return std::nullopt;
         std::wstring wide;
         if (!utf8ToWide(utf8, wide)) return std::nullopt;
         std::optional<uint32_t> seq;
         const UserContextStatus st = ctx_.run([&] {
             if (!UserContext::currentThreadInUserContext()) return;
+            if (isLive && !isLive()) return;
             std::lock_guard<std::mutex> lock(mu_);
+            if (isLive && !isLive()) return;
             ScopedClipboardSession clip;
-            if (!clip.open()) return;
+            if (!clip.open(isLive)) return;
+            // Final liveness check right after OpenClipboard and BEFORE
+            // EmptyClipboard/SetClipboardData so a revoked session can never
+            // clear or overwrite a newer session's clipboard.
+            if (isLive && !isLive()) return;
             if (!EmptyClipboard()) return;
             const SIZE_T bytes = (wide.size() + 1) * sizeof(wchar_t);
             HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -370,6 +392,12 @@ public:
     }
 
     std::optional<uint32_t> writeFileDropPaths(const std::vector<std::wstring>& paths) override {
+        return writeFileDropPathsIfLive(paths, {});
+    }
+
+    std::optional<uint32_t> writeFileDropPathsIfLive(const std::vector<std::wstring>& paths,
+                                                     const std::function<bool()>& isLive) override {
+        if (isLive && !isLive()) return std::nullopt;
         if (paths.empty() || paths.size() > kMaxClipboardDropFiles) return std::nullopt;
         // Build double-NUL-terminated wide path buffer, stripping "\\?\" when
         // unnecessary so Explorer accepts normal Win32 paths in CF_HDROP.
@@ -391,9 +419,12 @@ public:
         std::optional<uint32_t> seq;
         const UserContextStatus st = ctx_.run([&] {
             if (!UserContext::currentThreadInUserContext()) return;
+            if (isLive && !isLive()) return;
             std::lock_guard<std::mutex> lock(mu_);
+            if (isLive && !isLive()) return;
             ScopedClipboardSession clip;
-            if (!clip.open()) return;
+            if (!clip.open(isLive)) return;
+            if (isLive && !isLive()) return;
             if (!EmptyClipboard()) return;
             HGLOBAL hDrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payloadBytes);
             if (!hDrop) return;
@@ -453,14 +484,17 @@ private:
             if (opened_) CloseClipboard();
             if (hwnd_) DestroyWindow(hwnd_);
         }
-        bool open() {
+        bool open(const std::function<bool()>& isLive = {}) {
+            if (isLive && !isLive()) return false;
             hwnd_ = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
             if (!hwnd_) return false;
             for (int attempt = 0; attempt < 5; ++attempt) {
+                if (isLive && !isLive()) return false;
                 if (OpenClipboard(hwnd_)) {
                     opened_ = true;
                     return true;
                 }
+                if (isLive && !isLive()) return false;
                 Sleep(10);
             }
             return false;
@@ -499,8 +533,7 @@ inline std::string runClipboardSession(SocketHandle s, auth::AuthConn& ac, const
     auto logLine = [&](const std::string& msg) {
         if (log) log(msg);
     };
-    CommitGate localGate;
-    CommitGate& gate = commitGate ? *commitGate : localGate;
+    (void)commitGate;
     const auto isLive = [&] { return !life->revoked(); };
 
     uint32_t lastSeq = clipboard.sequenceNumber();
@@ -554,28 +587,35 @@ inline std::string runClipboardSession(SocketHandle s, auth::AuthConn& ac, const
                     continue;
                 }
                 if (beforeApplyForTest) beforeApplyForTest();
-                bool appliedOk = false;
-                uint32_t newSeq = lastSeq;
-                // Synchronize revocation with the actual clipboard mutation via CommitGate.
-                const bool committed = gate.commitIfLive(isLive, [&] {
-                    const auto cur = clipboard.readTextUtf8();
-                    if (!cur || *cur != text) {
-                        const auto updated = clipboard.writeTextUtf8(text);
-                        if (!updated) return;
-                        newSeq = *updated;
-                    } else {
-                        newSeq = clipboard.sequenceNumber();
-                    }
-                    appliedOk = true;
-                });
-                if (!committed) {
+                if (!isLive()) {
                     ac.resetPeer();
                     logLine("clipboard.apply_dropped peer=" + ac.peer() + " reason=replaced");
                     return "replaced";
                 }
+                bool appliedOk = false;
+                uint32_t newSeq = lastSeq;
+                // Re-check liveness right before and inside the clipboard write
+                // without holding any broker or file-transfer lock across OS I/O.
+                const auto cur = clipboard.readTextUtf8();
+                if (!isLive()) {
+                    ac.resetPeer();
+                    logLine("clipboard.apply_dropped peer=" + ac.peer() + " reason=replaced");
+                    return "replaced";
+                }
+                if (!cur || *cur != text) {
+                    const auto updated = clipboard.writeTextUtf8IfLive(text, isLive);
+                    if (updated) {
+                        newSeq = *updated;
+                        appliedOk = true;
+                    }
+                } else {
+                    newSeq = clipboard.sequenceNumber();
+                    appliedOk = true;
+                }
                 if (!appliedOk) {
                     if (life->revoked()) {
                         ac.resetPeer();
+                        logLine("clipboard.apply_dropped peer=" + ac.peer() + " reason=replaced");
                         return "replaced";
                     }
                     logLine("clipboard.apply_failed peer=" + ac.peer());

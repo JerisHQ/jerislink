@@ -81,64 +81,158 @@ struct HostFileStats {
 
 // -------------------------------------------------- REVEAL folder tracker
 
-// Remembers which folder each completed purpose=send transfer landed in so
-// REVEAL (0x5C) opens only a host-chosen destination folder (never a path
-// from the viewer) and always through UserContext while the session is live.
+// Remembers which folder (and its verified NTFS FILE_ID_INFO) each completed
+// purpose=send transfer landed in so REVEAL (0x5C) opens only a host-chosen
+// destination folder (never a path from the viewer) and verifies session
+// liveness + directory identity right before Explorer handoff.
 class SendFolderTracker {
 public:
     static constexpr size_t kMaxRemembered = 32;
 
-    void record(uint32_t transfer, const std::wstring& folder) {
+#ifdef _WIN32
+    static OpenFolderGuard makeOpenFolderGuard(const std::function<bool()>& live,
+                                               std::optional<FILE_ID_INFO> expectedId) {
+        OpenFolderGuard guard;
+        guard.isLive = live;
+        guard.verifyAndPinDir = [expectedId](const std::wstring& folder, std::wstring& resolvedPath) -> HANDLE {
+            if (!UserContext::currentThreadInUserContext()) return INVALID_HANDLE_VALUE;
+            HANDLE hDir = fileio::nt::openManagedRootDir(folder, /*create=*/false);
+            if (hDir == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+            if (expectedId) {
+                FILE_ID_INFO curId{};
+                if (!fileio::nt::fileIdOf(hDir, curId) || !fileio::nt::sameFileId(curId, *expectedId)) {
+                    CloseHandle(hDir);
+                    SetLastError(ERROR_REPARSE_TAG_MISMATCH);
+                    return INVALID_HANDLE_VALUE;
+                }
+            }
+            if (!fileio::nt::finalPathFromHandle(hDir, resolvedPath)) {
+                CloseHandle(hDir);
+                return INVALID_HANDLE_VALUE;
+            }
+            return hDir;
+        };
+        return guard;
+    }
+
+    void record(uint32_t transfer, const std::wstring& folder, std::optional<FILE_ID_INFO> fileId = std::nullopt) {
         std::lock_guard<std::mutex> lock(mu_);
+        Remembered rec;
+        rec.folder = folder;
+        if (fileId) {
+            rec.fileId = *fileId;
+            rec.hasFileId = true;
+        }
         if (byTransfer_.find(transfer) == byTransfer_.end()) order_.push_back(transfer);
-        byTransfer_[transfer] = folder;
+        byTransfer_[transfer] = rec;
         while (order_.size() > kMaxRemembered) {
             byTransfer_.erase(order_.front());
             order_.pop_front();
         }
-        last_ = folder;
+        last_ = std::move(rec);
     }
+#else
+    void record(uint32_t transfer, const std::wstring& folder) {
+        std::lock_guard<std::mutex> lock(mu_);
+        Remembered rec;
+        rec.folder = folder;
+        if (byTransfer_.find(transfer) == byTransfer_.end()) order_.push_back(transfer);
+        byTransfer_[transfer] = rec;
+        while (order_.size() > kMaxRemembered) {
+            byTransfer_.erase(order_.front());
+            order_.pop_front();
+        }
+        last_ = std::move(rec);
+    }
+#endif
 
     bool reveal(uint32_t transfer, UserContext& ctx, const std::function<bool()>& live,
                 const std::wstring& fallbackFolder = {}, CommitGate* commitGate = nullptr) {
-        std::wstring folder;
+        (void)commitGate;
+        Remembered target;
         {
             std::lock_guard<std::mutex> lock(mu_);
             const auto it = byTransfer_.find(transfer);
-            if (it != byTransfer_.end()) folder = it->second;
-            else if (!last_.empty()) folder = last_;
-            else folder = fallbackFolder;
+            if (it != byTransfer_.end()) target = it->second;
+            else if (!last_.folder.empty()) target = last_;
+            else target.folder = fallbackFolder;
         }
-        if (folder.empty()) return false;
+        if (target.folder.empty()) return false;
         if (live && !live()) return false;
 #ifdef _WIN32
-        bool exists = false;
-        const UserContextStatus chk = ctx.run([&] {
-            if (!UserContext::currentThreadInUserContext()) return;
-            HANDLE hDir = fileio::nt::openManagedRootDir(folder, /*create=*/false);
-            if (hDir != INVALID_HANDLE_VALUE) {
-                exists = true;
-                CloseHandle(hDir);
-            }
-        });
-        if (chk != UserContextStatus::Ok || !exists) return false;
+        std::optional<FILE_ID_INFO> expectedId;
+        if (target.hasFileId) expectedId = target.fileId;
+        const OpenFolderGuard guard = makeOpenFolderGuard(live, expectedId);
+        return ctx.openFolderGuarded(target.folder, guard) == UserContextStatus::Ok;
+#else
+        OpenFolderGuard guard;
+        guard.isLive = live;
+        return ctx.openFolderGuarded(target.folder, guard) == UserContextStatus::Ok;
 #endif
-        CommitGate localGate;
-        CommitGate& gate = commitGate ? *commitGate : localGate;
-        bool opened = false;
-        const bool committed =
-            gate.commitIfLive(live, [&] { opened = (ctx.openFolder(folder) == UserContextStatus::Ok); });
-        return committed && opened;
     }
 
 private:
+    struct Remembered {
+        std::wstring folder;
+#ifdef _WIN32
+        FILE_ID_INFO fileId{};
+        bool hasFileId = false;
+#endif
+    };
+
     std::mutex mu_;
-    std::map<uint32_t, std::wstring> byTransfer_;
+    std::map<uint32_t, Remembered> byTransfer_;
     std::deque<uint32_t> order_;
-    std::wstring last_;
+    Remembered last_;
 };
 
 #ifdef _WIN32
+
+// Exclusive per-user host instance lock guarding startup `.jlstaging` orphan
+// sweeps so a second host instance that fails to bind ports can never sweep or
+// interfere with the running host's active staging directories.
+class HostStagingOwnership {
+public:
+    HostStagingOwnership() = default;
+    ~HostStagingOwnership() { release(); }
+    HostStagingOwnership(const HostStagingOwnership&) = delete;
+    HostStagingOwnership& operator=(const HostStagingOwnership&) = delete;
+
+    static std::wstring mutexNameFor(const std::wstring& userSid, const std::wstring& tag = {}) {
+        std::wstring name = L"Local\\JerisLinkHost.Staging." + userSid;
+        if (!tag.empty()) name += L"." + tag;
+        return name;
+    }
+
+    // Attempts to acquire exclusive ownership for `userSid`. Returns true ONLY
+    // if this instance created a fresh mutex (not already held by another live
+    // host instance).
+    bool tryAcquire(const std::wstring& userSid, const std::wstring& tag = {}) {
+        release();
+        if (userSid.empty()) return false;
+        const std::wstring name = mutexNameFor(userSid, tag);
+        HANDLE h = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (!h) return false;
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(h);
+            return false;
+        }
+        handle_ = h;
+        return true;
+    }
+
+    void release() {
+        if (handle_) {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    bool owned() const { return handle_ != nullptr; }
+
+private:
+    HANDLE handle_ = nullptr;
+};
 
 // -------------------------------------------------- FileUploadReceiver
 
@@ -295,6 +389,7 @@ private:
         std::wstring destPath;  // Downloads\JerisLink (send only)
         HANDLE stagingParentH = INVALID_HANDLE_VALUE;
         HANDLE dirH = INVALID_HANDLE_VALUE;
+        HANDLE lockH = INVALID_HANDLE_VALUE;
         HANDLE partsH = INVALID_HANDLE_VALUE;
         HANDLE filesH = INVALID_HANDLE_VALUE;
         HANDLE destH = INVALID_HANDLE_VALUE;
@@ -369,18 +464,6 @@ private:
         sweepSendStaging(ctx_, sendDest);
     }
 
-    void keepPasteDir(const std::wstring& dir) {
-        std::wstring prev;
-        {
-            std::lock_guard<std::mutex> lock(keptMu());
-            prev = keptDir();
-            keptDir() = dir;
-        }
-        if (!prev.empty() && prev != dir) {
-            ctx_.run([&] { fileio::nt::removeTreeNoFollow(prev); });
-        }
-    }
-
     void closeHandles(Transfer& tr, bool keepStagingParent = false) {
         auto closeOne = [](HANDLE& h) {
             if (h != INVALID_HANDLE_VALUE) {
@@ -389,6 +472,7 @@ private:
             }
         };
         closeOne(tr.fileH);
+        closeOne(tr.lockH);
         closeOne(tr.partsH);
         closeOne(tr.filesH);
         closeOne(tr.dirH);
@@ -575,6 +659,12 @@ private:
             tr->dirLeaf = uuid;
             tr->dirPath = stagingBasePath + L"\\" + uuid;
 
+            // Exclusive `.jltransfer.lock` identifies this directory as a
+            // JerisLink staging dir and prevents any sweeper from touching it
+            // while active.
+            tr->lockH = fileio::nt::createTransferLockAt(tr->dirH);
+            if (tr->lockH == INVALID_HANDLE_VALUE) return;
+
             tr->partsH = fileio::nt::openSubdirAt(tr->dirH, L"parts", /*create=*/true);
             tr->filesH = fileio::nt::openSubdirAt(tr->dirH, L"files", /*create=*/true);
             if (tr->partsH == INVALID_HANDLE_VALUE || tr->filesH == INVALID_HANDLE_VALUE) return;
@@ -750,8 +840,9 @@ private:
 
         if (tr.purpose == proto::purpose::kSend) return finishSend(tr, tops);
 
-        // purpose=paste: write CF_HDROP pointing to staged files\<top> inside
-        // CommitGate so revocation and clipboard mutation are strictly fenced.
+        // purpose=paste: write CF_HDROP pointing to staged files\<top> AND
+        // update keptDir() atomically under the same CommitGate so concurrent
+        // paste completions can never delete a newer transfer's staging dir.
         if (cfg_.beforeLandForTest) cfg_.beforeLandForTest("paste");
         std::vector<std::wstring> dropPaths;
         dropPaths.reserve(tops.size());
@@ -759,8 +850,16 @@ private:
             dropPaths.push_back(tr.dirPath + L"\\files\\" + fileio::utf8ToWide(t));
         }
         std::optional<uint32_t> seq;
-        const bool committed = gate().commitIfLive([&] { return isLive(); },
-                                                   [&] { seq = clipboard_.writeFileDropPaths(dropPaths); });
+        std::wstring supersededDir;
+        const auto liveFn = [&] { return isLive(); };
+        const bool committed = gate().commitIfLive(liveFn, [&] {
+            seq = clipboard_.writeFileDropPathsIfLive(dropPaths, liveFn);
+            if (seq) {
+                std::lock_guard<std::mutex> lock(keptMu());
+                supersededDir = keptDir();
+                keptDir() = tr.dirPath;
+            }
+        });
         if (!committed) return voided(tr);
         if (!seq) {
             if (!isLive()) return voided(tr);
@@ -775,7 +874,9 @@ private:
         tr.dirLeaf.clear();
         tr_.reset();
         state_ = State::Idle;
-        keepPasteDir(dir);
+        if (!supersededDir.empty() && supersededDir != dir) {
+            ctx_.run([&] { fileio::nt::removeTreeNoFollow(supersededDir); });
+        }
         if (stats_) ++stats_->uploads;
         logLine("file.upload=done transfer=" + std::to_string(tid) + " purpose=paste files=" +
                 std::to_string(okFiles) + " bytes=" + std::to_string(bytes));
@@ -785,6 +886,13 @@ private:
     std::vector<proto::Message> finishSend(Transfer& tr, const std::vector<std::string>& tops) {
         if (tr.destH == INVALID_HANDLE_VALUE || tr.destPath.empty()) return {failMessage(tr, "dest", 0)};
         if (cfg_.beforeLandForTest) cfg_.beforeLandForTest("send");
+        if (!isLive()) return voided(tr);
+
+        std::optional<FILE_ID_INFO> destId;
+        {
+            FILE_ID_INFO id{};
+            if (fileio::nt::fileIdOf(tr.destH, id)) destId = id;
+        }
 
         std::map<std::string, uint32_t> filesPerTop;
         for (const auto& e : tr.entries) {
@@ -797,6 +905,8 @@ private:
             std::wstring srcLeaf;
             std::wstring dstLeaf;
             uint32_t fileCount = 0;
+            FILE_ID_INFO origId{};
+            bool hasOrigId = false;
         };
         std::vector<MovedItem> landed;
         landed.reserve(tops.size());
@@ -807,88 +917,91 @@ private:
         DWORD lastErr = 0;
         UserContextStatus st = UserContextStatus::Ok;
 
-        // Hold CommitGate across the entire final rename batch (and any
-        // rollback) so SessionBroker::onVoid -> fence() waits for an in-flight
-        // landing/rollback to finish before AUTH_OK goes to a new viewer, and
-        // no old session can ever touch Downloads\JerisLink after revocation.
-        const bool enteredGate = gate().commitIfLive([&] { return isLive(); }, [&] {
+        // Per-item commit gating (never holding CommitGate across test hooks,
+        // whole-batch loops, or rollback, and never blocking SessionBroker).
+        for (size_t idx = 0; idx < tops.size(); ++idx) {
+            if (cfg_.beforeSendItemMoveForTest) cfg_.beforeSendItemMoveForTest(idx, tops[idx]);
+            if (!isLive()) {
+                abortedVoid = true;
+                break;
+            }
+            if (cfg_.failSendItemForTest && cfg_.failSendItemForTest(idx, tops[idx])) {
+                lastErr = ERROR_GEN_FAILURE;
+                break;
+            }
+            const std::string& topUtf8 = tops[idx];
+            const std::wstring srcLeaf = fileio::utf8ToWide(topUtf8);
+            const uint32_t itemFiles = filesPerTop[fileio::foldCaseKey(topUtf8)];
+            bool placed = false;
             st = ctx_.run([&] {
                 if (!UserContext::currentThreadInUserContext()) return;
-                for (size_t idx = 0; idx < tops.size(); ++idx) {
-                    if (cfg_.beforeSendItemMoveForTest) cfg_.beforeSendItemMoveForTest(idx, tops[idx]);
-                    if (!isLive()) {
+                HANDLE hItem = fileio::nt::openForRenameAt(tr.filesH, srcLeaf);
+                if (hItem == INVALID_HANDLE_VALUE) {
+                    lastErr = GetLastError();
+                    return;
+                }
+                struct Closer {
+                    HANDLE h;
+                    ~Closer() { CloseHandle(h); }
+                } cl{hItem};
+                FILE_ID_INFO origId{};
+                const bool hasOrigId = fileio::nt::fileIdOf(hItem, origId);
+                for (int n = 1; n <= fileio::kMaxClashAttempts; ++n) {
+                    const std::wstring dstLeaf =
+                        (n == 1) ? srcLeaf : fileio::utf8ToWide(fpath::clashName(topUtf8, n));
+                    DWORD err = 0;
+                    bool renamedNow = false;
+                    const bool entered = gate().commitIfLive([&] { return isLive(); }, [&] {
+                        renamedNow = fileio::nt::renameIntoDirNoReplace(hItem, tr.destH, dstLeaf, &err);
+                    });
+                    if (!entered) {
                         abortedVoid = true;
                         return;
                     }
-                    if (cfg_.failSendItemForTest && cfg_.failSendItemForTest(idx, tops[idx])) {
-                        lastErr = ERROR_GEN_FAILURE;
-                        return;
+                    if (renamedNow) {
+                        placed = true;
+                        landed.push_back({srcLeaf, dstLeaf, itemFiles, origId, hasOrigId});
+                        if (n > 1) ++renamed;
+                        break;
                     }
-                    const std::string& topUtf8 = tops[idx];
-                    const std::wstring srcLeaf = fileio::utf8ToWide(topUtf8);
-                    HANDLE hItem = fileio::nt::openForRenameAt(tr.filesH, srcLeaf);
-                    if (hItem == INVALID_HANDLE_VALUE) {
-                        lastErr = GetLastError();
-                        return;
-                    }
-                    struct Closer {
-                        HANDLE h;
-                        ~Closer() { CloseHandle(h); }
-                    } cl{hItem};
-                    const uint32_t itemFiles = filesPerTop[fileio::foldCaseKey(topUtf8)];
-                    bool placed = false;
-                    for (int n = 1; n <= fileio::kMaxClashAttempts; ++n) {
-                        if (!isLive()) {
-                            abortedVoid = true;
-                            return;
-                        }
-                        const std::wstring dstLeaf =
-                            (n == 1) ? srcLeaf : fileio::utf8ToWide(fpath::clashName(topUtf8, n));
-                        DWORD err = 0;
-                        if (fileio::nt::renameIntoDirNoReplace(hItem, tr.destH, dstLeaf, &err)) {
-                            placed = true;
-                            landed.push_back({srcLeaf, dstLeaf, itemFiles});
-                            if (n > 1) ++renamed;
-                            break;
-                        }
-                        lastErr = err;
-                        if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) return;
-                    }
-                    if (!placed) return;
+                    lastErr = err;
+                    if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) return;
                 }
             });
+            if (st != UserContextStatus::Ok || abortedVoid || !placed) break;
+        }
 
-            if (st != UserContextStatus::Ok || abortedVoid || landed.size() != tops.size()) {
-                // Roll back already-landed items back into staging while still
-                // inside CommitGate so no partial copies remain after failure
-                // or mid-move takeover.
-                if (!landed.empty() && tr.destH != INVALID_HANDLE_VALUE && tr.filesH != INVALID_HANDLE_VALUE) {
-                    ctx_.run([&] {
-                        if (!UserContext::currentThreadInUserContext()) return;
-                        for (auto it = landed.rbegin(); it != landed.rend(); ++it) {
-                            HANDLE hBack = fileio::nt::openForRenameAt(tr.destH, it->dstLeaf);
-                            bool okBack = false;
-                            if (hBack != INVALID_HANDLE_VALUE) {
-                                okBack = fileio::nt::renameIntoDirNoReplace(hBack, tr.filesH, it->srcLeaf);
-                                CloseHandle(hBack);
-                            }
-                            if (okBack) ++rolledBack;
-                            else remainingFiles += it->fileCount;
-                        }
-                    });
-                } else {
-                    for (const auto& item : landed) remainingFiles += item.fileCount;
-                }
-            }
-        });
-
-        if (!enteredGate) return voided(tr);
         if (st != UserContextStatus::Ok || abortedVoid || landed.size() != tops.size()) {
+            // Roll back already-landed items ONLY when the entry currently at
+            // `dstLeaf` still has the exact NTFS FILE_ID_INFO we moved, so a
+            // newly created unrelated file with the same name is never moved
+            // or deleted.
+            if (!landed.empty() && tr.destH != INVALID_HANDLE_VALUE && tr.filesH != INVALID_HANDLE_VALUE) {
+                ctx_.run([&] {
+                    if (!UserContext::currentThreadInUserContext()) return;
+                    for (auto it = landed.rbegin(); it != landed.rend(); ++it) {
+                        HANDLE hBack = fileio::nt::openForRenameAt(tr.destH, it->dstLeaf);
+                        bool okBack = false;
+                        if (hBack != INVALID_HANDLE_VALUE) {
+                            FILE_ID_INFO curId{};
+                            if (it->hasOrigId && fileio::nt::fileIdOf(hBack, curId) &&
+                                fileio::nt::sameFileId(curId, it->origId)) {
+                                okBack = fileio::nt::renameIntoDirNoReplace(hBack, tr.filesH, it->srcLeaf);
+                            }
+                            CloseHandle(hBack);
+                        }
+                        if (okBack) ++rolledBack;
+                        else remainingFiles += it->fileCount;
+                    }
+                });
+            } else {
+                for (const auto& item : landed) remainingFiles += item.fileCount;
+            }
             logLine("file.send_move=failed transfer=" + std::to_string(tr.id) + " moved=" +
                     std::to_string(landed.size()) + " of=" + std::to_string(tops.size()) +
                     " rolled_back=" + std::to_string(rolledBack) + " remaining_files=" +
                     std::to_string(remainingFiles) + " err=" + std::to_string(lastErr));
-            if (remainingFiles > 0 && isLive()) tracker_.record(tr.id, tr.destPath);
+            if (remainingFiles > 0 && isLive()) tracker_.record(tr.id, tr.destPath, destId);
             if (abortedVoid) return voided(tr);
             return {failMessage(tr, "move", remainingFiles)};
         }
@@ -904,8 +1017,9 @@ private:
         logLine("file.upload=done transfer=" + std::to_string(tid) + " purpose=send files=" + std::to_string(okFiles) +
                 " bytes=" + std::to_string(bytes) + " items=" + std::to_string(landed.size()) +
                 " renamed=" + std::to_string(renamed));
-        tracker_.record(tid, destPath);
-        gate().commitIfLive([&] { return isLive(); }, [&] { ctx_.openFolder(destPath); });
+        tracker_.record(tid, destPath, destId);
+        const auto liveFn = [&] { return isLive(); };
+        ctx_.openFolderGuarded(destPath, SendFolderTracker::makeOpenFolderGuard(liveFn, destId));
         return {proto::Result{tid, proto::status::kOk, okFiles}};
     }
 
