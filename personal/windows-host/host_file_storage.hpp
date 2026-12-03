@@ -208,12 +208,15 @@ struct IoStatusBlock {
 
 using NtCreateFileFn = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, ObjectAttributes*, IoStatusBlock*, PLARGE_INTEGER, ULONG,
                                     ULONG, ULONG, ULONG, PVOID, ULONG);
+using NtSetInformationFileFn = LONG(NTAPI*)(HANDLE, IoStatusBlock*, PVOID, ULONG, ULONG);
 using RtlNtStatusToDosErrorFn = ULONG(NTAPI*)(LONG);
 
 constexpr ULONG kObjCaseInsensitive = 0x00000040u;
 constexpr ULONG kFileOpen = 1u;
 constexpr ULONG kFileCreate = 2u;
 constexpr ULONG kFileOpenIf = 3u;
+constexpr ULONG kFileOverwriteIf = 5u;
+constexpr ULONG kFileRenameInformation = 10u;
 constexpr ULONG kFileDirectoryFile = 0x00000001u;
 constexpr ULONG kFileSequentialOnly = 0x00000004u;
 constexpr ULONG kFileSynchronousIoNonalert = 0x00000020u;
@@ -223,6 +226,12 @@ constexpr ULONG kFileOpenReparsePoint = 0x00200000u;
 inline NtCreateFileFn ntCreateFileFn() {
     static const auto fn = reinterpret_cast<NtCreateFileFn>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile")));
+    return fn;
+}
+
+inline NtSetInformationFileFn ntSetInformationFileFn() {
+    static const auto fn = reinterpret_cast<NtSetInformationFileFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile")));
     return fn;
 }
 
@@ -333,7 +342,7 @@ inline HANDLE createExclusiveFileAt(HANDLE parentDir, const std::wstring& leaf) 
     IoStatusBlock io{};
     HANDLE h = nullptr;
     const LONG st = ntCreate(&h, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &oa, &io, nullptr,
-                             FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, kFileCreate,
+                             FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kFileCreate,
                              kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileSequentialOnly |
                                  kFileOpenReparsePoint,
                              nullptr, 0);
@@ -393,27 +402,50 @@ inline HANDLE openForRenameAt(HANDLE parentDir, const std::wstring& leaf) {
 }
 
 // Atomically renames `hItem` (opened with DELETE) into `destDir` under `leafName`
-// without overwriting any existing entry. Sets *win32Err on failure.
+// without overwriting any existing entry, using NtSetInformationFile so a
+// non-null RootDirectory handle is always honored by the kernel.
 inline bool renameIntoDirNoReplace(HANDLE hItem, HANDLE destDir, const std::wstring& leafName, DWORD* win32Err = nullptr) {
     if (!UserContext::currentThreadInUserContext()) {
         if (win32Err) *win32Err = ERROR_ACCESS_DENIED;
+        SetLastError(ERROR_ACCESS_DENIED);
         return false;
     }
     if (hItem == INVALID_HANDLE_VALUE || destDir == INVALID_HANDLE_VALUE || leafName.empty() ||
         leafName.find(L'\\') != std::wstring::npos || leafName.find(L'/') != std::wstring::npos) {
         if (win32Err) *win32Err = ERROR_INVALID_NAME;
+        SetLastError(ERROR_INVALID_NAME);
         return false;
     }
+    const auto ntSetInfo = ntSetInformationFileFn();
+    if (!ntSetInfo) {
+        if (win32Err) *win32Err = ERROR_CALL_NOT_IMPLEMENTED;
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return false;
+    }
+    struct NtFileRenameInfo {
+        union {
+            BOOLEAN ReplaceIfExists;
+            ULONG Flags;
+        };
+        HANDLE RootDirectory;
+        ULONG FileNameLength;
+        WCHAR FileName[1];
+    };
     const size_t nameBytes = leafName.size() * sizeof(wchar_t);
-    const size_t infoBytes = std::max<size_t>(sizeof(FILE_RENAME_INFO), offsetof(FILE_RENAME_INFO, FileName) + nameBytes);
+    const size_t infoBytes =
+        std::max<size_t>(sizeof(NtFileRenameInfo), offsetof(NtFileRenameInfo, FileName) + nameBytes);
     std::vector<uint8_t> buf(infoBytes, 0);
-    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    auto* info = reinterpret_cast<NtFileRenameInfo*>(buf.data());
     info->ReplaceIfExists = FALSE;
     info->RootDirectory = destDir;
-    info->FileNameLength = DWORD(nameBytes);
+    info->FileNameLength = ULONG(nameBytes);
     std::memcpy(info->FileName, leafName.data(), nameBytes);
-    if (SetFileInformationByHandle(hItem, FileRenameInfo, info, DWORD(buf.size()))) return true;
-    if (win32Err) *win32Err = GetLastError();
+    IoStatusBlock io{};
+    const LONG st = ntSetInfo(hItem, &io, info, ULONG(buf.size()), kFileRenameInformation);
+    if (st >= 0) return true;
+    const DWORD err = statusToWin32(st);
+    if (win32Err) *win32Err = err;
+    SetLastError(err);
     return false;
 }
 
@@ -431,9 +463,12 @@ inline bool stampInternetZoneOn(HANDLE hFile) {
     IoStatusBlock io{};
     HANDLE z = nullptr;
     const LONG st = ntCreate(&z, GENERIC_WRITE | GENERIC_READ | SYNCHRONIZE, &oa, &io, nullptr, FILE_ATTRIBUTE_NORMAL,
-                             FILE_SHARE_READ | FILE_SHARE_DELETE, kFileOpenIf,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kFileOverwriteIf,
                              kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint, nullptr, 0);
-    if (st < 0 || !z) return false;
+    if (st < 0 || !z) {
+        SetLastError(statusToWin32(st));
+        return false;
+    }
     FILE_ID_INFO got{};
     bool ok = false;
     if (fileIdOf(z, got) && sameFileId(got, want)) {

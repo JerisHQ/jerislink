@@ -837,11 +837,11 @@ bool clientAuth(SOCKET s, const auth::Key& key, auth::Channel chan,
                 std::optional<auth::SessionId> resume, auth::SessionId& sessionOut) {
     Mrc1Header hdr;
     std::vector<uint8_t> ch;
-    if (!recvMrc1(s, hdr, ch) || hdr.type != auth::kMsgChallenge || ch.size() < 49) return false;
+    if (!recvMrc1(s, hdr, ch) || hdr.type != auth::kMsgChallenge || ch.size() < auth::kChallengeBytes) return false;
     auth::Nonce hostNonce{};
     auth::HostId hostId{};
-    std::memcpy(hostNonce.data(), ch.data(), 16);
-    std::memcpy(hostId.data(), ch.data() + 37, 12);
+    std::memcpy(hostNonce.data(), ch.data(), auth::kNonceBytes);
+    std::memcpy(hostId.data(), ch.data() + auth::kNonceBytes + auth::kSaltBytes + 4 + 1, auth::kHostIdBytes);
     auth::Nonce clientNonce{};
     auth::win::random(clientNonce.data(), clientNonce.size());
     auth::Mac macC{};
@@ -854,8 +854,10 @@ bool clientAuth(SOCKET s, const auth::Key& key, auth::Channel chan,
     if (resume) resp.insert(resp.end(), resume->begin(), resume->end());
     if (!sendMrc1(s, auth::kMsgResponse, resp)) return false;
     std::vector<uint8_t> res;
-    if (!recvMrc1(s, hdr, res) || hdr.type != auth::kMsgResult || res.size() < 49 || res[0] != 0) return false;
-    std::memcpy(sessionOut.data(), res.data() + 33, 16);
+    constexpr size_t kOkResultBytes = 1 + auth::kMacBytes + auth::kSessionIdBytes;
+    if (!recvMrc1(s, hdr, res) || hdr.type != auth::kMsgResult || res.size() < kOkResultBytes || res[0] != 0)
+        return false;
+    std::memcpy(sessionOut.data(), res.data() + 1 + auth::kMacBytes, auth::kSessionIdBytes);
     return true;
 }
 
@@ -1192,14 +1194,20 @@ void testLoopbackAllChannels() {
 
         // Drive viewer PushReceiver until RESULT completes.
         bool pushDone = false;
-        while (!pushDone) {
+        for (int iter = 0; !pushDone && iter < 200; ++iter) {
             while (auto q = viewerPush.nextRequest()) {
                 const auto enc = proto::encode(*q);
                 CHECK(enc && sendMrc1(fs, proto::type::kRequest, *enc));
             }
-            CHECK(recvMrc1(fs, hdr, pl));
+            if (!recvMrc1(fs, hdr, pl)) {
+                CHECK(false);
+                break;
+            }
             const auto msg = proto::decode(hdr.type, pl);
-            CHECK(msg.has_value());
+            if (!msg.has_value()) {
+                CHECK(false);
+                break;
+            }
             std::vector<proto::Message> replies;
             if (const auto* o = std::get_if<proto::Offer>(&*msg)) replies = viewerPush.onOffer(*o);
             else if (const auto* e = std::get_if<proto::Entry>(&*msg)) replies = viewerPush.onEntry(*e);
@@ -1214,6 +1222,7 @@ void testLoopbackAllChannels() {
                 }
             }
         }
+        CHECK(pushDone);
         CHECK(sendRes.get() == jlh::sendto::HostReply::Started);
         CHECK(sink->finishedCount == 2);
         CHECK(sink->delivered[L"push-src-1.txt"] == bytesOf(pushBody));

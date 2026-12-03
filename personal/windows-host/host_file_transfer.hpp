@@ -604,32 +604,55 @@ private:
         HANDLE h = tr.fileH;
         tr.fileH = INVALID_HANDLE_VALUE;
         bool ok = false;
+        const char* failStep = nullptr;
+        DWORD failErr = 0;
         const UserContextStatus st = ctx_.run([&] {
-            if (!UserContext::currentThreadInUserContext()) return;
+            if (!UserContext::currentThreadInUserContext()) {
+                failStep = "ctx";
+                return;
+            }
             struct Closer {
                 HANDLE h;
                 ~Closer() {
                     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
                 }
             } cl{h};
-            if (!FlushFileBuffers(h)) return;
+            if (!FlushFileBuffers(h)) {
+                failStep = "flush";
+                failErr = GetLastError();
+                return;
+            }
             const bool zoned = fileio::nt::stampInternetZoneOn(h);
             if (zoned) {
                 if (stats_) ++stats_->zoneMarked;
             } else {
                 if (stats_) ++stats_->zoneFailed;
-                if (cfg_.requireZoneMark) return;
+                if (cfg_.requireZoneMark) {
+                    failStep = "zone";
+                    failErr = GetLastError();
+                    return;
+                }
             }
             fileio::nt::setFileMtime(h, e.mtime);
             auto parts = fileio::splitSlashComponents(e.path);
             const std::wstring leaf = fileio::utf8ToWide(parts.back());
             parts.pop_back();
             HANDLE parentH = fileio::nt::openDirPathAt(tr.filesH, parts, /*create=*/true);
-            if (parentH == INVALID_HANDLE_VALUE) return;
-            ok = fileio::nt::renameIntoDirNoReplace(h, parentH, leaf);
+            if (parentH == INVALID_HANDLE_VALUE) {
+                failStep = "parent";
+                failErr = GetLastError();
+                return;
+            }
+            ok = fileio::nt::renameIntoDirNoReplace(h, parentH, leaf, &failErr);
+            if (!ok) failStep = "rename";
             CloseHandle(parentH);
         });
-        return st == UserContextStatus::Ok && ok;
+        if (st != UserContextStatus::Ok || !ok) {
+            logLine(std::string("file.commit=failed transfer=") + std::to_string(tr.id) + " step=" +
+                    (failStep ? failStep : userContextStatusName(st)) + " err=" + std::to_string(failErr));
+            return false;
+        }
+        return true;
     }
 
     Step onCancel(const proto::Cancel& c) {
