@@ -1,6 +1,6 @@
 # JerisLink Windows host — usage guide
 
-> Status: experimental development build (phases H1–H5). Unsigned, not included in GitHub Releases yet, and not security audited. Use only on machines and a Tailscale tailnet you control.
+> Status: experimental development build (phases H1–H6). Unsigned, not included in GitHub Releases yet, and not security audited. Use only on machines and a Tailscale tailnet you control.
 
 `JerisLinkHost.exe` streams a Windows PC's screen, sound, input, clipboard, and files to a JerisLink viewer over your [Tailscale](https://tailscale.com) tailnet. Like the macOS host, it adds no transport encryption of its own and listens only on a tailnet IPv4 address (`100.64.0.0/10`) unless explicitly configured for `loopback` testing.
 
@@ -59,14 +59,14 @@ The host never binds `0.0.0.0` or non-tailnet interfaces. In `tailnet` mode, any
 
 On the viewer PC, enter this Windows host's Tailscale IPv4 address and the connection password.
 
-| Viewer build | Mouse moves | Cursor shape | Sound | File paste (`Ctrl+V`) |
-| --- | --- | --- | --- | --- |
-| Matching dev build of `Jerislink.exe` (H5+) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | Yes (`Ctrl+V`) |
-| Dev build of `Jerislink.exe` (H2–pre-H5) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | No |
-| 0.4.x / Microsoft Store 0.4.1 with default options | No (UDP moves dropped; host logs `mrm1.legacy_off`) | No | Yes | No |
-| 0.4.x with `--source-ip <host-ip> --mouse-move-transport tcp` | Yes (TCP) | No | No (no MRM1 socket) | No |
+| Viewer build | Mouse moves | Cursor shape | Sound | File paste (`Ctrl+V`) | NACK & ABR |
+| --- | --- | --- | --- | --- | --- |
+| Matching dev build of `Jerislink.exe` (#90+) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | Yes (`Ctrl+V`) | Yes (fresh RTT ≥ 1 ms, pings with `--nack off`) |
+| Dev build of `Jerislink.exe` (H2–H5, pre-#90) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | H5+ only | Yes (pre-#90 RTT caveats below) |
+| 0.4.x / Microsoft Store 0.4.1 with default options | No (UDP moves dropped; host logs `mrm1.legacy_off`) | No | Yes | No | Yes (pre-#90 RTT caveats below) |
+| 0.4.x with `--source-ip <host-ip> --mouse-move-transport tcp` | Yes (TCP) | No | No (no MRM1 socket) | No | No (no MRM1 socket) |
 
-> Note: Pair the Windows host with a matching dev build of the viewer (H5+ is required for Windows-host `Ctrl+V` file paste). If using an older 0.4.x viewer, always pass `--mouse-move-transport tcp`.
+> Note: Pair the Windows host with a matching dev build of the viewer (H5+ for Windows-host `Ctrl+V` file paste; #90+ for reliable ABR RTT reporting on sub-0.5 ms links, stale-echo handling, and ABR-without-NACK pings). Viewer CLI options, defaults, exit codes, and ports did not change in #90. If using an older 0.4.x viewer, always pass `--mouse-move-transport tcp`.
 
 ### 4. Optional local diagnostics (no elevation or password required)
 
@@ -88,12 +88,16 @@ build\Release\JerisLinkHost.exe --audio-probe 5
 | --- | --- | --- | --- |
 | `--bind` | `<tailnet-ipv4>` | In `tailnet` mode: registry `BindIP`, else lowest `100.64.0.0/10` IPv4; in `loopback` mode: `127.0.0.1` (`BindIP` ignored) | Explicit local Tailscale IPv4 address to listen on (forces `tailnet` mode, overriding registry `ListenMode` and `BindIP`). Must be in `100.64.0.0/10` (exit `64` otherwise) and active on this PC; if not up yet, the host waits every 2 seconds without falling back to another tailnet address. |
 | `--fps` | `1`–`240` | `30` | Target capture/encode frame rate and GOP length (in frames). |
-| `--bitrate` | `4`–`100` | `25` | Initial H.264 target bitrate in Mbit/s. A viewer's `VIDEO_CONFIG` can override it (`4`–`100`; `0` = `25` Mbit/s). |
+| `--bitrate` | `4`–`100` | `25` | Initial H.264 target bitrate and ABR ceiling in Mbit/s. A viewer's `VIDEO_CONFIG` can override it (`4`–`100`; `0` = `25` Mbit/s). When audio is enabled, the video encoder receives the active bitrate minus the 170 kbit/s Opus reserve (never below half). |
 | `--max-size` | `<W>x<H>` (`W >= 16`, `H >= 16`) | `1920x1080` | Maximum encoded width and height (even dimensions, aspect ratio preserved; larger sources are point-sampled down on the CPU). |
 | `--capture` | `auto` \| `dda` \| `gdi` | `auto` | Screen capture backend: `auto` tries DXGI Desktop Duplication and falls back to GDI; `dda` requires DXGI Desktop Duplication; `gdi` forces GDI BitBlt. |
 | `--capture-output` | `0`–`63` \| `\\.\DISPLAYn` \| `DISPLAYn` | First DXGI output | Output to capture with Desktop Duplication (case-insensitive for device names). Allowed **only** with `--capture dda` (exit `64` otherwise). |
 | `--gdi-captureblt` | `on` \| `off` | `on` | For GDI capture only: `on` uses `SRCCOPY \| CAPTUREBLT` (includes layered windows); `off` uses plain `SRCCOPY`. Also accepted by `--probe` and `--video-bench`. |
-| `--no-audio` | *(flag)* | Audio enabled (`on_request`) | Disables WASAPI loopback audio; omits audio flag `0x80` from `VIDEO_CONFIG` ACK and ignores MRM1 `0x45` requests. Cannot be combined with `--audio-probe`. |
+| `--no-audio` | *(flag)* | Audio enabled (`on_request`) | Disables WASAPI loopback audio; omits audio flag `0x80` from `VIDEO_CONFIG` ACK, removes the 170 kbit/s Opus bitrate reserve, and ignores MRM1 `0x45` requests. Cannot be combined with `--audio-probe`. |
+| `--nack` | `on` \| `off` | `on` | Enables/disables MRM1 `0x41` NACK packet retransmission (`VIDEO_CONFIG` ACK flag `0x20`). Invalid values exit `64`. |
+| `--abr` | `on` \| `off` | `on` | Enables/disables ABR bitrate adaptation from MRM1 `0x42` receiver reports (`VIDEO_CONFIG` ACK flag `0x40`). Invalid values exit `64`. |
+| `--test-drop-pct` | `> 0` to `50` (percent) | `0` (off) | **Test only:** drops each outgoing MR02 video packet (originals and resends) with the given probability right before sending (no queueing/delay; audio, MRM1, and control untouched; logs `test.link ... TEST ONLY`). Values outside `(0, 50]` exit `64`. |
+| `--test-link-mbps` | `1`–`1000` (Mbit/s) | `0` (off) | **Test only:** drops outgoing MR02 video packets (originals and resends) exceeding an `M` Mbit/s token-bucket policer (`100 ms` burst, minimum `64 KiB`) right before sending (no queueing/delay; audio, MRM1, and control untouched; logs `test.link ... TEST ONLY`). Values outside `1..1000` exit `64`. |
 | `--log` | `<path>` | Registry `LogPath`, else stdout only | Appends timestamped log lines to `<path>` in addition to stdout. |
 | `--seconds` | `<N>` | `0` (run until stopped) | Stops the streaming host automatically once `N` seconds have elapsed since process start (`N > 0`). Checked only inside the streaming loop after the listen address is up and bound; it does not time out the bind-address wait. |
 | `--snapshot` | `<file.bmp>` | *(disabled)* | Saves a captured BGRA frame as a 32-bit BMP (immediately during `--probe`, or after 10 seconds of active streaming in host mode). |
@@ -142,6 +146,24 @@ Removed H1 flags: `--dev-no-password` and `--allow` were removed in H3 and alway
 
 If capture is lost (display mode change, desktop switch, output disconnected), the host reopens with exponential backoff: `100 ms` -> `200 ms` -> `400 ms` -> `800 ms` -> `1000 ms`, resetting to `100 ms` once a frame succeeds.
 
+## Network quality (NACK and ABR)
+
+Both features use the same wire protocol as the macOS host (no new message types, caps, or fields) and are enabled by default (`--nack on`, `--abr on`):
+
+- **NACK packet retransmission (`--nack on|off`):**
+  - Advertised via `VIDEO_CONFIG` ACK flag `0x20`. Each frame's MR02 packets are cached per session for up to 250 ms, 32 frames, and 4 MiB.
+  - Incoming `MRM1 0x41` NACKs (up to 32 packet ranges; `(0, 0xFFFF)` requests the whole frame) are resent byte for byte with MR02 flag `0x04` (newly session-tagged) through the shared pacer (`4×` bitrate, clamped to `40`–`400 Mbit/s`), capped at 20% of the bitrate in any 100 ms window.
+  - The pending repair queue holds at most 2,048 packets and 2 MiB, and repairs that wait longer than 250 ms are dropped at dequeue. Cache misses, over-budget NACKs, and full-queue NACKs trigger a keyframe (IDR) instead.
+  - Blacklisted or pending-journal viewers receive no repairs: the guard is checked on NACK arrival and re-checked after pacing right before send, dropping any waiting repairs for that session (`nack.resend_refused`).
+- **ABR bitrate adaptation (`--abr on|off`):**
+  - Advertised via `VIDEO_CONFIG` ACK flag `0x40`. Driven by viewer `MRM1 0x42` receiver reports every 250 ms (`AbrHost` over `jl::AbrController`), with ceiling from `VIDEO_CONFIG` (or `--bitrate`) and floor `min(6 Mbit/s, ceiling)`. A new session, takeover, or ceiling change resets ABR to the ceiling.
+  - Heavy loss (`> 10%` after NACK) or two consecutive NACK-budget misses halve the bitrate; moderate loss (`> 2%` after NACK), raw loss (`> 5%`), or sustained rising delay step down by 20%. Three seconds of clear reports step up by 5% of the ceiling (at most once per second).
+  - Bitrate changes apply live to the open Media Foundation H.264 encoder (`CODECAPI_AVEncCommonMeanBitRate`, no IDR; falls back to reopening the encoder if refused). The video encoder receives the ABR bitrate minus 170 kbit/s for Opus audio (never below half; no reserve with `--no-audio`), while pacing and the NACK repair budget follow the total bitrate.
+- **Slow-host (< 35 fps) RTT trend and viewer pairing (#90):**
+  - Because the viewer's delay-slope estimator measures against its own `--fps` (default `60`, counting gaps up to `1.75×` = `29.2 ms`), hosts running below 35 fps (including the default `--fps 30`, `33.3 ms` gaps) use a 4-second (3 s minimum) `RttTrend` over the viewer's echoed `rtt_ms` whenever the viewer's own slope is unmeasured: `flat` (range ≤ 2 ms) counts as clear for climbing, `rising` (`> 2 ms` over window min) prevents climbing and steps down on steep rise, and `falling` or `unknown` (`rtt_ms == 0`, no host ping echo in the last `2.5 s`, or `< 3 s` of history) neither climbs nor steps down. At `35` fps or higher, the macOS host's rule applies unchanged.
+  - A #90+ Windows viewer reports at least `1 ms` for fresh ping echoes (so sub-0.5 ms links no longer read as `0`/unknown), reports `0` once the newest echo is older than `2.5 s` (preventing blind climbs on stale RTT), and sends 1-second `MRM1 0x43` keep-alive pings whenever ABR reports are enabled—even if the host runs with `--nack off`. Viewer CLI options, defaults, exit codes, and ports are unchanged (viewer logs add `rtt_report_ms` and `rtt_report_stale` to `stats.5s`, and `rtt_report_stale` to the session summary).
+- **Local loss/policer testing (`--test-drop-pct`, `--test-link-mbps`):** Off by default. Drops outgoing MR02 video packets right before sending so NACK repairs and ABR transitions can be observed in `stats.net`, `mrm1.nack`, `abr.change`, and `encoder.rate`. Restart the host without these flags for normal use.
+
 ## Sound and A/V sync
 
 - **Capture and encoding:** Captures the Windows default output device using WASAPI shared-mode loopback, converts to 48 kHz stereo PCM, encodes as Opus (128 kbit/s VBR, 10 ms / 480-frame packets), and sends session-tagged MRA1 v2 UDP packets to the viewer's requested audio port.
@@ -180,7 +202,7 @@ The host handles the viewer's clipboard channel (`0x30`) and file channel (`0x50
 | Port | Protocol | Purpose |
 | --- | --- | --- |
 | `38400` | TCP (bind address) | MRC1 control, authentication (`AUTH`), ping, `VIDEO_CONFIG`, `HOST_INFO`, input, clipboard (`0x30`), file transfer (`0x50`) |
-| `38412` | UDP (bind address) | MRM1 keyframe requests, ping, pointer moves, audio requests (`0x45`); cursor shape (`0x31`) back (all session-tagged) |
+| `38412` | UDP (bind address) | MRM1 keyframe requests (`0x40`), NACK (`0x41`), ABR receiver reports (`0x42`), ping (`0x43`), pointer moves (`0x24`), audio requests (`0x45`); cursor shape (`0x31`) and pong (`0x44`) back (all session-tagged) |
 | `38402` | UDP (to session viewer) | MR02 H.264 video packets (session-tagged) |
 | Viewer's port (from MRM1 `0x45`) | UDP (to session viewer) | MRA1 v2 Opus audio packets (session-tagged) |
 
@@ -201,7 +223,8 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 
 ## Known limitations
 
-- **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`). NACK packet retransmission and ABR bitrate adaptation are not implemented on the Windows host yet.
+- **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`).
+- **ABR and RTT-trend limits (H6):** ABR adjusts bitrate only (it does not lower frame rate or enforce an IDR size cap). Below 35 fps (including default `--fps 30`), when the viewer's own delay slope is unmeasured, `RttTrend` relies on 1/8-smoothed ping RTT: congestion step-down reacts slower than at 60 fps, climbing back waits until the smoothed RTT holds within 2 ms for 3–4 s (tens of seconds after a queue drains), and paths whose smoothed RTT jitters by more than 2 ms over 4 s do not climb back. On real lossy, narrow, or DERP-relayed networks, H6 and viewer #90 have not yet been field-tested end to end (verified by unit tests, simulated-link loopbacks, and synthetic-loss host runs).
 - **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
 - **No secure desktop or Windows service yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. The host currently runs manually elevated in the logged-in user's session rather than as a Windows service.
 - **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`), so which branch automated runs cover depends on the runner account's elevation type, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
@@ -211,4 +234,4 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
   - AltGr characters on European keyboard layouts are not supported (Right Alt arrives as Alt).
   - The host does not send `NOTICE paste_busy` when a user presses `Ctrl+V` in Explorer while a file transfer is active.
   - `JerisLinkHost.exe --send-to` is a console executable, so invoking Explorer's `Send to > JerisLink` may briefly flash a console window.
-  - Older 0.4.x viewers must be started with `--mouse-move-transport tcp` to move the pointer, which disables their MRM1 socket (no cursor shape updates and no audio).
+  - Older 0.4.x viewers must be started with `--mouse-move-transport tcp` to move the pointer, which disables their MRM1 socket (no cursor shape updates, no audio, and no NACK/ABR).

@@ -80,7 +80,7 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the kno
 | Folder | What it is |
 |---|---|
 | `personal/mac-host/` | macOS host: ScreenCaptureKit capture, VideoToolbox H.264/HEVC encode, input helper (Swift) |
-| `personal/windows-host/` | Windows host (experimental, dev builds only): DXGI DDA / GDI capture, Media Foundation software H.264, WASAPI Opus audio, input, clipboard and file transfer (C++, CMake). See [Windows host usage guide](personal/windows-host/USAGE.md). |
+| `personal/windows-host/` | Windows host (experimental, dev builds only): DXGI DDA / GDI capture, Media Foundation software H.264 with NACK/ABR, WASAPI Opus audio, input, clipboard and file transfer (C++, CMake). See [Windows host usage guide](personal/windows-host/USAGE.md). |
 | `personal/windows-client/` | Windows viewer: Media Foundation decode, D3D11 presentation, keyboard/mouse/clipboard channels (C++, CMake, Inno Setup installer) |
 | `personal/tools/` | Developer tools (bitrate A/B script) |
 | `support/` | JerisLink Support: one-time remote-support flow on the same transport. Session broker, support agent and controller (Go), macOS Support Agent app (Swift), Windows helper script. Not part of the releases. |
@@ -148,7 +148,7 @@ JerisLink does not ship with any built-in addresses. Normal setup is the [quick 
 | Windows viewer | `--bind-ip` (optional) | This PC's Tailscale IPv4; chosen automatically from the Mac address if not set |
 | macOS host | `~/Library/Application Support/JerisLink/listen.plist` | Listen mode, allowed viewer addresses (`clientIP`, `allowedIPs`), blocked addresses. Create it, or change `mode`, through `lockf` as in the quick start; once it exists, the host app's 連線設定 sets the password and edits the allowed and blocked addresses; see the [Mac host install guide](personal/mac-host/Deploy/README.md#listen-endpoint) |
 | macOS host (without `listen.plist`) / A/B tool | `JERISLINK_BIND_IP`, `JERISLINK_CLIENT_IP` in `~/Library/Application Support/JerisLink/network.conf` (or env) | This Mac's and the Windows viewer's Tailscale IPv4 |
-| Windows host (experimental dev build) | `HKLM\SOFTWARE\Jeris\JerisLinkHost` (`--connection-settings`) and CLI flags (`--bind`, `--capture`, `--capture-output`, `--gdi-captureblt`, `--no-audio`, etc.) | Connection password (DPAPI), whitelist/blacklist, listen mode/bind IP, capture and audio options; see the [Windows host usage guide](personal/windows-host/USAGE.md) |
+| Windows host (experimental dev build) | `HKLM\SOFTWARE\Jeris\JerisLinkHost` (`--connection-settings`) and CLI flags (`--bind`, `--capture`, `--capture-output`, `--gdi-captureblt`, `--no-audio`, `--nack`, `--abr`, etc.) | Connection password (DPAPI), whitelist/blacklist, listen mode/bind IP, capture, network quality, and audio options; see the [Windows host usage guide](personal/windows-host/USAGE.md) |
 | Support macOS build | `JERISLINK_CORE_ROOT` (optional) | Path to `personal/mac-host`; defaults to the copy in this repo |
 | Support Windows helper | `JERISLINK_SUPPORT_HOME` (optional) | Install folder; defaults to `%LOCALAPPDATA%\JerisLink Support` |
 
