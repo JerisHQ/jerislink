@@ -1726,6 +1726,7 @@ void testLoopbackAllChannels() {
         clip.setLocalText("From Windows Host");
         CHECK(recvMrc1(cb, hdr, pl) && hdr.type == kMsgClipboardText &&
               std::string(pl.begin(), pl.end()) == "From Windows Host");
+        for (int i = 0; i < 50 && coord.sent.load() == 0; ++i) Sleep(5);
         CHECK(coord.sent.load() == 1);
 
         closesocket(cb);
@@ -2531,15 +2532,23 @@ int runPipeClientChild(const std::wstring& pipeName, const std::wstring& adminFi
     CloseHandle(tok);
     if (elevated) return 11;  // MUST be genuinely non-elevated Medium IL!
 
-    // (1) Narrowed pipe DACL refuses WRITE_DAC and FILE_CREATE_PIPE_INSTANCE.
+    // (1) Narrowed pipe DACL refuses WRITE_DAC, WRITE_OWNER, and creating
+    //     another pipe instance (FILE_CREATE_PIPE_INSTANCE / CreateNamedPipeW).
     HANDLE hWdac = CreateFileW(pipeName.c_str(), WRITE_DAC, 0, nullptr, OPEN_EXISTING,
                                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (hWdac != INVALID_HANDLE_VALUE) {
         CloseHandle(hWdac);
         return 12;
     }
-    HANDLE hInst = CreateFileW(pipeName.c_str(), FILE_CREATE_PIPE_INSTANCE, 0, nullptr, OPEN_EXISTING,
+    HANDLE hWown = CreateFileW(pipeName.c_str(), WRITE_OWNER, 0, nullptr, OPEN_EXISTING,
                                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (hWown != INVALID_HANDLE_VALUE) {
+        CloseHandle(hWown);
+        return 18;
+    }
+    HANDLE hInst = CreateNamedPipeW(pipeName.c_str(), PIPE_ACCESS_DUPLEX,
+                                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES,
+                                    64, 64, 0, nullptr);
     if (hInst != INVALID_HANDLE_VALUE) {
         CloseHandle(hInst);
         return 13;
