@@ -60,6 +60,20 @@ public:
     // runs: true when the clipboard changed to something other than files
     // since the upload began. That press goes to the Mac (its text paste
     // works) and the held file paste never fires afterwards.
+    // H5: when connected to a Windows host (HOST_INFO platform=Windows, keymap
+    // pass-through), file paste intercepts Ctrl+V instead of Cmd+V and replays
+    // Ctrl+V on completion.
+    void setWindowsHost(bool on) {
+        if (windowsHost_ == on) return;
+        windowsHost_ = on;
+        if (!holding_) {
+            swallowUp_ = false;
+            refusing_ = false;
+            passing_ = false;
+        }
+    }
+    bool windowsHost() const { return windowsHost_; }
+
     Filtered filter(const std::vector<keymap::KeyEvent>& in, double nowMs,
                     const std::function<bool()>& eligible, const std::function<bool()>& busy = nullptr,
                     const std::function<bool()>& passWhileHeld = nullptr) {
@@ -67,9 +81,10 @@ public:
         for (const auto& e : in) {
             if (e.semantic == keymap::kWin) cmd_ = e.down;
             else if (e.semantic == keymap::kCtrl) ctrl_ = e.down;
+            else if (e.semantic == keymap::kAlt) alt_ = e.down;
             if (e.semantic == kKeyV) {
-                if (e.down && holding_ && !refusing_ && cmd_ && (!swallowUp_ || passing_) && passWhileHeld &&
-                    passWhileHeld()) {
+                if (e.down && holding_ && !refusing_ && pasteModifierDown() && (!swallowUp_ || passing_) &&
+                    passWhileHeld && passWhileHeld()) {
                     late_ = true;  // never paste the files over this newer copy
                     superseded_ = true;
                     passing_ = true;
@@ -82,7 +97,7 @@ public:
                     continue;
                 }
                 if (!e.down && refusing_) refusing_ = false;
-                if (e.down && cmd_ && eligible && eligible()) {
+                if (e.down && pasteModifierDown() && eligible && eligible()) {
                     if (busy && busy()) {
                         refusing_ = true;
                         swallowUp_ = true;
@@ -107,7 +122,7 @@ public:
         return out;
     }
 
-    // The upload ended. ok: the Mac pasteboard now holds the files.
+    // The upload ended. ok: the remote clipboard now holds the files.
     Finished finish(bool ok, double nowMs) {
         Finished f;
         if (!holding_) return f;
@@ -124,25 +139,36 @@ public:
             return f;
         }
         f.outcome = Outcome::Paste;
-        // Plain Cmd+V on the Mac: lift a held Control first (Mac preset
-        // re-sends it after Ctrl+V) and put it back afterwards.
-        if (ctrl_) f.events.push_back({false, keymap::kCtrl});
-        if (!cmd_) f.events.push_back({true, keymap::kWin});
-        f.events.push_back({true, kKeyV});
-        f.events.push_back({false, kKeyV});
-        if (!cmd_) f.events.push_back({false, keymap::kWin});
-        if (ctrl_) f.events.push_back({true, keymap::kCtrl});
+        if (windowsHost_) {
+            // Plain Ctrl+V on the Windows host.
+            if (cmd_) f.events.push_back({false, keymap::kWin});
+            if (!ctrl_) f.events.push_back({true, keymap::kCtrl});
+            f.events.push_back({true, kKeyV});
+            f.events.push_back({false, kKeyV});
+            if (!ctrl_) f.events.push_back({false, keymap::kCtrl});
+            if (cmd_) f.events.push_back({true, keymap::kWin});
+        } else {
+            // Plain Cmd+V on the Mac: lift a held Control first (Mac preset
+            // re-sends it after Ctrl+V) and put it back afterwards.
+            if (ctrl_) f.events.push_back({false, keymap::kCtrl});
+            if (!cmd_) f.events.push_back({true, keymap::kWin});
+            f.events.push_back({true, kKeyV});
+            f.events.push_back({false, kKeyV});
+            if (!cmd_) f.events.push_back({false, keymap::kWin});
+            if (ctrl_) f.events.push_back({true, keymap::kCtrl});
+        }
         return f;
     }
 
-    // Focus left the viewer: never paste into whatever has the Mac's focus later.
+    // Focus left the viewer: never paste into whatever has the remote focus later.
     void abandon() {
         if (holding_) late_ = true;
     }
-    // All modifiers were released on the Mac (focus loss, disconnect).
+    // All modifiers were released on the remote host (focus loss, disconnect).
     void modifiersReleased() {
         cmd_ = false;
         ctrl_ = false;
+        alt_ = false;
         swallowUp_ = false;
         refusing_ = false;
         passing_ = false;
@@ -150,8 +176,12 @@ public:
     bool holding() const { return holding_; }
 
 private:
+    bool pasteModifierDown() const { return windowsHost_ ? (ctrl_ && !cmd_ && !alt_) : cmd_; }
+
+    bool windowsHost_ = false;
     bool cmd_ = false;
     bool ctrl_ = false;
+    bool alt_ = false;
     bool holding_ = false;
     bool refusing_ = false;  // a busy refusal ate this V down; eat its repeats too
     bool late_ = false;
@@ -248,9 +278,10 @@ inline std::string receivedText(uint64_t files) {
     return "Received " + plural(files, "file", "files") + " in Downloads\\JerisLink";
 }
 
-// Cmd+V with copied files while a transfer runs: nothing is pasted on the Mac.
-inline std::string pasteBusy() {
-    return "A transfer is already running. Wait or cancel it in Files, then press Cmd+V again.";
+// Cmd+V (Mac) or Ctrl+V (Windows host) with copied files while a transfer runs: nothing is pasted.
+inline std::string pasteBusy(bool windowsHost = false) {
+    return windowsHost ? "A transfer is already running. Wait or cancel it in Files, then press Ctrl+V again."
+                       : "A transfer is already running. Wait or cancel it in Files, then press Cmd+V again.";
 }
 
 // A text Cmd+V went out while a file paste upload ran: the files are not

@@ -24,11 +24,14 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
-        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest
+        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest
       - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin to one monitor (display-config target, known by its device path, EDID ids compared too; none pinned on a target with no device path, EDID ids or not) across removal / reorder / re-plug / another monitor on the same source, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
+      - name: Host H5 clipboard, file transfer, path safety and UserContext test (UserContext SYSTEM refusal / impersonation RAII, traversal / reserved names / NTFS junctions / collisions / size limits / Mark of the Web, loopback clipboard / announce / pull / named-pipe Send to push against viewer parsers, Send to shortcut)
+        timeout-minutes: 3
+        run: build\Release\JerisLinkHostFileTest.exe
       - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64)
         shell: pwsh
         run: |
@@ -68,7 +71,9 @@ jobs:
             @('--capture dda --capture-output 01', 64),
             @('--capture dda --capture-output DISPLAY0', 64),
             @('--capture dda --capture-output \\.\DISPLAY', 64),
-            @('--capture dda --capture-output MONITOR2', 64)
+            @('--capture dda --capture-output MONITOR2', 64),
+            @('--install-send-to --uninstall-send-to', 64),
+            @('--install-send-to --probe', 64)
           )
           foreach ($c in $cases) {
             $a = @()
@@ -155,7 +160,26 @@ jobs:
             default { Write-Host "OK: --capture-output 0 opened and pinned to $($r.Target)" }
           }
           exit 0
+      - name: Host Send to CLI without running host (JerisLinkHost.exe --send-to, quiet, exit 21 not_running / 30 nothing_selected / 31 too_many)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          $file = Join-Path $env:RUNNER_TEMP 'host-send-to-test.txt'
+          Set-Content -Path $file -Value 'H5'
+          $env:JERISLINK_SENDTO_QUIET = '1'
+          $p = Start-Process $exe -ArgumentList @('--send-to', "`"$file`"") -PassThru
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'JerisLinkHost.exe --send-to did not exit' }
+          if ($p.ExitCode -ne 21) { throw "expected exit 21 (not_running), got $($p.ExitCode)" }
+          $p = Start-Process $exe -ArgumentList @('--send-to') -PassThru
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'JerisLinkHost.exe --send-to (empty) did not exit' }
+          if ($p.ExitCode -ne 30) { throw "expected exit 30 (nothing_selected), got $($p.ExitCode)" }
+          $p = Start-Process $exe -ArgumentList @('--send-to-too-many') -PassThru
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'JerisLinkHost.exe --send-to-too-many did not exit' }
+          if ($p.ExitCode -ne 31) { throw "expected exit 31 (too_many), got $($p.ExitCode)" }
+          Remove-Item -Path $file -ErrorAction SilentlyContinue
+          Write-Host 'OK: JerisLinkHost.exe --send-to answers without a running host and opens no window'
       - uses: actions/upload-artifact@v4
         with:
-          name: jerislink-windows-host-h4-unsigned
+          name: jerislink-windows-host-h5-unsigned
           path: personal/windows-host/build/Release/JerisLinkHost.exe

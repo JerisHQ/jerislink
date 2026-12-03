@@ -813,7 +813,10 @@ static void applyHostInfo(const jl::hostinfo::Info& info, const char* via) {
     if (changed && via != std::string("startup")) releaseRemoteModifiers();
     gHostWindows = win;
     gHostPlatformKnown = true;
-    if (changed) gKeys.setPassthrough(win);
+    if (changed) {
+        gKeys.setPassthrough(win);
+        gPasteGate.setWindowsHost(win);
+    }
     // H2 (Pepper's H2 review, item 5): clicks carry their position. The
     // control channel set this from the same ACK, before any queued click
     // went out (Pepper's review of 8f8a33b, item 5b).
@@ -3036,9 +3039,10 @@ static std::wstring chipLabel() {
         return utf8ToWide(fu::chipText(p.files, p.committed, p.total, p.bytesPerSec));
     }
     case ChipMode::Pasted:
-        return utf8ToWide("Pasted " + fu::plural(gChipPastedFiles, "file", "files") + " on the Mac");
-    case ChipMode::Ready: return L"Ready, press Cmd+V again";
-    case ChipMode::Failed: return L"Paste to the Mac failed";
+        return utf8ToWide("Pasted " + fu::plural(gChipPastedFiles, "file", "files") +
+                          (gHostWindows ? " on the remote PC" : " on the Mac"));
+    case ChipMode::Ready: return gHostWindows ? L"Ready, press Ctrl+V again" : L"Ready, press Cmd+V again";
+    case ChipMode::Failed: return gHostWindows ? L"Paste to the remote PC failed" : L"Paste to the Mac failed";
     case ChipMode::Cancelled: return L"Upload cancelled";
     case ChipMode::Notice: return gChipNotice;
     case ChipMode::Receiving: {
@@ -3834,7 +3838,7 @@ static void showChannelPaused(uint32_t paused) {
 static void pasteRefusedBusy() {
     gPendingRoots.clear();
     logLine("file.paste=refused reason=busy");
-    fileChipNotice(fu::pasteBusy(), true, 6000);
+    fileChipNotice(fu::pasteBusy(gHostWindows), true, 6000);
 }
 
 // The Mac did not pass Cmd+V to Finder while a transfer runs (NOTICE 0x5D):

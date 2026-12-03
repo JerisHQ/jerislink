@@ -1,0 +1,1286 @@
+// JerisLink Windows host (H5) unit and loopback tests:
+// - UserContext contract (SYSTEM/service refusal, impersonation failure,
+//   exception-safe RAII revert, fatal revert-failure hook, re-entrant nesting,
+//   fail-closed storage/clipboard/Send-to when UserContext refuses, real
+//   DevUserContext on Windows).
+// - Path safety (traversal, absolute, backslash, drive letters, reserved chars,
+//   reserved Windows device names, trailing dots/spaces, control chars,
+//   invalid UTF-8, depth/length limits, case-insensitive duplicates, file-vs-dir
+//   collisions, overflow-safe size limits, free-space margin, real NTFS
+//   reparse points/junctions).
+// - Upload lifecycle (purpose=paste staging + CF_HDROP + Mark of the Web +
+//   staging replacement; purpose=send atomic move + name collisions "name (2)"
+//   + Mark of the Web + REVEAL; cancel/hash-fail/disconnect cleanup; session
+//   takeover epoch gating at landing points).
+// - End-to-end loopback TCP with real AuthConn/SessionBroker:
+//   pre-auth rejection, channel pinning, bidirectional text clipboard + loop
+//   suppression + oversize/invalid UTF-8 + takeover void, Explorer announce ->
+//   viewer's jl::filepull::buildManifest + REQUEST pull + grown-file refusal,
+//   real named-pipe HostSendToServer -> PushBroker -> PushSender -> viewer's
+//   real jl::filepush::PushReceiver, and Send to shortcut install/uninstall.
+
+#include "host_auth_conn.hpp"
+#include "host_clipboard.hpp"
+#include "host_crypto_win.hpp"
+#include "host_file_storage.hpp"
+#include "host_file_transfer.hpp"
+#include "host_send_to.hpp"
+#include "user_context.hpp"
+
+#include "../windows-client/file_path_safety.hpp"
+#include "../windows-client/file_proto.hpp"
+#include "../windows-client/file_pull.hpp"
+#include "../windows-client/file_push.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace jlh;
+using namespace jlh::filexfer;
+namespace proto = jl::file;
+
+namespace {
+
+int gPass = 0;
+int gFail = 0;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (cond) {                                                            \
+            ++gPass;                                                           \
+        } else {                                                               \
+            ++gFail;                                                           \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+        }                                                                      \
+    } while (0)
+
+std::vector<uint8_t> sha256Of(const std::vector<uint8_t>& data) {
+    fileio::Sha256 h;
+    if (!data.empty()) h.update(data.data(), data.size());
+    return h.finish();
+}
+
+std::vector<uint8_t> bytesOf(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+std::wstring makeTempRoot(const wchar_t* tag) {
+    wchar_t tmp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"jl-h5-test-" + tag + L"-" + fileio::nt::randomTransferFolderName();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+bool writeTextFile(const std::wstring& path, const std::string& content) {
+    HANDLE h = CreateFileW(fileio::longPath(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const BOOL ok = content.empty() ? TRUE : WriteFile(h, content.data(), DWORD(content.size()), &wrote, nullptr);
+    CloseHandle(h);
+    return ok && wrote == content.size();
+}
+
+std::string readTextFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(fileio::longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+        CloseHandle(h);
+        return {};
+    }
+    std::string out(size_t(sz.QuadPart), '\0');
+    DWORD got = 0;
+    if (!out.empty()) ReadFile(h, out.data(), DWORD(out.size()), &got, nullptr);
+    CloseHandle(h);
+    out.resize(got);
+    return out;
+}
+
+bool pathExists(const std::wstring& path) {
+    return GetFileAttributesW(fileio::longPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Creates a real NTFS directory junction (works for standard users without
+// SeCreateSymbolicLinkPrivilege) via cmd.exe /c mklink /J.
+bool createJunction(const std::wstring& linkPath, const std::wstring& targetPath) {
+    std::wstring cmd = L"cmd.exe /c mklink /J \"" + linkPath + L"\" \"" + targetPath + L"\" >nul 2>&1";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    const DWORD attr = GetFileAttributesW(fileio::longPath(linkPath).c_str());
+    return code == 0 && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+// Counting UserContext wrapper around DevUserContext so tests can assert every
+// file/clipboard operation passed through UserContext and track openFolder().
+class TrackingUserContext final : public UserContext {
+public:
+    explicit TrackingUserContext(UserContext& inner) : inner_(inner) {}
+
+    UserContextStatus run(const std::function<void()>& fn) override {
+        ++runCalls;
+        return inner_.run(fn);
+    }
+    UserContextStatus resolvePaths(UserPaths& out) override {
+        ++resolveCalls;
+        return inner_.resolvePaths(out);
+    }
+    UserContextStatus openFolder(const std::wstring& folder) override {
+        ++openFolderCalls;
+        std::lock_guard<std::mutex> lock(mu_);
+        openedFolders.push_back(folder);
+        return UserContextStatus::Ok;
+    }
+
+    std::atomic<int> runCalls{0};
+    std::atomic<int> resolveCalls{0};
+    std::atomic<int> openFolderCalls{0};
+    std::mutex mu_;
+    std::vector<std::wstring> openedFolders;
+
+private:
+    UserContext& inner_;
+};
+
+// Always refuses as SYSTEM (fail-closed test double).
+class RefusingSystemContext final : public UserContext {
+public:
+    UserContextStatus run(const std::function<void()>&) override {
+        ++refusals;
+        return UserContextStatus::RefusedSystem;
+    }
+    UserContextStatus resolvePaths(UserPaths&) override {
+        ++refusals;
+        return UserContextStatus::RefusedSystem;
+    }
+    UserContextStatus openFolder(const std::wstring&) override {
+        ++refusals;
+        return UserContextStatus::RefusedSystem;
+    }
+    std::atomic<int> refusals{0};
+};
+
+// In-memory clipboard backend that still routes through UserContext so tests
+// never touch the runner's real desktop clipboard AND verify UserContext usage.
+class FakeClipboardBackend final : public HostClipboardBackend {
+public:
+    explicit FakeClipboardBackend(UserContext& ctx) : ctx_(ctx) {}
+
+    uint32_t sequenceNumber() override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return seq_;
+    }
+
+    std::optional<std::string> readTextUtf8() override {
+        std::optional<std::string> res;
+        if (ctx_.run([&] {
+                if (!UserContext::currentThreadInUserContext()) return;
+                std::lock_guard<std::mutex> lock(mu_);
+                res = text_;
+            }) != UserContextStatus::Ok) {
+            return std::nullopt;
+        }
+        return res;
+    }
+
+    std::optional<uint32_t> writeTextUtf8(const std::string& utf8) override {
+        if (!jl::file::path::validUtf8(utf8)) return std::nullopt;
+        std::optional<uint32_t> seq;
+        if (ctx_.run([&] {
+                if (!UserContext::currentThreadInUserContext()) return;
+                std::lock_guard<std::mutex> lock(mu_);
+                text_ = utf8;
+                files_.reset();
+                seq = ++seq_;
+                ++writes;
+            }) != UserContextStatus::Ok) {
+            return std::nullopt;
+        }
+        return seq;
+    }
+
+    std::optional<std::vector<std::wstring>> readFileDropPaths() override {
+        std::optional<std::vector<std::wstring>> res;
+        if (ctx_.run([&] {
+                if (!UserContext::currentThreadInUserContext()) return;
+                std::lock_guard<std::mutex> lock(mu_);
+                res = files_;
+            }) != UserContextStatus::Ok) {
+            return std::nullopt;
+        }
+        return res;
+    }
+
+    std::optional<uint32_t> writeFileDropPaths(const std::vector<std::wstring>& paths) override {
+        if (paths.empty()) return std::nullopt;
+        std::optional<uint32_t> seq;
+        if (ctx_.run([&] {
+                if (!UserContext::currentThreadInUserContext()) return;
+                std::lock_guard<std::mutex> lock(mu_);
+                files_ = paths;
+                text_.reset();
+                seq = ++seq_;
+                ownFileSeq_.store(*seq);
+                ++fileWrites;
+            }) != UserContextStatus::Ok) {
+            return std::nullopt;
+        }
+        return seq;
+    }
+
+    uint32_t ownFileWriteSeq() const override { return ownFileSeq_.load(); }
+
+    // Test helper simulating a local user copying text or files in Explorer.
+    void setLocalText(const std::string& utf8) {
+        std::lock_guard<std::mutex> lock(mu_);
+        text_ = utf8;
+        files_.reset();
+        ++seq_;
+    }
+    void setLocalFiles(const std::vector<std::wstring>& paths) {
+        std::lock_guard<std::mutex> lock(mu_);
+        files_ = paths;
+        text_.reset();
+        ++seq_;
+    }
+
+    std::atomic<int> writes{0};
+    std::atomic<int> fileWrites{0};
+
+private:
+    UserContext& ctx_;
+    std::mutex mu_;
+    uint32_t seq_ = 1;
+    std::optional<std::string> text_;
+    std::optional<std::vector<std::wstring>> files_;
+    std::atomic<uint32_t> ownFileSeq_{0};
+};
+
+// -------------------------------------------------- 1. UserContext contract
+
+void testUserContextContract() {
+    std::printf("== testUserContextContract ==\n");
+    CHECK(!UserContext::currentThreadInUserContext());
+
+    // (a) TokenUserContext refuses SYSTEM / disallowed accounts (fail-closed).
+    {
+        int impersonateCalls = 0, revertCalls = 0, closeCalls = 0, fnCalls = 0, pathCalls = 0, openCalls = 0;
+        TokenOps ops;
+        ops.acquireImpersonationToken = [](TokenOps::TokenHandle& out) {
+            out = 0x1234u;
+            return UserContextStatus::Ok;
+        };
+        ops.isDisallowedAccount = [](TokenOps::TokenHandle) { return true; };  // SYSTEM!
+        ops.impersonate = [&](TokenOps::TokenHandle) {
+            ++impersonateCalls;
+            return true;
+        };
+        ops.revert = [&] {
+            ++revertCalls;
+            return true;
+        };
+        ops.closeToken = [&](TokenOps::TokenHandle) { ++closeCalls; };
+        ops.resolvePathsWithToken = [&](TokenOps::TokenHandle, UserPaths&) {
+            ++pathCalls;
+            return UserContextStatus::Ok;
+        };
+        ops.openFolderWithToken = [&](TokenOps::TokenHandle, const std::wstring&) {
+            ++openCalls;
+            return UserContextStatus::Ok;
+        };
+
+        TokenUserContext ctx(ops);
+        CHECK(ctx.run([&] { ++fnCalls; }) == UserContextStatus::RefusedSystem);
+        CHECK(fnCalls == 0 && impersonateCalls == 0 && revertCalls == 0 && closeCalls == 1);
+        UserPaths up;
+        CHECK(ctx.resolvePaths(up) == UserContextStatus::RefusedSystem);
+        CHECK(pathCalls == 0 && closeCalls == 2);
+        CHECK(ctx.openFolder(L"C:\\Users\\demo\\Downloads\\JerisLink") == UserContextStatus::RefusedSystem);
+        CHECK(openCalls == 0 && closeCalls == 3);
+        CHECK(!UserContext::currentThreadInUserContext());
+    }
+
+    // (b) Token acquisition failure & impersonation failure fail closed.
+    {
+        int fnCalls = 0, revertCalls = 0, closeCalls = 0;
+        TokenOps ops;
+        ops.acquireImpersonationToken = [](TokenOps::TokenHandle&) { return UserContextStatus::NoActiveUser; };
+        ops.isDisallowedAccount = [](TokenOps::TokenHandle) { return false; };
+        ops.impersonate = [](TokenOps::TokenHandle) { return true; };
+        ops.revert = [&] {
+            ++revertCalls;
+            return true;
+        };
+        ops.closeToken = [&](TokenOps::TokenHandle) { ++closeCalls; };
+        TokenUserContext noUser(ops);
+        CHECK(noUser.run([&] { ++fnCalls; }) == UserContextStatus::NoActiveUser);
+        CHECK(fnCalls == 0 && revertCalls == 0 && closeCalls == 0);
+
+        ops.acquireImpersonationToken = [](TokenOps::TokenHandle& out) {
+            out = 0x5678u;
+            return UserContextStatus::Ok;
+        };
+        ops.impersonate = [](TokenOps::TokenHandle) { return false; };
+        TokenUserContext impFail(ops);
+        CHECK(impFail.run([&] { ++fnCalls; }) == UserContextStatus::ImpersonateFailed);
+        CHECK(fnCalls == 0 && revertCalls == 0 && closeCalls == 1);
+    }
+
+    // (c) Normal run, nested re-entrancy, exception RAII revert, fatal revert hook.
+    {
+        int acqCalls = 0, impCalls = 0, revCalls = 0, closeCalls = 0, fatalCalls = 0;
+        bool failRevert = false;
+        TokenOps ops;
+        ops.acquireImpersonationToken = [&](TokenOps::TokenHandle& out) {
+            ++acqCalls;
+            out = 0x9999u;
+            return UserContextStatus::Ok;
+        };
+        ops.isDisallowedAccount = [](TokenOps::TokenHandle) { return false; };
+        ops.impersonate = [&](TokenOps::TokenHandle) {
+            ++impCalls;
+            return true;
+        };
+        ops.revert = [&] {
+            ++revCalls;
+            return !failRevert;
+        };
+        ops.onRevertFailed = [&] { ++fatalCalls; };
+        ops.closeToken = [&](TokenOps::TokenHandle) { ++closeCalls; };
+
+        TokenUserContext ctx(ops);
+        bool sawInside = false, sawNested = false, stillInsideAfterNested = false;
+        const auto st = ctx.run([&] {
+            sawInside = UserContext::currentThreadInUserContext();
+            const auto st2 = ctx.run([&] { sawNested = UserContext::currentThreadInUserContext(); });
+            CHECK(st2 == UserContextStatus::Ok);
+            stillInsideAfterNested = UserContext::currentThreadInUserContext() && revCalls == 0;
+        });
+        CHECK(st == UserContextStatus::Ok);
+        CHECK(sawInside && sawNested && stillInsideAfterNested);
+        CHECK(!UserContext::currentThreadInUserContext());
+        CHECK(acqCalls == 1 && impCalls == 1 && revCalls == 1 && closeCalls == 1 && fatalCalls == 0);
+
+        // Exception inside fn still reverts and closes token.
+        bool caught = false;
+        try {
+            ctx.run([] {
+                CHECK(UserContext::currentThreadInUserContext());
+                throw std::runtime_error("boom");
+            });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught && !UserContext::currentThreadInUserContext());
+        CHECK(acqCalls == 2 && impCalls == 2 && revCalls == 2 && closeCalls == 2 && fatalCalls == 0);
+
+        // Fatal revert failure invokes onRevertFailed and returns RevertFailed.
+        failRevert = true;
+        CHECK(ctx.run([] {}) == UserContextStatus::RevertFailed);
+        CHECK(fatalCalls == 1 && !UserContext::currentThreadInUserContext());
+    }
+
+    // (d) Real Win32 DevUserContext on CI runner (non-SYSTEM).
+    {
+        win::DevUserContext dev;
+        bool inside = false;
+        CHECK(dev.run([&] { inside = UserContext::currentThreadInUserContext(); }) == UserContextStatus::Ok);
+        CHECK(inside && !UserContext::currentThreadInUserContext());
+        UserPaths paths;
+        CHECK(dev.resolvePaths(paths) == UserContextStatus::Ok);
+        CHECK(!paths.userSid.empty() && paths.userSid.rfind(L"S-1-5-", 0) == 0);
+        CHECK(paths.downloadsJerisLink.find(L"\\JerisLink") != std::wstring::npos);
+        CHECK(paths.stagingRoot.find(L"\\JerisLinkHost\\incoming") != std::wstring::npos);
+        CHECK(paths.downloadsJerisLink.find(L"systemprofile") == std::wstring::npos);
+    }
+
+    // (e) Defense-in-depth: fail-closed when UserContext refuses as SYSTEM.
+    {
+        const std::wstring root = makeTempRoot(L"sysrefuse");
+        const std::wstring pasteRoot = root + L"\\paste";
+        const std::wstring sendDir = root + L"\\send";
+        const std::wstring srcFile = root + L"\\a.txt";
+        CHECK(writeTextFile(srcFile, "hello"));
+
+        RefusingSystemContext sysCtx;
+        FakeClipboardBackend fakeClip(sysCtx);
+        SendFolderTracker tracker;
+        FileUploadReceiver::Config cfg;
+        cfg.pasteStagingRootOverride = pasteRoot;
+        cfg.sendDownloadsDirOverride = sendDir;
+        FileUploadReceiver rx(sysCtx, fakeClip, tracker, [] { return true; }, {}, nullptr, cfg);
+
+        auto s1 = rx.handle(proto::Offer{1, proto::purpose::kPaste, 1, 5});
+        CHECK(s1.send.empty());
+        auto s2 = rx.handle(proto::Entry{1, 0, proto::kind::kFile, 5, 0, bytesOf("a.txt")});
+        CHECK(s2.send.size() == 1);
+        const auto* rep = std::get_if<proto::Reply>(&s2.send[0]);
+        CHECK(rep && rep->status == proto::status::kDenied);
+        CHECK(!pathExists(pasteRoot));  // zero filesystem side effects!
+        CHECK(sysCtx.refusals.load() > 0);
+
+        const auto built = FileAnnouncer::buildManifest(sysCtx, {srcFile});
+        CHECK(!built.ok && built.reason == "refused_system");
+
+        std::shared_ptr<PushJob> job;
+        CHECK(jlh::sendto::preparePushJob(sysCtx, {srcFile}, job) == jlh::sendto::HostReply::NotTrusted);
+        CHECK(!job);
+
+        WinClipboardBackend winClip(sysCtx);
+        CHECK(!winClip.writeTextUtf8("abc").has_value());
+        CHECK(!winClip.writeFileDropPaths({srcFile}).has_value());
+
+        CHECK(!jlh::sendto::installSendToShortcut(sysCtx, L"C:\\JerisLinkHost.exe", root + L"\\sendto"));
+        CHECK(!pathExists(root + L"\\sendto\\JerisLink.lnk"));
+
+        win::DevUserContext dev;
+        dev.run([&] { fileio::nt::removeTreeNoFollow(root); });
+    }
+}
+
+// ---------------------------------- 2. Path safety, junctions, collisions, limits
+
+void testPathSafetyAndLimits() {
+    std::printf("== testPathSafetyAndLimits ==\n");
+    win::DevUserContext dev;
+    TrackingUserContext ctx(dev);
+    FakeClipboardBackend clip(ctx);
+    SendFolderTracker tracker;
+    const std::wstring root = makeTempRoot(L"safety");
+    const std::wstring pasteRoot = root + L"\\paste";
+    const std::wstring sendDir = root + L"\\Downloads\\JerisLink";
+
+    FileUploadReceiver::Config cfg;
+    cfg.pasteStagingRootOverride = pasteRoot;
+    cfg.sendDownloadsDirOverride = sendDir;
+
+    auto rejectSinglePath = [&](uint32_t tid, const std::vector<uint8_t>& rawPath) -> uint8_t {
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
+        auto s1 = rx.handle(proto::Offer{tid, proto::purpose::kPaste, 1, 1});
+        if (!s1.send.empty()) {
+            const auto* r = std::get_if<proto::Reply>(&s1.send[0]);
+            return r ? r->status : 255;
+        }
+        auto s2 = rx.handle(proto::Entry{tid, 0, proto::kind::kFile, 1, 0, rawPath});
+        if (s2.send.size() != 1) return 255;
+        const auto* r = std::get_if<proto::Reply>(&s2.send[0]);
+        return r ? r->status : 255;
+    };
+
+    // Traversal, absolute, backslash, drive, reserved chars/names, trailing dot/space, control, UTF-8, limits.
+    const std::vector<std::vector<uint8_t>> badPaths = {
+        bytesOf("../evil.txt"),
+        bytesOf("a/../b.txt"),
+        bytesOf("."),
+        bytesOf(".."),
+        bytesOf("/abs.txt"),
+        bytesOf("a\\b.txt"),
+        bytesOf("C:\\evil.txt"),
+        bytesOf("C:evil.txt"),
+        bytesOf("a//b.txt"),
+        bytesOf("CON"),
+        bytesOf("con.txt"),
+        bytesOf("NUL .log"),
+        bytesOf("COM1"),
+        bytesOf("LPT9.dat"),
+        bytesOf("file:stream.txt"),
+        bytesOf("bad*name.txt"),
+        bytesOf("bad?name.txt"),
+        bytesOf("bad\"name.txt"),
+        bytesOf("bad<name>.txt"),
+        bytesOf("bad|name.txt"),
+        bytesOf("trailing."),
+        bytesOf("trailing "),
+        std::vector<uint8_t>{'a', 0x01, 'b'},
+        std::vector<uint8_t>{0xFF, 0xFE, 'a'},
+        std::vector<uint8_t>{0xC0, 0xAF, 'a'},  // overlong '/'
+        bytesOf(std::string(256, 'a')),          // component > 255
+    };
+    uint32_t tid = 10;
+    for (const auto& bp : badPaths) {
+        CHECK(rejectSinglePath(++tid, bp) == proto::status::kBadPath);
+    }
+    // Depth > 32
+    {
+        std::string deep;
+        for (int i = 0; i < 33; ++i) {
+            if (i) deep += '/';
+            deep += 'a';
+        }
+        CHECK(rejectSinglePath(++tid, bytesOf(deep)) == proto::status::kBadPath);
+    }
+
+    // Case-insensitive duplicate & file-vs-dir collision.
+    {
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
+        rx.handle(proto::Offer{100, proto::purpose::kPaste, 2, 2});
+        CHECK(rx.handle(proto::Entry{100, 0, proto::kind::kFile, 1, 0, bytesOf("Report.txt")}).send.empty());
+        auto s = rx.handle(proto::Entry{100, 1, proto::kind::kFile, 1, 0, bytesOf("report.txt")});
+        const auto* r = s.send.size() == 1 ? std::get_if<proto::Reply>(&s.send[0]) : nullptr;
+        CHECK(r && r->status == proto::status::kBadPath);
+    }
+    {
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
+        rx.handle(proto::Offer{101, proto::purpose::kPaste, 2, 2});
+        CHECK(rx.handle(proto::Entry{101, 0, proto::kind::kFile, 1, 0, bytesOf("sub")}).send.empty());
+        auto s = rx.handle(proto::Entry{101, 1, proto::kind::kFile, 1, 0, bytesOf("sub/child.txt")});
+        const auto* r = s.send.size() == 1 ? std::get_if<proto::Reply>(&s.send[0]) : nullptr;
+        CHECK(r && r->status == proto::status::kBadPath);
+    }
+    {
+        // Dir with non-zero size refused.
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
+        rx.handle(proto::Offer{102, proto::purpose::kPaste, 1, 5});
+        auto s = rx.handle(proto::Entry{102, 0, proto::kind::kDir, 5, 0, bytesOf("folder")});
+        const auto* r = s.send.size() == 1 ? std::get_if<proto::Reply>(&s.send[0]) : nullptr;
+        CHECK(r && r->status == proto::status::kBadPath);
+    }
+
+    // Size limits, entry limits, uint64 overflow wrap attack, free-space margin.
+    {
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
+        auto s0 = rx.handle(proto::Offer{200, proto::purpose::kPaste, 0, 0});
+        CHECK(std::get<proto::Reply>(s0.send[0]).status == proto::status::kTooBig);
+        auto sMany = rx.handle(proto::Offer{201, proto::purpose::kPaste, proto::kMaxEntries + 1, 1});
+        CHECK(std::get<proto::Reply>(sMany.send[0]).status == proto::status::kTooBig);
+        auto sBig = rx.handle(proto::Offer{202, proto::purpose::kPaste, 1, proto::kMaxTotalBytes + 1});
+        CHECK(std::get<proto::Reply>(sBig.send[0]).status == proto::status::kTooBig);
+
+        // Overflow wrap attack: two entries whose sizes wrap past UINT64_MAX to equal offer.total.
+        rx.handle(proto::Offer{203, proto::purpose::kPaste, 2, 9});
+        CHECK(rx.handle(proto::Entry{203, 0, proto::kind::kFile, UINT64_MAX - 10, 0, bytesOf("a.bin")}).send.empty());
+        auto sWrap = rx.handle(proto::Entry{203, 1, proto::kind::kFile, 20, 0, bytesOf("b.bin")});
+        CHECK(std::get<proto::Reply>(sWrap.send[0]).status == proto::status::kTooBig);
+
+        // Free space margin: free < total + 1 GiB -> kNoSpace.
+        FileUploadReceiver::Config lowCfg = cfg;
+        lowCfg.freeSpaceOverride = [](const std::wstring&) -> std::optional<uint64_t> {
+            return fileio::kFreeSpaceMarginBytes + 50;  // 1 GiB + 50 bytes free
+        };
+        FileUploadReceiver rxLow(ctx, clip, tracker, [] { return true; }, {}, nullptr, lowCfg);
+        rxLow.handle(proto::Offer{204, proto::purpose::kPaste, 1, 100});
+        auto sLow = rxLow.handle(proto::Entry{204, 0, proto::kind::kFile, 100, 0, bytesOf("a.bin")});
+        CHECK(std::get<proto::Reply>(sLow.send[0]).status == proto::status::kNoSpace);
+    }
+
+    // Real NTFS directory junctions / reparse points MUST be refused!
+    {
+        const std::wstring victim = root + L"\\victim";
+        CreateDirectoryW(victim.c_str(), nullptr);
+        CHECK(writeTextFile(victim + L"\\canary.txt", "do-not-touch"));
+
+        // (1) send destination is a junction to victim -> refused, victim untouched.
+        const std::wstring juncSend = root + L"\\junc-send";
+        CHECK(createJunction(juncSend, victim));
+        FileUploadReceiver::Config jCfg = cfg;
+        jCfg.sendDownloadsDirOverride = juncSend;
+        FileUploadReceiver rxJ(ctx, clip, tracker, [] { return true; }, {}, nullptr, jCfg);
+        rxJ.handle(proto::Offer{300, proto::purpose::kSend, 1, 3});
+        auto sJ = rxJ.handle(proto::Entry{300, 0, proto::kind::kFile, 3, 0, bytesOf("pwn.txt")});
+        CHECK(sJ.send.size() == 1 && std::get<proto::Reply>(sJ.send[0]).status == proto::status::kFailed);
+        CHECK(!pathExists(victim + L"\\pwn.txt"));
+        CHECK(!pathExists(victim + L"\\.jlstaging"));
+
+        // (2) paste staging root is a junction to victim -> refused.
+        const std::wstring juncPaste = root + L"\\junc-paste";
+        CHECK(createJunction(juncPaste, victim));
+        FileUploadReceiver::Config jpCfg = cfg;
+        jpCfg.pasteStagingRootOverride = juncPaste;
+        FileUploadReceiver rxJP(ctx, clip, tracker, [] { return true; }, {}, nullptr, jpCfg);
+        rxJP.handle(proto::Offer{301, proto::purpose::kPaste, 1, 3});
+        auto sJP = rxJP.handle(proto::Entry{301, 0, proto::kind::kFile, 3, 0, bytesOf("pwn.txt")});
+        CHECK(sJP.send.size() == 1 && std::get<proto::Reply>(sJP.send[0]).status == proto::status::kFailed);
+
+        // (3) FileAnnouncer skips junction inside copied folder; refuses junction-only copy.
+        const std::wstring copyDir = root + L"\\copy-src";
+        CreateDirectoryW(copyDir.c_str(), nullptr);
+        CHECK(writeTextFile(copyDir + L"\\real.txt", "real"));
+        CHECK(createJunction(copyDir + L"\\link-sub", victim));
+        const auto built = FileAnnouncer::buildManifest(ctx, {copyDir});
+        CHECK(built.ok && built.skipped == 1 && built.items.size() == 2);  // copy-src dir + real.txt only!
+        const auto linkOnly = FileAnnouncer::buildManifest(ctx, {copyDir + L"\\link-sub"});
+        CHECK(!linkOnly.ok && linkOnly.reason == "only_links");
+
+        // (4) Send to refuses folder and junction.
+        std::shared_ptr<PushJob> pj;
+        CHECK(jlh::sendto::preparePushJob(ctx, {copyDir}, pj) == jlh::sendto::HostReply::FoldersUnsupported);
+        CHECK(jlh::sendto::preparePushJob(ctx, {copyDir + L"\\link-sub"}, pj) == jlh::sendto::HostReply::LinkRefused);
+
+        // (5) removeTreeNoFollow removes junction without touching victim\canary.txt!
+        const std::wstring cleanDir = root + L"\\clean-me";
+        CreateDirectoryW(cleanDir.c_str(), nullptr);
+        CHECK(createJunction(cleanDir + L"\\to-victim", victim));
+        ctx.run([&] { fileio::nt::removeTreeNoFollow(cleanDir); });
+        CHECK(!pathExists(cleanDir));
+        CHECK(pathExists(victim + L"\\canary.txt") && readTextFile(victim + L"\\canary.txt") == "do-not-touch");
+
+        // (6) installSendToShortcut refuses junction SendTo folder.
+        CHECK(!jlh::sendto::installSendToShortcut(ctx, L"C:\\JerisLinkHost.exe", juncSend));
+        CHECK(!pathExists(victim + L"\\JerisLink.lnk"));
+    }
+
+    // Name collisions in Downloads\JerisLink (file & directory) + ZoneId=3!
+    {
+        CreateDirectoryW((root + L"\\Downloads").c_str(), nullptr);
+        CreateDirectoryW(sendDir.c_str(), nullptr);
+        CHECK(writeTextFile(sendDir + L"\\report.pdf", "orig1"));
+        CHECK(writeTextFile(sendDir + L"\\report (2).pdf", "orig2"));
+        CreateDirectoryW((sendDir + L"\\docs").c_str(), nullptr);
+
+        HostFileStats stats;
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, &stats, cfg);
+        const std::vector<uint8_t> pdfData = bytesOf("new-pdf-payload");
+        const std::vector<uint8_t> docData = bytesOf("nested-doc");
+        rx.handle(proto::Offer{400, proto::purpose::kSend, 3, pdfData.size() + docData.size()});
+        rx.handle(proto::Entry{400, 0, proto::kind::kFile, pdfData.size(), 1700000000, bytesOf("report.pdf")});
+        rx.handle(proto::Entry{400, 1, proto::kind::kDir, 0, 1700000000, bytesOf("docs")});
+        auto acc = rx.handle(proto::Entry{400, 2, proto::kind::kFile, docData.size(), 1700000000, bytesOf("docs/a.txt")});
+        CHECK(acc.send.size() == 1 && std::get<proto::Reply>(acc.send[0]).status == proto::status::kOk);
+
+        rx.handle(proto::Data{400, 0, 0, pdfData});
+        rx.handle(proto::FileEnd{400, 0, sha256Of(pdfData)});
+        rx.handle(proto::Data{400, 2, 0, docData});
+        auto done = rx.handle(proto::FileEnd{400, 2, sha256Of(docData)});
+        bool gotOk = false;
+        for (const auto& m : done.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m)) {
+                gotOk = (r->transfer == 400 && r->status == proto::status::kOk && r->filesOk == 2);
+            }
+        }
+        CHECK(gotOk);
+        CHECK(readTextFile(sendDir + L"\\report.pdf") == "orig1");
+        CHECK(readTextFile(sendDir + L"\\report (2).pdf") == "orig2");
+        CHECK(readTextFile(sendDir + L"\\report (3).pdf") == "new-pdf-payload");
+        CHECK(fileio::nt::readZoneIdFromPath(sendDir + L"\\report (3).pdf") == 3);
+        CHECK(readTextFile(sendDir + L"\\docs (2)\\a.txt") == "nested-doc");
+        CHECK(fileio::nt::readZoneIdFromPath(sendDir + L"\\docs (2)\\a.txt") == 3);
+        CHECK(stats.zoneMarked.load() == 2 && stats.zoneFailed.load() == 0);
+        CHECK(ctx.openFolderCalls.load() == 1);
+    }
+
+    ctx.run([&] { fileio::nt::removeTreeNoFollow(root); });
+}
+
+// ------------------------- 3. Upload lifecycle, paste CF_HDROP, cleanup, takeover
+
+void testUploadLifecycleAndTakeover() {
+    std::printf("== testUploadLifecycleAndTakeover ==\n");
+    win::DevUserContext dev;
+    TrackingUserContext ctx(dev);
+    FakeClipboardBackend clip(ctx);
+    SendFolderTracker tracker;
+    const std::wstring root = makeTempRoot(L"lifecycle");
+    const std::wstring pasteRoot = root + L"\\paste";
+    const std::wstring sendDir = root + L"\\send";
+
+    FileUploadReceiver::Config cfg;
+    cfg.pasteStagingRootOverride = pasteRoot;
+    cfg.sendDownloadsDirOverride = sendDir;
+
+    // (a) Paste upload: nested file + 0-byte file -> CF_HDROP written, ZoneId=3, old kept dir cleaned on 2nd paste.
+    {
+        FileUploadReceiver::clearKeptPasteDirForTest(ctx);
+        HostFileStats stats;
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, &stats, cfg);
+        const auto body = bytesOf("paste-body-123");
+        rx.handle(proto::Offer{501, proto::purpose::kPaste, 3, body.size()});
+        rx.handle(proto::Entry{501, 0, proto::kind::kDir, 0, 0, bytesOf("dirA")});
+        rx.handle(proto::Entry{501, 1, proto::kind::kFile, body.size(), 1700000000, bytesOf("dirA/hello.txt")});
+        auto acc = rx.handle(proto::Entry{501, 2, proto::kind::kFile, 0, 1700000000, bytesOf("empty.txt")});
+        CHECK(acc.send.size() == 1 && std::get<proto::Reply>(acc.send[0]).status == proto::status::kOk);
+
+        rx.handle(proto::Data{501, 1, 0, body});
+        rx.handle(proto::FileEnd{501, 1, sha256Of(body)});
+        auto fin = rx.handle(proto::FileEnd{501, 2, sha256Of({})});
+        bool okRes = false;
+        for (const auto& m : fin.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m))
+                okRes = (r->status == proto::status::kOk && r->filesOk == 2);
+        }
+        CHECK(okRes);
+        const auto dropPaths = clip.readFileDropPaths();
+        CHECK(dropPaths && dropPaths->size() == 2);
+        const std::wstring firstKept = FileUploadReceiver::lastKeptPasteDir();
+        CHECK(!firstKept.empty() && pathExists(firstKept + L"\\files\\dirA\\hello.txt"));
+        CHECK(fileio::nt::readZoneIdFromPath(firstKept + L"\\files\\dirA\\hello.txt") == 3);
+        CHECK(fileio::nt::readZoneIdFromPath(firstKept + L"\\files\\empty.txt") == 3);
+
+        // Second paste deletes firstKept!
+        const auto body2 = bytesOf("second");
+        rx.handle(proto::Offer{502, proto::purpose::kPaste, 1, body2.size()});
+        rx.handle(proto::Entry{502, 0, proto::kind::kFile, body2.size(), 0, bytesOf("two.txt")});
+        rx.handle(proto::Data{502, 0, 0, body2});
+        rx.handle(proto::FileEnd{502, 0, sha256Of(body2)});
+        CHECK(!pathExists(firstKept));
+        CHECK(pathExists(FileUploadReceiver::lastKeptPasteDir() + L"\\files\\two.txt"));
+        FileUploadReceiver::clearKeptPasteDirForTest(ctx);
+    }
+
+    // (b) Bad SHA-256 and CANCEL clean up staging completely.
+    {
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
+        const auto body = bytesOf("abc");
+        rx.handle(proto::Offer{503, proto::purpose::kPaste, 1, body.size()});
+        rx.handle(proto::Entry{503, 0, proto::kind::kFile, body.size(), 0, bytesOf("bad.txt")});
+        rx.handle(proto::Data{503, 0, 0, body});
+        std::vector<uint8_t> badSha(32, 0xAA);
+        auto res = rx.handle(proto::FileEnd{503, 0, badSha});
+        CHECK(res.send.size() == 1 && std::get<proto::Result>(res.send[0]).status == proto::status::kFailed);
+        // Cancelled upload cleans up and drains stale DATA without closing session.
+        rx.handle(proto::Offer{504, proto::purpose::kPaste, 1, 10});
+        rx.handle(proto::Entry{504, 0, proto::kind::kFile, 10, 0, bytesOf("cancel.txt")});
+        rx.handle(proto::Data{504, 0, 0, bytesOf("12345")});
+        auto cres = rx.handle(proto::Cancel{504, proto::status::kCancelled});
+        CHECK(cres.send.size() == 1 && std::get<proto::Result>(cres.send[0]).status == proto::status::kCancelled);
+        auto drain = rx.handle(proto::Data{504, 0, 5, bytesOf("67890")});
+        CHECK(drain.closeReason.empty() && drain.send.empty());
+    }
+
+    // (c) Takeover mid-landing voids send move, clipboard write, and REVEAL!
+    {
+        bool liveFlag = true;
+        FileUploadReceiver::Config tCfg = cfg;
+        tCfg.beforeLandForTest = [&](const char*) { liveFlag = false; };
+        FileUploadReceiver rx(ctx, clip, tracker, [&] { return liveFlag; }, {}, nullptr, tCfg);
+        const auto body = bytesOf("should-not-land");
+        rx.handle(proto::Offer{505, proto::purpose::kSend, 1, body.size()});
+        rx.handle(proto::Entry{505, 0, proto::kind::kFile, body.size(), 0, bytesOf("nope.txt")});
+        rx.handle(proto::Data{505, 0, 0, body});
+        auto fin = rx.handle(proto::FileEnd{505, 0, sha256Of(body)});
+        bool sentResult = false;
+        for (const auto& m : fin.send) {
+            if (std::holds_alternative<proto::Result>(m)) sentResult = true;
+        }
+        CHECK(!sentResult);
+        CHECK(!pathExists(sendDir + L"\\nope.txt"));
+        CHECK(!rx.reveal(505));  // voided session cannot reveal!
+    }
+
+    ctx.run([&] { fileio::nt::removeTreeNoFollow(root); });
+}
+
+// ------------------------------------ 4. End-to-end Loopback TCP + Auth + Pipe
+
+bool sendAllBlock(SOCKET s, const uint8_t* p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        const int r = send(s, reinterpret_cast<const char*>(p + off), int(n - off), 0);
+        if (r <= 0) return false;
+        off += size_t(r);
+    }
+    return true;
+}
+
+bool recvExactBlock(SOCKET s, uint8_t* p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        const int r = recv(s, reinterpret_cast<char*>(p + off), int(n - off), 0);
+        if (r <= 0) return false;
+        off += size_t(r);
+    }
+    return true;
+}
+
+bool sendMrc1(SOCKET s, uint8_t type, const std::vector<uint8_t>& payload) {
+    const auto f = mrc1Frame(type, payload);
+    return sendAllBlock(s, f.data(), f.size());
+}
+
+bool recvMrc1(SOCKET s, Mrc1Header& hdr, std::vector<uint8_t>& payload) {
+    uint8_t h[8]{};
+    if (!recvExactBlock(s, h, 8)) return false;
+    const auto parsed = parseMrc1Header(h);
+    if (!parsed) return false;
+    hdr = *parsed;
+    payload.resize(hdr.length);
+    return hdr.length == 0 || recvExactBlock(s, payload.data(), hdr.length);
+}
+
+SOCKET connectLoopback(uint16_t port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    DWORD to = 5000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+bool clientAuth(SOCKET s, const auth::Key& key, auth::Channel chan,
+                std::optional<auth::SessionId> resume, auth::SessionId& sessionOut) {
+    Mrc1Header hdr;
+    std::vector<uint8_t> ch;
+    if (!recvMrc1(s, hdr, ch) || hdr.type != auth::kMsgChallenge || ch.size() < 49) return false;
+    auth::Nonce hostNonce{};
+    auth::HostId hostId{};
+    std::memcpy(hostNonce.data(), ch.data(), 16);
+    std::memcpy(hostId.data(), ch.data() + 37, 12);
+    auth::Nonce clientNonce{};
+    auth::win::random(clientNonce.data(), clientNonce.size());
+    auth::Mac macC{};
+    if (!auth::macClient(auth::win::hmac, key, hostNonce, clientNonce, chan, hostId,
+                         resume ? &*resume : nullptr, macC))
+        return false;
+    std::vector<uint8_t> resp;
+    resp.insert(resp.end(), clientNonce.begin(), clientNonce.end());
+    resp.insert(resp.end(), macC.begin(), macC.end());
+    if (resume) resp.insert(resp.end(), resume->begin(), resume->end());
+    if (!sendMrc1(s, auth::kMsgResponse, resp)) return false;
+    std::vector<uint8_t> res;
+    if (!recvMrc1(s, hdr, res) || hdr.type != auth::kMsgResult || res.size() < 49 || res[0] != 0) return false;
+    std::memcpy(sessionOut.data(), res.data() + 33, 16);
+    return true;
+}
+
+// Memory-backed PushReceiver Sink so we can drive the viewer's real
+// jl::filepush::PushReceiver directly over loopback against our Windows host!
+class MemoryPushSink final : public jl::filepush::Sink {
+public:
+    bool prepare() override { return true; }
+    bool begin(const std::wstring& name) override {
+        curName_ = name;
+        curBuf_.clear();
+        return true;
+    }
+    bool write(const uint8_t* data, size_t size) override {
+        curBuf_.insert(curBuf_.end(), data, data + size);
+        return true;
+    }
+    bool commit() override {
+        delivered[curName_] = curBuf_;
+        return true;
+    }
+    void abort() override { curBuf_.clear(); }
+    void finished(uint32_t files) override { finishedCount = files; }
+
+    std::map<std::wstring, std::vector<uint8_t>> delivered;
+    uint32_t finishedCount = 0;
+
+private:
+    std::wstring curName_;
+    std::vector<uint8_t> curBuf_;
+};
+
+class NullBlocklist final : public auth::BlocklistStore {
+public:
+    std::optional<std::vector<auth::BlockedEntry>> load() override { return std::vector<auth::BlockedEntry>{}; }
+    std::optional<std::vector<auth::BlockedEntry>> update(const std::vector<auth::BlockedEntry>&,
+                                                          const std::set<std::string>&) override {
+        return std::vector<auth::BlockedEntry>{};
+    }
+};
+
+void testLoopbackAllChannels() {
+    std::printf("== testLoopbackAllChannels ==\n");
+    win::DevUserContext dev;
+    TrackingUserContext ctx(dev);
+    FakeClipboardBackend clip(ctx);
+    ClipboardCoord coord;
+    SendFolderTracker tracker;
+    PushBroker pushBroker;
+    HostFileStats stats;
+    const std::wstring root = makeTempRoot(L"loopback");
+
+    auto secret = std::make_shared<auth::AuthSecret>();
+    for (size_t i = 0; i < secret->key.size(); ++i) secret->key[i] = uint8_t(i + 7);
+    for (size_t i = 0; i < secret->salt.size(); ++i) secret->salt[i] = uint8_t(i + 1);
+    for (size_t i = 0; i < secret->hostId.size(); ++i) secret->hostId[i] = uint8_t(0xA0 + i);
+
+    NullBlocklist bl;
+    auth::AuthGuard guard({}, bl, nullptr, auth::AuthGuard::defaultHooks({}));
+    auth::SessionBroker broker(auth::win::tagsFactory(), {});
+    auth::AuthCounters counters;
+    std::atomic<bool> running{true};
+
+    auth::AuthEnv env;
+    env.hmac = auth::win::hmac;
+    env.random = auth::win::random;
+    env.guard = &guard;
+    env.broker = &broker;
+    env.counters = &counters;
+    env.wallNow = [] { return int64_t(std::time(nullptr)); };
+    env.stopping = [&] { return !running.load(); };
+    env.policy = [&] {
+        auth::PolicySnapshot ps;
+        ps.secret = secret;
+        ps.generation = 1;
+        return ps;
+    };
+    env.endpoint = "127.0.0.1:0";
+    broker.onVoid([&] { pushBroker.abortRevoked(); });
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(ls != INVALID_SOCKET);
+    sockaddr_in bindA{};
+    bindA.sin_family = AF_INET;
+    bindA.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bindA.sin_port = 0;
+    CHECK(bind(ls, reinterpret_cast<sockaddr*>(&bindA), sizeof(bindA)) == 0);
+    CHECK(listen(ls, 16) == 0);
+    int alen = sizeof(bindA);
+    CHECK(getsockname(ls, reinterpret_cast<sockaddr*>(&bindA), &alen) == 0);
+    const uint16_t port = ntohs(bindA.sin_port);
+
+    FileUploadReceiver::Config rxCfg;
+    rxCfg.pasteStagingRootOverride = root + L"\\paste";
+    rxCfg.sendDownloadsDirOverride = root + L"\\send";
+
+    std::mutex threadsMu;
+    std::vector<std::thread> workers;
+    std::thread acceptThread([&] {
+        while (running) {
+            sockaddr_in from{};
+            int flen = sizeof(from);
+            SOCKET c = accept(ls, reinterpret_cast<sockaddr*>(&from), &flen);
+            if (c == INVALID_SOCKET) break;
+            auth::setNonBlocking(c);
+            std::lock_guard<std::mutex> lock(threadsMu);
+            workers.emplace_back([&, c] {
+                auth::AuthConn ac(env, c, "127.0.0.1");
+                const auto ok = ac.authenticate();
+                if (!ok) {
+                    auth::finishSocket(c, ac.resetRequested());
+                    return;
+                }
+                const auto life = std::make_shared<auth::ConnLife>();
+                const auto token = ac.admit(*ok, life);
+                if (!token) {
+                    auth::finishSocket(c, ac.resetRequested());
+                    return;
+                }
+                const auto stop = [&] { return !running.load() || life->revoked(); };
+                if (ok->channel == auth::Channel::Clipboard) {
+                    Mrc1Header hdr;
+                    std::vector<uint8_t> pl;
+                    if (readMrc1FrameUntil(c, hdr, pl, kReadSliceMs, stop) == ReadResult::Ok &&
+                        ac.admitMessage(*ok, *life, hdr.type, true) && hdr.type == kMsgClipboardHello &&
+                        hdr.length == 0) {
+                        runClipboardSession(c, ac, *ok, life, clip, coord, [&] { return running.load(); }, {}, 20);
+                    }
+                } else if (ok->channel == auth::Channel::File) {
+                    Mrc1Header hdr;
+                    std::vector<uint8_t> pl;
+                    if (readMrc1FrameUntil(c, hdr, pl, kReadSliceMs, stop) == ReadResult::Ok &&
+                        ac.admitMessage(*ok, *life, hdr.type, true) && hdr.type == kMsgFileHello) {
+                        const auto dec = proto::decode(hdr.type, pl);
+                        const auto* hello = dec ? std::get_if<proto::Hello>(&*dec) : nullptr;
+                        if (hello && hello->proto >= 1) {
+                            runFileSession(c, ac, *ok, life, hello->caps, ctx, clip, coord, tracker, pushBroker, stats,
+                                           [&] { return running.load(); }, {}, rxCfg, 20);
+                        }
+                    }
+                } else {
+                    // Control channel: answer pings until closed/revoked, reject 0x30/0x50.
+                    Mrc1Header hdr;
+                    std::vector<uint8_t> pl;
+                    bool first = true;
+                    while (readMrc1FrameUntil(c, hdr, pl, kReadSliceMs, stop) == ReadResult::Ok) {
+                        if (!ac.admitMessage(*ok, *life, hdr.type, first)) break;
+                        first = false;
+                        if (isValidPing(hdr)) {
+                            if (ac.sendChecked(life.get(), "control", kMsgPong, pl, -1, true) !=
+                                auth::CheckedSend::Sent)
+                                break;
+                        }
+                    }
+                }
+                ac.finish(*ok, *token, *life);
+                auth::finishSocket(c, ac.resetRequested());
+            });
+        }
+    });
+
+    // (a) Pre-auth: sending CLIPBOARD_HELLO or FILE_HELLO before AUTH returns AUTH_REQUIRED and closes.
+    {
+        for (uint8_t t : {kMsgClipboardHello, kMsgFileHello}) {
+            SOCKET s = connectLoopback(port);
+            CHECK(s != INVALID_SOCKET);
+            Mrc1Header hdr;
+            std::vector<uint8_t> ch;
+            CHECK(recvMrc1(s, hdr, ch) && hdr.type == auth::kMsgChallenge);
+            std::vector<uint8_t> body = (t == kMsgFileHello) ? std::vector<uint8_t>{1, 0, 0} : std::vector<uint8_t>{};
+            CHECK(sendMrc1(s, t, body));
+            std::vector<uint8_t> res;
+            CHECK(recvMrc1(s, hdr, res) && hdr.type == auth::kMsgResult && !res.empty() &&
+                  res[0] == uint8_t(auth::Status::AuthRequired));
+            closesocket(s);
+        }
+    }
+
+    // Establish primary Control session.
+    SOCKET ctl = connectLoopback(port);
+    CHECK(ctl != INVALID_SOCKET);
+    auth::SessionId sid{};
+    CHECK(clientAuth(ctl, secret->key, auth::Channel::Control, std::nullopt, sid));
+
+    // (b) Channel pinning: Control connection sending 0x50 FILE_HELLO is closed.
+    {
+        SOCKET ctlBad = connectLoopback(port);
+        // Use Clipboard channel sending FILE_HELLO (0x50) so we don't take over `ctl`.
+        auth::SessionId dummy{};
+        CHECK(clientAuth(ctlBad, secret->key, auth::Channel::Clipboard, sid, dummy));
+        CHECK(sendMrc1(ctlBad, kMsgFileHello, {1, 0, 0}));
+        Mrc1Header hdr;
+        std::vector<uint8_t> pl;
+        CHECK(!recvMrc1(ctlBad, hdr, pl));  // closed!
+        closesocket(ctlBad);
+    }
+
+    // (c) Bidirectional text clipboard loopback + oversize + invalid UTF-8 + own CF_HDROP suppression.
+    {
+        SOCKET cb = connectLoopback(port);
+        auth::SessionId dummy{};
+        CHECK(clientAuth(cb, secret->key, auth::Channel::Clipboard, sid, dummy));
+        CHECK(sendMrc1(cb, kMsgClipboardHello, {}));
+
+        // Viewer -> Host UTF-8 text.
+        const std::string fromViewer = "Hello \xE5\xBB\xA3\xE6\x9D\xB1\xE8\xA9\xB1";
+        CHECK(sendMrc1(cb, kMsgClipboardText, bytesOf(fromViewer)));
+        // Ping confirms host processed the prior frame without echoing it back.
+        CHECK(sendMrc1(cb, kMsgPing, {1, 2, 3, 4}));
+        Mrc1Header hdr;
+        std::vector<uint8_t> pl;
+        CHECK(recvMrc1(cb, hdr, pl) && hdr.type == kMsgPong && pl == std::vector<uint8_t>({1, 2, 3, 4}));
+        CHECK(clip.readTextUtf8() == fromViewer);
+        CHECK(coord.received.load() == 1 && coord.sent.load() == 0);
+
+        // Invalid UTF-8 rejected, clipboard unchanged.
+        CHECK(sendMrc1(cb, kMsgClipboardText, {0xFF, 0xFE}));
+        CHECK(sendMrc1(cb, kMsgPing, {5, 6, 7, 8}));
+        CHECK(recvMrc1(cb, hdr, pl) && hdr.type == kMsgPong);
+        CHECK(coord.invalidUtf8.load() == 1 && clip.readTextUtf8() == fromViewer);
+
+        // Host -> Viewer oversize (> 60 KiB) skipped.
+        clip.setLocalText(std::string(kMaxClipboardBytes + 1, 'x'));
+        for (int i = 0; i < 50 && coord.skippedOversize.load() == 0; ++i) Sleep(20);
+        CHECK(coord.skippedOversize.load() == 1 && coord.sent.load() == 0);
+
+        // Host -> Viewer normal text arrives!
+        clip.setLocalText("From Windows Host");
+        CHECK(recvMrc1(cb, hdr, pl) && hdr.type == kMsgClipboardText &&
+              std::string(pl.begin(), pl.end()) == "From Windows Host");
+        CHECK(coord.sent.load() == 1);
+
+        closesocket(cb);
+    }
+
+    // (d) File session: HELLO_ACK, Explorer announce -> viewer buildManifest + REQUEST pull,
+    //     grown-file refusal, AND real HostSendToServer named pipe -> PushBroker -> viewer PushReceiver!
+    {
+        SOCKET fs = connectLoopback(port);
+        auth::SessionId dummy{};
+        CHECK(clientAuth(fs, secret->key, auth::Channel::File, sid, dummy));
+        const auto hello = proto::encode(proto::Hello{proto::kVersion,
+                                                      uint16_t(proto::caps::kAnnounce | proto::caps::kPushService)});
+        CHECK(hello && sendMrc1(fs, proto::type::kHello, *hello));
+
+        Mrc1Header hdr;
+        std::vector<uint8_t> pl;
+        CHECK(recvMrc1(fs, hdr, pl) && hdr.type == proto::type::kHelloAck);
+        const auto ackMsg = proto::decode(hdr.type, pl);
+        const auto* ack = ackMsg ? std::get_if<proto::HelloAck>(&*ackMsg) : nullptr;
+        CHECK(ack && ack->proto == proto::kVersion && ack->caps == kHostFileCaps &&
+              ack->maxChunk == proto::kMaxChunk && ack->maxTotal == proto::kMaxTotalBytes);
+
+        // Explorer announce + viewer buildManifest + REQUEST pull.
+        const std::wstring annDir = root + L"\\announce-src";
+        CreateDirectoryW(annDir.c_str(), nullptr);
+        const std::string fileBody = "Explorer copied content 1234567890!";
+        CHECK(writeTextFile(annDir + L"\\note.txt", fileBody));
+        clip.setLocalFiles({annDir + L"\\note.txt"});
+
+        CHECK(recvMrc1(fs, hdr, pl));
+        const auto offMsg = proto::decode(hdr.type, pl);
+        const auto* offer = offMsg ? std::get_if<proto::Offer>(&*offMsg) : nullptr;
+        CHECK(offer && offer->purpose == proto::purpose::kAnnounce && offer->entries == 1 &&
+              offer->total == fileBody.size());
+
+        std::vector<proto::Entry> entries;
+        CHECK(recvMrc1(fs, hdr, pl));
+        const auto entMsg = proto::decode(hdr.type, pl);
+        CHECK(entMsg && std::holds_alternative<proto::Entry>(*entMsg));
+        entries.push_back(std::get<proto::Entry>(*entMsg));
+
+        // Verify manifest directly with the viewer's own buildManifest()!
+        jl::filepull::Manifest vm;
+        CHECK(jl::filepull::buildManifest(*offer, entries, vm).empty());
+        CHECK(vm.files == 1 && vm.total == fileBody.size() && vm.items[0].rel == L"note.txt");
+
+        // Pull bytes via REQUEST.
+        const auto reqPkt = proto::encode(proto::Request{offer->transfer, 0, 0, uint32_t(fileBody.size())});
+        CHECK(reqPkt && sendMrc1(fs, proto::type::kRequest, *reqPkt));
+        CHECK(recvMrc1(fs, hdr, pl));
+        const auto dMsg = proto::decode(hdr.type, pl);
+        const auto* data = dMsg ? std::get_if<proto::Data>(&*dMsg) : nullptr;
+        CHECK(data && std::string(data->bytes.begin(), data->bytes.end()) == fileBody);
+        CHECK(recvMrc1(fs, hdr, pl));
+        const auto feMsg = proto::decode(hdr.type, pl);
+        const auto* fe = feMsg ? std::get_if<proto::FileEnd>(&*feMsg) : nullptr;
+        CHECK(fe && fe->sha256 == sha256Of(bytesOf(fileBody)));
+
+        // Mutate (grow) file on disk -> second REQUEST must be refused!
+        CHECK(writeTextFile(annDir + L"\\note.txt", fileBody + "EXTRA"));
+        CHECK(sendMrc1(fs, proto::type::kRequest, *reqPkt));
+        CHECK(recvMrc1(fs, hdr, pl));
+        const auto failMsg = proto::decode(hdr.type, pl);
+        const auto* failRep = failMsg ? std::get_if<proto::Reply>(&*failMsg) : nullptr;
+        CHECK(failRep && failRep->status == proto::status::kFailed);
+
+        // Host right-click Send to named pipe -> PushBroker -> PushSender -> viewer's real PushReceiver!
+        const std::wstring pushSrc1 = root + L"\\push-src-1.txt";
+        const std::wstring pushSrc2 = root + L"\\empty-push.txt";
+        const std::string pushBody = "Sent via host right-click Send to!";
+        CHECK(writeTextFile(pushSrc1, pushBody));
+        CHECK(writeTextFile(pushSrc2, ""));
+
+        const std::wstring testPipe =
+            L"\\\\.\\pipe\\JerisLinkHost.SendTo.Test." + fileio::nt::randomTransferFolderName();
+        jlh::sendto::HostSendToServer pipeServer;
+        CHECK(pipeServer.startForBroker(ctx, pushBroker, testPipe, 8000));
+
+        std::future<jlh::sendto::HostReply> sendRes = std::async(std::launch::async, [&] {
+            return jlh::sendto::sendHostItems(testPipe, {pushSrc1, pushSrc2}, 10000);
+        });
+
+        auto sinkPtr = std::make_unique<MemoryPushSink>();
+        MemoryPushSink* sink = sinkPtr.get();
+        jl::filepush::PushReceiver viewerPush(std::move(sinkPtr), [] {
+            class Adapter : public jl::filepull::Digest {
+            public:
+                void update(const uint8_t* d, size_t n) override { h_.update(d, n); }
+                std::vector<uint8_t> finish() override { return h_.finish(); }
+            private:
+                fileio::Sha256 h_;
+            };
+            return std::make_unique<Adapter>();
+        });
+
+        auto sendViewerOut = [&](const std::vector<proto::Message>& out) -> bool {
+            for (const auto& m : out) {
+                const auto enc = proto::encode(m);
+                if (!enc || !sendMrc1(fs, proto::typeOf(m), *enc)) return false;
+            }
+            return true;
+        };
+
+        // Drive viewer PushReceiver until RESULT completes.
+        bool pushDone = false;
+        while (!pushDone) {
+            while (auto q = viewerPush.nextRequest()) {
+                const auto enc = proto::encode(*q);
+                CHECK(enc && sendMrc1(fs, proto::type::kRequest, *enc));
+            }
+            CHECK(recvMrc1(fs, hdr, pl));
+            const auto msg = proto::decode(hdr.type, pl);
+            CHECK(msg.has_value());
+            std::vector<proto::Message> replies;
+            if (const auto* o = std::get_if<proto::Offer>(&*msg)) replies = viewerPush.onOffer(*o);
+            else if (const auto* e = std::get_if<proto::Entry>(&*msg)) replies = viewerPush.onEntry(*e);
+            else if (const auto* d = std::get_if<proto::Data>(&*msg)) replies = viewerPush.onData(*d);
+            else if (const auto* f = std::get_if<proto::FileEnd>(&*msg)) replies = viewerPush.onFileEnd(*f);
+            else if (const auto* r = std::get_if<proto::Reply>(&*msg)) replies = viewerPush.onReply(*r);
+            CHECK(sendViewerOut(replies));
+            for (const auto& rm : replies) {
+                if (const auto* res = std::get_if<proto::Result>(&rm)) {
+                    CHECK(res->status == proto::status::kOk && res->filesOk == 2);
+                    pushDone = true;
+                }
+            }
+        }
+        CHECK(sendRes.get() == jlh::sendto::HostReply::Started);
+        CHECK(sink->finishedCount == 2);
+        CHECK(sink->delivered[L"push-src-1.txt"] == bytesOf(pushBody));
+        CHECK(sink->delivered[L"empty-push.txt"].empty());
+        pipeServer.stop();
+        closesocket(fs);
+    }
+
+    // (e) Send to shortcut install, inspect via IShellLinkW, and uninstall.
+    {
+        const std::wstring sendToDir = root + L"\\fake-sendto";
+        const std::wstring fakeExe = root + L"\\JerisLinkHost.exe";
+        CHECK(writeTextFile(fakeExe, "stub"));
+        CHECK(jlh::sendto::installSendToShortcut(ctx, fakeExe, sendToDir));
+        const std::wstring lnk = sendToDir + L"\\JerisLink.lnk";
+        CHECK(pathExists(lnk));
+
+        // Verify shortcut target and arguments through IShellLinkW.
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        IShellLinkW* sl = nullptr;
+        CHECK(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                         reinterpret_cast<void**>(&sl))) &&
+              sl);
+        if (sl) {
+            IPersistFile* pf = nullptr;
+            CHECK(SUCCEEDED(sl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf))) && pf);
+            if (pf) {
+                CHECK(SUCCEEDED(pf->Load(lnk.c_str(), STGM_READ)));
+                wchar_t target[MAX_PATH]{};
+                wchar_t args[256]{};
+                CHECK(SUCCEEDED(sl->GetPath(target, MAX_PATH, nullptr, 0)));
+                CHECK(SUCCEEDED(sl->GetArguments(args, 256)));
+                CHECK(std::wstring(args) == jl::sendto::kFlag);
+                CHECK(std::wstring(target).find(L"JerisLinkHost.exe") != std::wstring::npos);
+                pf->Release();
+            }
+            sl->Release();
+        }
+        if (SUCCEEDED(hr)) CoUninitialize();
+
+        CHECK(jlh::sendto::uninstallSendToShortcut(ctx, sendToDir));
+        CHECK(!pathExists(lnk));
+    }
+
+    closesocket(ctl);
+    running = false;
+    closesocket(ls);
+    acceptThread.join();
+    {
+        std::lock_guard<std::mutex> lock(threadsMu);
+        for (auto& t : workers) t.join();
+    }
+    ctx.run([&] { fileio::nt::removeTreeNoFollow(root); });
+}
+
+}  // namespace
+
+int main() {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    testUserContextContract();
+    testPathSafetyAndLimits();
+    testUploadLifecycleAndTakeover();
+    testLoopbackAllChannels();
+
+    WSACleanup();
+    std::printf("host_file_test: %d passed, %d failed\n", gPass, gFail);
+    return gFail == 0 ? 0 : 1;
+}

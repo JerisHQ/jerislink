@@ -10,6 +10,7 @@
 
 using namespace jl::fileup;
 using jl::keymap::KeyEvent;
+using jl::keymap::kAlt;
 using jl::keymap::kCtrl;
 using jl::keymap::kWin;
 using jl::keymap::kShift;
@@ -328,6 +329,91 @@ void confirmKeys() {
 
 }  // namespace
 
+// H5: connected to a Windows host (keymap pass-through): intercept Ctrl+V
+// instead of Cmd+V, pass Win+V / Ctrl+Alt+V / Ctrl+Win+V untouched, and replay
+// Ctrl+V when the upload completes within 3 s.
+void windowsHostCtrlV() {
+    auto yes = [] { return true; };
+    auto no = [] { return false; };
+    {
+        PasteGate g;
+        g.setWindowsHost(true);
+        expect(g.windowsHost(), "win-host: flag set");
+        // Win+V passes through (Windows Clipboard History, not file paste).
+        int asked = 0;
+        auto ask = [&] { ++asked; return true; };
+        auto r = g.filter({D(kWin), D(V), U(V), U(kWin)}, 0, ask);
+        expectEvents(r.events, {D(kWin), D(V), U(V), U(kWin)}, "win-host: Win+V passes untouched");
+        expect(!r.startUpload && asked == 0, "win-host: Win+V never asks eligibility");
+
+        // Ctrl+Alt+V and Ctrl+Win+V pass untouched.
+        r = g.filter({D(kCtrl), D(kAlt), D(V), U(V), U(kAlt), U(kCtrl)}, 10, ask);
+        expectEvents(r.events, {D(kCtrl), D(kAlt), D(V), U(V), U(kAlt), U(kCtrl)}, "win-host: Ctrl+Alt+V passes");
+        expect(!r.startUpload && asked == 0, "win-host: Ctrl+Alt+V never asks");
+        r = g.filter({D(kCtrl), D(kWin), D(V), U(V), U(kWin), U(kCtrl)}, 20, ask);
+        expectEvents(r.events, {D(kCtrl), D(kWin), D(V), U(V), U(kWin), U(kCtrl)}, "win-host: Ctrl+Win+V passes");
+        expect(!r.startUpload && asked == 0, "win-host: Ctrl+Win+V never asks");
+
+        // Plain Ctrl+V is intercepted while Ctrl stays held.
+        r = g.filter({D(kCtrl)}, 100, yes);
+        expectEvents(r.events, {D(kCtrl)}, "win-host: Ctrl down passes");
+        r = g.filter({D(V)}, 105, yes);
+        expectEvents(r.events, {}, "win-host: Ctrl+V down held");
+        expect(r.startUpload && g.holding(), "win-host: Ctrl+V starts upload");
+        r = g.filter({D(V), U(V)}, 120, yes);
+        expectEvents(r.events, {}, "win-host: repeat and V up swallowed");
+        auto f = g.finish(true, 900);
+        expect(f.outcome == PasteGate::Outcome::Paste, "win-host: completes in 3 s -> Paste");
+        expectEvents(f.events, {D(V), U(V)}, "win-host: Ctrl still held -> replays V only");
+        r = g.filter({U(kCtrl)}, 950, yes);
+        expectEvents(r.events, {U(kCtrl)}, "win-host: Ctrl up passes");
+
+        // Ctrl released before upload completes -> replays full Ctrl+V chord.
+        r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 2000, yes);
+        expectEvents(r.events, {D(kCtrl), U(kCtrl)}, "win-host: quick Ctrl+V holds V, passes Ctrl");
+        expect(r.startUpload && g.holding(), "win-host: quick Ctrl+V starts upload");
+        f = g.finish(true, 2500);
+        expect(f.outcome == PasteGate::Outcome::Paste, "win-host: quick Ctrl+V -> Paste");
+        expectEvents(f.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "win-host: replays full Ctrl+V chord");
+    }
+    {
+        // Busy refusal & Windows text notice.
+        PasteGate g;
+        g.setWindowsHost(true);
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, yes, yes);
+        expectEvents(r.events, {D(kCtrl), U(kCtrl)}, "win-host busy: V eaten");
+        expect(r.refusedBusy && !r.startUpload && !g.holding(), "win-host busy: refused");
+        expect(pasteBusy(true) == "A transfer is already running. Wait or cancel it in Files, then press Ctrl+V again.",
+               "win-host: busy notice mentions Ctrl+V");
+    }
+    {
+        // Text Ctrl+V while file upload held passes and supersedes.
+        PasteGate g;
+        g.setWindowsHost(true);
+        bool hasText = false;
+        auto pass = [&] { return hasText; };
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, yes, no, pass);
+        expect(r.startUpload && g.holding(), "win-host superseded: file Ctrl+V held");
+        hasText = true;
+        r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 400, yes, no, pass);
+        expectEvents(r.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "win-host superseded: text Ctrl+V passes");
+        const auto f = g.finish(true, 500);
+        expect(f.outcome == PasteGate::Outcome::Late && f.superseded && f.events.empty(),
+               "win-host superseded: file paste dropped");
+    }
+    {
+        // Live switch Windows -> Mac host.
+        PasteGate g;
+        g.setWindowsHost(true);
+        g.setWindowsHost(false);
+        auto r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 0, yes);
+        expectEvents(r.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "switched back to Mac: Ctrl+V passes");
+        expect(!r.startUpload, "switched back to Mac: Ctrl+V does not upload");
+        r = g.filter({D(kWin), D(V), U(V), U(kWin)}, 10, yes);
+        expect(r.startUpload, "switched back to Mac: Cmd+V uploads again");
+    }
+}
+
 int main() {
     macPresetChord();
     windowsPreset();
@@ -335,6 +421,7 @@ int main() {
     busy();
     lateAndFailed();
     textWhileHeld();
+    windowsHostCtrlV();
     pacer();
     text();
     confirmKeys();

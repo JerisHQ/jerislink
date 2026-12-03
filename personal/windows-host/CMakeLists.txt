@@ -3,8 +3,9 @@ project(JerisLinkHost LANGUAGES C CXX)
 
 # JerisLink Windows host, phases H1 (screen capture, MF software H.264, MR02),
 # H2 (SendInput keyboard and mouse, cursor shape, HOST_INFO), H3 (the
-# connection password, UDP tags, the connection settings window) and H4
-# (WASAPI loopback audio, Opus, MRA1 v2).
+# connection password, UDP tags, the connection settings window), H4
+# (WASAPI loopback audio, Opus, MRA1 v2) and H5 (bidirectional text clipboard,
+# file transfer upload/announce/push, right-click Send to, UserContext layer).
 # Dev builds are unsigned (design doc D14, 2026-11-27).
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,12 +15,12 @@ string(STRIP "${JERISLINK_VERSION}" JERISLINK_VERSION)
 if(NOT JERISLINK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "VERSION must be MAJOR.MINOR.PATCH, got '${JERISLINK_VERSION}'")
 endif()
-message(STATUS "JerisLink host version ${JERISLINK_VERSION}-h4dev")
+message(STATUS "JerisLink host version ${JERISLINK_VERSION}-h5dev")
 
 set(JERISLINK_HOST_DEFS UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS
-    _WIN32_WINNT=0x0A00 WINVER=0x0A00 JERISLINK_VERSION_STRING="${JERISLINK_VERSION}-h4dev")
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00 JERISLINK_VERSION_STRING="${JERISLINK_VERSION}-h5dev")
 set(JERISLINK_HOST_LIBS ws2_32 ole32 oleaut32 mfplat mfuuid wmcodecdspuuid d3d11 dxgi user32 gdi32 uuid
-    bcrypt crypt32 normaliz advapi32 iphlpapi shell32 dwmapi avrt)
+    bcrypt crypt32 normaliz advapi32 iphlpapi shell32 dwmapi avrt wtsapi32 userenv)
 
 # H4: libopus (BSD-3-Clause), the same vendored copy and build as the
 # viewer's (../windows-client/CMakeLists.txt): the portable float C sources.
@@ -56,8 +57,18 @@ add_executable(JerisLinkHostAuthTest auth_test.cpp)
 target_compile_definitions(JerisLinkHostAuthTest PRIVATE ${JERISLINK_HOST_DEFS})
 target_link_libraries(JerisLinkHostAuthTest PRIVATE ${JERISLINK_HOST_LIBS})
 
+# H5: UserContext contract (SYSTEM refusal, impersonation/revert RAII),
+# path safety (traversal, reparse points/junctions, collisions, size limits),
+# bidirectional clipboard loopback, paste/send uploads (Mark of the Web),
+# Explorer announce/pull loopback, and right-click Send to pipe/push loopback
+# against the viewer's own parsers (file_pull.hpp, file_push.hpp).
+add_executable(JerisLinkHostFileTest host_file_test.cpp)
+target_compile_definitions(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_DEFS})
+target_link_libraries(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_LIBS})
+
 if(MSVC)
     target_compile_options(JerisLinkHost PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostAuthTest PRIVATE /W3 /utf-8)
+    target_compile_options(JerisLinkHostFileTest PRIVATE /W3 /utf-8)
 endif()

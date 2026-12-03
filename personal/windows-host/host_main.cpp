@@ -73,8 +73,12 @@
 #define TCP_MAXRT 5  // ws2ipdef.h, Windows Vista and later
 #endif
 #include "host_auth_conn.hpp"
+#include "host_clipboard.hpp"
 #include "host_config_win.hpp"
+#include "host_file_transfer.hpp"
+#include "host_send_to.hpp"
 #include "settings_window.hpp"
+#include "user_context.hpp"
 #include "audio_wasapi.hpp"  // H4; its windows.h after the Winsock headers
 // H4: --audio-probe plays what it sends through the viewer's own parser
 // and jitter buffer.
@@ -149,6 +153,9 @@ struct Options {
     // Pepper's H4 review, item 1: --audio-probe-keepalive-fault FROM-TO,
     // seconds into the probe while the silent render stream acts as broken.
     int audioFaultFrom = -1, audioFaultTo = -1;
+    // H5: Explorer right-click "Send to > JerisLink" shortcut management.
+    bool installSendTo = false;
+    bool uninstallSendTo = false;
 };
 
 std::mutex gLogMutex;
@@ -200,6 +207,8 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (k == "--probe") o.probe = true;
         else if (k == "--connection-settings") o.connectionSettings = true;
+        else if (k == "--install-send-to") o.installSendTo = true;
+        else if (k == "--uninstall-send-to") o.uninstallSendTo = true;
         else if (k == "--no-audio") o.audio = false;
         else if (k == "--audio-probe") {
             if (!val(v)) return false;
@@ -255,8 +264,9 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     if (o.fps < 1 || o.fps > 240) { err = "--fps must be 1..240"; return false; }
     if (o.bitrateMbps < 4 || o.bitrateMbps > 100) { err = "--bitrate must be 4..100"; return false; }
     if (int(o.probe) + int(o.connectionSettings) + int(o.audioProbeSeconds > 0) +
-        int(o.videoBenchSeconds > 0) > 1) {
-        err = "--probe, --audio-probe, --video-bench and --connection-settings do not go together";
+        int(o.videoBenchSeconds > 0) + int(o.installSendTo) + int(o.uninstallSendTo) > 1) {
+        err = "--probe, --audio-probe, --video-bench, --connection-settings, --install-send-to and "
+              "--uninstall-send-to do not go together";
         return false;
     }
     if (o.audioProbeSeconds > 0 && !o.audio) {
@@ -273,7 +283,8 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
         err = "--capture-output goes only with --capture dda";
         return false;
     }
-    if (o.probe || o.connectionSettings || o.audioProbeSeconds > 0 || o.videoBenchSeconds > 0) return true;
+    if (o.probe || o.connectionSettings || o.audioProbeSeconds > 0 || o.videoBenchSeconds > 0 ||
+        o.installSendTo || o.uninstallSendTo) return true;
     // D11: only a tailnet address, never 0.0.0.0 or another interface.
     if (!o.bindIp.empty() && !jlh::auth::isTailnetIpv4(o.bindIp)) {
         err = "--bind must be a tailnet IPv4 on this PC (100.64.0.0/10), got " + o.bindIp;
@@ -375,6 +386,13 @@ struct State {
     jlh::audio::RequestLog audioRequestLog;
     std::atomic<uint64_t> audioRequests{0}, audioIgnored{0}, audioPackets{0}, audioSendFail{0},
         audioSessionDrops{0}, audioEncodeErr{0}, audioDeviceChanges{0};
+    // H5: user-context layer, clipboard backend/coordination, file transfer.
+    jlh::UserContext* userCtx = nullptr;
+    jlh::HostClipboardBackend* clipboard = nullptr;
+    jlh::ClipboardCoord clipboardCoord;
+    jlh::filexfer::SendFolderTracker sendFolderTracker;
+    jlh::filexfer::PushBroker pushBroker;
+    jlh::filexfer::HostFileStats fileStats;
 };
 State* gState = nullptr;
 
@@ -488,6 +506,58 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
     const auto life = std::make_shared<jlh::auth::ConnLife>();
     const auto token = ac.admit(*ok, life);  // a control login takes over here
     if (!token) return;
+    const bool isControl = ok->channel == jlh::auth::Channel::Control;
+    const char* role = jlh::auth::channelName(ok->channel);
+    const auto logLine = [](const std::string& line) { logf("%s", line.c_str()); };
+
+    // H5: dedicated clipboard (0x30/0x31) and file transfer (0x50-0x5D) channels.
+    // Neither opens an InputClaims owner, so they never affect input ownership.
+    if (ok->channel == jlh::auth::Channel::Clipboard) {
+        jlh::Mrc1Header hdr;
+        std::vector<uint8_t> payload;
+        const auto stopFirst = [&] { return !st.running.load() || life->revoked(); };
+        const jlh::ReadResult rr = jlh::readMrc1FrameUntil(c, hdr, payload, jlh::kReadSliceMs, stopFirst);
+        std::string reason = "closed";
+        if (rr == jlh::ReadResult::Ok && ac.admitMessage(*ok, *life, hdr.type, true) &&
+            hdr.type == jlh::kMsgClipboardHello && hdr.length == 0 && st.clipboard) {
+            reason = jlh::runClipboardSession(c, ac, *ok, life, *st.clipboard, st.clipboardCoord,
+                                              [&] { return st.running.load(); }, logLine);
+        } else {
+            reason = life->revoked() ? "replaced" : "bad_hello";
+        }
+        ac.finish(*ok, *token, *life);
+        logf("clipboard.closed peer=%s reason=%s", peer.c_str(), reason.c_str());
+        return;
+    }
+    if (ok->channel == jlh::auth::Channel::File) {
+        jlh::Mrc1Header hdr;
+        std::vector<uint8_t> payload;
+        const auto stopFirst = [&] { return !st.running.load() || life->revoked(); };
+        const jlh::ReadResult rr = jlh::readMrc1FrameUntil(c, hdr, payload, jlh::kReadSliceMs, stopFirst);
+        std::string reason = "refused";
+        if (rr == jlh::ReadResult::Ok && ac.admitMessage(*ok, *life, hdr.type, true) &&
+            hdr.type == jlh::kMsgFileHello && st.userCtx && st.clipboard) {
+            const auto decoded = jl::file::decode(hdr.type, payload);
+            const auto* hello = decoded ? std::get_if<jl::file::Hello>(&*decoded) : nullptr;
+            if (hello && hello->proto >= 1) {
+                reason = jlh::filexfer::runFileSession(
+                    c, ac, *ok, life, hello->caps, *st.userCtx, *st.clipboard, st.clipboardCoord,
+                    st.sendFolderTracker, st.pushBroker, st.fileStats, [&] { return st.running.load(); }, logLine);
+            } else {
+                ++st.fileStats.refused;
+                logf("file.session=refused peer=%s reason=bad_hello", peer.c_str());
+            }
+        } else if (life->revoked()) {
+            reason = "replaced";
+        } else {
+            ++st.fileStats.refused;
+            logf("file.session=refused peer=%s reason=bad_hello", peer.c_str());
+        }
+        ac.finish(*ok, *token, *life);
+        logf("file.session=closed peer=%s reason=%s", peer.c_str(), reason.c_str());
+        return;
+    }
+
     const jlh::HeldInput::Owner owner = *token;
     st.claims.openAs(owner);
     guard.owner = owner;
@@ -495,8 +565,6 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
     // in a session generation an earlier connection asked for them in,
     // until its own VIDEO_CONFIG asks.
     if (const auto gen = st.broker->announcedGeneration(owner)) st.captureTimeOptIn.note(*gen, false);
-    const bool isControl = ok->channel == jlh::auth::Channel::Control;
-    const char* role = jlh::auth::channelName(ok->channel);
     ++st.controlConnections;
     guard.established = true;
     logf("control.open peer=%s channel=%s auth=password session=%s", peer.c_str(), role,
@@ -2284,7 +2352,9 @@ void videoLoop(State& st) {
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
-                 "capture_to_send_ms_avg=%.1f",
+                 "capture_to_send_ms_avg=%.1f clipboard_tx=%llu clipboard_rx=%llu file_sessions=%llu "
+                 "file_uploads=%llu file_announces=%llu file_pulls=%llu file_pushes=%llu "
+                 "file_rx_bytes=%llu file_tx_bytes=%llu",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -2317,7 +2387,16 @@ void videoLoop(State& st) {
                  "threaded", capMs, copyMs, nConverted ? nv12MsSum / double(nConverted) : 0.0,
                  nEncoded ? sendMsSum / double(nEncoded) : 0.0, gapP50, gapP90, gapMax,
                  (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
-                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0);
+                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
+                 (unsigned long long)st.clipboardCoord.sent.load(),
+                 (unsigned long long)st.clipboardCoord.received.load(),
+                 (unsigned long long)st.fileStats.sessions.load(),
+                 (unsigned long long)st.fileStats.uploads.load(),
+                 (unsigned long long)st.fileStats.announces.load(),
+                 (unsigned long long)st.fileStats.pulls.load(),
+                 (unsigned long long)st.fileStats.pushes.load(),
+                 (unsigned long long)st.fileStats.rxBytes.load(),
+                 (unsigned long long)st.fileStats.txBytes.load());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
@@ -2369,6 +2448,20 @@ int runSettings() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // H5: handle right-click "Send to > JerisLink" first using raw UTF-16
+    // command line so Unicode file paths are preserved and no elevation,
+    // password, COM/MF init, or network listener is needed.
+    {
+        int wargc = 0;
+        if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+            std::vector<std::wstring> args;
+            args.reserve(size_t(wargc > 0 ? wargc : 0));
+            for (int i = 0; i < wargc; ++i) args.emplace_back(wargv[i]);
+            LocalFree(wargv);
+            const jl::sendto::Args sendTo = jl::sendto::parseArgs(args);
+            if (sendTo.sendTo) return jlh::sendto::runHostSendTo(sendTo);
+        }
+    }
     Options o;
     std::string err;
     if (!parseArgs(argc, argv, o, err)) {
@@ -2378,6 +2471,8 @@ int main(int argc, char** argv) {
                      "[--capture auto|dda|gdi] [--capture-output N|\\\\.\\DISPLAYn] [--gdi-captureblt on|off] [--log file] [--seconds N] "
                      "[--snapshot file.bmp] [--no-audio]\n"
                      "       JerisLinkHost --connection-settings\n"
+                     "       JerisLinkHost --send-to <file...>\n"
+                     "       JerisLinkHost --install-send-to | --uninstall-send-to\n"
                      "       JerisLinkHost --probe [--capture ...] [--capture-output ...] [--snapshot file.bmp]\n"
                      "       JerisLinkHost --video-bench N [--capture ...] [--capture-output ...] [--gdi-captureblt on|off] [--fps N] [--bitrate Mbps] "
                      "[--max-size WxH]\n"
@@ -2385,6 +2480,29 @@ int main(int argc, char** argv) {
         return 64;
     }
     if (o.connectionSettings) return runSettings();
+    if (o.installSendTo || o.uninstallSendTo) {
+        jlh::win::DevUserContext userCtx;
+        if (o.installSendTo) {
+            wchar_t exePath[32768]{};
+            const DWORD n = GetModuleFileNameW(nullptr, exePath, DWORD(std::size(exePath)));
+            if (n == 0 || n >= std::size(exePath)) {
+                std::fprintf(stderr, "JerisLinkHost: could not resolve executable path\n");
+                return 1;
+            }
+            if (!jlh::sendto::installSendToShortcut(userCtx, std::wstring(exePath, n))) {
+                std::fprintf(stderr, "JerisLinkHost: could not install Send to shortcut\n");
+                return 1;
+            }
+            std::printf("Installed Explorer Send to > JerisLink shortcut.\n");
+            return 0;
+        }
+        if (!jlh::sendto::uninstallSendToShortcut(userCtx)) {
+            std::fprintf(stderr, "JerisLinkHost: could not remove Send to shortcut\n");
+            return 1;
+        }
+        std::printf("Removed Explorer Send to > JerisLink shortcut.\n");
+        return 0;
+    }
     if (!o.logPath.empty()) gLogFile = std::fopen(o.logPath.c_str(), "a");
     // Physical pixels on HiDPI screens: duplication and GDI see the real mode.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2392,8 +2510,8 @@ int main(int argc, char** argv) {
         logf("init FAIL com/mf");
         return 1;
     }
-    logf("JerisLinkHost %s (H4: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
-         "loopback Opus audio)",
+    logf("JerisLinkHost %s (H5: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
+         "loopback Opus audio + clipboard & file transfer)",
          JERISLINK_VERSION_STRING);
     if (o.probe) {
         const int rc = runProbe(o);
@@ -2495,13 +2613,23 @@ int main(int argc, char** argv) {
     env.policy = [] { return holder.snapshot(); };
     env.refreshPolicy = [] { holder.refresh(false); };
     env.endpoint = st.bindIp + ":" + std::to_string(kControlPort);
+    static jlh::win::DevUserContext userCtx;
+    static jlh::WinClipboardBackend clipboard(userCtx);
+    st.userCtx = &userCtx;
+    st.clipboard = &clipboard;
+    static jlh::sendto::HostSendToServer sendToServer;
+    const bool sendToOk = sendToServer.startForBroker(userCtx, st.pushBroker);
+    logf("file.send_to_pipe=%s error=%lu", sendToOk ? "listening" : "unavailable",
+         sendToOk ? 0ul : (unsigned long)sendToServer.error());
     st.auth = &env;
     st.broker = &broker;
     // A void (a takeover, a password or whitelist change, a block) retires
     // a voided input owner at once: its keys and buttons go up, its MRM1
     // socket is unbound, and an injection of it already past its check
-    // finishes before the void returns (InputClaims::retire).
+    // finishes before the void returns (InputClaims::retire). H5: also aborts
+    // any Send-to push belonging to a voided file session immediately.
     broker.onVoid([] {
+        st.pushBroker.abortRevoked();
         bool retired = false;
         const size_t n = st.claims.retire([](uint64_t o) { return st.broker->live(o); },
                                           [](uint16_t v) { return st.input.upKey(v); },
@@ -2539,6 +2667,7 @@ int main(int argc, char** argv) {
     if (o.audio) std::thread(audioLoop, std::ref(st)).detach();
     videoLoop(st);
     st.running = false;
+    sendToServer.stop();
     closesocket(ctl);
     closesocket(mrm1);
     closesocket(video);
