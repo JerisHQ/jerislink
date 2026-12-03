@@ -10,7 +10,7 @@ name: msix
 
 on:
   push:
-    branches: [main]
+    branches: [main, bench/nova-h5]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
