@@ -1932,8 +1932,14 @@ void testLoopbackAllChannels() {
         //     JLH2 handles opened without FILE_READ_DATA (Failed).
         {
             auto sendRawPipe = [&](const std::vector<uint8_t>& payload) -> jlh::sendto::HostReply {
-                HANDLE hp = CreateFileW(testPipe.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
-                                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                HANDLE hp = INVALID_HANDLE_VALUE;
+                for (int tries = 0; tries < 50; ++tries) {
+                    hp = CreateFileW(testPipe.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+                                     SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                    if (hp != INVALID_HANDLE_VALUE) break;
+                    if (GetLastError() != ERROR_PIPE_BUSY) return jlh::sendto::HostReply::NotRunning;
+                    WaitNamedPipeW(testPipe.c_str(), 100);
+                }
                 if (hp == INVALID_HANDLE_VALUE) return jlh::sendto::HostReply::NotRunning;
                 DWORD mode = PIPE_READMODE_MESSAGE;
                 SetNamedPipeHandleState(hp, &mode, nullptr, nullptr);
@@ -1967,7 +1973,8 @@ void testLoopbackAllChannels() {
         {
             HANDLE procTok = nullptr;
             if (OpenProcessToken(GetCurrentProcess(),
-                                 TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES,
+                                 TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES |
+                                     TOKEN_ADJUST_DEFAULT,
                                  &procTok) &&
                 procTok) {
                 const bool elevated = jlh::sendto::detail::isTokenElevatedOrHigh(procTok);
@@ -2090,8 +2097,8 @@ void testLoopbackAllChannels() {
                     SID_AND_ATTRIBUTES disableSid{};
                     disableSid.Sid = adminSidBuf;
                     HANDLE restricted = nullptr;
-                    CHECK(CreateRestrictedToken(procTok, DISABLE_MAX_PRIVILEGE, 1, &disableSid, 0, nullptr, 0, nullptr,
-                                                &restricted) &&
+                    CHECK(CreateRestrictedToken(procTok, DISABLE_MAX_PRIVILEGE | LUA_TOKEN, 1, &disableSid, 0, nullptr,
+                                                0, nullptr, &restricted) &&
                           restricted);
                     if (restricted) {
                         SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
@@ -2105,9 +2112,60 @@ void testLoopbackAllChannels() {
                             auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(tmlBuf.data());
                             tml->Label.Attributes = SE_GROUP_INTEGRITY;
                             tml->Label.Sid = medSid;
-                            CHECK(SetTokenInformation(restricted, TokenIntegrityLevel, tml, tmlBytes) != FALSE);
+                            const BOOL setIl = SetTokenInformation(restricted, TokenIntegrityLevel, tml, tmlBytes);
+                            if (!setIl) {
+                                std::printf("  SetTokenInformation(TokenIntegrityLevel) failed err=%lu\n",
+                                            (unsigned long)GetLastError());
+                            }
+                            CHECK(setIl != FALSE);
                             FreeSid(medSid);
                         }
+                        // Temporarily allow this user's own SID onto the current
+                        // WindowStation & Desktop so user32.dll initializes cleanly
+                        // inside the non-admin Medium-IL child on headless CI desktops
+                        // (restoring original DACLs immediately on scope exit).
+                        struct ScopedWinObjAce {
+                            HANDLE obj = nullptr;
+                            PSECURITY_DESCRIPTOR origSd = nullptr;
+                            PACL origDacl = nullptr;
+                            bool modified = false;
+                            void grant(HANDLE h, PSID sid, DWORD access) {
+                                if (!h || !sid) return;
+                                obj = h;
+                                if (GetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                                    &origDacl, nullptr, &origSd) != ERROR_SUCCESS) {
+                                    return;
+                                }
+                                EXPLICIT_ACCESS_W ea{};
+                                ea.grfAccessPermissions = access;
+                                ea.grfAccessMode = GRANT_ACCESS;
+                                ea.grfInheritance = NO_INHERITANCE;
+                                ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                                ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+                                ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+                                PACL newDacl = nullptr;
+                                if (SetEntriesInAclW(1, &ea, origDacl, &newDacl) == ERROR_SUCCESS && newDacl) {
+                                    if (SetSecurityInfo(h, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                                        nullptr, newDacl, nullptr) == ERROR_SUCCESS) {
+                                        modified = true;
+                                    }
+                                    LocalFree(newDacl);
+                                }
+                            }
+                            ~ScopedWinObjAce() {
+                                if (modified && obj) {
+                                    SetSecurityInfo(obj, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                                    origDacl, nullptr);
+                                }
+                                if (origSd) LocalFree(origSd);
+                            }
+                        };
+                        auto myUserBuf = jlh::sendto::detail::tokenUserBytes(nullptr);
+                        PSID myUserSid = jlh::sendto::detail::sidFromBuf(myUserBuf);
+                        ScopedWinObjAce winstaAce, deskAce;
+                        winstaAce.grant(GetProcessWindowStation(), myUserSid, GENERIC_ALL);
+                        deskAce.grant(GetThreadDesktop(GetCurrentThreadId()), myUserSid, GENERIC_ALL);
+
                         std::wstring cliCmd = L"\"" + protExe + L"\" --pipe-client-test \"" + boundaryPipe + L"\" \"" +
                                               adminFile + L"\" \"" + okFile + L"\"";
                         STARTUPINFOW cliSi{};
@@ -2120,9 +2178,9 @@ void testLoopbackAllChannels() {
                             std::printf("  CreateProcessAsUserW failed err=%lu\n", (unsigned long)GetLastError());
                         }
                         CHECK(cliStarted != FALSE);
+                        DWORD cliExit = 999;
                         if (cliStarted) {
                             CHECK(WaitForSingleObject(cliPi.hProcess, 15000) == WAIT_OBJECT_0);
-                            DWORD cliExit = 999;
                             GetExitCodeProcess(cliPi.hProcess, &cliExit);
                             if (cliExit != 0) {
                                 std::printf("  medium-il client exited with code=%lu\n", (unsigned long)cliExit);
@@ -2132,6 +2190,7 @@ void testLoopbackAllChannels() {
                             CloseHandle(cliPi.hProcess);
                         }
                         CloseHandle(restricted);
+                        if (cliExit != 0 && srvPi.hProcess) TerminateProcess(srvPi.hProcess, 9);
                     }
                     if (srvPi.hProcess) {
                         CHECK(WaitForSingleObject(srvPi.hProcess, 15000) == WAIT_OBJECT_0);
@@ -2451,8 +2510,14 @@ int runPipeClientChild(const std::wstring& pipeName, const std::wstring& adminFi
 
     // (3) Raw legacy JLS1 path-only request for adminFile is refused (BadRequest)!
     {
-        HANDLE hp = CreateFileW(pipeName.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
-                                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        HANDLE hp = INVALID_HANDLE_VALUE;
+        for (int tries = 0; tries < 50; ++tries) {
+            hp = CreateFileW(pipeName.c_str(), jlh::sendto::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+            if (hp != INVALID_HANDLE_VALUE) break;
+            if (GetLastError() != ERROR_PIPE_BUSY) return 15;
+            WaitNamedPipeW(pipeName.c_str(), 100);
+        }
         if (hp == INVALID_HANDLE_VALUE) return 15;
         if (!jlh::sendto::detail::hostServerIsTrusted(hp)) {
             CloseHandle(hp);
