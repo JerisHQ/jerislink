@@ -279,7 +279,7 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
   through old frames. The grabs are paced to `--fps` when they are faster
   than that and run back to back when they are not. Before, one thread did
   grab, convert, encode and send one after another, so a BitBlt of 54 to
-  74 ms (win01, a Hyper-V VM on the Basic Render Driver) held the stream
+  74 ms (a test Windows Hyper-V VM on the Basic Render Driver) held the stream
   at about 10.7 fps. With DDA the thread waits in `AcquireNextFrame` for
   the desktop to change (one frame interval at most, never over 100 ms)
   and copies the frame out of the staging texture (duplication gathers
