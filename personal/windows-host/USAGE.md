@@ -16,7 +16,7 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --target JerisLinkHost
 ```
 
-The output binary is `build\Release\JerisLinkHost.exe`.
+The output binary is `build\Release\JerisLinkHost.exe`. The commands below assume your working directory is `personal\windows-host` (if you `cd build\Release` or copy the executable elsewhere, omit the `build\Release\` prefix).
 
 ## Starting the host
 
@@ -27,12 +27,12 @@ The Windows host has no passwordless mode: if no password is set, it refuses to 
 Open the connection settings window:
 
 ```bat
-JerisLinkHost.exe --connection-settings
+build\Release\JerisLinkHost.exe --connection-settings
 ```
 
 If started without administrator rights, `--connection-settings` prompts UAC once and relaunches itself elevated (if UAC is declined, it exits `77`). In the window:
 
-- **密碼 (Password):** Enter the password twice and save. It must be at least 10 characters long and contain an uppercase letter (`A–Z`), a lowercase letter (`a–z`), and a symbol (not a letter, digit, or space). There is no "clear password" button. Only the PBKDF2-SHA256 derived key (600,000 iterations) is stored, protected with machine-scope DPAPI under `HKLM\SOFTWARE\Jeris\JerisLinkHost\Secret\Key` (ACL restricted to `SYSTEM` and `Administrators`).
+- **密碼 (Password):** Enter the password twice and save. It must be at least 10 NFC-normalized Unicode code points long (unlike the macOS host, which counts extended grapheme clusters after NFC normalization; ASCII passwords are checked identically, while non-ASCII combining sequences can count differently) and contain an uppercase ASCII letter (`A–Z`), a lowercase ASCII letter (`a–z`), and a symbol (not an ASCII letter, digit, or Unicode whitespace). There is no "clear password" button. Only the PBKDF2-SHA256 derived key (600,000 iterations) is stored, protected with machine-scope DPAPI under `HKLM\SOFTWARE\Jeris\JerisLinkHost\Secret\Key` (ACL restricted to `SYSTEM` and `Administrators`).
 - **白名單 (Whitelist, optional):** Tailscale IPv4 addresses (`100.64.0.0/10`) allowed to attempt authentication, separated by new lines, commas, spaces, or tabs. Leave empty to allow any address that can reach the listener to try the password.
 - **黑名單 (Blacklist):** Manually add or remove blocked IPv4 addresses. Repeated wrong passwords also add addresses automatically (5th/10th/15th failure locks the IP for 5/10/15 minutes; 20th failure persists a blacklist entry; 20 failures from any IPs within 60 seconds pause all challenges for 5 minutes).
 - **主題 (Theme):** Switches the settings window between `green` (default) and `blue`.
@@ -44,16 +44,16 @@ Changes saved in the settings window are picked up automatically by a running ho
 Run `JerisLinkHost.exe` from an **Administrator** command prompt (exits `77` if not elevated):
 
 ```bat
-JerisLinkHost.exe
+build\Release\JerisLinkHost.exe
 ```
 
 Listen address selection order:
 
-1. `--bind <ipv4>` on the command line (must be in `100.64.0.0/10`, otherwise exits `64`).
-2. Registry `BindIP` under `HKLM\SOFTWARE\Jeris\JerisLinkHost`.
+1. `--bind <ipv4>` on the command line (overrides registry `ListenMode` and `BindIP`; must be in `100.64.0.0/10`, otherwise exits `64`).
+2. Registry `BindIP` under `HKLM\SOFTWARE\Jeris\JerisLinkHost` (when `ListenMode` is `tailnet`; must be in `100.64.0.0/10`, otherwise exits `78`).
 3. This PC's lowest active Tailscale IPv4 address (`100.64.0.0/10`).
 
-The host never binds `0.0.0.0` or non-tailnet interfaces. If no tailnet address is up yet, it logs once and retries every 2 seconds. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start) binds `127.0.0.1` for local testing.
+The host never binds `0.0.0.0` or non-tailnet interfaces. Any explicit `--bind` or registry `BindIP` address must be an active IPv4 address on this PC: if that specific address is not up, the host logs `net.waiting` once and retries every 2 seconds indefinitely without falling back to another active tailnet IPv4 (the same wait applies when no address is specified and no tailnet IPv4 is up). This bind-address wait runs before the streaming loop, so `--seconds` does not time it out. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start when `--bind` is not passed) binds `127.0.0.1` for local testing.
 
 ### 3. Connect from the viewer
 
@@ -61,18 +61,19 @@ On the viewer PC, enter this Windows host's Tailscale IPv4 address and the conne
 
 | Viewer build | Mouse moves | Cursor shape | Sound | File paste (`Ctrl+V`) |
 | --- | --- | --- | --- | --- |
-| Matching dev build of `Jerislink.exe` (H2/H5+) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | Yes (`Ctrl+V`) |
+| Matching dev build of `Jerislink.exe` (H5+) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | Yes (`Ctrl+V`) |
+| Dev build of `Jerislink.exe` (H2–pre-H5) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | No |
 | 0.4.x / Microsoft Store 0.4.1 with default options | No (UDP moves dropped; host logs `mrm1.legacy_off`) | No | Yes | No |
 | 0.4.x with `--source-ip <host-ip> --mouse-move-transport tcp` | Yes (TCP) | No | No (no MRM1 socket) | No |
 
-> Note: Development builds from H2/H5 should be paired with a viewer from the same build. If using an older 0.4.x viewer, always pass `--mouse-move-transport tcp`.
+> Note: Pair the Windows host with a matching dev build of the viewer (H5+ is required for Windows-host `Ctrl+V` file paste). If using an older 0.4.x viewer, always pass `--mouse-move-transport tcp`.
 
 ### 4. Optional local diagnostics (no elevation or password required)
 
 ```bat
-JerisLinkHost.exe --probe
-JerisLinkHost.exe --video-bench 5
-JerisLinkHost.exe --audio-probe 5
+build\Release\JerisLinkHost.exe --probe
+build\Release\JerisLinkHost.exe --video-bench 5
+build\Release\JerisLinkHost.exe --audio-probe 5
 ```
 
 - `--probe` lists DXGI outputs, captures one frame, encodes 10 H.264 frames, and exits.
@@ -85,7 +86,7 @@ JerisLinkHost.exe --audio-probe 5
 
 | Option | Value | Default | Description |
 | --- | --- | --- | --- |
-| `--bind` | `<tailnet-ipv4>` | Registry `BindIP`, else lowest `100.64.0.0/10` IPv4 | Tailscale IPv4 address to listen on. Must be in `100.64.0.0/10` (exit `64` otherwise). |
+| `--bind` | `<tailnet-ipv4>` | Registry `BindIP`, else lowest `100.64.0.0/10` IPv4 | Explicit local Tailscale IPv4 address to listen on (overrides registry `ListenMode` and `BindIP`). Must be in `100.64.0.0/10` (exit `64` otherwise) and active on this PC; if not up yet, the host waits every 2 seconds without falling back to another tailnet address. |
 | `--fps` | `1`–`240` | `30` | Target capture/encode frame rate and GOP length (in frames). |
 | `--bitrate` | `4`–`100` | `25` | Initial H.264 target bitrate in Mbit/s. A viewer's `VIDEO_CONFIG` can override it (`4`–`100`; `0` = `25` Mbit/s). |
 | `--max-size` | `<W>x<H>` (`W >= 16`, `H >= 16`) | `1920x1080` | Maximum encoded width and height (even dimensions, aspect ratio preserved; larger sources are point-sampled down on the CPU). |
@@ -94,7 +95,7 @@ JerisLinkHost.exe --audio-probe 5
 | `--gdi-captureblt` | `on` \| `off` | `on` | For GDI capture only: `on` uses `SRCCOPY \| CAPTUREBLT` (includes layered windows); `off` uses plain `SRCCOPY`. Also accepted by `--probe` and `--video-bench`. |
 | `--no-audio` | *(flag)* | Audio enabled (`on_request`) | Disables WASAPI loopback audio; omits audio flag `0x80` from `VIDEO_CONFIG` ACK and ignores MRM1 `0x45` requests. Cannot be combined with `--audio-probe`. |
 | `--log` | `<path>` | Registry `LogPath`, else stdout only | Appends timestamped log lines to `<path>` in addition to stdout. |
-| `--seconds` | `<N>` | `0` (run until stopped) | Stops the streaming host automatically after `N` seconds (`N > 0`). |
+| `--seconds` | `<N>` | `0` (run until stopped) | Stops the streaming host automatically once `N` seconds have elapsed since process start (`N > 0`). Checked only inside the streaming loop after the listen address is up and bound; it does not time out the bind-address wait. |
 | `--snapshot` | `<file.bmp>` | *(disabled)* | Saves a captured BGRA frame as a 32-bit BMP (immediately during `--probe`, or after 10 seconds of active streaming in host mode). |
 
 ### Standalone modes (mutually exclusive)
@@ -133,7 +134,7 @@ Removed H1 flags: `--dev-no-password` and `--allow` were removed in H3 and alway
 - **`--capture auto` (default):** Opens DXGI Desktop Duplication (DDA) on the first DXGI output. If DDA cannot open (for example, unsupported graphics driver, rotated display, staging texture failure, or unsupported pixel format), it falls back to GDI BitBlt on the primary screen.
 - **`--capture dda`:** Requires DXGI Desktop Duplication and never falls back to GDI. DDA waits in `AcquireNextFrame` for desktop changes (up to one frame interval, capped at 100 ms) on a dedicated capture thread, using a non-blocking `Map(..., D3D11_MAP_FLAG_DO_NOT_WAIT)` poll so stopping or reopening does not hang.
   - **Selecting a specific monitor or virtual display (`--capture-output`):**
-    1. Run `JerisLinkHost.exe --probe` to see the available DXGI outputs in the `probe.outputs` log line (showing index `0..N`, device name `\\.\DISPLAYn`, adapter description, geometry, adapter LUID, and active monitor targets).
+    1. Run `build\Release\JerisLinkHost.exe --probe` to see the available DXGI outputs in the `probe.outputs` log line (showing index `0..N`, device name `\\.\DISPLAYn`, adapter description, geometry, adapter LUID, and active monitor targets).
     2. Start the host with `--capture dda --capture-output <index>` (e.g. `1`) or `--capture dda --capture-output \\.\DISPLAY2` (or `DISPLAY2`).
     3. **Output pinning:** On the first open that finds the output displayed on exactly one identified monitor (a non-empty monitor device path from `QueryDisplayConfig`, plus EDID manufacturer/product IDs when valid), the host pins that output by adapter LUID, GDI device name, and monitor target identity until exit. If the output disappears, becomes cloned (`targets >= 2`), moves to another monitor, or lacks a monitor device path (`target_identity=none`), the host refuses to capture a different monitor and retries until the pinned output returns. Restart the host if you intentionally move to a different monitor or adapter.
     4. **Virtual displays (e.g. Parsec VDD):** The host neither creates nor manages virtual displays; plug one in beforehand. `--capture-output` will only accept it if Windows reports a monitor device path for its target.
@@ -154,11 +155,11 @@ If capture is lost (display mode change, desktop switch, output disconnected), t
 
 ## Clipboard and file transfer
 
-The host handles the viewer's clipboard channel (`0x30`) and file channel (`0x50`) on the existing protocol with no new wire types. Logs record sizes and counts only, never clipboard text or file names.
+The host handles the viewer's clipboard channel (`0x30`) and file channel (`0x50`) on the existing protocol with no new wire types. Logs record connection and session metadata (peer IP address, session open/close/refused states, close reasons, capabilities, transfer IDs, byte sizes, item/message counts, and status/error codes), never clipboard text or file names.
 
 - **Text clipboard (both directions):** UTF-8 plain text up to 60 KiB (`CLIPBOARD_TEXT` `0x31`), with no line-ending conversion. Text already on the clipboard at connect time is not pushed, and text received from the viewer is not echoed back.
 - **Viewer -> Host paste (`Ctrl+V`):**
-  - With a matching dev viewer connected to a Windows host, copying files on the viewer PC and pressing plain `Ctrl+V` inside the viewer uploads the files (`kPaste`), stages them under `%LOCALAPPDATA%\JerisLinkHost\incoming\t<id>-<tick>\files`, places them on the Windows host clipboard as `CF_HDROP` (copy), and forwards `Ctrl+V` if ready within 3 seconds (otherwise the viewer chip prompts you to press `Ctrl+V` again).
+  - With a matching H5+ dev viewer connected to a Windows host, copying files on the viewer PC and pressing plain `Ctrl+V` inside the viewer uploads the files (`kPaste`), stages them under `%LOCALAPPDATA%\JerisLinkHost\incoming\t<id>-<tick>\files`, places them on the Windows host clipboard as `CF_HDROP` (copy), and forwards `Ctrl+V` if ready within 3 seconds (otherwise the viewer chip prompts you to press `Ctrl+V` again).
   - Modified chords (`Ctrl+Shift+V`, `Ctrl+Alt+V`, `Ctrl+Win+V`), `Win+V`, `Shift+Insert`, and right-click Paste are never held by the viewer.
   - The latest paste folder is kept until the next paste; stale staging folders recorded in the host's signed ledger older than 24 hours are swept on the next staging run.
 - **Viewer -> Host send (drag-and-drop or viewer Send to):**
@@ -167,7 +168,7 @@ The host handles the viewer's clipboard channel (`0x30`) and file channel (`0x50
 - **Host -> Viewer copy (Explorer `Ctrl+C`):**
   - Copying files in Explorer announces metadata (`OFFER` + `ENTRY`); file bytes are read only when the viewer pastes, verified per file with SHA-256 and checked to ensure volume, file ID, and size still match. Symlinks and junctions are skipped.
 - **Host -> Viewer `Send to` (Explorer):**
-  1. Run `JerisLinkHost.exe --install-send-to` once as the normal user (not elevated). This adds `JerisLink` to Explorer's `Send to` menu (`%APPDATA%\Microsoft\Windows\SendTo\JerisLink.lnk`).
+  1. Run `build\Release\JerisLinkHost.exe --install-send-to` once as the normal user (not elevated). This adds `JerisLink` to Explorer's `Send to` menu (`%APPDATA%\Microsoft\Windows\SendTo\JerisLink.lnk`).
   2. Select up to 1,000 plain files in Explorer (folders and links are refused), right-click -> **Send to > JerisLink** (on Windows 11: **Show more options** first).
   3. Explorer runs `JerisLinkHost.exe --send-to <files>` (unelevated), which contacts the running host over `\\.\pipe\JerisLinkHost.SendTo.<user SID>.<session>` and pushes the files to the newest live viewer supporting `push_service`.
 - **File security boundary:** Every host file action runs under an unelevated impersonation token (`SelfContext`: admin groups deny-only, Medium integrity, only `SeChangeNotifyPrivilege`). Paths are walked relative to open handles with `FILE_OPEN_REPARSE_POINT` (refusing junctions, symlinks, mount points, and OneDrive placeholder reparse points), checked against the viewer's path-safety rules (no `..`, no `:`, no reserved device names), never overwrite existing files, and receive Mark of the Web (`Zone.Identifier`, `ZoneId=3`).
@@ -201,9 +202,9 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 ## Known limitations
 
 - **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`). NACK packet retransmission and ABR bitrate adaptation are not implemented on the Windows host yet.
-- **Unresolved video playback artifact:** Horizontal black banding has been observed during video playback on a Windows host and is still under investigation.
+- **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
 - **No secure desktop or Windows service yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. The host currently runs manually elevated in the logged-in user's session rather than as a Windows service.
-- **UAC split-admin account not yet field-tested end to end:** Unelevated `SelfContext` linked-token handling is tested by automated tests (`JerisLinkHostFileTest`), but full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
+- **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`); CI runs have not verified the `linked`-token branch, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
 - **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer or service package exists yet.
 - **Capture and input edge cases:**
   - Rotated displays are not supported by DDA (`auto` falls back to GDI; `--capture dda` fails).
