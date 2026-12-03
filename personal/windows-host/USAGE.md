@@ -47,13 +47,13 @@ Run `JerisLinkHost.exe` from an **Administrator** command prompt (exits `77` if 
 build\Release\JerisLinkHost.exe
 ```
 
-Listen address selection order:
+Listen address selection order (in `tailnet` mode; when `--bind` is omitted and registry `ListenMode` is `loopback`, `127.0.0.1` is bound directly and `BindIP` is ignored):
 
-1. `--bind <ipv4>` on the command line (overrides registry `ListenMode` and `BindIP`; must be in `100.64.0.0/10`, otherwise exits `64`).
-2. Registry `BindIP` under `HKLM\SOFTWARE\Jeris\JerisLinkHost` (when `ListenMode` is `tailnet`; must be in `100.64.0.0/10`, otherwise exits `78`).
+1. `--bind <ipv4>` on the command line (forces `tailnet` mode and overrides registry `ListenMode` and `BindIP`; must be in `100.64.0.0/10`, otherwise exits `64`).
+2. Registry `BindIP` under `HKLM\SOFTWARE\Jeris\JerisLinkHost` (used only when `ListenMode` is `tailnet`; must be in `100.64.0.0/10`, otherwise exits `78`).
 3. This PC's lowest active Tailscale IPv4 address (`100.64.0.0/10`).
 
-The host never binds `0.0.0.0` or non-tailnet interfaces. Any explicit `--bind` or registry `BindIP` address must be an active IPv4 address on this PC: if that specific address is not up, the host logs `net.waiting` once and retries every 2 seconds indefinitely without falling back to another active tailnet IPv4 (the same wait applies when no address is specified and no tailnet IPv4 is up). This bind-address wait runs before the streaming loop, so `--seconds` does not time it out. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start when `--bind` is not passed) binds `127.0.0.1` for local testing.
+The host never binds `0.0.0.0` or non-tailnet interfaces. In `tailnet` mode, any explicit `--bind` address (which forces `tailnet` mode) or registry `BindIP` address must be an active IPv4 address on this PC: if that specific address is not up, the host logs `net.waiting` once and retries every 2 seconds indefinitely without falling back to another active tailnet IPv4 (the same wait applies when no address is specified and no tailnet IPv4 is up). This bind-address wait runs before the streaming loop, so `--seconds` does not time it out. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start when `--bind` is not passed) binds `127.0.0.1` directly for local testing without checking `BindIP`.
 
 ### 3. Connect from the viewer
 
@@ -86,7 +86,7 @@ build\Release\JerisLinkHost.exe --audio-probe 5
 
 | Option | Value | Default | Description |
 | --- | --- | --- | --- |
-| `--bind` | `<tailnet-ipv4>` | Registry `BindIP`, else lowest `100.64.0.0/10` IPv4 | Explicit local Tailscale IPv4 address to listen on (overrides registry `ListenMode` and `BindIP`). Must be in `100.64.0.0/10` (exit `64` otherwise) and active on this PC; if not up yet, the host waits every 2 seconds without falling back to another tailnet address. |
+| `--bind` | `<tailnet-ipv4>` | In `tailnet` mode: registry `BindIP`, else lowest `100.64.0.0/10` IPv4; in `loopback` mode: `127.0.0.1` (`BindIP` ignored) | Explicit local Tailscale IPv4 address to listen on (forces `tailnet` mode, overriding registry `ListenMode` and `BindIP`). Must be in `100.64.0.0/10` (exit `64` otherwise) and active on this PC; if not up yet, the host waits every 2 seconds without falling back to another tailnet address. |
 | `--fps` | `1`–`240` | `30` | Target capture/encode frame rate and GOP length (in frames). |
 | `--bitrate` | `4`–`100` | `25` | Initial H.264 target bitrate in Mbit/s. A viewer's `VIDEO_CONFIG` can override it (`4`–`100`; `0` = `25` Mbit/s). |
 | `--max-size` | `<W>x<H>` (`W >= 16`, `H >= 16`) | `1920x1080` | Maximum encoded width and height (even dimensions, aspect ratio preserved; larger sources are point-sampled down on the CPU). |
@@ -191,7 +191,7 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 | Value | Type | Meaning |
 | --- | --- | --- |
 | `ListenMode` | `REG_SZ` | `tailnet` (default) or `loopback` (local tests only; no UI field) |
-| `BindIP` | `REG_SZ` | Explicit tailnet IPv4 to bind; absent/empty uses the lowest tailnet IPv4 |
+| `BindIP` | `REG_SZ` | Explicit tailnet IPv4 to bind in `tailnet` mode (must be active on this PC); absent/empty uses the lowest tailnet IPv4; ignored when `ListenMode` is `loopback` |
 | `AllowedIPs` | `REG_MULTI_SZ` | Whitelist of tailnet IPv4 addresses; empty allows any address to try the password |
 | `BlockedIPs` | `REG_MULTI_SZ` | Blacklist (`ip<TAB>unix_seconds<TAB>reason`) |
 | `PasswordSet` | `REG_DWORD` | `1` once a password is set (`Secret\Key` is authoritative) |
@@ -204,7 +204,7 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 - **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`). NACK packet retransmission and ABR bitrate adaptation are not implemented on the Windows host yet.
 - **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
 - **No secure desktop or Windows service yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. The host currently runs manually elevated in the logged-in user's session rather than as a Windows service.
-- **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`); CI runs have not verified the `linked`-token branch, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
+- **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`), so which branch automated runs cover depends on the runner account's elevation type, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
 - **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer or service package exists yet.
 - **Capture and input edge cases:**
   - Rotated displays are not supported by DDA (`auto` falls back to GDI; `--capture dda` fails).
