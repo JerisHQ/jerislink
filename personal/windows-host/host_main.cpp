@@ -386,9 +386,10 @@ struct State {
     jlh::audio::RequestLog audioRequestLog;
     std::atomic<uint64_t> audioRequests{0}, audioIgnored{0}, audioPackets{0}, audioSendFail{0},
         audioSessionDrops{0}, audioEncodeErr{0}, audioDeviceChanges{0};
-    // H5: user-context layer, clipboard backend/coordination, file transfer.
+    // H5: user-context layer, clipboard backend/coordination, commit fence, file transfer.
     jlh::UserContext* userCtx = nullptr;
     jlh::HostClipboardBackend* clipboard = nullptr;
+    jlh::CommitGate commitGate;
     jlh::ClipboardCoord clipboardCoord;
     jlh::filexfer::SendFolderTracker sendFolderTracker;
     jlh::filexfer::PushBroker pushBroker;
@@ -516,12 +517,17 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
         jlh::Mrc1Header hdr;
         std::vector<uint8_t> payload;
         const auto stopFirst = [&] { return !st.running.load() || life->revoked(); };
-        const jlh::ReadResult rr = jlh::readMrc1FrameUntil(c, hdr, payload, jlh::kReadSliceMs, stopFirst);
+        const int64_t helloDeadline = jlh::auth::monoMs() + jlh::kChannelHelloTimeoutMs;
+        const jlh::ReadResult rr = jlh::readMrc1FrameBefore(c, hdr, payload, jlh::kReadSliceMs, helloDeadline,
+                                                            stopFirst, jlh::auth::monoMs, 0);
         std::string reason = "closed";
         if (rr == jlh::ReadResult::Ok && ac.admitMessage(*ok, *life, hdr.type, true) &&
             hdr.type == jlh::kMsgClipboardHello && hdr.length == 0 && st.clipboard) {
             reason = jlh::runClipboardSession(c, ac, *ok, life, *st.clipboard, st.clipboardCoord,
-                                              [&] { return st.running.load(); }, logLine);
+                                              [&] { return st.running.load(); }, logLine, jlh::kClipboardPollMs,
+                                              nullptr, &st.commitGate);
+        } else if (rr == jlh::ReadResult::Timeout) {
+            reason = "hello_timeout";
         } else {
             reason = life->revoked() ? "replaced" : "bad_hello";
         }
@@ -533,20 +539,29 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
         jlh::Mrc1Header hdr;
         std::vector<uint8_t> payload;
         const auto stopFirst = [&] { return !st.running.load() || life->revoked(); };
-        const jlh::ReadResult rr = jlh::readMrc1FrameUntil(c, hdr, payload, jlh::kReadSliceMs, stopFirst);
+        const int64_t helloDeadline = jlh::auth::monoMs() + jlh::kChannelHelloTimeoutMs;
+        const jlh::ReadResult rr = jlh::readMrc1FrameBefore(c, hdr, payload, jlh::kReadSliceMs, helloDeadline,
+                                                            stopFirst, jlh::auth::monoMs, jl::file::kMaxPayload);
         std::string reason = "refused";
         if (rr == jlh::ReadResult::Ok && ac.admitMessage(*ok, *life, hdr.type, true) &&
             hdr.type == jlh::kMsgFileHello && st.userCtx && st.clipboard) {
             const auto decoded = jl::file::decode(hdr.type, payload);
             const auto* hello = decoded ? std::get_if<jl::file::Hello>(&*decoded) : nullptr;
             if (hello && hello->proto >= 1) {
+                jlh::filexfer::FileUploadReceiver::Config rxCfg;
+                rxCfg.commitGate = &st.commitGate;
                 reason = jlh::filexfer::runFileSession(
                     c, ac, *ok, life, hello->caps, *st.userCtx, *st.clipboard, st.clipboardCoord,
-                    st.sendFolderTracker, st.pushBroker, st.fileStats, [&] { return st.running.load(); }, logLine);
+                    st.sendFolderTracker, st.pushBroker, st.fileStats, [&] { return st.running.load(); }, logLine,
+                    std::move(rxCfg));
             } else {
                 ++st.fileStats.refused;
                 logf("file.session=refused peer=%s reason=bad_hello", peer.c_str());
             }
+        } else if (rr == jlh::ReadResult::Timeout) {
+            ++st.fileStats.refused;
+            reason = "hello_timeout";
+            logf("file.session=refused peer=%s reason=hello_timeout", peer.c_str());
         } else if (life->revoked()) {
             reason = "replaced";
         } else {
@@ -2617,6 +2632,13 @@ int main(int argc, char** argv) {
     static jlh::WinClipboardBackend clipboard(userCtx);
     st.userCtx = &userCtx;
     st.clipboard = &clipboard;
+    // H5: clean up orphaned .jlstaging directories left by a previous host run.
+    {
+        jlh::UserPaths startupPaths;
+        if (userCtx.resolvePaths(startupPaths) == jlh::UserContextStatus::Ok) {
+            jlh::filexfer::FileUploadReceiver::sweepSendStaging(userCtx, startupPaths.downloadsJerisLink);
+        }
+    }
     static jlh::sendto::HostSendToServer sendToServer;
     const bool sendToOk = sendToServer.startForBroker(userCtx, st.pushBroker);
     logf("file.send_to_pipe=%s error=%lu", sendToOk ? "listening" : "unavailable",
@@ -2626,9 +2648,11 @@ int main(int argc, char** argv) {
     // A void (a takeover, a password or whitelist change, a block) retires
     // a voided input owner at once: its keys and buttons go up, its MRM1
     // socket is unbound, and an injection of it already past its check
-    // finishes before the void returns (InputClaims::retire). H5: also aborts
-    // any Send-to push belonging to a voided file session immediately.
+    // finishes before the void returns (InputClaims::retire). H5: also fences
+    // in-flight clipboard/file commits via commitGate and aborts any Send-to
+    // push belonging to a voided file session immediately.
     broker.onVoid([] {
+        st.commitGate.fence();
         st.pushBroker.abortRevoked();
         bool retired = false;
         const size_t n = st.claims.retire([](uint64_t o) { return st.broker->live(o); },

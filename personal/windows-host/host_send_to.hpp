@@ -35,6 +35,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <aclapi.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -142,6 +143,15 @@ inline HostReply checkHostArgs(const jl::sendto::Args& a) {
 
 #ifdef _WIN32
 
+struct ServerTrustPolicy {
+    // Expected NT native image path of the pipe server process (empty =>
+    // current process's own image path, i.e. the same JerisLinkHost.exe).
+    std::wstring expectedNativeImage;
+    // Require server to run as SYSTEM or an elevated process (or own the pipe
+    // as SYSTEM / Administrators when token query is denied from Medium IL).
+    bool requireElevatedOrSystem = true;
+};
+
 namespace detail {
 
 struct HandleCloser {
@@ -150,6 +160,40 @@ struct HandleCloser {
     }
 };
 using Handle = std::unique_ptr<void, HandleCloser>;
+
+inline std::wstring processNativeImagePath(HANDLE process) {
+    HANDLE target = process ? process : GetCurrentProcess();
+    DWORD cap = 512;
+    for (int tries = 0; tries < 6; ++tries) {
+        std::wstring buf(cap, L'\0');
+        DWORD len = cap;
+        if (QueryFullProcessImageNameW(target, PROCESS_NAME_NATIVE, buf.data(), &len) && len > 0) {
+            buf.resize(len);
+            return buf;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || cap >= 32768) return {};
+        cap = std::min<DWORD>(cap * 2, 32768);
+    }
+    return {};
+}
+
+inline bool isTokenElevatedOrHigh(HANDLE token) {
+    if (!token || token == INVALID_HANDLE_VALUE) return false;
+    TOKEN_ELEVATION te{};
+    DWORD len = sizeof(te);
+    if (GetTokenInformation(token, TokenElevation, &te, len, &len) && te.TokenIsElevated != 0) return true;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &needed);
+    if (needed == 0) return false;
+    std::vector<uint8_t> buf(needed);
+    if (!GetTokenInformation(token, TokenIntegrityLevel, buf.data(), needed, &needed)) return false;
+    PSID ilSid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data())->Label.Sid;
+    if (!ilSid || !IsValidSid(ilSid)) return false;
+    const UCHAR count = *GetSidSubAuthorityCount(ilSid);
+    if (count == 0) return false;
+    const DWORD rid = *GetSidSubAuthority(ilSid, count - 1);
+    return rid >= SECURITY_MANDATORY_HIGH_RID;
+}
 
 inline std::vector<uint8_t> tokenUserBytes(HANDLE process) {
     HANDLE token = nullptr;
@@ -202,25 +246,69 @@ inline DWORD remainingMs(ULONGLONG deadline) {
     return now >= deadline ? 0 : DWORD(std::min<ULONGLONG>(deadline - now, 60000));
 }
 
-// Pipe server trust check (client side): server must be EITHER this user in
-// this logon session (H5 dev mode) OR NT AUTHORITY\SYSTEM (H7 service mode).
-inline bool hostServerIsTrusted(HANDLE pipe) {
+// Pipe server trust check (client side): verifies that the pipe server process
+// is genuinely the expected JerisLinkHost executable image AND runs either as
+// NT AUTHORITY\SYSTEM (H7 service) or as this user in this logon session with
+// elevated/High privilege (H5 elevated host).
+inline bool hostServerIsTrusted(HANDLE pipe, const ServerTrustPolicy& policy = {}) {
     ULONG pid = 0;
     if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0) return false;
     Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!proc) return false;
-    auto theirs = tokenUserBytes(proc.get());
-    const PSID serverSid = sidFromBuf(theirs);
-    if (!serverSid || !IsValidSid(serverSid)) return false;
-    if (IsWellKnownSid(serverSid, WinLocalSystemSid)) return true;
-    DWORD serverSession = 0, mySession = 0;
-    if (!ProcessIdToSessionId(pid, &serverSession) || !ProcessIdToSessionId(GetCurrentProcessId(), &mySession) ||
-        serverSession != mySession) {
+
+    const std::wstring wantImg =
+        policy.expectedNativeImage.empty() ? processNativeImagePath(nullptr) : policy.expectedNativeImage;
+    const std::wstring serverImg = processNativeImagePath(proc.get());
+    if (wantImg.empty() || serverImg.empty()) return false;
+    if (CompareStringOrdinal(serverImg.c_str(), -1, wantImg.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
+
+    DWORD mySession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySession)) return false;
+
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(proc.get(), TOKEN_QUERY, &tok) && tok) {
+        Handle holdTok(tok);
+        DWORD size = 0;
+        GetTokenInformation(tok, TokenUser, nullptr, 0, &size);
+        if (size == 0) return false;
+        std::vector<uint8_t> theirs(size);
+        if (!GetTokenInformation(tok, TokenUser, theirs.data(), size, &size)) return false;
+        const PSID serverSid = sidFromBuf(theirs);
+        if (!serverSid || !IsValidSid(serverSid)) return false;
+        if (IsWellKnownSid(serverSid, WinLocalSystemSid)) return true;
+
+        DWORD serverSession = 0;
+        if (!ProcessIdToSessionId(pid, &serverSession) || serverSession != mySession) return false;
+        auto mine = tokenUserBytes(nullptr);
+        const PSID mySid = sidFromBuf(mine);
+        if (!mySid || !EqualSid(serverSid, mySid)) return false;
+        if (policy.requireElevatedOrSystem && !isTokenElevatedOrHigh(tok)) return false;
+        return true;
+    }
+
+    // Medium IL client opening an H7 SYSTEM service or High IL host token may
+    // receive ERROR_ACCESS_DENIED on OpenProcessToken; verify the pipe object's
+    // owner SID (SYSTEM or Administrators) alongside the verified image path.
+    if (GetLastError() != ERROR_ACCESS_DENIED) return false;
+    PSID ownerSid = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &ownerSid, nullptr, nullptr, nullptr,
+                        &sd) != ERROR_SUCCESS) {
         return false;
     }
-    auto mine = tokenUserBytes(nullptr);
-    const PSID mySid = sidFromBuf(mine);
-    return mySid && EqualSid(serverSid, mySid);
+    struct SdFree {
+        PSECURITY_DESCRIPTOR p;
+        ~SdFree() {
+            if (p) LocalFree(p);
+        }
+    } sdFree{sd};
+    if (!ownerSid || !IsValidSid(ownerSid)) return false;
+    if (IsWellKnownSid(ownerSid, WinLocalSystemSid)) return true;
+    if (IsWellKnownSid(ownerSid, WinBuiltinAdministratorsSid)) {
+        DWORD serverSession = 0;
+        return ProcessIdToSessionId(pid, &serverSession) && serverSession == mySession;
+    }
+    return false;
 }
 
 // Pipe client trust check (server side): client must match expected userSid
@@ -238,6 +326,72 @@ inline bool hostClientIsTrusted(HANDLE pipe, const std::wstring& expectedSid, ui
     return sidStr == expectedSid;
 }
 
+// RAII guard for ImpersonateNamedPipeClient: from the instant impersonation
+// succeeds, every exit path restores any prior thread token or calls
+// RevertToSelf(), terminating the process if restoration ever fails.
+class ScopedPipeClientImpersonation {
+public:
+    ScopedPipeClientImpersonation() = default;
+    ~ScopedPipeClientImpersonation() { revert(); }
+    ScopedPipeClientImpersonation(const ScopedPipeClientImpersonation&) = delete;
+    ScopedPipeClientImpersonation& operator=(const ScopedPipeClientImpersonation&) = delete;
+
+    bool enter(HANDLE pipe, const std::wstring& expectedSid, uint32_t expectedSession) {
+        if (pipe == INVALID_HANDLE_VALUE || pipe == nullptr) return false;
+        HANDLE prev = nullptr;
+        if (OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE | TOKEN_QUERY, TRUE, &prev) && prev) {
+            savedToken_.reset(prev);
+        }
+        if (!ImpersonateNamedPipeClient(pipe)) {
+            savedToken_.reset();
+            return false;
+        }
+        active_ = true;
+
+        HANDLE impTok = nullptr;
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &impTok) || !impTok) {
+            revert();
+            return false;
+        }
+        Handle holdImp(impTok);
+        SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+        DWORD len = sizeof(level);
+        if (!GetTokenInformation(impTok, TokenImpersonationLevel, &level, len, &len) ||
+            level < SecurityImpersonation) {
+            revert();
+            return false;
+        }
+        if (win::isDisallowedTokenAccount(impTok)) {
+            revert();
+            return false;
+        }
+        std::wstring sid;
+        uint32_t session = 0;
+        if (!win::tokenSidAndSession(impTok, sid, session) || sid != expectedSid || session != expectedSession) {
+            revert();
+            return false;
+        }
+        return true;
+    }
+
+    void revert() {
+        if (!active_) return;
+        active_ = false;
+        BOOL ok = FALSE;
+        if (savedToken_) {
+            ok = SetThreadToken(nullptr, savedToken_.get());
+            savedToken_.reset();
+        } else {
+            ok = RevertToSelf();
+        }
+        if (!ok) TerminateProcess(GetCurrentProcess(), 0xDEAD0002u);
+    }
+
+private:
+    bool active_ = false;
+    Handle savedToken_;
+};
+
 inline HostReply mapPushReply(filexfer::PushReply r) {
     switch (r) {
     case filexfer::PushReply::Ok: return HostReply::Started;
@@ -254,10 +408,15 @@ inline HostReply mapPushReply(filexfer::PushReply r) {
 }  // namespace detail
 
 // Opens and validates files selected via right-click Send to inside
-// UserContext::run(). Refuses folders, symlinks/junctions, bad/duplicate names,
-// and batches exceeding 1,000 files or 20 GiB.
+// UserContext::run(). When `pipeForImpersonation` is provided, impersonates
+// the connecting pipe client before opening so file access is strictly bounded
+// by the requester's non-elevated privileges (never the elevated host's).
+// Walks from volume/share root step-by-step refusing ancestor or leaf reparse
+// points, folders, bad/duplicate names, and batches > 1,000 files or 20 GiB.
 inline HostReply preparePushJob(UserContext& ctx, const std::vector<std::wstring>& paths,
-                                std::shared_ptr<filexfer::PushJob>& outJob) {
+                                std::shared_ptr<filexfer::PushJob>& outJob,
+                                HANDLE pipeForImpersonation = INVALID_HANDLE_VALUE,
+                                const std::wstring& expectedSid = {}, uint32_t expectedSession = 0) {
     outJob.reset();
     const HostReply pre = checkHostItems(paths);
     if (pre != HostReply::Started) return pre;
@@ -270,6 +429,13 @@ inline HostReply preparePushJob(UserContext& ctx, const std::vector<std::wstring
         if (!UserContext::currentThreadInUserContext()) {
             errReply = HostReply::NotTrusted;
             return;
+        }
+        detail::ScopedPipeClientImpersonation imp;
+        if (pipeForImpersonation != INVALID_HANDLE_VALUE) {
+            if (!imp.enter(pipeForImpersonation, expectedSid, expectedSession)) {
+                errReply = HostReply::NotTrusted;
+                return;
+            }
         }
         std::set<std::string> seenLeafKeys;
         uint64_t totalBytes = 0;
@@ -295,13 +461,12 @@ inline HostReply preparePushJob(UserContext& ctx, const std::vector<std::wstring
                 return;
             }
 
-            const std::wstring lp = fileio::longPath(clean);
-            HANDLE h = CreateFileW(lp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING,
-                                   FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN,
-                                   nullptr);
+            bool ancestorReparse = false;
+            HANDLE h = fileio::nt::openPathNoReparse(
+                clean, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                fileio::nt::kFileSequentialOnly, /*allowUnc=*/true, &ancestorReparse);
             if (h == INVALID_HANDLE_VALUE) {
-                errReply = HostReply::Failed;
+                errReply = ancestorReparse ? HostReply::LinkRefused : HostReply::Failed;
                 return;
             }
             FILE_BASIC_INFO bi{};
@@ -356,6 +521,7 @@ inline HostReply preparePushJob(UserContext& ctx, const std::vector<std::wstring
 class HostSendToServer {
 public:
     using Handler = std::function<HostReply(std::vector<std::wstring>)>;
+    using PipeHandler = std::function<HostReply(HANDLE, std::vector<std::wstring>)>;
 
     HostSendToServer() = default;
     ~HostSendToServer() { stop(); }
@@ -363,6 +529,14 @@ public:
     HostSendToServer& operator=(const HostSendToServer&) = delete;
 
     bool start(const std::wstring& pipeName, const std::wstring& userSid, uint32_t sessionId, Handler handler) {
+        return startWithPipe(pipeName, userSid, sessionId,
+                             [h = std::move(handler)](HANDLE, std::vector<std::wstring> items) -> HostReply {
+                                 return h ? h(std::move(items)) : HostReply::Failed;
+                             });
+    }
+
+    bool startWithPipe(const std::wstring& pipeName, const std::wstring& userSid, uint32_t sessionId,
+                       PipeHandler handler) {
         stop();
         error_ = 0;
         if (pipeName.empty() || userSid.empty()) {
@@ -397,7 +571,8 @@ public:
         return true;
     }
 
-    // Convenience: bind to UserContext + PushBroker directly.
+    // Convenience: bind to UserContext + PushBroker directly, impersonating
+    // the connecting pipe client while opening requested files.
     bool startForBroker(UserContext& ctx, filexfer::PushBroker& broker, const std::wstring& pipeNameOverride = {},
                         int submitWaitMs = 10'000) {
         UserPaths paths;
@@ -407,13 +582,16 @@ public:
         }
         const std::wstring name =
             pipeNameOverride.empty() ? hostPipeName(paths.userSid, paths.sessionId) : pipeNameOverride;
-        return start(name, paths.userSid, paths.sessionId,
-                     [&ctx, &broker, submitWaitMs](std::vector<std::wstring> items) -> HostReply {
-                         std::shared_ptr<filexfer::PushJob> job;
-                         const HostReply prep = preparePushJob(ctx, items, job);
-                         if (prep != HostReply::Started || !job) return prep;
-                         return detail::mapPushReply(broker.submit(job, submitWaitMs));
-                     });
+        const std::wstring sid = paths.userSid;
+        const uint32_t session = paths.sessionId;
+        return startWithPipe(
+            name, sid, session,
+            [&ctx, &broker, submitWaitMs, sid, session](HANDLE pipe, std::vector<std::wstring> items) -> HostReply {
+                std::shared_ptr<filexfer::PushJob> job;
+                const HostReply prep = preparePushJob(ctx, items, job, pipe, sid, session);
+                if (prep != HostReply::Started || !job) return prep;
+                return detail::mapPushReply(broker.submit(job, submitWaitMs));
+            });
     }
 
     void stop() {
@@ -487,7 +665,15 @@ private:
         if (tooBig) {
             reply = HostReply::TooMany;
         } else if (jl::sendto::decodeRequest(req.data(), req.size(), items)) {
-            reply = handler_ ? handler_(std::move(items)) : HostReply::Failed;
+            // Verify the client granted SecurityImpersonation matching the
+            // expected SID/session before invoking the handler.
+            detail::ScopedPipeClientImpersonation checkImp;
+            if (!checkImp.enter(pipe_, expectedSid_, expectedSession_)) {
+                reply = HostReply::NotTrusted;
+            } else {
+                checkImp.revert();
+                reply = handler_ ? handler_(pipe_, std::move(items)) : HostReply::Failed;
+            }
         }
         const auto out = encodeHostReply(reply);
         ResetEvent(ov.hEvent);
@@ -504,13 +690,15 @@ private:
     DWORD error_ = 0;
     std::wstring expectedSid_;
     uint32_t expectedSession_ = 0;
-    Handler handler_;
+    PipeHandler handler_;
     std::thread thread_;
 };
 
 // Client side: sends selected paths to the running JerisLinkHost pipe.
 inline HostReply sendHostItems(const std::wstring& pipeName, const std::vector<std::wstring>& items,
-                               DWORD timeoutMs = 15000) {
+                               DWORD timeoutMs = 15000, const ServerTrustPolicy& trustPolicy = {},
+                               DWORD sqosFlags = SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION |
+                                                 SECURITY_EFFECTIVE_ONLY) {
     const HostReply checked = checkHostItems(items);
     if (checked != HostReply::Started) return checked;
     const auto req = jl::sendto::encodeRequest(items);
@@ -520,7 +708,7 @@ inline HostReply sendHostItems(const std::wstring& pipeName, const std::vector<s
     detail::Handle pipe;
     for (;;) {
         HANDLE h = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                               FILE_FLAG_OVERLAPPED | sqosFlags, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             pipe.reset(h);
             break;
@@ -534,7 +722,7 @@ inline HostReply sendHostItems(const std::wstring& pipeName, const std::vector<s
         if (!WaitNamedPipeW(pipeName.c_str(), std::min<DWORD>(left, 2000)) && GetLastError() == ERROR_FILE_NOT_FOUND)
             return HostReply::NotRunning;
     }
-    if (!detail::hostServerIsTrusted(pipe.get())) return HostReply::NotTrusted;
+    if (!detail::hostServerIsTrusted(pipe.get(), trustPolicy)) return HostReply::NotTrusted;
     DWORD mode = PIPE_READMODE_MESSAGE;
     if (!SetNamedPipeHandleState(pipe.get(), &mode, nullptr, nullptr)) return HostReply::Failed;
 
@@ -639,16 +827,27 @@ inline bool uninstallSendToShortcut(UserContext& ctx, const std::wstring& sendTo
     bool ok = false;
     const UserContextStatus st = ctx.run([&] {
         if (!UserContext::currentThreadInUserContext()) return;
-        const std::wstring lnkPath = sendToDir + L"\\" + kShortcutFileName;
-        const std::wstring lp = fileio::longPath(lnkPath);
-        const DWORD attr = GetFileAttributesW(lp.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES) {
+        HANDLE hDir = fileio::nt::openManagedRootDir(sendToDir, /*create=*/false);
+        if (hDir == INVALID_HANDLE_VALUE) {
             const DWORD e = GetLastError();
             ok = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND);
             return;
         }
-        if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
-        ok = DeleteFileW(lp.c_str()) != FALSE;
+        HANDLE hLnk = fileio::nt::openEntryAt(
+            hDir, kShortcutFileName, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        CloseHandle(hDir);
+        if (hLnk == INVALID_HANDLE_VALUE) {
+            const DWORD e = GetLastError();
+            ok = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND);
+            return;
+        }
+        FILE_BASIC_INFO bi{};
+        if (GetFileInformationByHandleEx(hLnk, FileBasicInfo, &bi, sizeof(bi)) &&
+            (bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            ok = fileio::nt::deleteByHandle(hLnk);
+        }
+        CloseHandle(hLnk);
     });
     return st == UserContextStatus::Ok && ok;
 }

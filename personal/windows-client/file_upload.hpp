@@ -92,7 +92,8 @@ public:
                     continue;
                 }
                 if (!e.down && passing_) passing_ = false;
-                if (e.down && (holding_ || refusing_)) {  // repeat or a second press while held
+                if (e.down && (holding_ || refusing_) && (swallowUp_ || pasteModifierDown())) {
+                    // Auto-repeat of the held V or a second paste chord while held.
                     swallowUp_ = true;
                     continue;
                 }

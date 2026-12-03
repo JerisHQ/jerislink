@@ -56,6 +56,7 @@ namespace fpath = jl::file::path;
 inline constexpr uint16_t kHostFileCaps =
     proto::caps::kUpload | proto::caps::kPushService | proto::caps::kReveal | proto::caps::kAnnounce;
 inline constexpr int64_t kIdleTimeoutMs = 60'000;
+inline constexpr int64_t kFileFrameTimeoutMs = 15'000;
 inline constexpr int kFilePollMs = 100;
 inline constexpr uint64_t kProgressStepBytes = 1ull << 20;  // 1 MiB
 inline constexpr uint32_t kMaxRequestBytes = 4u << 20;      // 4 MiB
@@ -99,7 +100,7 @@ public:
     }
 
     bool reveal(uint32_t transfer, UserContext& ctx, const std::function<bool()>& live,
-                const std::wstring& fallbackFolder = {}) {
+                const std::wstring& fallbackFolder = {}, CommitGate* commitGate = nullptr) {
         std::wstring folder;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -114,14 +115,20 @@ public:
         bool exists = false;
         const UserContextStatus chk = ctx.run([&] {
             if (!UserContext::currentThreadInUserContext()) return;
-            const DWORD a = GetFileAttributesW(fileio::longPath(folder).c_str());
-            exists = (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) &&
-                     ((a & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+            HANDLE hDir = fileio::nt::openManagedRootDir(folder, /*create=*/false);
+            if (hDir != INVALID_HANDLE_VALUE) {
+                exists = true;
+                CloseHandle(hDir);
+            }
         });
         if (chk != UserContextStatus::Ok || !exists) return false;
 #endif
-        if (live && !live()) return false;
-        return ctx.openFolder(folder) == UserContextStatus::Ok;
+        CommitGate localGate;
+        CommitGate& gate = commitGate ? *commitGate : localGate;
+        bool opened = false;
+        const bool committed =
+            gate.commitIfLive(live, [&] { opened = (ctx.openFolder(folder) == UserContextStatus::Ok); });
+        return committed && opened;
     }
 
 private:
@@ -145,10 +152,15 @@ public:
         std::wstring sendDownloadsDirOverride;
         // Require ZoneId=3 (Mark of the Web) on every received file (fail-closed).
         bool requireZoneMark = true;
+        // Shared commit fence synchronizing revocation with final clipboard /
+        // Downloads commits.
+        CommitGate* commitGate = nullptr;
         // Optional free-space override for tests.
         std::function<std::optional<uint64_t>(const std::wstring&)> freeSpaceOverride;
-        // Optional hook right before landing (for takeover race tests).
+        // Optional hooks for takeover / partial-move rollback tests.
         std::function<void(const char*)> beforeLandForTest;
+        std::function<void(size_t, const std::string&)> beforeSendItemMoveForTest;
+        std::function<bool(size_t, const std::string&)> failSendItemForTest;
     };
 
     struct Step {
@@ -167,6 +179,23 @@ public:
           stats_(stats),
           cfg_(std::move(cfg)) {
         sweepPasteStagingOnce();
+        sweepSendStagingOnce();
+    }
+
+    // Sweeps orphaned UUID directories left in <sendDest>\.jlstaging after a
+    // crash or restart, walking strictly from the volume root via verified handles.
+    static void sweepSendStaging(UserContext& ctx, const std::wstring& sendDest) {
+        if (sendDest.empty()) return;
+        ctx.run([&] {
+            if (!UserContext::currentThreadInUserContext()) return;
+            HANDLE hDest = fileio::nt::openManagedRootDir(sendDest, /*create=*/false);
+            if (hDest == INVALID_HANDLE_VALUE) return;
+            HANDLE hStaging = fileio::nt::openSubdirAt(hDest, L".jlstaging", /*create=*/false);
+            CloseHandle(hDest);
+            if (hStaging == INVALID_HANDLE_VALUE) return;
+            fileio::nt::sweepOpenStagingDir(hStaging, /*maxAgeSeconds=*/0);
+            CloseHandle(hStaging);
+        });
     }
 
     ~FileUploadReceiver() { abort("session_end"); }
@@ -216,7 +245,7 @@ public:
             UserPaths paths;
             if (ctx_.resolvePaths(paths) == UserContextStatus::Ok) fallback = paths.downloadsJerisLink;
         }
-        return tracker_.reveal(transfer, ctx_, live_, fallback);
+        return tracker_.reveal(transfer, ctx_, live_, fallback, cfg_.commitGate);
     }
 
     // Exposed for tests to inspect/reset the kept paste directory cleanly.
@@ -262,7 +291,9 @@ private:
         std::vector<ValidEntry> entries;
         uint64_t total = 0;
         std::wstring dirPath;   // full path of staging/<uuid>
+        std::wstring dirLeaf;   // <uuid> leaf under stagingParentH
         std::wstring destPath;  // Downloads\JerisLink (send only)
+        HANDLE stagingParentH = INVALID_HANDLE_VALUE;
         HANDLE dirH = INVALID_HANDLE_VALUE;
         HANDLE partsH = INVALID_HANDLE_VALUE;
         HANDLE filesH = INVALID_HANDLE_VALUE;
@@ -288,6 +319,12 @@ private:
         static std::set<std::wstring> s;
         return s;
     }
+    static std::set<std::wstring>& sweptSendRoots() {
+        static std::set<std::wstring> s;
+        return s;
+    }
+
+    CommitGate& gate() { return cfg_.commitGate ? *cfg_.commitGate : localGate_; }
 
     static uint32_t transferOf(const proto::Message& m) {
         if (const auto* e = std::get_if<proto::Entry>(&m)) return e->transfer;
@@ -317,6 +354,21 @@ private:
         ctx_.run([&] { fileio::nt::sweepOldStagingDirs(root, fileio::kSweepAgeSeconds); });
     }
 
+    void sweepSendStagingOnce() {
+        std::wstring sendDest = cfg_.sendDownloadsDirOverride;
+        if (sendDest.empty()) {
+            UserPaths paths;
+            if (ctx_.resolvePaths(paths) != UserContextStatus::Ok) return;
+            sendDest = paths.downloadsJerisLink;
+        }
+        if (sendDest.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(keptMu());
+            if (!sweptSendRoots().insert(fileio::foldCaseWide(sendDest)).second) return;
+        }
+        sweepSendStaging(ctx_, sendDest);
+    }
+
     void keepPasteDir(const std::wstring& dir) {
         std::wstring prev;
         {
@@ -329,7 +381,7 @@ private:
         }
     }
 
-    void closeHandles(Transfer& tr) {
+    void closeHandles(Transfer& tr, bool keepStagingParent = false) {
         auto closeOne = [](HANDLE& h) {
             if (h != INVALID_HANDLE_VALUE) {
                 CloseHandle(h);
@@ -341,15 +393,31 @@ private:
         closeOne(tr.filesH);
         closeOne(tr.dirH);
         closeOne(tr.destH);
+        if (!keepStagingParent) closeOne(tr.stagingParentH);
     }
 
     void discardTransfer(Transfer& tr) {
-        closeHandles(tr);
+        closeHandles(tr, /*keepStagingParent=*/true);
+        if (tr.stagingParentH != INVALID_HANDLE_VALUE && !tr.dirLeaf.empty()) {
+            HANDLE parentH = tr.stagingParentH;
+            tr.stagingParentH = INVALID_HANDLE_VALUE;
+            const std::wstring leaf = tr.dirLeaf;
+            tr.dirLeaf.clear();
+            tr.dirPath.clear();
+            ctx_.run([&] { fileio::nt::removeTreeAt(parentH, leaf); });
+            CloseHandle(parentH);
+            return;
+        }
+        if (tr.stagingParentH != INVALID_HANDLE_VALUE) {
+            CloseHandle(tr.stagingParentH);
+            tr.stagingParentH = INVALID_HANDLE_VALUE;
+        }
         if (!tr.dirPath.empty()) {
             const std::wstring dir = tr.dirPath;
             ctx_.run([&] { fileio::nt::removeTreeNoFollow(dir); });
             tr.dirPath.clear();
         }
+        tr.dirLeaf.clear();
     }
 
     Step onOffer(const proto::Offer& o) {
@@ -499,16 +567,12 @@ private:
                 if (stagingParent == INVALID_HANDLE_VALUE) return;
                 stagingBasePath = pasteRoot;
             }
-            struct ParentCloser {
-                HANDLE h;
-                ~ParentCloser() {
-                    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-                }
-            } pc{stagingParent};
+            tr->stagingParentH = stagingParent;
 
             const std::wstring uuid = fileio::nt::randomTransferFolderName();
             tr->dirH = fileio::nt::openSubdirAt(stagingParent, uuid, /*create=*/true);
             if (tr->dirH == INVALID_HANDLE_VALUE) return;
+            tr->dirLeaf = uuid;
             tr->dirPath = stagingBasePath + L"\\" + uuid;
 
             tr->partsH = fileio::nt::openSubdirAt(tr->dirH, L"parts", /*create=*/true);
@@ -686,18 +750,21 @@ private:
 
         if (tr.purpose == proto::purpose::kSend) return finishSend(tr, tops);
 
-        // purpose=paste: write CF_HDROP pointing to staged files\<top> inside UserContext.
+        // purpose=paste: write CF_HDROP pointing to staged files\<top> inside
+        // CommitGate so revocation and clipboard mutation are strictly fenced.
         if (cfg_.beforeLandForTest) cfg_.beforeLandForTest("paste");
-        if (!isLive()) return voided(tr);
         std::vector<std::wstring> dropPaths;
         dropPaths.reserve(tops.size());
         for (const auto& t : tops) {
             dropPaths.push_back(tr.dirPath + L"\\files\\" + fileio::utf8ToWide(t));
         }
-        const auto seq = clipboard_.writeFileDropPaths(dropPaths);
+        std::optional<uint32_t> seq;
+        const bool committed = gate().commitIfLive([&] { return isLive(); },
+                                                   [&] { seq = clipboard_.writeFileDropPaths(dropPaths); });
+        if (!committed) return voided(tr);
         if (!seq) {
             if (!isLive()) return voided(tr);
-            return {failMessage(tr, "clipboard")};
+            return {failMessage(tr, "clipboard", 0)};
         }
         const uint32_t tid = tr.id;
         const uint32_t okFiles = tr.filesOk;
@@ -705,6 +772,7 @@ private:
         const std::wstring dir = tr.dirPath;
         closeHandles(tr);
         tr.dirPath.clear();
+        tr.dirLeaf.clear();
         tr_.reset();
         state_ = State::Idle;
         keepPasteDir(dir);
@@ -715,56 +783,114 @@ private:
     }
 
     std::vector<proto::Message> finishSend(Transfer& tr, const std::vector<std::string>& tops) {
-        if (tr.destH == INVALID_HANDLE_VALUE || tr.destPath.empty()) return {failMessage(tr, "dest")};
+        if (tr.destH == INVALID_HANDLE_VALUE || tr.destPath.empty()) return {failMessage(tr, "dest", 0)};
         if (cfg_.beforeLandForTest) cfg_.beforeLandForTest("send");
 
-        size_t moved = 0;
+        std::map<std::string, uint32_t> filesPerTop;
+        for (const auto& e : tr.entries) {
+            if (e.kind == proto::kind::kFile) {
+                ++filesPerTop[fileio::foldCaseKey(fileio::topComponent(e.path))];
+            }
+        }
+
+        struct MovedItem {
+            std::wstring srcLeaf;
+            std::wstring dstLeaf;
+            uint32_t fileCount = 0;
+        };
+        std::vector<MovedItem> landed;
+        landed.reserve(tops.size());
         size_t renamed = 0;
+        size_t rolledBack = 0;
+        uint32_t remainingFiles = 0;
         bool abortedVoid = false;
         DWORD lastErr = 0;
-        const UserContextStatus st = ctx_.run([&] {
-            if (!UserContext::currentThreadInUserContext()) return;
-            for (const auto& topUtf8 : tops) {
-                const std::wstring srcLeaf = fileio::utf8ToWide(topUtf8);
-                HANDLE hItem = fileio::nt::openForRenameAt(tr.filesH, srcLeaf);
-                if (hItem == INVALID_HANDLE_VALUE) {
-                    lastErr = GetLastError();
-                    return;
-                }
-                struct Closer {
-                    HANDLE h;
-                    ~Closer() { CloseHandle(h); }
-                } cl{hItem};
-                bool placed = false;
-                for (int n = 1; n <= fileio::kMaxClashAttempts; ++n) {
-                    // Re-check session epoch before EVERY rename/clash attempt (Pepper r14 rule).
+        UserContextStatus st = UserContextStatus::Ok;
+
+        // Hold CommitGate across the entire final rename batch (and any
+        // rollback) so SessionBroker::onVoid -> fence() waits for an in-flight
+        // landing/rollback to finish before AUTH_OK goes to a new viewer, and
+        // no old session can ever touch Downloads\JerisLink after revocation.
+        const bool enteredGate = gate().commitIfLive([&] { return isLive(); }, [&] {
+            st = ctx_.run([&] {
+                if (!UserContext::currentThreadInUserContext()) return;
+                for (size_t idx = 0; idx < tops.size(); ++idx) {
+                    if (cfg_.beforeSendItemMoveForTest) cfg_.beforeSendItemMoveForTest(idx, tops[idx]);
                     if (!isLive()) {
                         abortedVoid = true;
                         return;
                     }
-                    const std::wstring dstLeaf =
-                        (n == 1) ? srcLeaf : fileio::utf8ToWide(fpath::clashName(topUtf8, n));
-                    DWORD err = 0;
-                    if (fileio::nt::renameIntoDirNoReplace(hItem, tr.destH, dstLeaf, &err)) {
-                        placed = true;
-                        ++moved;
-                        if (n > 1) ++renamed;
-                        break;
+                    if (cfg_.failSendItemForTest && cfg_.failSendItemForTest(idx, tops[idx])) {
+                        lastErr = ERROR_GEN_FAILURE;
+                        return;
                     }
-                    lastErr = err;
-                    if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) return;
+                    const std::string& topUtf8 = tops[idx];
+                    const std::wstring srcLeaf = fileio::utf8ToWide(topUtf8);
+                    HANDLE hItem = fileio::nt::openForRenameAt(tr.filesH, srcLeaf);
+                    if (hItem == INVALID_HANDLE_VALUE) {
+                        lastErr = GetLastError();
+                        return;
+                    }
+                    struct Closer {
+                        HANDLE h;
+                        ~Closer() { CloseHandle(h); }
+                    } cl{hItem};
+                    const uint32_t itemFiles = filesPerTop[fileio::foldCaseKey(topUtf8)];
+                    bool placed = false;
+                    for (int n = 1; n <= fileio::kMaxClashAttempts; ++n) {
+                        if (!isLive()) {
+                            abortedVoid = true;
+                            return;
+                        }
+                        const std::wstring dstLeaf =
+                            (n == 1) ? srcLeaf : fileio::utf8ToWide(fpath::clashName(topUtf8, n));
+                        DWORD err = 0;
+                        if (fileio::nt::renameIntoDirNoReplace(hItem, tr.destH, dstLeaf, &err)) {
+                            placed = true;
+                            landed.push_back({srcLeaf, dstLeaf, itemFiles});
+                            if (n > 1) ++renamed;
+                            break;
+                        }
+                        lastErr = err;
+                        if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) return;
+                    }
+                    if (!placed) return;
                 }
-                if (!placed) return;
+            });
+
+            if (st != UserContextStatus::Ok || abortedVoid || landed.size() != tops.size()) {
+                // Roll back already-landed items back into staging while still
+                // inside CommitGate so no partial copies remain after failure
+                // or mid-move takeover.
+                if (!landed.empty() && tr.destH != INVALID_HANDLE_VALUE && tr.filesH != INVALID_HANDLE_VALUE) {
+                    ctx_.run([&] {
+                        if (!UserContext::currentThreadInUserContext()) return;
+                        for (auto it = landed.rbegin(); it != landed.rend(); ++it) {
+                            HANDLE hBack = fileio::nt::openForRenameAt(tr.destH, it->dstLeaf);
+                            bool okBack = false;
+                            if (hBack != INVALID_HANDLE_VALUE) {
+                                okBack = fileio::nt::renameIntoDirNoReplace(hBack, tr.filesH, it->srcLeaf);
+                                CloseHandle(hBack);
+                            }
+                            if (okBack) ++rolledBack;
+                            else remainingFiles += it->fileCount;
+                        }
+                    });
+                } else {
+                    for (const auto& item : landed) remainingFiles += item.fileCount;
+                }
             }
         });
 
-        if (abortedVoid && moved == 0) return voided(tr);
-        if (st != UserContextStatus::Ok || moved != tops.size()) {
-            logLine("file.send_move=failed transfer=" + std::to_string(tr.id) + " moved=" + std::to_string(moved) +
-                    " of=" + std::to_string(tops.size()) + " err=" + std::to_string(lastErr));
-            if (moved > 0 && isLive()) tracker_.record(tr.id, tr.destPath);
+        if (!enteredGate) return voided(tr);
+        if (st != UserContextStatus::Ok || abortedVoid || landed.size() != tops.size()) {
+            logLine("file.send_move=failed transfer=" + std::to_string(tr.id) + " moved=" +
+                    std::to_string(landed.size()) + " of=" + std::to_string(tops.size()) +
+                    " rolled_back=" + std::to_string(rolledBack) + " remaining_files=" +
+                    std::to_string(remainingFiles) + " err=" + std::to_string(lastErr));
+            if (remainingFiles > 0 && isLive()) tracker_.record(tr.id, tr.destPath);
             if (abortedVoid) return voided(tr);
-            return {failMessage(tr, "move")};
+            return {failMessage(tr, "move", remainingFiles)};
         }
 
         const uint32_t tid = tr.id;
@@ -776,10 +902,10 @@ private:
         state_ = State::Idle;
         if (stats_) ++stats_->uploads;
         logLine("file.upload=done transfer=" + std::to_string(tid) + " purpose=send files=" + std::to_string(okFiles) +
-                " bytes=" + std::to_string(bytes) + " items=" + std::to_string(moved) +
+                " bytes=" + std::to_string(bytes) + " items=" + std::to_string(landed.size()) +
                 " renamed=" + std::to_string(renamed));
         tracker_.record(tid, destPath);
-        if (isLive()) ctx_.openFolder(destPath);
+        gate().commitIfLive([&] { return isLive(); }, [&] { ctx_.openFolder(destPath); });
         return {proto::Result{tid, proto::status::kOk, okFiles}};
     }
 
@@ -796,19 +922,18 @@ private:
         return {};
     }
 
-    Step fail(Transfer& tr, const char* why) { return Step{{failMessage(tr, why)}, {}}; }
+    Step fail(Transfer& tr, const char* why) { return Step{{failMessage(tr, why, 0)}, {}}; }
 
-    proto::Message failMessage(Transfer& tr, const char* why) {
+    proto::Message failMessage(Transfer& tr, const char* why, uint32_t landedFilesOk) {
         const uint32_t tid = tr.id;
-        const uint32_t okFiles = tr.filesOk;
         if (stats_) ++stats_->uploadsFailed;
         logLine("file.upload=failed transfer=" + std::to_string(tid) + " reason=" + why +
-                " files_ok=" + std::to_string(okFiles));
+                " files_ok=" + std::to_string(landedFilesOk));
         discardTransfer(tr);
         tr_.reset();
         state_ = State::Idle;
         ended_ = tid;
-        return proto::Result{tid, proto::status::kFailed, okFiles};
+        return proto::Result{tid, proto::status::kFailed, landedFilesOk};
     }
 
     UserContext& ctx_;
@@ -818,6 +943,7 @@ private:
     std::function<void(const std::string&)> log_;
     HostFileStats* stats_ = nullptr;
     Config cfg_;
+    CommitGate localGate_;
 
     State state_ = State::Idle;
     Collecting collecting_;
@@ -870,7 +996,9 @@ public:
 
     std::optional<uint32_t> current() const { return current_; }
 
-    // Builds manifest from CF_HDROP paths inside UserContext.
+    // Builds manifest from CF_HDROP paths inside UserContext, walking strictly
+    // from volume/share root via handle-relative NtCreateFile + FILE_OPEN_REPARSE_POINT
+    // so neither ancestor nor descendant reparse points can be traversed.
     static Built buildManifest(UserContext& ctx, const std::vector<std::wstring>& roots) {
         Built res;
         if (roots.empty()) {
@@ -883,20 +1011,20 @@ public:
                 return;
             }
             std::set<std::string> seenKeys;
-            std::function<bool(const std::wstring&, const std::string&)> walk =
-                [&](const std::wstring& full, const std::string& relUtf8) -> bool {
-                const std::wstring lp = fileio::longPath(full);
-                WIN32_FILE_ATTRIBUTE_DATA attr{};
-                if (!GetFileAttributesExW(lp.c_str(), GetFileExInfoStandard, &attr)) {
-                    const DWORD err = GetLastError();
-                    res.reason = (err == ERROR_ACCESS_DENIED) ? "unreadable" : "missing";
+            const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+            std::function<bool(HANDLE, const std::wstring&, const std::string&)> walkHandle =
+                [&](HANDLE hObj, const std::wstring& full, const std::string& relUtf8) -> bool {
+                FILE_BASIC_INFO bi{};
+                if (!GetFileInformationByHandleEx(hObj, FileBasicInfo, &bi, sizeof(bi))) {
+                    res.reason = "unreadable";
                     return false;
                 }
-                if ((attr.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                if ((bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
                     ++res.skipped;
                     return true;
                 }
-                const bool isDir = (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const bool isDir = (bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 const std::vector<uint8_t> raw(relUtf8.begin(), relUtf8.end());
                 const fpath::Verdict v = fpath::validate(raw, /*mapWindowsNames=*/false);
                 if (!v.ok()) {
@@ -916,33 +1044,16 @@ public:
                 it.kind = isDir ? proto::kind::kDir : proto::kind::kFile;
                 it.path.assign(v.utf8.begin(), v.utf8.end());
                 it.fullPath = full;
-                const uint64_t ft100 = (uint64_t(attr.ftLastWriteTime.dwHighDateTime) << 32) |
-                                       attr.ftLastWriteTime.dwLowDateTime;
-                if (ft100 > 116444736000000000ull) it.mtime = int64_t((ft100 - 116444736000000000ull) / 10000000ull);
+                if (bi.LastWriteTime.QuadPart > fileio::nt::kFileTimeUnixEpochTicks) {
+                    it.mtime = (bi.LastWriteTime.QuadPart - fileio::nt::kFileTimeUnixEpochTicks) / 10000000LL;
+                }
 
                 if (!isDir) {
-                    // Open with FILE_FLAG_OPEN_REPARSE_POINT to pin FILE_ID_INFO + size.
-                    HANDLE h = CreateFileW(lp.c_str(), FILE_READ_ATTRIBUTES,
-                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-                    if (h == INVALID_HANDLE_VALUE) {
-                        const DWORD err = GetLastError();
-                        res.reason = (err == ERROR_ACCESS_DENIED) ? "unreadable" : "missing";
-                        return false;
-                    }
-                    FILE_BASIC_INFO bi{};
                     FILE_STANDARD_INFO si{};
-                    const bool okInfo = GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi)) &&
-                                        GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof(si)) &&
-                                        fileio::nt::fileIdOf(h, it.fileId);
-                    CloseHandle(h);
-                    if (!okInfo) {
+                    if (!GetFileInformationByHandleEx(hObj, FileStandardInfo, &si, sizeof(si)) ||
+                        !fileio::nt::fileIdOf(hObj, it.fileId)) {
                         res.reason = "unreadable";
                         return false;
-                    }
-                    if ((bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                        ++res.skipped;
-                        return true;
                     }
                     if (si.Directory) {
                         res.reason = "changed";
@@ -955,25 +1066,16 @@ public:
                         return false;
                     }
                     res.total += it.size;
+                    res.items.push_back(std::move(it));
+                    return true;
                 }
-                res.items.push_back(std::move(it));
-                if (!isDir) return true;
 
-                WIN32_FIND_DATAW fd{};
-                HANDLE find =
-                    FindFirstFileExW((lp + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
-                if (find == INVALID_HANDLE_VALUE) {
-                    const DWORD err = GetLastError();
-                    if (err == ERROR_FILE_NOT_FOUND) return true;
+                res.items.push_back(std::move(it));
+                std::vector<std::wstring> names;
+                if (!fileio::nt::enumDirNames(hObj, names)) {
                     res.reason = "unreadable";
                     return false;
                 }
-                std::vector<std::wstring> names;
-                do {
-                    if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
-                    names.emplace_back(fd.cFileName);
-                } while (FindNextFileW(find, &fd));
-                FindClose(find);
                 std::sort(names.begin(), names.end());
                 for (const auto& name : names) {
                     const std::string nameUtf8 = fileio::wideToUtf8(name);
@@ -981,7 +1083,19 @@ public:
                         res.reason = "bad_path";
                         return false;
                     }
-                    if (!walk(full + L"\\" + name, relUtf8 + "/" + nameUtf8)) return false;
+                    HANDLE hChild = fileio::nt::openEntryAt(
+                        hObj, name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, share);
+                    if (hChild == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED) {
+                        hChild = fileio::nt::openEntryAt(hObj, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, share);
+                    }
+                    if (hChild == INVALID_HANDLE_VALUE) {
+                        const DWORD err = GetLastError();
+                        res.reason = (err == ERROR_ACCESS_DENIED) ? "unreadable" : "missing";
+                        return false;
+                    }
+                    const bool okChild = walkHandle(hChild, full + L"\\" + name, relUtf8 + "/" + nameUtf8);
+                    CloseHandle(hChild);
+                    if (!okChild) return false;
                 }
                 return true;
             };
@@ -1000,7 +1114,25 @@ public:
                     res.reason = "bad_path";
                     return;
                 }
-                if (!walk(full, leafUtf8)) return;
+                bool ancestorReparse = false;
+                HANDLE hRoot = fileio::nt::openPathNoReparse(full, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                                             share, 0, /*allowUnc=*/true, &ancestorReparse);
+                if (hRoot == INVALID_HANDLE_VALUE && !ancestorReparse && GetLastError() == ERROR_ACCESS_DENIED) {
+                    hRoot = fileio::nt::openPathNoReparse(full, FILE_READ_ATTRIBUTES | SYNCHRONIZE, share, 0,
+                                                          /*allowUnc=*/true, &ancestorReparse);
+                }
+                if (hRoot == INVALID_HANDLE_VALUE) {
+                    if (ancestorReparse) {
+                        res.reason = "reparse_ancestor";
+                    } else {
+                        const DWORD err = GetLastError();
+                        res.reason = (err == ERROR_ACCESS_DENIED) ? "unreadable" : "missing";
+                    }
+                    return;
+                }
+                const bool okRoot = walkHandle(hRoot, full, leafUtf8);
+                CloseHandle(hRoot);
+                if (!okRoot) return;
             }
             if (res.items.empty()) {
                 res.reason = res.skipped > 0 ? "only_links" : "empty";
@@ -1138,9 +1270,9 @@ private:
         HANDLE out = INVALID_HANDLE_VALUE;
         const UserContextStatus st = ctx_.run([&] {
             if (!UserContext::currentThreadInUserContext()) return;
-            HANDLE h = CreateFileW(fileio::longPath(item.fullPath).c_str(), GENERIC_READ,
-                                   FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                   FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            HANDLE h = fileio::nt::openPathNoReparse(
+                item.fullPath, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE, fileio::nt::kFileSequentialOnly, /*allowUnc=*/true);
             if (h == INVALID_HANDLE_VALUE) return;
             FILE_BASIC_INFO bi{};
             FILE_STANDARD_INFO si{};
@@ -1622,7 +1754,8 @@ inline std::string runFileSession(SocketHandle s, auth::AuthConn& ac, const auth
                                   PushBroker& pushBroker, HostFileStats& stats, const std::function<bool()>& running,
                                   const std::function<void(const std::string&)>& log,
                                   FileUploadReceiver::Config receiverCfg = {}, int pollMs = kFilePollMs,
-                                  int64_t idleTimeoutMs = kIdleTimeoutMs) {
+                                  int64_t idleTimeoutMs = kIdleTimeoutMs,
+                                  int64_t frameTimeoutMs = kFileFrameTimeoutMs) {
     auto logLine = [&](const std::string& m) {
         if (log) log(m);
     };
@@ -1756,10 +1889,18 @@ inline std::string runFileSession(SocketHandle s, auth::AuthConn& ac, const auth
         }
         if (ready == 0) continue;
 
+        const int64_t now = auth::monoMs();
+        const int64_t idleDeadline = lastActivityMs + idleTimeoutMs;
+        const int64_t frameDeadline = std::min(idleDeadline, now + frameTimeoutMs);
+
         uint8_t h[kMrc1HeaderBytes]{};
-        const ReadResult hr = recvExactUntil(s, h, sizeof(h), kReadSliceMs, stopReading);
+        const ReadResult hr = recvExactBefore(s, h, sizeof(h), kReadSliceMs, frameDeadline, stopReading, auth::monoMs);
         if (hr == ReadResult::Stopped) {
             reason = life->revoked() ? "replaced" : "stopping";
+            return reason;
+        }
+        if (hr == ReadResult::Timeout) {
+            reason = (auth::monoMs() >= idleDeadline) ? "idle" : "frame_timeout";
             return reason;
         }
         if (hr != ReadResult::Ok) {
@@ -1777,9 +1918,14 @@ inline std::string runFileSession(SocketHandle s, auth::AuthConn& ac, const auth
         }
         std::vector<uint8_t> payload(parsed->length);
         if (parsed->length > 0) {
-            const ReadResult pr = recvExactUntil(s, payload.data(), parsed->length, kReadSliceMs, stopReading);
+            const ReadResult pr =
+                recvExactBefore(s, payload.data(), parsed->length, kReadSliceMs, frameDeadline, stopReading, auth::monoMs);
             if (pr == ReadResult::Stopped) {
                 reason = life->revoked() ? "replaced" : "stopping";
+                return reason;
+            }
+            if (pr == ReadResult::Timeout) {
+                reason = (auth::monoMs() >= idleDeadline) ? "idle" : "frame_timeout";
                 return reason;
             }
             if (pr != ReadResult::Ok) {

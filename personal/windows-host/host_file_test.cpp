@@ -212,7 +212,8 @@ public:
         return seq_;
     }
 
-    std::optional<std::string> readTextUtf8() override {
+    std::optional<std::string> readTextUtf8(bool* oversize = nullptr) override {
+        if (oversize) *oversize = false;
         std::optional<std::string> res;
         if (ctx_.run([&] {
                 if (!UserContext::currentThreadInUserContext()) return;
@@ -221,11 +222,13 @@ public:
             }) != UserContextStatus::Ok) {
             return std::nullopt;
         }
+        if (oversize && res && res->size() > kMaxClipboardBytes) *oversize = true;
         return res;
     }
 
     std::optional<uint32_t> writeTextUtf8(const std::string& utf8) override {
         if (!jl::file::path::validUtf8(utf8)) return std::nullopt;
+        if (onWriteForTest) onWriteForTest();
         std::optional<uint32_t> seq;
         if (ctx_.run([&] {
                 if (!UserContext::currentThreadInUserContext()) return;
@@ -287,6 +290,7 @@ public:
 
     std::atomic<int> writes{0};
     std::atomic<int> fileWrites{0};
+    std::function<void()> onWriteForTest;
 
 private:
     UserContext& ctx_;
@@ -419,6 +423,21 @@ void testUserContextContract() {
         failRevert = true;
         CHECK(ctx.run([] {}) == UserContextStatus::RevertFailed);
         CHECK(fatalCalls == 1 && !UserContext::currentThreadInUserContext());
+
+        // Verification failure after SetThreadToken MUST still run RAII revert
+        // and invoke onRevertFailed if revert fails (Point 4).
+        int fnAfterBadVerify = 0;
+        ops.verifyImpersonation = [] { return false; };
+        failRevert = false;
+        const int revBefore = revCalls;
+        CHECK(ctx.run([&] { ++fnAfterBadVerify; }) == UserContextStatus::ImpersonateFailed);
+        CHECK(fnAfterBadVerify == 0 && revCalls == revBefore + 1 && fatalCalls == 1 &&
+              !UserContext::currentThreadInUserContext());
+
+        failRevert = true;
+        CHECK(ctx.run([&] { ++fnAfterBadVerify; }) == UserContextStatus::RevertFailed);
+        CHECK(fnAfterBadVerify == 0 && revCalls == revBefore + 2 && fatalCalls == 2 &&
+              !UserContext::currentThreadInUserContext());
     }
 
     // (d) Real Win32 DevUserContext on CI runner (non-SYSTEM).
@@ -658,6 +677,151 @@ void testPathSafetyAndLimits() {
         // (6) installSendToShortcut refuses junction SendTo folder.
         CHECK(!jlh::sendto::installSendToShortcut(ctx, L"C:\\JerisLinkHost.exe", juncSend));
         CHECK(!pathExists(victim + L"\\JerisLink.lnk"));
+
+        // (7) Ancestor junctions MUST be refused across openManagedRootDir,
+        //     removeTreeNoFollow, FileAnnouncer, and preparePushJob (Point 3).
+        const std::wstring victimSub = victim + L"\\sub";
+        CreateDirectoryW(victimSub.c_str(), nullptr);
+        CHECK(writeTextFile(victimSub + L"\\deep.txt", "untouched"));
+        const std::wstring ancJunc = root + L"\\anc-junc";
+        CHECK(createJunction(ancJunc, victim));
+        {
+            HANDLE hManaged = INVALID_HANDLE_VALUE;
+            ctx.run([&] { hManaged = fileio::nt::openManagedRootDir(ancJunc + L"\\sub\\leaf", /*create=*/true); });
+            CHECK(hManaged == INVALID_HANDLE_VALUE);
+            CHECK(!pathExists(victimSub + L"\\leaf"));
+
+            ctx.run([&] { fileio::nt::removeTreeNoFollow(ancJunc + L"\\sub"); });
+            CHECK(pathExists(victimSub + L"\\deep.txt") && readTextFile(victimSub + L"\\deep.txt") == "untouched");
+
+            const auto ancBuilt = FileAnnouncer::buildManifest(ctx, {ancJunc + L"\\sub\\deep.txt"});
+            CHECK(!ancBuilt.ok && ancBuilt.reason == "reparse_ancestor");
+
+            std::shared_ptr<PushJob> ancJob;
+            CHECK(jlh::sendto::preparePushJob(ctx, {ancJunc + L"\\sub\\deep.txt"}, ancJob) ==
+                  jlh::sendto::HostReply::LinkRefused);
+            CHECK(!ancJob);
+        }
+    }
+
+    // Point 7: overflow-safe mtime range validation and bounded clipboard buffer parsers.
+    {
+        FILETIME ft{};
+        CHECK(!fileio::nt::unixSecondsToFileTime(0, ft));
+        CHECK(!fileio::nt::unixSecondsToFileTime(-1, ft));
+        CHECK(!fileio::nt::unixSecondsToFileTime(INT64_MIN, ft));
+        CHECK(!fileio::nt::unixSecondsToFileTime(INT64_MAX, ft));
+        CHECK(!fileio::nt::unixSecondsToFileTime(fileio::nt::kMaxValidUnixSeconds + 1, ft));
+        CHECK(fileio::nt::unixSecondsToFileTime(1700000000LL, ft));
+        CHECK(fileio::nt::unixSecondsToFileTime(fileio::nt::kMaxValidUnixSeconds, ft));
+
+        // Bounded CF_UNICODETEXT parser: unterminated buffer, huge wchar count, multi-byte UTF-8 overflow.
+        {
+            const wchar_t rawNoNul[4] = {L'A', L'B', L'C', L'D'};
+            std::string out;
+            bool over = false;
+            CHECK(jlh::detail::parseClipboardUnicodeBuffer(rawNoNul, sizeof(rawNoNul), 64, out, over));
+            CHECK(out == "ABCD" && !over);
+
+            std::wstring big(kMaxClipboardBytes + 16, L'a');
+            CHECK(!jlh::detail::parseClipboardUnicodeBuffer(big.data(), big.size() * sizeof(wchar_t),
+                                                            kMaxClipboardBytes, out, over));
+            CHECK(over && out.empty());
+
+            // 25,000 CJK chars = 50,000 bytes UTF-16 (< 60 KiB wchars) but 75,000 bytes UTF-8 (> 60 KiB).
+            std::wstring cjk(25000, L'\x4E2D');
+            CHECK(!jlh::detail::parseClipboardUnicodeBuffer(cjk.data(), cjk.size() * sizeof(wchar_t),
+                                                            kMaxClipboardBytes, out, over));
+            CHECK(over && out.empty());
+        }
+
+        // Bounded CF_HDROP (DROPFILES) parser: valid wide & ANSI, truncated, missing double-NUL, over cap.
+        {
+            auto buildWideDrop = [](const std::vector<std::wstring>& ps, bool addFinalNul) {
+                std::vector<uint8_t> buf(sizeof(DROPFILES), 0);
+                DROPFILES df{};
+                df.pFiles = sizeof(DROPFILES);
+                df.fWide = TRUE;
+                std::memcpy(buf.data(), &df, sizeof(df));
+                for (const auto& p : ps) {
+                    const auto* b = reinterpret_cast<const uint8_t*>(p.c_str());
+                    buf.insert(buf.end(), b, b + (p.size() + 1) * sizeof(wchar_t));
+                }
+                if (addFinalNul) {
+                    buf.push_back(0);
+                    buf.push_back(0);
+                }
+                return buf;
+            };
+            const auto okDrop = buildWideDrop({L"C:\\a.txt", L"C:\\b.txt"}, true);
+            const auto parsed = jlh::detail::parseDropFilesBuffer(okDrop.data(), okDrop.size());
+            CHECK(parsed && parsed->size() == 2 && (*parsed)[0] == L"C:\\a.txt" && (*parsed)[1] == L"C:\\b.txt");
+
+            // Missing double-NUL terminator rejected.
+            const auto noDoubleNul = buildWideDrop({L"C:\\a.txt"}, false);
+            CHECK(!jlh::detail::parseDropFilesBuffer(noDoubleNul.data(), noDoubleNul.size()).has_value());
+
+            // Truncated buffer / bad pFiles / exceeds maxFiles or maxTotalChars rejected.
+            CHECK(!jlh::detail::parseDropFilesBuffer(okDrop.data(), sizeof(DROPFILES) - 1).has_value());
+            CHECK(!jlh::detail::parseDropFilesBuffer(okDrop.data(), okDrop.size(), /*maxFiles=*/1).has_value());
+            CHECK(!jlh::detail::parseDropFilesBuffer(okDrop.data(), okDrop.size(), 10, 32767, /*maxTotal=*/10)
+                       .has_value());
+
+            // ANSI DROPFILES valid case.
+            std::vector<uint8_t> ansi(sizeof(DROPFILES), 0);
+            DROPFILES adf{};
+            adf.pFiles = sizeof(DROPFILES);
+            adf.fWide = FALSE;
+            std::memcpy(ansi.data(), &adf, sizeof(adf));
+            const char aPath[] = "C:\\ansi.txt";
+            ansi.insert(ansi.end(), aPath, aPath + sizeof(aPath));
+            ansi.push_back('\0');
+            const auto parsedAnsi = jlh::detail::parseDropFilesBuffer(ansi.data(), ansi.size());
+            CHECK(parsedAnsi && parsedAnsi->size() == 1 && (*parsedAnsi)[0] == L"C:\\ansi.txt");
+        }
+    }
+
+    // Point 1: Real WinClipboardBackend (valid message-only HWND owner) with CF_UNICODETEXT & CF_HDROP!
+    {
+        WinClipboardBackend realClip(ctx);
+        const std::string textPayload = "Real Win32 Clipboard \xE6\xB8\xAC\xE8\xA9\xA6 123";
+        const auto seq1 = realClip.writeTextUtf8(textPayload);
+        CHECK(seq1.has_value());
+        bool over = false;
+        const auto readBack = realClip.readTextUtf8(&over);
+        CHECK(readBack && *readBack == textPayload && !over);
+
+        const auto seqEmpty = realClip.writeTextUtf8("");
+        CHECK(seqEmpty.has_value());
+        const auto readEmpty = realClip.readTextUtf8(&over);
+        CHECK(readEmpty && readEmpty->empty() && !over);
+
+        const std::wstring f1 = root + L"\\clip-drop-1.txt";
+        const std::wstring f2 = root + L"\\clip-drop-2.txt";
+        CHECK(writeTextFile(f1, "one"));
+        CHECK(writeTextFile(f2, "two"));
+        const auto dropSeq = realClip.writeFileDropPaths({f1, f2});
+        CHECK(dropSeq.has_value());
+        CHECK(realClip.ownFileWriteSeq() == *dropSeq);
+        const auto readDrop = realClip.readFileDropPaths();
+        CHECK(readDrop && readDrop->size() == 2 && (*readDrop)[0] == f1 && (*readDrop)[1] == f2);
+
+        // Verify DROPEFFECT_COPY is set on the real clipboard.
+        DWORD dropEffect = 0;
+        ctx.run([&] {
+            if (OpenClipboard(nullptr)) {
+                const UINT prefFmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+                HANDLE hEff = prefFmt ? GetClipboardData(prefFmt) : nullptr;
+                if (hEff && GlobalSize(hEff) >= sizeof(DWORD)) {
+                    if (const auto* p = static_cast<const DWORD*>(GlobalLock(hEff))) {
+                        dropEffect = *p;
+                        GlobalUnlock(hEff);
+                    }
+                }
+                CloseClipboard();
+            }
+        });
+        CHECK(dropEffect == DROPEFFECT_COPY);
     }
 
     // Name collisions in Downloads\JerisLink (file & directory) + ZoneId=3!
@@ -797,6 +961,183 @@ void testUploadLifecycleAndTakeover() {
         CHECK(!rx.reveal(505));  // voided session cannot reveal!
     }
 
+    // (d) Point 5: Mid-commit takeover concurrency test (SessionBroker::onVoid + CommitGate).
+    //     Thread 1 moves item 0 of a 2-item Send inside CommitGate, then Thread 2
+    //     takes over via SessionBroker::admit (which calls commitGate.fence()).
+    //     Thread 2 MUST block until Thread 1 detects revocation and rolls back
+    //     item 0, leaving sendDir completely clean when admit() returns!
+    {
+        const std::wstring raceDir = root + L"\\send-race";
+        CreateDirectoryW(raceDir.c_str(), nullptr);
+        CommitGate gate;
+        auth::SessionBroker broker(auth::win::tagsFactory(), {});
+        broker.onVoid([&] { gate.fence(); });
+
+        auth::Key k1{}, k2{};
+        k1.fill(0x11);
+        k2.fill(0x22);
+        auth::SessionId s1{1, 2, 3, 4, 5, 6, 7, 8};
+        auth::SessionId s2{8, 7, 6, 5, 4, 3, 2, 1};
+        const auto adm1 = broker.admit("127.0.0.1", auth::Channel::Control, k1, s1, std::nullopt, false,
+                                       broker.policyGeneration(), {});
+        CHECK(adm1.refused == auth::SessionBroker::Refusal::None);
+        const auto admFile = broker.admit("127.0.0.1", auth::Channel::File, std::nullopt, std::nullopt, s1, false,
+                                          broker.policyGeneration(), {});
+        CHECK(admFile.refused == auth::SessionBroker::Refusal::None);
+
+        std::promise<void> item0Moved;
+        std::atomic<bool> takeoverFinished{false};
+        std::atomic<bool> sawTakeoverDoneInsideCommit{false};
+
+        FileUploadReceiver::Config rCfg = cfg;
+        rCfg.sendDownloadsDirOverride = raceDir;
+        rCfg.commitGate = &gate;
+        rCfg.beforeSendItemMoveForTest = [&](size_t idx, const std::string&) {
+            if (idx == 1) {
+                item0Moved.set_value();
+                // Wait long enough for Thread 2 to mark admFile dead and block on gate.fence().
+                Sleep(120);
+                if (takeoverFinished.load()) sawTakeoverDoneInsideCommit.store(true);
+            }
+        };
+
+        FileUploadReceiver rx(
+            ctx, clip, tracker, [&] { return broker.live(admFile.token); }, diagLog, nullptr, rCfg);
+        const auto d1 = bytesOf("item-zero");
+        const auto d2 = bytesOf("item-one");
+        rx.handle(proto::Offer{506, proto::purpose::kSend, 2, d1.size() + d2.size()});
+        rx.handle(proto::Entry{506, 0, proto::kind::kFile, d1.size(), 0, bytesOf("zero.txt")});
+        rx.handle(proto::Entry{506, 1, proto::kind::kFile, d2.size(), 0, bytesOf("one.txt")});
+        rx.handle(proto::Data{506, 0, 0, d1});
+        rx.handle(proto::FileEnd{506, 0, sha256Of(d1)});
+        rx.handle(proto::Data{506, 1, 0, d2});
+
+        std::thread takeoverThread([&] {
+            item0Moved.get_future().wait();
+            const auto adm2 = broker.admit("127.0.0.2", auth::Channel::Control, k2, s2, std::nullopt, false,
+                                           broker.policyGeneration(), {});
+            CHECK(adm2.refused == auth::SessionBroker::Refusal::None);
+            // Immediately after admit() returns, raceDir MUST already be rolled back clean!
+            CHECK(!pathExists(raceDir + L"\\zero.txt"));
+            CHECK(!pathExists(raceDir + L"\\one.txt"));
+            takeoverFinished.store(true);
+        });
+
+        auto fin = rx.handle(proto::FileEnd{506, 1, sha256Of(d2)});
+        takeoverThread.join();
+        CHECK(!sawTakeoverDoneInsideCommit.load());  // fence blocked Thread 2 until commit/rollback exited!
+        CHECK(fin.send.empty());                      // voided session sends no Result
+        CHECK(!pathExists(raceDir + L"\\zero.txt"));
+        CHECK(!pathExists(raceDir + L"\\one.txt"));
+    }
+
+    // (e) Point 8: Multi-item Send failure rolls back item 0 (filesOk == 0),
+    //     retry lands cleanly with NO "(2)" duplicates; and when item 0 is locked
+    //     so rollback fails, Result reports exact landed count (1, not staged 2).
+    {
+        const std::wstring rbDir = root + L"\\send-rollback";
+        CreateDirectoryW(rbDir.c_str(), nullptr);
+        FileUploadReceiver::Config rbCfg = cfg;
+        rbCfg.sendDownloadsDirOverride = rbDir;
+        bool failSecond = true;
+        rbCfg.failSendItemForTest = [&](size_t idx, const std::string&) { return failSecond && idx == 1; };
+
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, diagLog, nullptr, rbCfg);
+        const auto aData = bytesOf("alpha");
+        const auto bData = bytesOf("beta");
+        rx.handle(proto::Offer{507, proto::purpose::kSend, 2, aData.size() + bData.size()});
+        rx.handle(proto::Entry{507, 0, proto::kind::kFile, aData.size(), 0, bytesOf("alpha.txt")});
+        rx.handle(proto::Entry{507, 1, proto::kind::kFile, bData.size(), 0, bytesOf("beta.txt")});
+        rx.handle(proto::Data{507, 0, 0, aData});
+        rx.handle(proto::FileEnd{507, 0, sha256Of(aData)});
+        rx.handle(proto::Data{507, 1, 0, bData});
+        auto failStep = rx.handle(proto::FileEnd{507, 1, sha256Of(bData)});
+        bool sawFailedZero = false;
+        for (const auto& m : failStep.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m)) {
+                sawFailedZero = (r->transfer == 507 && r->status == proto::status::kFailed && r->filesOk == 0);
+            }
+        }
+        CHECK(sawFailedZero);
+        CHECK(!pathExists(rbDir + L"\\alpha.txt"));  // rolled back!
+        CHECK(!pathExists(rbDir + L"\\beta.txt"));
+
+        // Retry succeeds cleanly with original names and zero "(2)" duplicates!
+        failSecond = false;
+        rx.handle(proto::Offer{508, proto::purpose::kSend, 2, aData.size() + bData.size()});
+        rx.handle(proto::Entry{508, 0, proto::kind::kFile, aData.size(), 0, bytesOf("alpha.txt")});
+        rx.handle(proto::Entry{508, 1, proto::kind::kFile, bData.size(), 0, bytesOf("beta.txt")});
+        rx.handle(proto::Data{508, 0, 0, aData});
+        rx.handle(proto::FileEnd{508, 0, sha256Of(aData)});
+        rx.handle(proto::Data{508, 1, 0, bData});
+        auto okStep = rx.handle(proto::FileEnd{508, 1, sha256Of(bData)});
+        bool sawOkTwo = false;
+        for (const auto& m : okStep.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m)) {
+                sawOkTwo = (r->transfer == 508 && r->status == proto::status::kOk && r->filesOk == 2);
+            }
+        }
+        CHECK(sawOkTwo);
+        CHECK(readTextFile(rbDir + L"\\alpha.txt") == "alpha");
+        CHECK(readTextFile(rbDir + L"\\beta.txt") == "beta");
+        CHECK(!pathExists(rbDir + L"\\alpha (2).txt"));
+
+        // Partial rollback failure: lock item 0 without FILE_SHARE_DELETE before item 1 fails.
+        const std::wstring partDir = root + L"\\send-partial-rb";
+        CreateDirectoryW(partDir.c_str(), nullptr);
+        HANDLE lockH = INVALID_HANDLE_VALUE;
+        FileUploadReceiver::Config partCfg = cfg;
+        partCfg.sendDownloadsDirOverride = partDir;
+        partCfg.beforeSendItemMoveForTest = [&](size_t idx, const std::string&) {
+            if (idx == 1) {
+                lockH = CreateFileW(fileio::longPath(partDir + L"\\keep.txt").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+        };
+        partCfg.failSendItemForTest = [](size_t idx, const std::string&) { return idx == 1; };
+        FileUploadReceiver rxPart(ctx, clip, tracker, [] { return true; }, diagLog, nullptr, partCfg);
+        rxPart.handle(proto::Offer{509, proto::purpose::kSend, 2, aData.size() + bData.size()});
+        rxPart.handle(proto::Entry{509, 0, proto::kind::kFile, aData.size(), 0, bytesOf("keep.txt")});
+        rxPart.handle(proto::Entry{509, 1, proto::kind::kFile, bData.size(), 0, bytesOf("drop.txt")});
+        rxPart.handle(proto::Data{509, 0, 0, aData});
+        rxPart.handle(proto::FileEnd{509, 0, sha256Of(aData)});
+        rxPart.handle(proto::Data{509, 1, 0, bData});
+        auto partStep = rxPart.handle(proto::FileEnd{509, 1, sha256Of(bData)});
+        if (lockH != INVALID_HANDLE_VALUE) CloseHandle(lockH);
+        bool sawPartialOne = false;
+        for (const auto& m : partStep.send) {
+            if (const auto* r = std::get_if<proto::Result>(&m)) {
+                sawPartialOne = (r->transfer == 509 && r->status == proto::status::kFailed && r->filesOk == 1);
+            }
+        }
+        CHECK(sawPartialOne);  // exact landed count = 1, NOT staged 2!
+        CHECK(pathExists(partDir + L"\\keep.txt"));
+        CHECK(!pathExists(partDir + L"\\drop.txt"));
+    }
+
+    // (f) Point 8: .jlstaging startup/restart cleanup removes orphaned UUID dirs
+    //     while never recursing into junctions placed inside .jlstaging.
+    {
+        const std::wstring sweepDest = root + L"\\send-sweep";
+        const std::wstring jlstaging = sweepDest + L"\\.jlstaging";
+        const std::wstring orphanDir = jlstaging + L"\\deadbeef000011112222333344445555";
+        const std::wstring victim = root + L"\\sweep-victim";
+        CreateDirectoryW(sweepDest.c_str(), nullptr);
+        CreateDirectoryW(jlstaging.c_str(), nullptr);
+        CreateDirectoryW(orphanDir.c_str(), nullptr);
+        CreateDirectoryW((orphanDir + L"\\parts").c_str(), nullptr);
+        CHECK(writeTextFile(orphanDir + L"\\parts\\0.jlpart", "stale-part"));
+        CreateDirectoryW(victim.c_str(), nullptr);
+        CHECK(writeTextFile(victim + L"\\safe.txt", "keep-me"));
+        CHECK(createJunction(jlstaging + L"\\junc-victim", victim));
+
+        FileUploadReceiver::Config swCfg = cfg;
+        swCfg.sendDownloadsDirOverride = sweepDest;
+        FileUploadReceiver rxSw(ctx, clip, tracker, [] { return true; }, {}, nullptr, swCfg);
+        CHECK(!pathExists(orphanDir));
+        CHECK(pathExists(victim + L"\\safe.txt") && readTextFile(victim + L"\\safe.txt") == "keep-me");
+    }
+
     ctx.run([&] { fileio::nt::removeTreeNoFollow(root); });
 }
 
@@ -925,6 +1266,7 @@ void testLoopbackAllChannels() {
     win::DevUserContext dev;
     TrackingUserContext ctx(dev);
     FakeClipboardBackend clip(ctx);
+    CommitGate commitGate;
     ClipboardCoord coord;
     SendFolderTracker tracker;
     PushBroker pushBroker;
@@ -958,7 +1300,10 @@ void testLoopbackAllChannels() {
         return ps;
     };
     env.endpoint = "127.0.0.1:0";
-    broker.onVoid([&] { pushBroker.abortRevoked(); });
+    broker.onVoid([&] {
+        commitGate.fence();
+        pushBroker.abortRevoked();
+    });
 
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     CHECK(ls != INVALID_SOCKET);
@@ -975,6 +1320,13 @@ void testLoopbackAllChannels() {
     FileUploadReceiver::Config rxCfg;
     rxCfg.pasteStagingRootOverride = root + L"\\paste";
     rxCfg.sendDownloadsDirOverride = root + L"\\send";
+    rxCfg.commitGate = &commitGate;
+
+    std::atomic<int64_t> testHelloTimeoutMs{1000};
+    std::atomic<int64_t> testFrameTimeoutMs{1000};
+    std::mutex reasonMu;
+    std::string lastClipReason;
+    std::string lastFileReason;
 
     std::mutex threadsMu;
     std::vector<std::thread> workers;
@@ -1003,23 +1355,44 @@ void testLoopbackAllChannels() {
                 if (ok->channel == auth::Channel::Clipboard) {
                     Mrc1Header hdr;
                     std::vector<uint8_t> pl;
-                    if (readMrc1FrameUntil(c, hdr, pl, kReadSliceMs, stop) == ReadResult::Ok &&
-                        ac.admitMessage(*ok, *life, hdr.type, true) && hdr.type == kMsgClipboardHello &&
-                        hdr.length == 0) {
-                        runClipboardSession(c, ac, *ok, life, clip, coord, [&] { return running.load(); }, {}, 20);
+                    const int64_t dl = auth::monoMs() + testHelloTimeoutMs.load();
+                    const ReadResult rr =
+                        readMrc1FrameBefore(c, hdr, pl, kReadSliceMs, dl, stop, auth::monoMs, 0);
+                    std::string why = "bad_hello";
+                    if (rr == ReadResult::Ok && ac.admitMessage(*ok, *life, hdr.type, true) &&
+                        hdr.type == kMsgClipboardHello && hdr.length == 0) {
+                        why = runClipboardSession(c, ac, *ok, life, clip, coord, [&] { return running.load(); }, {},
+                                                  20, nullptr, &commitGate, testFrameTimeoutMs.load());
+                    } else if (rr == ReadResult::Timeout) {
+                        why = "hello_timeout";
+                    } else if (life->revoked()) {
+                        why = "replaced";
                     }
+                    std::lock_guard<std::mutex> rl(reasonMu);
+                    lastClipReason = why;
                 } else if (ok->channel == auth::Channel::File) {
                     Mrc1Header hdr;
                     std::vector<uint8_t> pl;
-                    if (readMrc1FrameUntil(c, hdr, pl, kReadSliceMs, stop) == ReadResult::Ok &&
-                        ac.admitMessage(*ok, *life, hdr.type, true) && hdr.type == kMsgFileHello) {
+                    const int64_t dl = auth::monoMs() + testHelloTimeoutMs.load();
+                    const ReadResult rr = readMrc1FrameBefore(c, hdr, pl, kReadSliceMs, dl, stop, auth::monoMs,
+                                                              proto::kMaxPayload);
+                    std::string why = "bad_hello";
+                    if (rr == ReadResult::Ok && ac.admitMessage(*ok, *life, hdr.type, true) &&
+                        hdr.type == kMsgFileHello) {
                         const auto dec = proto::decode(hdr.type, pl);
                         const auto* hello = dec ? std::get_if<proto::Hello>(&*dec) : nullptr;
                         if (hello && hello->proto >= 1) {
-                            runFileSession(c, ac, *ok, life, hello->caps, ctx, clip, coord, tracker, pushBroker, stats,
-                                           [&] { return running.load(); }, diagLog, rxCfg, 20);
+                            why = runFileSession(c, ac, *ok, life, hello->caps, ctx, clip, coord, tracker, pushBroker,
+                                                 stats, [&] { return running.load(); }, diagLog, rxCfg, 20,
+                                                 kIdleTimeoutMs, testFrameTimeoutMs.load());
                         }
+                    } else if (rr == ReadResult::Timeout) {
+                        why = "hello_timeout";
+                    } else if (life->revoked()) {
+                        why = "replaced";
                     }
+                    std::lock_guard<std::mutex> rl(reasonMu);
+                    lastFileReason = why;
                 } else {
                     // Control channel: answer pings until closed/revoked, reject 0x30/0x50.
                     Mrc1Header hdr;
@@ -1058,23 +1431,47 @@ void testLoopbackAllChannels() {
         }
     }
 
-    // Establish primary Control session.
+    // (b) Channel pinning (all directions): Control -> File, Control -> Clipboard,
+    //     Clipboard -> File, and File -> Clipboard are all rejected and closed!
+    {
+        // Control -> File (0x50) and Control -> Clipboard (0x30) on dedicated Control sessions.
+        for (uint8_t forbidden : {kMsgFileHello, kMsgClipboardHello}) {
+            SOCKET cBad = connectLoopback(port);
+            CHECK(cBad != INVALID_SOCKET);
+            auth::SessionId tmpSid{};
+            CHECK(clientAuth(cBad, secret->key, auth::Channel::Control, std::nullopt, tmpSid));
+            const std::vector<uint8_t> body =
+                (forbidden == kMsgFileHello) ? std::vector<uint8_t>{1, 0, 0} : std::vector<uint8_t>{};
+            CHECK(sendMrc1(cBad, forbidden, body));
+            Mrc1Header hdr;
+            std::vector<uint8_t> pl;
+            CHECK(!recvMrc1(cBad, hdr, pl));
+            closesocket(cBad);
+        }
+    }
+
+    // Establish primary Control session for subsequent tests.
     SOCKET ctl = connectLoopback(port);
     CHECK(ctl != INVALID_SOCKET);
     auth::SessionId sid{};
     CHECK(clientAuth(ctl, secret->key, auth::Channel::Control, std::nullopt, sid));
 
-    // (b) Channel pinning: Control connection sending 0x50 FILE_HELLO is closed.
+    // Reverse channel pinning: Clipboard -> File (0x50) and File -> Clipboard (0x30).
     {
-        SOCKET ctlBad = connectLoopback(port);
-        // Use Clipboard channel sending FILE_HELLO (0x50) so we don't take over `ctl`.
+        SOCKET cbBad = connectLoopback(port);
         auth::SessionId dummy{};
-        CHECK(clientAuth(ctlBad, secret->key, auth::Channel::Clipboard, sid, dummy));
-        CHECK(sendMrc1(ctlBad, kMsgFileHello, {1, 0, 0}));
+        CHECK(clientAuth(cbBad, secret->key, auth::Channel::Clipboard, sid, dummy));
+        CHECK(sendMrc1(cbBad, kMsgFileHello, {1, 0, 0}));
         Mrc1Header hdr;
         std::vector<uint8_t> pl;
-        CHECK(!recvMrc1(ctlBad, hdr, pl));  // closed!
-        closesocket(ctlBad);
+        CHECK(!recvMrc1(cbBad, hdr, pl));
+        closesocket(cbBad);
+
+        SOCKET fsBad = connectLoopback(port);
+        CHECK(clientAuth(fsBad, secret->key, auth::Channel::File, sid, dummy));
+        CHECK(sendMrc1(fsBad, kMsgClipboardHello, {}));
+        CHECK(!recvMrc1(fsBad, hdr, pl));
+        closesocket(fsBad);
     }
 
     // (c) Bidirectional text clipboard loopback + oversize + invalid UTF-8 + own CF_HDROP suppression.
@@ -1252,8 +1649,242 @@ void testLoopbackAllChannels() {
         CHECK(sink->finishedCount == 2);
         CHECK(sink->delivered[L"push-src-1.txt"] == bytesOf(pushBody));
         CHECK(sink->delivered[L"empty-push.txt"].empty());
+
+        // Point 2 + non-blocking #2: Named pipe security rejections:
+        // (1) Client rejects server whose image path does not match expected JerisLinkHost binary.
+        {
+            jlh::sendto::ServerTrustPolicy badPolicy;
+            badPolicy.expectedNativeImage = L"\\Device\\HarddiskVolume1\\NotJerisLinkHost.exe";
+            CHECK(jlh::sendto::sendHostItems(testPipe, {pushSrc1}, 3000, badPolicy) ==
+                  jlh::sendto::HostReply::NotTrusted);
+        }
+        // (2) Server rejects client connecting with only SECURITY_IDENTIFICATION.
+        {
+            CHECK(jlh::sendto::sendHostItems(testPipe, {pushSrc1}, 3000, {},
+                                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION) ==
+                  jlh::sendto::HostReply::NotTrusted);
+        }
+        // (3) Server impersonates pipe client so a restricted/non-elevated client
+        //     cannot coerce an elevated host into reading an Admin-only file!
+        {
+            HANDLE procTok = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &procTok) &&
+                procTok) {
+                const bool elevated = jlh::sendto::detail::isTokenElevatedOrHigh(procTok);
+                if (elevated) {
+                    const std::wstring adminFile = root + L"\\admin-only-secret.txt";
+                    PSECURITY_DESCRIPTOR sd = nullptr;
+                    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;BA)(A;;FA;;;SY)",
+                                                                             SDDL_REVISION_1, &sd, nullptr)) {
+                        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+                        HANDLE hf = CreateFileW(fileio::longPath(adminFile).c_str(), GENERIC_WRITE, 0, &sa,
+                                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        LocalFree(sd);
+                        CHECK(hf != INVALID_HANDLE_VALUE);
+                        if (hf != INVALID_HANDLE_VALUE) {
+                            const char secretText[] = "admin-secret";
+                            DWORD wrote = 0;
+                            WriteFile(hf, secretText, DWORD(sizeof(secretText) - 1), &wrote, nullptr);
+                            CloseHandle(hf);
+                        }
+                        // Elevated server itself CAN read adminFile directly.
+                        CHECK(readTextFile(adminFile) == "admin-secret");
+
+                        // Build a restricted token with BUILTIN\Administrators disabled (DENY_ONLY),
+                        // matching a non-elevated UAC filtered token of the same user.
+                        BYTE adminSidBuf[SECURITY_MAX_SID_SIZE]{};
+                        DWORD adminSidSz = sizeof(adminSidBuf);
+                        CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSidBuf, &adminSidSz));
+                        SID_AND_ATTRIBUTES disableSid{};
+                        disableSid.Sid = adminSidBuf;
+                        HANDLE restricted = nullptr;
+                        CHECK(CreateRestrictedToken(procTok, DISABLE_MAX_PRIVILEGE, 1, &disableSid, 0, nullptr, 0,
+                                                    nullptr, &restricted) &&
+                              restricted);
+                        if (restricted) {
+                            HANDLE impTok = nullptr;
+                            CHECK(DuplicateTokenEx(restricted, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr,
+                                                   SecurityImpersonation, TokenImpersonation, &impTok) &&
+                                  impTok);
+                            CloseHandle(restricted);
+                            if (impTok) {
+                                // Run pipe client on a dedicated thread impersonating the restricted token.
+                                jlh::sendto::HostReply restrictedReply = jlh::sendto::HostReply::Started;
+                                std::thread unprivClient([&] {
+                                    if (!SetThreadToken(nullptr, impTok)) {
+                                        restrictedReply = jlh::sendto::HostReply::NotTrusted;
+                                        return;
+                                    }
+                                    // Elevated host impersonates our restricted token -> ACCESS_DENIED -> Failed!
+                                    restrictedReply = jlh::sendto::sendHostItems(testPipe, {adminFile}, 5000);
+                                    RevertToSelf();
+                                });
+                                unprivClient.join();
+                                CloseHandle(impTok);
+                                CHECK(restrictedReply == jlh::sendto::HostReply::Failed);
+                            }
+                        }
+                    }
+                }
+                CloseHandle(procTok);
+            }
+        }
+
         pipeServer.stop();
         closesocket(fs);
+    }
+
+    // (d2) Point 6: HELLO timeout and partial-frame timeout close cleanly and clean up staging!
+    {
+        testHelloTimeoutMs.store(300);
+        testFrameTimeoutMs.store(300);
+
+        // (1) Clipboard channel stalls after AUTH with no CLIPBOARD_HELLO -> hello_timeout.
+        {
+            SOCKET s = connectLoopback(port);
+            auth::SessionId dummy{};
+            CHECK(clientAuth(s, secret->key, auth::Channel::Clipboard, sid, dummy));
+            Mrc1Header hdr;
+            std::vector<uint8_t> pl;
+            CHECK(!recvMrc1(s, hdr, pl));
+            closesocket(s);
+            for (int i = 0; i < 40; ++i) {
+                std::lock_guard<std::mutex> rl(reasonMu);
+                if (lastClipReason == "hello_timeout") break;
+                Sleep(25);
+            }
+            std::lock_guard<std::mutex> rl(reasonMu);
+            CHECK(lastClipReason == "hello_timeout");
+        }
+
+        // (2) File channel sends only 3 bytes of FILE_HELLO header and stalls -> hello_timeout.
+        {
+            SOCKET s = connectLoopback(port);
+            auth::SessionId dummy{};
+            CHECK(clientAuth(s, secret->key, auth::Channel::File, sid, dummy));
+            const uint8_t partial[3] = {'M', 'R', 'C'};
+            CHECK(sendAllBlock(s, partial, sizeof(partial)));
+            Mrc1Header hdr;
+            std::vector<uint8_t> pl;
+            CHECK(!recvMrc1(s, hdr, pl));
+            closesocket(s);
+            for (int i = 0; i < 40; ++i) {
+                std::lock_guard<std::mutex> rl(reasonMu);
+                if (lastFileReason == "hello_timeout") break;
+                Sleep(25);
+            }
+            std::lock_guard<std::mutex> rl(reasonMu);
+            CHECK(lastFileReason == "hello_timeout");
+        }
+
+        // (3) File session sends OFFER + ENTRY (creating staging), then stalls mid-DATA frame -> frame_timeout + cleanup!
+        {
+            SOCKET s = connectLoopback(port);
+            auth::SessionId dummy{};
+            CHECK(clientAuth(s, secret->key, auth::Channel::File, sid, dummy));
+            const auto hello = proto::encode(proto::Hello{proto::kVersion, proto::caps::kUpload});
+            CHECK(hello && sendMrc1(s, proto::type::kHello, *hello));
+            Mrc1Header hdr;
+            std::vector<uint8_t> pl;
+            CHECK(recvMrc1(s, hdr, pl) && hdr.type == proto::type::kHelloAck);
+
+            const auto off = proto::encode(proto::Offer{900, proto::purpose::kSend, 1, 100});
+            const auto ent = proto::encode(proto::Entry{900, 0, proto::kind::kFile, 100, 0, bytesOf("stalled.bin")});
+            CHECK(off && sendMrc1(s, proto::type::kOffer, *off));
+            CHECK(ent && sendMrc1(s, proto::type::kEntry, *ent));
+            CHECK(recvMrc1(s, hdr, pl) && hdr.type == proto::type::kReply);
+
+            // Send MRC1 header claiming 100 payload bytes, then only 4 payload bytes and stall.
+            const uint8_t halfFrame[12] = {'M', 'R', 'C', '1', 1, proto::type::kData, 0, 100, 1, 2, 3, 4};
+            CHECK(sendAllBlock(s, halfFrame, sizeof(halfFrame)));
+            CHECK(!recvMrc1(s, hdr, pl));  // host timed out and closed!
+            closesocket(s);
+            for (int i = 0; i < 40; ++i) {
+                std::lock_guard<std::mutex> rl(reasonMu);
+                if (lastFileReason == "frame_timeout") break;
+                Sleep(25);
+            }
+            {
+                std::lock_guard<std::mutex> rl(reasonMu);
+                CHECK(lastFileReason == "frame_timeout");
+            }
+            // Verify .jlstaging has zero leftover transfer directories after normal cleanup!
+            std::vector<std::wstring> leftover;
+            ctx.run([&] {
+                HANDLE hStg = fileio::nt::openManagedRootDir(rxCfg.sendDownloadsDirOverride + L"\\.jlstaging", false);
+                if (hStg != INVALID_HANDLE_VALUE) {
+                    fileio::nt::enumDirNames(hStg, leftover);
+                    CloseHandle(hStg);
+                }
+            });
+            CHECK(leftover.empty());
+        }
+
+        // (4) Clipboard session stalls mid-frame -> frame_timeout.
+        {
+            SOCKET s = connectLoopback(port);
+            auth::SessionId dummy{};
+            CHECK(clientAuth(s, secret->key, auth::Channel::Clipboard, sid, dummy));
+            CHECK(sendMrc1(s, kMsgClipboardHello, {}));
+            const uint8_t halfHdr[4] = {'M', 'R', 'C', '1'};
+            CHECK(sendAllBlock(s, halfHdr, sizeof(halfHdr)));
+            Mrc1Header hdr;
+            std::vector<uint8_t> pl;
+            CHECK(!recvMrc1(s, hdr, pl));
+            closesocket(s);
+            for (int i = 0; i < 40; ++i) {
+                std::lock_guard<std::mutex> rl(reasonMu);
+                if (lastClipReason == "frame_timeout") break;
+                Sleep(25);
+            }
+            std::lock_guard<std::mutex> rl(reasonMu);
+            CHECK(lastClipReason == "frame_timeout");
+        }
+
+        testHelloTimeoutMs.store(2000);
+        testFrameTimeoutMs.store(2000);
+    }
+
+    // (d3) Point 5: Mid-commit clipboard takeover test over real loopback + CommitGate!
+    {
+        SOCKET cb = connectLoopback(port);
+        auth::SessionId dummy{};
+        CHECK(clientAuth(cb, secret->key, auth::Channel::Clipboard, sid, dummy));
+        CHECK(sendMrc1(cb, kMsgClipboardHello, {}));
+
+        std::promise<void> inClipWrite;
+        std::atomic<bool> hookedOnce{false};
+        std::atomic<bool> takeoverDoneDuringWrite{false};
+        std::atomic<bool> takeoverDone{false};
+        clip.onWriteForTest = [&] {
+            if (!hookedOnce.exchange(true)) {
+                inClipWrite.set_value();
+                Sleep(120);
+                if (takeoverDone.load()) takeoverDoneDuringWrite.store(true);
+            }
+        };
+
+        // Send frame 1 (enters writeTextUtf8 inside CommitGate) followed immediately by frame 2.
+        CHECK(sendMrc1(cb, kMsgClipboardText, bytesOf("first-before-takeover")));
+        CHECK(sendMrc1(cb, kMsgClipboardText, bytesOf("second-must-not-write")));
+
+        SOCKET newCtl = connectLoopback(port);
+        CHECK(newCtl != INVALID_SOCKET);
+        auth::SessionId newSid{};
+        inClipWrite.get_future().wait();
+        CHECK(clientAuth(newCtl, secret->key, auth::Channel::Control, std::nullopt, newSid));
+        takeoverDone.store(true);
+        // Once new Control AUTH_OK arrived, the old clipboard session's in-flight write
+        // already finished and its second frame must NEVER overwrite the clipboard.
+        clip.onWriteForTest = nullptr;
+        CHECK(!takeoverDoneDuringWrite.load());
+        const int writesRightAfterTakeover = clip.writes.load();
+        Sleep(100);
+        CHECK(clip.writes.load() == writesRightAfterTakeover);
+        CHECK(clip.readTextUtf8() == "first-before-takeover");
+
+        closesocket(cb);
+        closesocket(newCtl);
     }
 
     // (e) Send to shortcut install, inspect via IShellLinkW, and uninstall.

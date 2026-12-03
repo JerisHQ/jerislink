@@ -30,9 +30,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -269,15 +271,17 @@ inline bool sameFileId(const FILE_ID_INFO& a, const FILE_ID_INFO& b) {
 }
 
 // Opens or creates a single-component subdirectory relative to `parentDir`
-// without following reparse points. Refuses if the target is a reparse point
-// or not a directory.
-inline HANDLE openSubdirAt(HANDLE parentDir, const std::wstring& component, bool create, bool hidden = false) {
+// without following reparse points, using the requested access mask. Refuses
+// if the target is a reparse point or not a directory.
+inline HANDLE openSubdirAtWithAccess(HANDLE parentDir, const std::wstring& component, bool create, ACCESS_MASK access,
+                                     bool hidden = false) {
     if (!UserContext::currentThreadInUserContext()) {
         SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
     if (parentDir == INVALID_HANDLE_VALUE || component.empty() || component == L"." || component == L".." ||
-        component.find(L'\\') != std::wstring::npos || component.find(L'/') != std::wstring::npos) {
+        component.find(L'\\') != std::wstring::npos || component.find(L'/') != std::wstring::npos ||
+        component.find(L':') != std::wstring::npos) {
         SetLastError(ERROR_INVALID_NAME);
         return INVALID_HANDLE_VALUE;
     }
@@ -296,11 +300,8 @@ inline HANDLE openSubdirAt(HANDLE parentDir, const std::wstring& component, bool
     IoStatusBlock io{};
     HANDLE h = nullptr;
     const ULONG attrs = hidden ? (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN) : FILE_ATTRIBUTE_DIRECTORY;
-    const LONG st = ntCreate(&h,
-                             FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE |
-                                 FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                             &oa, &io, nullptr, attrs, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             create ? kFileOpenIf : kFileOpen,
+    const LONG st = ntCreate(&h, access, &oa, &io, nullptr, attrs,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, create ? kFileOpenIf : kFileOpen,
                              kFileDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint, nullptr, 0);
     if (st < 0 || !h) {
         SetLastError(statusToWin32(st));
@@ -309,6 +310,51 @@ inline HANDLE openSubdirAt(HANDLE parentDir, const std::wstring& component, bool
     if (!isPlainDirectoryHandle(h)) {
         CloseHandle(h);
         SetLastError(ERROR_REPARSE_TAG_MISMATCH);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+inline HANDLE openSubdirAt(HANDLE parentDir, const std::wstring& component, bool create, bool hidden = false) {
+    return openSubdirAtWithAccess(parentDir, component, create,
+                                  FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE |
+                                      FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  hidden);
+}
+
+// Opens an existing single-component entry (file, directory, or reparse point)
+// relative to `parentDir` without following reparse points. Callers inspect
+// FileBasicInfo on the returned handle to handle reparse points / directories.
+inline HANDLE openEntryAt(HANDLE parentDir, const std::wstring& component, ACCESS_MASK access, ULONG shareMode,
+                          ULONG extraOptions = 0) {
+    if (!UserContext::currentThreadInUserContext()) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (parentDir == INVALID_HANDLE_VALUE || component.empty() || component == L"." || component == L".." ||
+        component.find(L'\\') != std::wstring::npos || component.find(L'/') != std::wstring::npos ||
+        component.find(L':') != std::wstring::npos) {
+        SetLastError(ERROR_INVALID_NAME);
+        return INVALID_HANDLE_VALUE;
+    }
+    const auto ntCreate = ntCreateFileFn();
+    if (!ntCreate) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+    const size_t bytes = component.size() * sizeof(wchar_t);
+    if (bytes > 0xFFFEu) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return INVALID_HANDLE_VALUE;
+    }
+    UnicodeString us{USHORT(bytes), USHORT(bytes), const_cast<PWSTR>(component.data())};
+    ObjectAttributes oa{sizeof(ObjectAttributes), parentDir, &us, kObjCaseInsensitive, nullptr, nullptr};
+    IoStatusBlock io{};
+    HANDLE h = nullptr;
+    const LONG st = ntCreate(&h, access, &oa, &io, nullptr, 0, shareMode, kFileOpen,
+                             kFileSynchronousIoNonalert | kFileOpenReparsePoint | extraOptions, nullptr, 0);
+    if (st < 0 || !h) {
+        SetLastError(statusToWin32(st));
         return INVALID_HANDLE_VALUE;
     }
     return h;
@@ -505,57 +551,257 @@ inline int readZoneIdFromPath(const std::wstring& path) {
     return p ? std::atoi(p + 7) : -1;
 }
 
+// Overflow-safe Unix seconds -> Windows FILETIME conversion.
+// Windows FILETIME epoch is 1601-01-01 (11644473600 s before 1970-01-01), and
+// SetFileTime expects a non-negative signed 64-bit 100ns tick count.
+inline constexpr int64_t kFileTimeUnixEpochTicks = 116444736000000000LL;
+inline constexpr int64_t kMaxValidUnixSeconds = (INT64_MAX - kFileTimeUnixEpochTicks) / 10000000LL;
+
+inline bool unixSecondsToFileTime(int64_t unixSeconds, FILETIME& out) {
+    out = FILETIME{};
+    if (unixSeconds <= 0 || unixSeconds > kMaxValidUnixSeconds) return false;
+    const uint64_t t = uint64_t(unixSeconds) * 10000000ull + uint64_t(kFileTimeUnixEpochTicks);
+    out.dwLowDateTime = DWORD(t & 0xFFFFFFFFull);
+    out.dwHighDateTime = DWORD(t >> 32);
+    return true;
+}
+
 inline bool setFileMtime(HANDLE hFile, int64_t unixSeconds) {
-    if (unixSeconds <= 0) return true;
-    const int64_t t = unixSeconds * 10000000LL + 116444736000000000LL;
-    if (t <= 0) return true;
+    if (unixSeconds == 0) return true;  // unset
     FILETIME ft{};
-    ft.dwLowDateTime = DWORD(uint64_t(t) & 0xFFFFFFFFu);
-    ft.dwHighDateTime = DWORD(uint64_t(t) >> 32);
+    if (!unixSecondsToFileTime(unixSeconds, ft)) return false;
     return SetFileTime(hFile, nullptr, nullptr, &ft) != FALSE;
 }
 
-// Opens an existing or newly created managed root directory (e.g.
-// Downloads\JerisLink or LocalAppData\JerisLinkHost\incoming), ensuring the
-// leaf directory is a plain non-reparse directory.
+// Parses an absolute Windows local drive path ("C:\a\b" or "\\?\C:\a\b") or
+// optionally a UNC path ("\\server\share\a\b" or "\\?\UNC\server\share\a\b")
+// into its volume/share root ("\\?\C:\" or "\\?\UNC\server\share\") and
+// non-empty validated path components. Rejects ".", "..", embedded NUL, and
+// ":" inside components.
+inline bool splitAbsolutePath(const std::wstring& rawPath, bool allowUnc, std::wstring& rootOut,
+                              std::vector<std::wstring>& componentsOut) {
+    rootOut.clear();
+    componentsOut.clear();
+    if (rawPath.size() < 3) return false;
+    for (wchar_t c : rawPath) {
+        if (c == L'\0') return false;
+    }
+    auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    auto isDriveLetter = [](wchar_t c) { return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z'); };
+
+    size_t restStart = 0;
+    if (rawPath.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        if (!allowUnc) return false;
+        const size_t srvStart = 8;
+        const size_t srvEnd = rawPath.find_first_of(L"\\/", srvStart);
+        if (srvEnd == std::wstring::npos || srvEnd == srvStart) return false;
+        const size_t shStart = srvEnd + 1;
+        const size_t shEnd = rawPath.find_first_of(L"\\/", shStart);
+        const std::wstring server = rawPath.substr(srvStart, srvEnd - srvStart);
+        const std::wstring share =
+            (shEnd == std::wstring::npos) ? rawPath.substr(shStart) : rawPath.substr(shStart, shEnd - shStart);
+        if (server.empty() || share.empty() || server == L"." || server == L".." || share == L"." || share == L"..")
+            return false;
+        rootOut = L"\\\\?\\UNC\\" + server + L"\\" + share + L"\\";
+        restStart = (shEnd == std::wstring::npos) ? rawPath.size() : shEnd + 1;
+    } else if (rawPath.rfind(L"\\\\?\\", 0) == 0) {
+        if (rawPath.size() < 7 || !isDriveLetter(rawPath[4]) || rawPath[5] != L':' || !isSep(rawPath[6])) return false;
+        rootOut = std::wstring(L"\\\\?\\") + rawPath[4] + L":\\";
+        restStart = 7;
+    } else if (isSep(rawPath[0]) && isSep(rawPath[1])) {
+        if (!allowUnc || rawPath[2] == L'?' || rawPath[2] == L'.' || isSep(rawPath[2])) return false;
+        const size_t srvStart = 2;
+        const size_t srvEnd = rawPath.find_first_of(L"\\/", srvStart);
+        if (srvEnd == std::wstring::npos || srvEnd == srvStart) return false;
+        const size_t shStart = srvEnd + 1;
+        const size_t shEnd = rawPath.find_first_of(L"\\/", shStart);
+        const std::wstring server = rawPath.substr(srvStart, srvEnd - srvStart);
+        const std::wstring share =
+            (shEnd == std::wstring::npos) ? rawPath.substr(shStart) : rawPath.substr(shStart, shEnd - shStart);
+        if (server.empty() || share.empty() || server == L"." || server == L".." || share == L"." || share == L"..")
+            return false;
+        rootOut = L"\\\\?\\UNC\\" + server + L"\\" + share + L"\\";
+        restStart = (shEnd == std::wstring::npos) ? rawPath.size() : shEnd + 1;
+    } else if (isDriveLetter(rawPath[0]) && rawPath[1] == L':' && isSep(rawPath[2])) {
+        rootOut = std::wstring(L"\\\\?\\") + rawPath[0] + L":\\";
+        restStart = 3;
+    } else {
+        return false;
+    }
+
+    size_t i = restStart;
+    while (i < rawPath.size()) {
+        while (i < rawPath.size() && isSep(rawPath[i])) ++i;
+        if (i >= rawPath.size()) break;
+        const size_t start = i;
+        while (i < rawPath.size() && !isSep(rawPath[i])) ++i;
+        std::wstring comp = rawPath.substr(start, i - start);
+        if (comp.empty() || comp == L"." || comp == L".." || comp.find(L':') != std::wstring::npos) return false;
+        componentsOut.push_back(std::move(comp));
+    }
+    return !componentsOut.empty();
+}
+
+// Opens a volume or UNC share root directory handle without following reparse points.
+inline HANDLE openRootDirHandle(const std::wstring& rootDir) {
+    if (!UserContext::currentThreadInUserContext()) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE hRoot = CreateFileW(rootDir.c_str(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hRoot == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    if (!isPlainDirectoryHandle(hRoot)) {
+        CloseHandle(hRoot);
+        SetLastError(ERROR_REPARSE_TAG_MISMATCH);
+        return INVALID_HANDLE_VALUE;
+    }
+    return hRoot;
+}
+
+// Walks `dirPath` component-by-component from the volume root (`X:\`),
+// opening every ancestor and the leaf via NtCreateFile + FILE_OPEN_REPARSE_POINT
+// and verifying every single component is a plain non-reparse directory.
 inline HANDLE openManagedRootDir(const std::wstring& dirPath, bool create) {
     if (!UserContext::currentThreadInUserContext()) {
         SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
-    if (dirPath.empty()) return INVALID_HANDLE_VALUE;
-    std::wstring clean = dirPath;
-    while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) clean.pop_back();
-    const size_t sep = clean.find_last_of(L"\\/");
-    if (sep == std::wstring::npos || sep == 0) return INVALID_HANDLE_VALUE;
-    const std::wstring parent = clean.substr(0, sep);
-    const std::wstring leaf = clean.substr(sep + 1);
-    if (leaf.empty() || leaf == L"." || leaf == L"..") return INVALID_HANDLE_VALUE;
-
-    if (create) {
-        // Ensure parent exists (e.g. LocalAppData\JerisLinkHost or Downloads).
-        // CreateDirectoryW on existing dirs returns ERROR_ALREADY_EXISTS.
-        const int rc = SHCreateDirectoryExW(nullptr, parent.c_str(), nullptr);
-        if (rc != ERROR_SUCCESS && rc != ERROR_ALREADY_EXISTS && rc != ERROR_FILE_EXISTS) return INVALID_HANDLE_VALUE;
-    }
-    // Verify parent is not a symlink/junction (allow cloud-placeholder tags only on Known Folders).
-    HANDLE hParent = CreateFileW(longPath(parent).c_str(),
-                                 FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
-                                     SYNCHRONIZE,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (hParent == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
-    FILE_BASIC_INFO pinfo{};
-    if (!GetFileInformationByHandleEx(hParent, FileBasicInfo, &pinfo, sizeof(pinfo)) ||
-        (pinfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-        (pinfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        CloseHandle(hParent);
-        SetLastError(ERROR_REPARSE_TAG_MISMATCH);
+    std::wstring root;
+    std::vector<std::wstring> comps;
+    if (!splitAbsolutePath(dirPath, /*allowUnc=*/false, root, comps)) {
+        SetLastError(ERROR_INVALID_NAME);
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE hLeaf = openSubdirAt(hParent, leaf, create);
-    CloseHandle(hParent);
-    return hLeaf;
+    HANDLE cur = openRootDirHandle(root);
+    if (cur == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+    for (size_t i = 0; i + 1 < comps.size(); ++i) {
+        // Open existing ancestor with minimal traverse/read-attr access so
+        // read-only system ancestors like C:\Users succeed for non-admins.
+        HANDLE next = openSubdirAtWithAccess(cur, comps[i], /*create=*/false,
+                                             FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (next == INVALID_HANDLE_VALUE && create) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                next = openSubdirAtWithAccess(cur, comps[i], /*create=*/true,
+                                              FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+            }
+        }
+        CloseHandle(cur);
+        if (next == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+        cur = next;
+    }
+    HANDLE leaf = openSubdirAt(cur, comps.back(), create);
+    CloseHandle(cur);
+    return leaf;
+}
+
+// Walks from volume/share root through EVERY ancestor directory (refusing any
+// reparse point along the ancestor chain) and opens the final leaf relative to
+// its verified parent directory handle with FILE_OPEN_REPARSE_POINT.
+// Sets `*ancestorReparseOut = true` if an ancestor component was a reparse point.
+inline HANDLE openPathNoReparse(const std::wstring& rawPath, ACCESS_MASK leafAccess, ULONG leafShare,
+                                ULONG leafOptions, bool allowUnc, bool* ancestorReparseOut = nullptr) {
+    if (ancestorReparseOut) *ancestorReparseOut = false;
+    if (!UserContext::currentThreadInUserContext()) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    std::wstring root;
+    std::vector<std::wstring> comps;
+    if (!splitAbsolutePath(rawPath, allowUnc, root, comps)) {
+        SetLastError(ERROR_INVALID_NAME);
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE cur = openRootDirHandle(root);
+    if (cur == INVALID_HANDLE_VALUE) {
+        if (ancestorReparseOut && GetLastError() == ERROR_REPARSE_TAG_MISMATCH) *ancestorReparseOut = true;
+        return INVALID_HANDLE_VALUE;
+    }
+    for (size_t i = 0; i + 1 < comps.size(); ++i) {
+        HANDLE next = openSubdirAtWithAccess(cur, comps[i], /*create=*/false,
+                                             FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        const DWORD err = GetLastError();
+        CloseHandle(cur);
+        if (next == INVALID_HANDLE_VALUE) {
+            if (ancestorReparseOut && err == ERROR_REPARSE_TAG_MISMATCH) *ancestorReparseOut = true;
+            SetLastError(err);
+            return INVALID_HANDLE_VALUE;
+        }
+        cur = next;
+    }
+    HANDLE leaf = openEntryAt(cur, comps.back(), leafAccess, leafShare, leafOptions);
+    const DWORD err = GetLastError();
+    CloseHandle(cur);
+    if (leaf == INVALID_HANDLE_VALUE) SetLastError(err);
+    return leaf;
+}
+
+// Enumerates direct child names of an already-opened verified directory handle
+// without ever reopening by string path.
+inline bool enumDirNames(HANDLE hDir, std::vector<std::wstring>& namesOut) {
+    namesOut.clear();
+    if (!UserContext::currentThreadInUserContext()) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    if (!isPlainDirectoryHandle(hDir)) {
+        SetLastError(ERROR_REPARSE_TAG_MISMATCH);
+        return false;
+    }
+    std::vector<uint64_t> buf(4096, 0);  // 32 KiB, 8-byte aligned
+    FILE_INFO_BY_HANDLE_CLASS cls = FileFullDirectoryRestartInfo;
+    for (;;) {
+        if (!GetFileInformationByHandleEx(hDir, cls, buf.data(), DWORD(buf.size() * sizeof(uint64_t)))) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND) return true;
+            return false;
+        }
+        cls = FileFullDirectoryInfo;
+        const auto* base = reinterpret_cast<const uint8_t*>(buf.data());
+        const size_t totalBytes = buf.size() * sizeof(uint64_t);
+        size_t off = 0;
+        for (;;) {
+            if (off + offsetof(FILE_FULL_DIR_INFO, FileName) > totalBytes) return false;
+            const auto* info = reinterpret_cast<const FILE_FULL_DIR_INFO*>(base + off);
+            const size_t nameBytes = info->FileNameLength;
+            if (off + offsetof(FILE_FULL_DIR_INFO, FileName) + nameBytes > totalBytes) return false;
+            const size_t nameChars = nameBytes / sizeof(wchar_t);
+            std::wstring name(info->FileName, nameChars);
+            if (name != L"." && name != L"..") namesOut.push_back(std::move(name));
+            if (info->NextEntryOffset == 0) break;
+            if (info->NextEntryOffset > totalBytes - off) return false;
+            off += info->NextEntryOffset;
+        }
+    }
+}
+
+// Unlinks an already-opened handle (plain file, empty plain dir, or reparse
+// point) without reopening by path. Clears read-only attribute if needed.
+inline bool deleteByHandle(HANDLE h) {
+    if (!UserContext::currentThreadInUserContext() || h == INVALID_HANDLE_VALUE || h == nullptr) return false;
+#if defined(FILE_DISPOSITION_FLAG_DELETE) && defined(FILE_DISPOSITION_FLAG_POSIX_SEMANTICS) && \
+    defined(FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE)
+    {
+        FILE_DISPOSITION_INFO_EX ex{};
+        ex.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                   FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+        if (SetFileInformationByHandle(h, FileDispositionInfoEx, &ex, sizeof(ex))) return true;
+    }
+#endif
+    FILE_BASIC_INFO bi{};
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi)) &&
+        (bi.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        FILE_BASIC_INFO clearRo{};
+        DWORD attrs = bi.FileAttributes & ~FILE_ATTRIBUTE_READONLY;
+        clearRo.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
+        SetFileInformationByHandle(h, FileBasicInfo, &clearRo, sizeof(clearRo));
+    }
+    FILE_DISPOSITION_INFO disp{};
+    disp.DeleteFile = TRUE;
+    return SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp)) != FALSE;
 }
 
 // Walks/creates `components` relative to `baseDir` without ever traversing a
@@ -582,46 +828,77 @@ inline HANDLE openDirPathAt(HANDLE baseDir, const std::vector<std::string>& comp
     return cur;
 }
 
-// Recursively deletes `dirPath` without ever recursing into a reparse point.
+inline void removeTreeAt(HANDLE parentDir, const std::wstring& leaf);
+
+// Recursively unlinks every child of an ALREADY-OPEN verified plain directory
+// handle `hDir` (opened with FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES |
+// FILE_WRITE_ATTRIBUTES | SYNCHRONIZE) and then unlinks `hDir` itself — zero
+// path-based reopens and never recurses into reparse points.
+inline void removeDirContentsAndSelf(HANDLE hDir) {
+    if (!UserContext::currentThreadInUserContext()) return;
+    if (!isPlainDirectoryHandle(hDir)) return;
+    std::vector<std::wstring> children;
+    if (enumDirNames(hDir, children)) {
+        for (const auto& name : children) {
+            removeTreeAt(hDir, name);
+        }
+    }
+    deleteByHandle(hDir);
+}
+
+// Opens `leaf` relative to `parentDir` once with FILE_OPEN_REPARSE_POINT and
+// deletes it through that verified handle (recursing only into plain dirs).
+inline void removeTreeAt(HANDLE parentDir, const std::wstring& leaf) {
+    if (!UserContext::currentThreadInUserContext()) return;
+    if (parentDir == INVALID_HANDLE_VALUE || leaf.empty() || leaf == L"." || leaf == L"..") return;
+    const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = openEntryAt(parentDir, leaf,
+                           FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                           share);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED) {
+        h = openEntryAt(parentDir, leaf, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, share);
+    }
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    FILE_BASIC_INFO bi{};
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi))) {
+        if ((bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            deleteByHandle(h);
+        } else {
+            removeDirContentsAndSelf(h);
+        }
+    }
+    CloseHandle(h);
+}
+
+// Recursively deletes `dirPath` by walking from the volume root without ever
+// traversing an ancestor or descendant reparse point, deleting strictly via
+// verified handles.
 inline void removeTreeNoFollow(const std::wstring& dirPath) {
     if (!UserContext::currentThreadInUserContext()) return;
     if (dirPath.empty()) return;
-    const std::wstring lp = longPath(dirPath);
-    const DWORD attr = GetFileAttributesW(lp.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) return;
-    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(lp.c_str());
-        else DeleteFileW(lp.c_str());
-        return;
+    const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = openPathNoReparse(dirPath,
+                                 FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+                                     SYNCHRONIZE,
+                                 share, 0, /*allowUnc=*/false);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED) {
+        h = openPathNoReparse(dirPath, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, share, 0,
+                              /*allowUnc=*/false);
     }
-    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(lp.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
-        DeleteFileW(lp.c_str());
-        return;
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    FILE_BASIC_INFO bi{};
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi))) {
+        if ((bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            deleteByHandle(h);
+        } else {
+            removeDirContentsAndSelf(h);
+        }
     }
-    WIN32_FIND_DATAW fd{};
-    HANDLE find = FindFirstFileExW((lp + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
-            const std::wstring child = dirPath + L"\\" + fd.cFileName;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                const std::wstring clp = longPath(child);
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(clp.c_str());
-                else DeleteFileW(clp.c_str());
-            } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                removeTreeNoFollow(child);
-            } else {
-                const std::wstring clp = longPath(child);
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
-                    SetFileAttributesW(clp.c_str(), fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
-                DeleteFileW(clp.c_str());
-            }
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-    }
-    if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(lp.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
-    RemoveDirectoryW(lp.c_str());
+    CloseHandle(h);
 }
 
 inline std::optional<uint64_t> availableDiskBytes(const std::wstring& dirPath) {
@@ -653,35 +930,48 @@ inline std::wstring randomTransferFolderName() {
     return out;
 }
 
-// Removes staging subdirectories under `root` whose last-write time is older
-// than `maxAgeSeconds`, never following reparse points.
-inline void sweepOldStagingDirs(const std::wstring& root, int64_t maxAgeSeconds) {
+// Removes staging subdirectories under an already-open verified directory
+// handle `hRoot` whose last-write time is older than `maxAgeSeconds` (<= 0
+// removes all plain staging subdirectories), strictly via verified handles.
+inline void sweepOpenStagingDir(HANDLE hRoot, int64_t maxAgeSeconds) {
     if (!UserContext::currentThreadInUserContext()) return;
-    if (root.empty()) return;
-    const std::wstring lp = longPath(root);
-    const DWORD rootAttr = GetFileAttributesW(lp.c_str());
-    if (rootAttr == INVALID_FILE_ATTRIBUTES || (rootAttr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-        (rootAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return;
-    }
+    if (!isPlainDirectoryHandle(hRoot)) return;
     FILETIME nowFt{};
     GetSystemTimeAsFileTime(&nowFt);
     const uint64_t now100ns = (uint64_t(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
-    const uint64_t maxAge100ns = uint64_t(std::max<int64_t>(0, maxAgeSeconds)) * 10000000ull;
+    const uint64_t maxAge100ns = maxAgeSeconds <= 0 ? 0ull : uint64_t(maxAgeSeconds) * 10000000ull;
 
-    WIN32_FIND_DATAW fd{};
-    HANDLE find = FindFirstFileExW((lp + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
-        const uint64_t mod100ns = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
-        if (now100ns > mod100ns && (now100ns - mod100ns) >= maxAge100ns) {
-            removeTreeNoFollow(root + L"\\" + fd.cFileName);
+    std::vector<std::wstring> children;
+    if (!enumDirNames(hRoot, children)) return;
+    const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    for (const auto& name : children) {
+        HANDLE hChild = openEntryAt(
+            hRoot, name, FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+            share);
+        if (hChild == INVALID_HANDLE_VALUE) continue;
+        FILE_BASIC_INFO bi{};
+        if (GetFileInformationByHandleEx(hChild, FileBasicInfo, &bi, sizeof(bi)) &&
+            (bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+            (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            const uint64_t mod100ns = uint64_t(bi.LastWriteTime.QuadPart);
+            if (maxAgeSeconds <= 0 || (now100ns > mod100ns && (now100ns - mod100ns) >= maxAge100ns)) {
+                removeDirContentsAndSelf(hChild);
+            }
         }
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
+        CloseHandle(hChild);
+    }
+}
+
+// Removes staging subdirectories under `root` whose last-write time is older
+// than `maxAgeSeconds`, walking from the volume root and never following
+// reparse points.
+inline void sweepOldStagingDirs(const std::wstring& root, int64_t maxAgeSeconds) {
+    if (!UserContext::currentThreadInUserContext()) return;
+    if (root.empty()) return;
+    HANDLE hRoot = openManagedRootDir(root, /*create=*/false);
+    if (hRoot == INVALID_HANDLE_VALUE) return;
+    sweepOpenStagingDir(hRoot, maxAgeSeconds);
+    CloseHandle(hRoot);
 }
 
 }  // namespace nt

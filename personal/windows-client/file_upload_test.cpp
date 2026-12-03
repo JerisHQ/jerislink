@@ -372,6 +372,18 @@ void windowsHostCtrlV() {
         r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 2000, yes);
         expectEvents(r.events, {D(kCtrl), U(kCtrl)}, "win-host: quick Ctrl+V holds V, passes Ctrl");
         expect(r.startUpload && g.holding(), "win-host: quick Ctrl+V starts upload");
+        // While upload is held: plain V, Win+V, and Ctrl+Alt+V must NOT be swallowed!
+        r = g.filter({D(V), U(V)}, 2100, yes);
+        expectEvents(r.events, {D(V), U(V)}, "win-host: plain V passes while upload held");
+        r = g.filter({D(kWin), D(V), U(V), U(kWin)}, 2150, yes);
+        expectEvents(r.events, {D(kWin), D(V), U(V), U(kWin)}, "win-host: Win+V passes while upload held");
+        r = g.filter({D(kCtrl), D(kAlt), D(V), U(V), U(kAlt), U(kCtrl)}, 2200, yes);
+        expectEvents(r.events, {D(kCtrl), D(kAlt), D(V), U(V), U(kAlt), U(kCtrl)},
+                     "win-host: Ctrl+Alt+V passes while upload held");
+        // A second plain Ctrl+V while held (same files) is still swallowed.
+        r = g.filter({D(kCtrl), D(V), U(V), U(kCtrl)}, 2250, yes);
+        expectEvents(r.events, {D(kCtrl), U(kCtrl)}, "win-host: second Ctrl+V while held still swallowed");
+        expect(!r.startUpload && g.holding(), "win-host: second Ctrl+V starts no duplicate upload");
         f = g.finish(true, 2500);
         expect(f.outcome == PasteGate::Outcome::Paste, "win-host: quick Ctrl+V -> Paste");
         expectEvents(f.events, {D(kCtrl), D(V), U(V), U(kCtrl)}, "win-host: replays full Ctrl+V chord");

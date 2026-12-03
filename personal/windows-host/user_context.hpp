@@ -123,9 +123,15 @@ struct TokenOps {
     // Returns true if the token is SYSTEM, LocalService, NetworkService,
     // Anonymous, or cannot be inspected (fail closed).
     std::function<bool(TokenHandle)> isDisallowedAccount;
-    // Applies the token to the current thread and verifies impersonation level
-    // >= SecurityImpersonation.
+    // Applies the token to the current thread (SetThreadToken). Once this
+    // succeeds, TokenUserContext immediately arms its RAII RevertGuard before
+    // running verifyImpersonation or user code, so every exit path reverts and
+    // invokes onRevertFailed / terminates if revert ever fails.
     std::function<bool(TokenHandle)> impersonate;
+    // Optional post-SetThreadToken verification (e.g. OpenThreadToken +
+    // TokenImpersonationLevel >= SecurityImpersonation). Runs inside the RAII
+    // RevertGuard so verification failures also revert cleanly or terminate.
+    std::function<bool()> verifyImpersonation;
     // Reverts the current thread back to process security context.
     std::function<bool()> revert;
     // Called if revert() ever returns false. Production terminates the process
@@ -175,6 +181,7 @@ public:
         if (!ops_.impersonate(tok)) return UserContextStatus::ImpersonateFailed;
 
         bool revertOk = true;
+        UserContextStatus runStatus = UserContextStatus::Ok;
         {
             struct RevertGuard {
                 const TokenOps& ops;
@@ -189,11 +196,16 @@ public:
                     }
                 }
             } rg{ops_, activeOwnerSlot(), revertOk};
-            activeOwnerSlot() = this;
-            ScopeMark mark;
-            fn();
+            if (ops_.verifyImpersonation && !ops_.verifyImpersonation()) {
+                runStatus = UserContextStatus::ImpersonateFailed;
+            } else {
+                activeOwnerSlot() = this;
+                ScopeMark mark;
+                fn();
+            }
         }
-        return revertOk ? UserContextStatus::Ok : UserContextStatus::RevertFailed;
+        if (!revertOk) return UserContextStatus::RevertFailed;
+        return runStatus;
     }
 
     UserContextStatus resolvePaths(UserPaths& out) override {
@@ -396,22 +408,16 @@ inline TokenOps makeActiveConsoleTokenOps() {
         return isDisallowedTokenAccount(reinterpret_cast<HANDLE>(h));
     };
     ops.impersonate = [](TokenOps::TokenHandle h) -> bool {
-        HANDLE tok = reinterpret_cast<HANDLE>(h);
-        if (!SetThreadToken(nullptr, tok)) return false;
+        return SetThreadToken(nullptr, reinterpret_cast<HANDLE>(h)) != FALSE;
+    };
+    ops.verifyImpersonation = []() -> bool {
         HANDLE check = nullptr;
-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &check)) {
-            RevertToSelf();
-            return false;
-        }
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &check)) return false;
         SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
         DWORD len = sizeof(level);
         const BOOL ok = GetTokenInformation(check, TokenImpersonationLevel, &level, len, &len);
         CloseHandle(check);
-        if (!ok || level < SecurityImpersonation) {
-            RevertToSelf();
-            return false;
-        }
-        return true;
+        return ok && level >= SecurityImpersonation;
     };
     ops.revert = []() -> bool { return RevertToSelf() != FALSE; };
     ops.onRevertFailed = []() { TerminateProcess(GetCurrentProcess(), 0xDEAD0001u); };
