@@ -1629,16 +1629,6 @@ inline std::string runFileSession(SocketHandle s, auth::AuthConn& ac, const auth
     ++stats.sessions;
     const auto live = [life] { return !life || !life->revoked(); };
 
-    // Send HELLO_ACK immediately.
-    const auto ackBytes =
-        proto::encode(proto::HelloAck{proto::kVersion, kHostFileCaps, proto::kMaxChunk, proto::kMaxTotalBytes});
-    if (!ackBytes ||
-        ac.sendChecked(life.get(), "file", proto::type::kHelloAck, *ackBytes) != auth::CheckedSend::Sent) {
-        return life->revoked() ? "replaced" : "send_failed";
-    }
-    logLine("file.session=open peer=" + ac.peer() + " caps=0x" + auth::hexByte(uint8_t(kHostFileCaps)) +
-            " peer_caps=0x" + auth::hexByte(uint8_t(peerCaps)));
-
     FileUploadReceiver receiver(ctx, clipboard, tracker, live, log, &stats, std::move(receiverCfg));
     const bool doesAnnounce = (peerCaps & proto::caps::kAnnounce) != 0;
     std::unique_ptr<FileAnnouncer> announcer;
@@ -1646,8 +1636,10 @@ inline std::string runFileSession(SocketHandle s, auth::AuthConn& ac, const auth
         announcer = std::make_unique<FileAnnouncer>(ctx, live, log, &stats);
         coord.addAnnounceSession();
     }
+    // Snapshot clipboard sequence and register for pushes BEFORE sending
+    // HELLO_ACK so no clipboard change or Send-to push right after HELLO_ACK
+    // can race with session setup.
     uint32_t lastClipSeq = clipboard.sequenceNumber();
-
     const uint64_t pushSession = pushBroker.registerSession(peerCaps, live);
     std::unique_ptr<PushSender> push;
     auto endPush = [&] {
@@ -1679,6 +1671,17 @@ inline std::string runFileSession(SocketHandle s, auth::AuthConn& ac, const auth
 
     std::string reason = "peer_closed";
     Cleanup cleanup{receiver, announcer, doesAnnounce, coord, pushBroker, pushSession, endPush, reason, ac};
+
+    // Send HELLO_ACK now that the session is fully registered.
+    const auto ackBytes =
+        proto::encode(proto::HelloAck{proto::kVersion, kHostFileCaps, proto::kMaxChunk, proto::kMaxTotalBytes});
+    if (!ackBytes ||
+        ac.sendChecked(life.get(), "file", proto::type::kHelloAck, *ackBytes) != auth::CheckedSend::Sent) {
+        reason = life->revoked() ? "replaced" : "send_failed";
+        return reason;
+    }
+    logLine("file.session=open peer=" + ac.peer() + " caps=0x" + auth::hexByte(uint8_t(kHostFileCaps)) +
+            " peer_caps=0x" + auth::hexByte(uint8_t(peerCaps)));
 
     auto sendMsg = [&](const proto::Message& m) -> bool {
         const auto bytes = proto::encode(m);

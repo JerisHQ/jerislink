@@ -63,8 +63,29 @@ int gFail = 0;
         } else {                                                               \
             ++gFail;                                                           \
             std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+            std::fflush(stdout);                                               \
         }                                                                      \
     } while (0)
+
+uint8_t replyStatusOf(const FileUploadReceiver::Step& s) {
+    if (s.send.size() != 1) return 255;
+    const auto* r = std::get_if<proto::Reply>(&s.send[0]);
+    return r ? r->status : 255;
+}
+
+uint8_t resultStatusOf(const FileUploadReceiver::Step& s) {
+    if (s.send.size() != 1) return 255;
+    const auto* r = std::get_if<proto::Result>(&s.send[0]);
+    return r ? r->status : 255;
+}
+
+void diagLog(const std::string& msg) {
+    if (msg.find("fail") != std::string::npos || msg.find("reject") != std::string::npos ||
+        msg.find("skip") != std::string::npos) {
+        std::printf("  [diag] %s\n", msg.c_str());
+        std::fflush(stdout);
+    }
+}
 
 std::vector<uint8_t> sha256Of(const std::vector<uint8_t>& data) {
     fileio::Sha256 h;
@@ -560,17 +581,17 @@ void testPathSafetyAndLimits() {
     {
         FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, nullptr, cfg);
         auto s0 = rx.handle(proto::Offer{200, proto::purpose::kPaste, 0, 0});
-        CHECK(std::get<proto::Reply>(s0.send[0]).status == proto::status::kTooBig);
+        CHECK(replyStatusOf(s0) == proto::status::kTooBig);
         auto sMany = rx.handle(proto::Offer{201, proto::purpose::kPaste, proto::kMaxEntries + 1, 1});
-        CHECK(std::get<proto::Reply>(sMany.send[0]).status == proto::status::kTooBig);
+        CHECK(replyStatusOf(sMany) == proto::status::kTooBig);
         auto sBig = rx.handle(proto::Offer{202, proto::purpose::kPaste, 1, proto::kMaxTotalBytes + 1});
-        CHECK(std::get<proto::Reply>(sBig.send[0]).status == proto::status::kTooBig);
+        CHECK(replyStatusOf(sBig) == proto::status::kTooBig);
 
         // Overflow wrap attack: two entries whose sizes wrap past UINT64_MAX to equal offer.total.
         rx.handle(proto::Offer{203, proto::purpose::kPaste, 2, 9});
         CHECK(rx.handle(proto::Entry{203, 0, proto::kind::kFile, UINT64_MAX - 10, 0, bytesOf("a.bin")}).send.empty());
         auto sWrap = rx.handle(proto::Entry{203, 1, proto::kind::kFile, 20, 0, bytesOf("b.bin")});
-        CHECK(std::get<proto::Reply>(sWrap.send[0]).status == proto::status::kTooBig);
+        CHECK(replyStatusOf(sWrap) == proto::status::kTooBig);
 
         // Free space margin: free < total + 1 GiB -> kNoSpace.
         FileUploadReceiver::Config lowCfg = cfg;
@@ -580,7 +601,7 @@ void testPathSafetyAndLimits() {
         FileUploadReceiver rxLow(ctx, clip, tracker, [] { return true; }, {}, nullptr, lowCfg);
         rxLow.handle(proto::Offer{204, proto::purpose::kPaste, 1, 100});
         auto sLow = rxLow.handle(proto::Entry{204, 0, proto::kind::kFile, 100, 0, bytesOf("a.bin")});
-        CHECK(std::get<proto::Reply>(sLow.send[0]).status == proto::status::kNoSpace);
+        CHECK(replyStatusOf(sLow) == proto::status::kNoSpace);
     }
 
     // Real NTFS directory junctions / reparse points MUST be refused!
@@ -597,7 +618,7 @@ void testPathSafetyAndLimits() {
         FileUploadReceiver rxJ(ctx, clip, tracker, [] { return true; }, {}, nullptr, jCfg);
         rxJ.handle(proto::Offer{300, proto::purpose::kSend, 1, 3});
         auto sJ = rxJ.handle(proto::Entry{300, 0, proto::kind::kFile, 3, 0, bytesOf("pwn.txt")});
-        CHECK(sJ.send.size() == 1 && std::get<proto::Reply>(sJ.send[0]).status == proto::status::kFailed);
+        CHECK(replyStatusOf(sJ) == proto::status::kFailed);
         CHECK(!pathExists(victim + L"\\pwn.txt"));
         CHECK(!pathExists(victim + L"\\.jlstaging"));
 
@@ -609,7 +630,7 @@ void testPathSafetyAndLimits() {
         FileUploadReceiver rxJP(ctx, clip, tracker, [] { return true; }, {}, nullptr, jpCfg);
         rxJP.handle(proto::Offer{301, proto::purpose::kPaste, 1, 3});
         auto sJP = rxJP.handle(proto::Entry{301, 0, proto::kind::kFile, 3, 0, bytesOf("pwn.txt")});
-        CHECK(sJP.send.size() == 1 && std::get<proto::Reply>(sJP.send[0]).status == proto::status::kFailed);
+        CHECK(replyStatusOf(sJP) == proto::status::kFailed);
 
         // (3) FileAnnouncer skips junction inside copied folder; refuses junction-only copy.
         const std::wstring copyDir = root + L"\\copy-src";
@@ -648,14 +669,14 @@ void testPathSafetyAndLimits() {
         CreateDirectoryW((sendDir + L"\\docs").c_str(), nullptr);
 
         HostFileStats stats;
-        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, &stats, cfg);
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, diagLog, &stats, cfg);
         const std::vector<uint8_t> pdfData = bytesOf("new-pdf-payload");
         const std::vector<uint8_t> docData = bytesOf("nested-doc");
         rx.handle(proto::Offer{400, proto::purpose::kSend, 3, pdfData.size() + docData.size()});
         rx.handle(proto::Entry{400, 0, proto::kind::kFile, pdfData.size(), 1700000000, bytesOf("report.pdf")});
         rx.handle(proto::Entry{400, 1, proto::kind::kDir, 0, 1700000000, bytesOf("docs")});
         auto acc = rx.handle(proto::Entry{400, 2, proto::kind::kFile, docData.size(), 1700000000, bytesOf("docs/a.txt")});
-        CHECK(acc.send.size() == 1 && std::get<proto::Reply>(acc.send[0]).status == proto::status::kOk);
+        CHECK(replyStatusOf(acc) == proto::status::kOk);
 
         rx.handle(proto::Data{400, 0, 0, pdfData});
         rx.handle(proto::FileEnd{400, 0, sha256Of(pdfData)});
@@ -701,13 +722,13 @@ void testUploadLifecycleAndTakeover() {
     {
         FileUploadReceiver::clearKeptPasteDirForTest(ctx);
         HostFileStats stats;
-        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, {}, &stats, cfg);
+        FileUploadReceiver rx(ctx, clip, tracker, [] { return true; }, diagLog, &stats, cfg);
         const auto body = bytesOf("paste-body-123");
         rx.handle(proto::Offer{501, proto::purpose::kPaste, 3, body.size()});
         rx.handle(proto::Entry{501, 0, proto::kind::kDir, 0, 0, bytesOf("dirA")});
         rx.handle(proto::Entry{501, 1, proto::kind::kFile, body.size(), 1700000000, bytesOf("dirA/hello.txt")});
         auto acc = rx.handle(proto::Entry{501, 2, proto::kind::kFile, 0, 1700000000, bytesOf("empty.txt")});
-        CHECK(acc.send.size() == 1 && std::get<proto::Reply>(acc.send[0]).status == proto::status::kOk);
+        CHECK(replyStatusOf(acc) == proto::status::kOk);
 
         rx.handle(proto::Data{501, 1, 0, body});
         rx.handle(proto::FileEnd{501, 1, sha256Of(body)});
@@ -745,13 +766,13 @@ void testUploadLifecycleAndTakeover() {
         rx.handle(proto::Data{503, 0, 0, body});
         std::vector<uint8_t> badSha(32, 0xAA);
         auto res = rx.handle(proto::FileEnd{503, 0, badSha});
-        CHECK(res.send.size() == 1 && std::get<proto::Result>(res.send[0]).status == proto::status::kFailed);
+        CHECK(resultStatusOf(res) == proto::status::kFailed);
         // Cancelled upload cleans up and drains stale DATA without closing session.
         rx.handle(proto::Offer{504, proto::purpose::kPaste, 1, 10});
         rx.handle(proto::Entry{504, 0, proto::kind::kFile, 10, 0, bytesOf("cancel.txt")});
         rx.handle(proto::Data{504, 0, 0, bytesOf("12345")});
         auto cres = rx.handle(proto::Cancel{504, proto::status::kCancelled});
-        CHECK(cres.send.size() == 1 && std::get<proto::Result>(cres.send[0]).status == proto::status::kCancelled);
+        CHECK(resultStatusOf(cres) == proto::status::kCancelled);
         auto drain = rx.handle(proto::Data{504, 0, 5, bytesOf("67890")});
         CHECK(drain.closeReason.empty() && drain.send.empty());
     }
@@ -995,7 +1016,7 @@ void testLoopbackAllChannels() {
                         const auto* hello = dec ? std::get_if<proto::Hello>(&*dec) : nullptr;
                         if (hello && hello->proto >= 1) {
                             runFileSession(c, ac, *ok, life, hello->caps, ctx, clip, coord, tracker, pushBroker, stats,
-                                           [&] { return running.load(); }, {}, rxCfg, 20);
+                                           [&] { return running.load(); }, diagLog, rxCfg, 20);
                         }
                     }
                 } else {
@@ -1127,33 +1148,36 @@ void testLoopbackAllChannels() {
         std::vector<proto::Entry> entries;
         CHECK(recvMrc1(fs, hdr, pl));
         const auto entMsg = proto::decode(hdr.type, pl);
-        CHECK(entMsg && std::holds_alternative<proto::Entry>(*entMsg));
-        entries.push_back(std::get<proto::Entry>(*entMsg));
+        const auto* entPtr = entMsg ? std::get_if<proto::Entry>(&*entMsg) : nullptr;
+        CHECK(entPtr != nullptr);
+        if (offer && entPtr) {
+            entries.push_back(*entPtr);
 
-        // Verify manifest directly with the viewer's own buildManifest()!
-        jl::filepull::Manifest vm;
-        CHECK(jl::filepull::buildManifest(*offer, entries, vm).empty());
-        CHECK(vm.files == 1 && vm.total == fileBody.size() && vm.items[0].rel == L"note.txt");
+            // Verify manifest directly with the viewer's own buildManifest()!
+            jl::filepull::Manifest vm;
+            CHECK(jl::filepull::buildManifest(*offer, entries, vm).empty());
+            CHECK(vm.files == 1 && vm.total == fileBody.size() && vm.items[0].rel == L"note.txt");
 
-        // Pull bytes via REQUEST.
-        const auto reqPkt = proto::encode(proto::Request{offer->transfer, 0, 0, uint32_t(fileBody.size())});
-        CHECK(reqPkt && sendMrc1(fs, proto::type::kRequest, *reqPkt));
-        CHECK(recvMrc1(fs, hdr, pl));
-        const auto dMsg = proto::decode(hdr.type, pl);
-        const auto* data = dMsg ? std::get_if<proto::Data>(&*dMsg) : nullptr;
-        CHECK(data && std::string(data->bytes.begin(), data->bytes.end()) == fileBody);
-        CHECK(recvMrc1(fs, hdr, pl));
-        const auto feMsg = proto::decode(hdr.type, pl);
-        const auto* fe = feMsg ? std::get_if<proto::FileEnd>(&*feMsg) : nullptr;
-        CHECK(fe && fe->sha256 == sha256Of(bytesOf(fileBody)));
+            // Pull bytes via REQUEST.
+            const auto reqPkt = proto::encode(proto::Request{offer->transfer, 0, 0, uint32_t(fileBody.size())});
+            CHECK(reqPkt && sendMrc1(fs, proto::type::kRequest, *reqPkt));
+            CHECK(recvMrc1(fs, hdr, pl));
+            const auto dMsg = proto::decode(hdr.type, pl);
+            const auto* data = dMsg ? std::get_if<proto::Data>(&*dMsg) : nullptr;
+            CHECK(data && std::string(data->bytes.begin(), data->bytes.end()) == fileBody);
+            CHECK(recvMrc1(fs, hdr, pl));
+            const auto feMsg = proto::decode(hdr.type, pl);
+            const auto* fe = feMsg ? std::get_if<proto::FileEnd>(&*feMsg) : nullptr;
+            CHECK(fe && fe->sha256 == sha256Of(bytesOf(fileBody)));
 
-        // Mutate (grow) file on disk -> second REQUEST must be refused!
-        CHECK(writeTextFile(annDir + L"\\note.txt", fileBody + "EXTRA"));
-        CHECK(sendMrc1(fs, proto::type::kRequest, *reqPkt));
-        CHECK(recvMrc1(fs, hdr, pl));
-        const auto failMsg = proto::decode(hdr.type, pl);
-        const auto* failRep = failMsg ? std::get_if<proto::Reply>(&*failMsg) : nullptr;
-        CHECK(failRep && failRep->status == proto::status::kFailed);
+            // Mutate (grow) file on disk -> second REQUEST must be refused!
+            CHECK(writeTextFile(annDir + L"\\note.txt", fileBody + "EXTRA"));
+            CHECK(sendMrc1(fs, proto::type::kRequest, *reqPkt));
+            CHECK(recvMrc1(fs, hdr, pl));
+            const auto failMsg = proto::decode(hdr.type, pl);
+            const auto* failRep = failMsg ? std::get_if<proto::Reply>(&*failMsg) : nullptr;
+            CHECK(failRep && failRep->status == proto::status::kFailed);
+        }
 
         // Host right-click Send to named pipe -> PushBroker -> PushSender -> viewer's real PushReceiver!
         const std::wstring pushSrc1 = root + L"\\push-src-1.txt";
@@ -1281,6 +1305,8 @@ void testLoopbackAllChannels() {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
@@ -1291,5 +1317,6 @@ int main() {
 
     WSACleanup();
     std::printf("host_file_test: %d passed, %d failed\n", gPass, gFail);
+    std::fflush(stdout);
     return gFail == 0 ? 0 : 1;
 }
