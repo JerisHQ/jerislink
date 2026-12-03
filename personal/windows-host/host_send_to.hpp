@@ -1006,8 +1006,8 @@ inline HostReply sendHostItems(const std::wstring& pipeName, const std::vector<s
     if (prep != HostReply::Started || !localJob) return prep;
 
     std::vector<ClientHandleItem> reqItems;
-    reqItems.reserve(localJob->files.size());
-    for (const auto& f : localJob->files) {
+    reqItems.reserve(localJob->files().size());
+    for (const auto& f : localJob->files()) {
         reqItems.push_back({uint64_t(reinterpret_cast<uintptr_t>(f.handle)), std::string(f.name.begin(), f.name.end())});
     }
     const auto req = encodeHandleRequest(reqItems);

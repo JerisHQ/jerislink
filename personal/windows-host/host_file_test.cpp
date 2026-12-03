@@ -2393,11 +2393,11 @@ int runPipeServerChild(const std::wstring& pipeName, const std::wstring& readyEv
             std::shared_ptr<filexfer::PushJob> job;
             const auto prep = jlh::sendto::preparePushJobFromClientHandles(devCtx, clientPid, paths.userSid,
                                                                            paths.sessionId, items, job);
-            if (prep != jlh::sendto::HostReply::Started || !job || job->files.empty()) return prep;
-            std::string body(size_t(job->files[0].size), '\0');
+            if (prep != jlh::sendto::HostReply::Started || !job || job->files().empty()) return prep;
+            std::string body(size_t(job->files()[0].size), '\0');
             DWORD got = 0;
             if (!body.empty() &&
-                (!ReadFile(job->files[0].handle, body.data(), DWORD(body.size()), &got, nullptr) ||
+                (!ReadFile(job->files()[0].handle, body.data(), DWORD(body.size()), &got, nullptr) ||
                  got != body.size())) {
                 return jlh::sendto::HostReply::Failed;
             }
