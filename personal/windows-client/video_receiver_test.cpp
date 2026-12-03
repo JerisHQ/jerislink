@@ -10,8 +10,11 @@
 // 3. ABR v1: report layout, arrival slope, controller rules, and the same
 //    simulation with a bottleneck link (drop-tail queue, capacity that drops
 //    for a while) run with ABR off and on.
+// 4. The 0x42 report's rtt_ms from the ping RTT (PingRtt), and a recovery
+//    run against the H6 Windows host's rule for a 30 fps host.
 #include "abr.hpp"
 #include "present_scheduler.hpp"
+#include "udp_plan.hpp"
 #include "video_receiver.hpp"
 
 #include <algorithm>
@@ -1835,6 +1838,271 @@ static void testPresentLoopOldVsNew() {
     CHECK(newR.presented * 100 >= newR.decoded * 45);
 }
 
+// 4. The 0x42 report's rtt_ms (offset 27, 0 = unknown) from the viewer's
+//    ping RTT (PingRtt): Pepper's H6 r2 review, items 1 and 2.
+static void testPingRttReport() {
+    PingRtt p;
+    CHECK(!p.fresh(0) && p.reportMs(0) == 0 && p.reportMs(5'000'000) == 0);  // no echo yet: unknown
+    // Item 1: a fresh RTT under 0.5 ms is a measurement, never unknown.
+    p.onEcho(1'000'000, 0.4);
+    CHECK(p.fresh(1'000'000) && p.reportMs(1'000'000) == 1 && p.reportMs(1'250'000) == 1);
+    PingRtt zero;
+    zero.onEcho(1'000'000, 0.0);
+    CHECK(zero.reportMs(1'000'000) == 1);
+    // From 1 ms up it rounds half up, as before.
+    const struct { double ms; uint16_t want; } cases[] = {
+        {0.001, 1}, {0.49, 1}, {0.5, 1}, {1.0, 1}, {1.49, 1}, {1.5, 2}, {20.0, 20},
+        {20.49, 20}, {20.5, 21}, {65534.4, 65534}, {65535.0, 65535}, {70000.0, 65535}};
+    for (const auto& c : cases) {
+        PingRtt q;
+        q.onEcho(0, c.ms);
+        CHECK(q.reportMs(0) == c.want);
+    }
+    // Item 2: no echo for over 2.5 s: the last value is no evidence, unknown.
+    PingRtt s;
+    s.onEcho(1'000'000, 20.0);
+    CHECK(s.reportMs(1'000'000 + PingRtt::kFreshUs) == 20);      // at the limit: fresh
+    CHECK(s.reportMs(1'000'000 + PingRtt::kFreshUs + 1) == 0);   // past it: unknown
+    CHECK(!s.fresh(60'000'000) && s.reportMs(60'000'000) == 0);
+    CHECK(s.smoothedMs() == 20.0 && s.echoes() == 1);            // the NACK hold keeps it
+    // A new echo: fresh again; the smoothing carries on (20 + (28 - 20) / 8).
+    s.onEcho(60'000'000, 28.0);
+    CHECK(s.reportMs(60'000'000) == 21 && s.reportMs(62'500'000) == 21 && s.echoes() == 2);
+    CHECK(s.reportMs(62'500'001) == 0);                          // freshness runs from the newest echo
+    // One lost ping or echo (a 2 s gap, plus jitter) never reads stale; two in a row do.
+    PingRtt g;
+    uint64_t zeros = 0;
+    for (uint64_t t = 0; t <= 20'000'000; t += 250'000) {
+        const uint64_t k = t / 1'000'000;
+        if (t % 1'000'000 == 0 && k % 3 != 1) g.onEcho(t + 300'000, 15.0);  // every third echo lost
+        if (g.echoes() > 0 && g.reportMs(t + 300'000) == 0) ++zeros;
+    }
+    CHECK(zeros == 0);
+    PingRtt two;
+    two.onEcho(0, 15.0);
+    two.onEcho(1'000'000, 15.0);
+    CHECK(two.reportMs(3'400'000) == 15 && two.reportMs(4'000'000) == 0);  // echoes 2 and 3 lost
+}
+
+// The H6 Windows host's ABR rule for a host under 35 fps, copied from
+// windows-host/host_netq.hpp at H6 r2 (1a54a1c: RttTrend, AbrHost::onReport),
+// which is not on this branch: the viewer measures its arrival slope against
+// its own 60 fps, so at the host's 30 fps every report's slope is unknown,
+// and the host reads the viewer's rtt_ms over the last 4 s instead (flat =
+// clear, rising = delay, falling and unknown = unknown). The host's own echo
+// freshness (a ping of this session echoed in the last 2.5 s) is kept too.
+namespace h6host {
+class RttTrend {
+public:
+    static constexpr uint64_t kWindowMs = 4000;
+    static constexpr uint64_t kMinSpanMs = 3000;
+    static constexpr uint64_t kPingFreshMs = 2500;
+    static constexpr int kFlatRiseMs = 2;
+    static constexpr int kNotClear01Ms = 11;
+    enum class State { Unknown, Flat, Rising, Falling };
+    struct Reading {
+        State state = State::Unknown;
+        int riseMs = 0, slope01Ms = 0;
+        SlopeEstimate estimate() const {
+            if (state == State::Flat) return {false, 0, true};
+            if (state == State::Rising) return {true, slope01Ms, false};
+            return {};
+        }
+    };
+    Reading onReport(uint64_t nowMs, uint16_t rttMs, bool pingFresh) {
+        if (rttMs == 0 || !pingFresh || (!h_.empty() && nowMs < h_.back().first)) {
+            h_.clear();
+            return {};
+        }
+        h_.emplace_back(nowMs, int(rttMs));
+        while (nowMs - h_.front().first > kWindowMs) h_.pop_front();
+        const uint64_t span = nowMs - h_.front().first;
+        if (span < kMinSpanMs) return {};
+        int lowest = h_.front().second, highest = lowest;
+        for (const auto& s : h_) {
+            lowest = std::min(lowest, s.second);
+            highest = std::max(highest, s.second);
+        }
+        Reading r;
+        r.riseMs = int(rttMs) - lowest;
+        if (r.riseMs <= kFlatRiseMs) {
+            r.state = highest - lowest <= kFlatRiseMs ? State::Flat : State::Falling;
+            return r;
+        }
+        r.state = State::Rising;
+        const int64_t slope = (int64_t(r.riseMs) * 10 * int64_t(kReceiverReportIntervalMs) + int64_t(span / 2)) /
+                              int64_t(span);
+        r.slope01Ms = int(std::clamp<int64_t>(slope, kNotClear01Ms, 32767));
+        return r;
+    }
+
+private:
+    std::deque<std::pair<uint64_t, int>> h_;
+};
+
+// AbrHost::onReport for a slow host when the viewer's slope is unknown.
+struct SlowHost {
+    AbrController ctl{18000};
+    RttTrend trend;
+    bool havePing = false;
+    uint64_t pingMs = 0;
+    void notePing(uint64_t nowMs) { havePing = true; pingMs = nowMs; }
+    bool onReport(uint64_t nowMs, const ReceiverReport& r, AbrChange& out) {
+        const bool pingFresh = havePing && (nowMs < pingMs || nowMs - pingMs <= RttTrend::kPingFreshMs);
+        const SlopeEstimate e = trend.onReport(nowMs, r.rttMs, pingFresh).estimate();
+        AbrInput i;
+        i.nowMs = nowMs;
+        i.expected = r.expected;
+        i.lostRaw = r.lostRaw;
+        i.lostAfterNack = r.lostAfterNack;
+        i.slopeValid = e.valid;
+        i.slope01Ms = e.slope01Ms;
+        i.slopeFlat = e.flat;
+        return ctl.onReport(i, out);
+    }
+};
+}  // namespace h6host
+
+struct RttRecovery {
+    uint64_t downs = 0, ups = 0, upsBeforeResume = 0;
+    uint32_t lowest = 0, final = 0;
+    int64_t backAtCeilingMs = -1;  // first report time at 18000 after the step down
+    uint64_t zeroReports = 0, reports = 0;
+    std::vector<uint16_t> rtt;     // rtt_ms of every report
+};
+
+// A 30 fps host, the viewer pinging every second, a report every 250 ms
+// (75 packets each); one report at lossAtMs has 5 lost after NACK (6.7%),
+// a step down to 14.4 Mbit/s. echoed(k): ping k's echo reaches the viewer
+// (the host gets every ping and echoes it). report(ping, nowUs): rtt_ms.
+// pings false: the viewer sends none. nack false: the lossy report has the
+// same 5 lost before and after NACK.
+template <class Echoed, class Report>
+static RttRecovery runRttRecovery(double linkRttMs, uint64_t endMs, uint64_t lossAtMs, uint64_t resumeMs,
+                                  Echoed&& echoed, Report&& report, bool pings = true, bool nack = true) {
+    RttRecovery out;
+    h6host::SlowHost host;
+    PingRtt ping;
+    out.lowest = host.ctl.current();
+    uint64_t k = 0;  // next ping
+    for (uint64_t t = 250; t <= endMs; t += 250) {
+        const uint64_t nowUs = t * 1000;
+        for (; pings; ++k) {  // pings sent at 100 ms + k s; host half-way, echo after the full RTT
+            const uint64_t sentUs = 100'000 + k * 1'000'000;
+            const uint64_t echoUs = sentUs + uint64_t(linkRttMs * 1000.0);
+            if (echoUs > nowUs) break;
+            host.notePing((sentUs + uint64_t(linkRttMs * 500.0)) / 1000);
+            if (echoed(k)) ping.onEcho(echoUs, double(echoUs - sentUs) / 1000.0);
+        }
+        ReceiverReport r;
+        r.windowMs = 250;
+        r.expected = 75;
+        if (t == lossAtMs) { r.lostRaw = nack ? 8 : 5; r.lostAfterNack = 5; }
+        r.rttMs = report(ping, nowUs);
+        out.rtt.push_back(r.rttMs);
+        ++out.reports;
+        if (r.rttMs == 0) ++out.zeroReports;
+        AbrChange ch;
+        if (host.onReport(t, r, ch)) {
+            if (ch.toKbps < ch.fromKbps) ++out.downs;
+            else {
+                ++out.ups;
+                if (t < resumeMs) ++out.upsBeforeResume;
+            }
+        }
+        out.lowest = std::min(out.lowest, host.ctl.current());
+        if (t > lossAtMs && out.backAtCeilingMs < 0 && host.ctl.current() == 18000) out.backAtCeilingMs = int64_t(t);
+    }
+    out.final = host.ctl.current();
+    return out;
+}
+
+static void testRttReportRecovery() {
+    const auto fixed = [](const PingRtt& p, uint64_t nowUs) { return p.reportMs(nowUs); };
+    // The viewer before this change (viewer.cpp at 13d5b4f): the smoothed RTT
+    // rounded, kept after echoes stop, 0 only before the first echo.
+    const auto before = [](const PingRtt& p, uint64_t) {
+        return uint16_t(std::min(65535.0, p.smoothedMs() + 0.5));
+    };
+    const auto all = [](uint64_t) { return true; };
+    const uint64_t never = ~uint64_t(0);
+    {   // Item 1: a 0.4 ms link (same machine, fast LAN).
+        const auto now = runRttRecovery(0.4, 40000, 10000, never, all, fixed);
+        const auto old = runRttRecovery(0.4, 40000, 10000, never, all, before);
+        std::printf("rtt 0.4 ms link: fixed downs=%llu ups=%llu final=%u back_at=%lld ms | before downs=%llu ups=%llu final=%u\n",
+                    (unsigned long long)now.downs, (unsigned long long)now.ups, now.final, (long long)now.backAtCeilingMs,
+                    (unsigned long long)old.downs, (unsigned long long)old.ups, old.final);
+        CHECK(now.downs == 1 && now.lowest == 14400);
+        CHECK(now.final == 18000 && now.ups == 4);
+        CHECK(now.backAtCeilingMs > 10000 && now.backAtCeilingMs <= 20000);  // back within 10 s
+        CHECK(now.zeroReports == 0);                                         // first echo at 100.4 ms
+        CHECK(old.downs == 1 && old.ups == 0 && old.final == 14400);         // the bug: never climbs
+        CHECK(old.zeroReports == old.reports);
+    }
+    {   // Item 2: a 20 ms link where only the first echo reaches the viewer
+        // (the host gets and echoes every ping).
+        const auto first = [](uint64_t k) { return k == 0; };
+        const auto now = runRttRecovery(20.0, 60000, 10000, never, first, fixed);
+        const auto old = runRttRecovery(20.0, 60000, 10000, never, first, before);
+        std::printf("rtt only first echo: fixed downs=%llu ups=%llu final=%u zero_reports=%llu/%llu | before ups=%llu final=%u\n",
+                    (unsigned long long)now.downs, (unsigned long long)now.ups, now.final,
+                    (unsigned long long)now.zeroReports, (unsigned long long)now.reports,
+                    (unsigned long long)old.ups, old.final);
+        CHECK(now.downs == 1 && now.ups == 0 && now.final == 14400);
+        CHECK(now.zeroReports == now.reports - 10);  // 20 ms from 250 to 2500 ms, then unknown
+        CHECK(old.downs == 1 && old.ups == 4 && old.final == 18000);  // the bug: climbs on a stale RTT
+    }
+    {   // A new echo makes the report fresh again: echoes 1..29 lost, then all.
+        const auto gap = [](uint64_t k) { return k == 0 || k >= 30; };
+        const auto now = runRttRecovery(20.0, 50000, 10000, 30100, gap, fixed);
+        std::printf("rtt echoes back at 30.1 s: ups=%llu (before resume %llu) final=%u back_at=%lld ms\n",
+                    (unsigned long long)now.ups, (unsigned long long)now.upsBeforeResume, now.final,
+                    (long long)now.backAtCeilingMs);
+        CHECK(now.downs == 1 && now.upsBeforeResume == 0);
+        CHECK(now.final == 18000 && now.ups == 4);
+        CHECK(now.backAtCeilingMs > 36000 && now.backAtCeilingMs <= 42000);  // 3 s history + 3 s clear first
+        CHECK(now.rtt[30100 / 250] == 20);                                    // the first report after it
+    }
+    {   // A normal path (20 ms, every echo, or every third lost): the report is
+        // the same as before, and the host climbs back.
+        const auto third = [](uint64_t k) { return k % 3 != 1; };
+        for (int lossy = 0; lossy < 2; ++lossy) {
+            const auto now = lossy ? runRttRecovery(20.0, 40000, 10000, never, third, fixed)
+                                   : runRttRecovery(20.0, 40000, 10000, never, all, fixed);
+            const auto old = lossy ? runRttRecovery(20.0, 40000, 10000, never, third, before)
+                                   : runRttRecovery(20.0, 40000, 10000, never, all, before);
+            CHECK(now.rtt == old.rtt);
+            CHECK(now.final == 18000 && now.ups == 4 && now.zeroReports == 0);
+        }
+    }
+}
+
+// Viewer RTT r2 (Pepper's r1 review): ABR on, NACK off (a host run with
+// --nack off). Whether the viewer pings at all comes from udp_plan.hpp, as
+// in viewer.cpp; before r2 it pinged only for a NACK host or a read-only view.
+static void testAbrWithoutNackRecovery() {
+    const auto plan = jl::viewer::udpPlan(true, "udp", /*hostSupportsNack=*/false, false, false, /*abrReports=*/true);
+    const auto oldHost = jl::viewer::udpPlan(true, "udp", false, false, false, false);
+    CHECK(plan.channel && plan.keepAlive);
+    CHECK(!oldHost.keepAlive);  // no NACK, no ABR: still no ping
+    const auto fixed = [](const PingRtt& p, uint64_t nowUs) { return p.reportMs(nowUs); };
+    const auto all = [](uint64_t) { return true; };
+    const uint64_t never = ~uint64_t(0);
+    const auto now = runRttRecovery(20.0, 40000, 10000, never, all, fixed, plan.keepAlive, false);
+    const auto silent = runRttRecovery(20.0, 40000, 10000, never, all, fixed, false, false);
+    std::printf("rtt abr on, nack off: pings=%s downs=%llu ups=%llu lowest=%u final=%u back_at=%lld ms "
+                "zero_reports=%llu/%llu | no pings: ups=%llu final=%u\n",
+                plan.keepAlive ? "on" : "off", (unsigned long long)now.downs, (unsigned long long)now.ups, now.lowest,
+                now.final, (long long)now.backAtCeilingMs, (unsigned long long)now.zeroReports,
+                (unsigned long long)now.reports, (unsigned long long)silent.ups, silent.final);
+    CHECK(now.downs == 1 && now.lowest == 14400);
+    CHECK(now.final == 18000 && now.ups == 4);
+    CHECK(now.backAtCeilingMs > 10000 && now.backAtCeilingMs <= 20000);  // back within 10 s
+    CHECK(now.zeroReports == 0);
+    CHECK(silent.downs == 1 && silent.ups == 0 && silent.final == 14400);  // the bug: never climbs
+    CHECK(silent.zeroReports == silent.reports);
+}
+
 int main() {
     testStrictWithoutNack();
     testCaptureTime();
@@ -1865,6 +2133,9 @@ int main() {
     testAbrUnknownSlopeNeverClear();
     testSlopeDriftBound();
     testCaptureRestartCadence();
+    testPingRttReport();
+    testRttReportRecovery();
+    testAbrWithoutNackRecovery();
     testPresentStillDrawingKeepsFrame();
     testPresentLatestFrameWins();
     testPresentLatencyGate();

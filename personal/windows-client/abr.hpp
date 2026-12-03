@@ -77,6 +77,55 @@ inline int16_t abrSlopeTo01Ms(double ms) {
     return int16_t(v < 0 ? v - 0.5 : v + 0.5);
 }
 
+// The viewer's ping RTT: MRM1 0x43 every second, the host's 0x44 echo; the
+// RTT is smoothed by 1/8 an echo, starting at the first. reportMs() is what
+// goes in the 0x42 report's rtt_ms (offset 27, whole ms, 0 = unknown):
+//   - 0 before the first echo.
+//   - 0 when the newest echo came more than kFreshUs ago: the smoothed value
+//     then says nothing about the path now. Without this, a viewer whose
+//     echoes stopped kept sending its last RTT, which a Windows host under
+//     35 fps reads as flat, so clear, and climbs on (H6 host: RttTrend in
+//     windows-host/host_netq.hpp).
+//   - else the smoothed RTT rounded, and at least 1: a real RTT under 0.5 ms
+//     (same machine, fast LAN) rounded to 0 read as unknown, so that host
+//     never climbed back after a step down.
+// kFreshUs: an echo a second when the path is fine, so a gap past 1 s plus
+// jitter is one lost ping or echo, and past 2 s two in a row. 2.5 s lets one
+// go missing, as the host's own echo freshness (RttTrend::kPingFreshMs). It
+// is under RttTrend's 3 s minimum history, so a stale run alone can never
+// make a reading; the first 0 clears that history, and a reading needs 3 s
+// of fresh echoes again. A stale tail can stretch the flat reading it
+// follows by at most 2.5 s. The NACK hold (VideoReceiver::setRttMs) keeps
+// the last smoothed value: it is the best guess for a resend's round trip.
+class PingRtt {
+public:
+    static constexpr uint64_t kFreshUs = 2'500'000;
+
+    void onEcho(uint64_t nowUs, double rttMs) {
+        last_ = rttMs;
+        max_ = std::max(max_, rttMs);
+        ewma_ = echoes_ == 0 ? rttMs : ewma_ + (rttMs - ewma_) / 8.0;
+        ++echoes_;
+        lastEchoUs_ = nowUs;
+    }
+    bool fresh(uint64_t nowUs) const {
+        return echoes_ > 0 && (nowUs < lastEchoUs_ || nowUs - lastEchoUs_ <= kFreshUs);
+    }
+    uint16_t reportMs(uint64_t nowUs) const {
+        if (!fresh(nowUs)) return 0;
+        return uint16_t(std::clamp(ewma_ + 0.5, 1.0, 65535.0));
+    }
+
+    double smoothedMs() const { return ewma_; }
+    double maxMs() const { return max_; }
+    double lastMs() const { return last_; }
+    uint64_t echoes() const { return echoes_; }
+
+private:
+    double ewma_ = 0.0, max_ = 0.0, last_ = 0.0;
+    uint64_t echoes_ = 0, lastEchoUs_ = 0;
+};
+
 // Arrival-delay slope (D4 A: no host timestamp). For each new frame id the
 // first original packet's arrival time is taken; for consecutive frame ids
 // the gap minus the nominal frame interval T is the change in one-way delay.

@@ -17,6 +17,12 @@ struct EncoderConfig {
     int fps = 30;
     int bitrateMbps = 25;
     int gopFrames = 30;
+    // H6: the bitrate in kbit/s (ABR, less the audio reserve); 0 uses
+    // bitrateMbps.
+    int bitrateKbps = 0;
+    uint32_t bps() const {
+        return bitrateKbps > 0 ? uint32_t(bitrateKbps) * 1000U : uint32_t(bitrateMbps) * 1'000'000U;
+    }
 };
 
 class MfH264Encoder {
@@ -41,6 +47,12 @@ public:
     // empty or the encoder gave none.
     bool encode(const uint8_t* nv12, int64_t timestamp100ns, bool forceKeyframe, std::vector<uint8_t>& out,
                 bool& keyFrame, std::string& error, int64_t* outputTime100ns = nullptr);
+
+    // H6 (ABR): a new CBR rate on the open encoder, from the next frame on,
+    // with no IDR (CODECAPI_AVEncCommonMeanBitRate may change while
+    // encoding, Windows 8 and later). False with `error` when the encoder
+    // refused it; it keeps the rate it had.
+    bool setBitrateKbps(int kbps, std::string& error);
 
 private:
     struct Impl;

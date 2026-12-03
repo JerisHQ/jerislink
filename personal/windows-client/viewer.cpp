@@ -269,7 +269,6 @@ public:
     uint64_t audioRequestsSent() const { return audioRequestsSent_; }
     uint64_t audioRequestDrops() const { return audioRequestDrops_; }
 
-    // Smoothed RTT from 0x44 echoes (EWMA 1/8), 0 until the first echo.
     // MRM1 0x42 receiver report (ABR), only when the host set ACK flag 0x40.
     bool sendReceiverReport(const jl::ReceiverReport& r) {
         if (s_ == INVALID_SOCKET) return false;
@@ -282,11 +281,15 @@ public:
     uint64_t reportSent() const { return reportSent_; }
     uint64_t reportDrops() const { return reportDrops_; }
 
-    double rttMs() const { return rttEwmaMs_; }
-    double rttMaxMs() const { return rttMaxMs_; }
-    double rttLastMs() const { return rttLastMs_; }
+    // Smoothed RTT from 0x44 echoes (EWMA 1/8), 0 until the first echo.
+    double rttMs() const { return rtt_.smoothedMs(); }
+    double rttMaxMs() const { return rtt_.maxMs(); }
+    double rttLastMs() const { return rtt_.lastMs(); }
+    // rtt_ms for the 0x42 report: 0 = unknown (no echo yet, or none for
+    // 2.5 s), else at least 1 (jl::PingRtt).
+    uint16_t rttReportMs() const { return rtt_.reportMs(nowUs()); }
     uint64_t pingSent() const { return pingSent_; }
-    uint64_t pongRx() const { return pongRx_; }
+    uint64_t pongRx() const { return rtt_.echoes(); }
     uint64_t nackSent() const { return nackSent_; }
     uint64_t nackDrops() const { return nackDrops_; }
 
@@ -323,13 +326,8 @@ public:
                 uint64_t sentUs = 0;
                 for (int i = 0; i < 8; ++i) sentUs = (sentUs << 8) | p[10 + i];
                 const uint64_t now = nowUs();
-                if (sentUs <= now && now - sentUs < 10'000'000) {
-                    const double rtt = double(now - sentUs) / 1000.0;
-                    rttLastMs_ = rtt;
-                    rttMaxMs_ = std::max(rttMaxMs_, rtt);
-                    rttEwmaMs_ = pongRx_ == 0 ? rtt : rttEwmaMs_ + (rtt - rttEwmaMs_) / 8.0;
-                    ++pongRx_;
-                }
+                if (sentUs <= now && now - sentUs < 10'000'000)
+                    rtt_.onEcho(now, double(now - sentUs) / 1000.0);
                 continue;
             }
             if (peer.sin_addr.s_addr != remote_.sin_addr.s_addr ||
@@ -404,10 +402,7 @@ private:
     uint64_t reportSent_ = 0;
     uint64_t reportDrops_ = 0;
     uint64_t pingSent_ = 0;
-    uint64_t pongRx_ = 0;
-    double rttEwmaMs_ = 0.0;
-    double rttMaxMs_ = 0.0;
-    double rttLastMs_ = 0.0;
+    jl::PingRtt rtt_;
 };
 
 static std::atomic<bool> gWindowClosed{false};  // read by the video thread too
@@ -6452,7 +6447,7 @@ static int appMain(int argc, char** argv) {
         // r3 (Pepper's r2 review, item 2): a read-only view (--no-control)
         // opens the MRM1 channel too, for the keep-alive, keyframe requests,
         // NACKs and the audio request; only its pointer moves are off.
-        const jl::viewer::UdpPlan chanPlan = jl::viewer::udpPlan(o.controlEnabled, o.mouseMoveTransport, false, false, false);
+        const jl::viewer::UdpPlan chanPlan = jl::viewer::udpPlan(o.controlEnabled, o.mouseMoveTransport, false, false, false, false);
         if (chanPlan.channel) {
             mouseMoveUdp = std::make_unique<MouseMoveUdpChannel>(o.bindIp, o.sourceIp, o.mouseUdpPort);
             mouseMoveUdp->setInputEnabled(chanPlan.input);
@@ -6587,9 +6582,10 @@ static int appMain(int argc, char** argv) {
         // Audio: the host said it can (ACK flag 0x80) and the MRM1 channel is
         // up. The player has its own socket and threads; the loop below only
         // repeats the MRM1 0x45 request naming that socket's port every second.
-        // r3 (item 2): also in a read-only view (udp_plan.hpp).
+        // r3 (item 2): also in a read-only view (udp_plan.hpp). The ping runs
+        // whenever ABR reports do, even with NACK off (viewer RTT r2).
         jl::viewer::UdpPlan mrm1Plan = jl::viewer::udpPlan(o.controlEnabled, o.mouseMoveTransport, hostSupportsNack,
-                                                           o.audio == "on", hostSupportsAudio);
+                                                           o.audio == "on", hostSupportsAudio, abrEnabled);
         // A/V sync (2026-11-30, av_sync.hpp): every 250 ms the decode and
         // playout samples go to the controller; every 2 s it may move the
         // extra audio delay. --av-sync off: measured and logged only. The
@@ -6752,6 +6748,8 @@ static int appMain(int argc, char** argv) {
         auto lastReport = start;
         uint64_t repLossExpected = 0, repLossRaw = 0, repLossAfter = 0;
         double lastSlopeMs = 0.0;
+        uint16_t lastRttReportMs = 0;   // rtt_ms of the last 0x42 report
+        uint64_t rttReportsStale = 0;   // 0x42 reports sent with rtt_ms 0 after an echo (stale)
 
         // Main loop work per iteration, up to its wait or its next packet
         // (a stall here delays input).
@@ -6799,7 +6797,8 @@ static int appMain(int argc, char** argv) {
         // session timer that runs while Windows holds a modal loop.
         auto sendKeepAlives = [&](std::chrono::steady_clock::time_point now) {
             // r3 (item 2): a read-only view pings even without NACK support;
-            // the ping keeps its presence up on the Mac.
+            // the ping keeps its presence up on the Mac. So does a viewer
+            // sending ABR reports: their rtt_ms comes from the echo.
             if (mrm1Plan.keepAlive && mouseMoveUdp && now - lastPing >= std::chrono::seconds(1)) {
                 mouseMoveUdp->sendPing();
                 lastPing = now;
@@ -6949,7 +6948,7 @@ static int appMain(int argc, char** argv) {
                                 // NACK stays as the start set it: the
                                 // receiver was built for that.
                                 mrm1Plan = jl::viewer::udpPlan(o.controlEnabled, o.mouseMoveTransport, hostSupportsNack,
-                                                               o.audio == "on", hostSupportsAudio);
+                                                               o.audio == "on", hostSupportsAudio, abrEnabled);
                                 if (mrm1Plan.audio) startAudio();
                                 else stopAudio();
                                 logLine(std::string("video.renegotiated codec=") + vc->codec +
@@ -7078,7 +7077,9 @@ static int appMain(int argc, char** argv) {
                 r.expected = clamp32(st.lossExpected - repLossExpected);
                 r.lostRaw = clamp32(st.lossRaw - repLossRaw);
                 r.lostAfterNack = clamp32(st.lossAfterNack - repLossAfter);
-                r.rttMs = uint16_t(std::min(65535.0, mouseMoveUdp->rttMs() + 0.5));
+                r.rttMs = mouseMoveUdp->rttReportMs();
+                if (r.rttMs == 0 && mouseMoveUdp->pongRx() > 0) ++rttReportsStale;
+                lastRttReportMs = r.rttMs;
                 mouseMoveUdp->sendReceiverReport(r);
                 repLossExpected = st.lossExpected;
                 repLossRaw = st.lossRaw;
@@ -7147,6 +7148,8 @@ static int appMain(int argc, char** argv) {
                      << " held_frames=" << receiver.heldFrames()
                      << " abr_reports_tx=" << (mouseMoveUdp ? mouseMoveUdp->reportSent() : 0)
                      << " delay_slope_ms=" << lastSlopeMs
+                     << " rtt_report_ms=" << lastRttReportMs
+                     << " rtt_report_stale=" << rttReportsStale
                      << std::setprecision(1)
                      << " video_queue_max=" << videoWorker.takeWindowMaxDepth()
                      << " video_queue_wait_ms_p95=" << jl::receiverPercentile(queueWaitWindowMs, 95)
@@ -7350,6 +7353,7 @@ static int appMain(int argc, char** argv) {
                 << " rtt_ms=" << (mouseMoveUdp ? mouseMoveUdp->rttMs() : 0.0)
                 << " rtt_max_ms=" << (mouseMoveUdp ? mouseMoveUdp->rttMaxMs() : 0.0)
                 << " rtt_samples=" << (mouseMoveUdp ? mouseMoveUdp->pongRx() : 0)
+                << " rtt_report_stale=" << rttReportsStale
                 << " connect_rtt_ms=" << gConnectionInfo.rttMs
                 << " stream_changes=" << video->streamChanges()
                 << " backpressure=" << video->inputBackpressure()

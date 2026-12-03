@@ -117,7 +117,7 @@ bool MfH264Encoder::open(const EncoderConfig& cfg, std::string& error) {
     // Rate control and GOP shape go in before the media types.
     ICodecAPI* api = impl_->api;
     setU32(api, CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
-    setU32(api, CODECAPI_AVEncCommonMeanBitRate, ULONG(cfg.bitrateMbps) * 1'000'000UL);
+    setU32(api, CODECAPI_AVEncCommonMeanBitRate, ULONG(cfg.bps()));
     setU32(api, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     setU32(api, CODECAPI_AVEncMPVGOPSize, ULONG(cfg.gopFrames));
     setBool(api, CODECAPI_AVLowLatencyMode, true);
@@ -128,7 +128,7 @@ bool MfH264Encoder::open(const EncoderConfig& cfg, std::string& error) {
     if (FAILED(h)) { error = hr("encoder.output_type_create", h); close(); return false; }
     out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    out->SetUINT32(MF_MT_AVG_BITRATE, UINT32(cfg.bitrateMbps) * 1'000'000U);
+    out->SetUINT32(MF_MT_AVG_BITRATE, UINT32(cfg.bps()));
     out->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
     MFSetAttributeSize(out, MF_MT_FRAME_SIZE, UINT32(cfg.width), UINT32(cfg.height));
@@ -272,6 +272,15 @@ bool MfH264Encoder::encode(const uint8_t* nv12, int64_t ts, bool forceKeyframe, 
     for (int t : types)
         if (t == 5) keyFrame = true;
     if (keyFrame) ensureParameterSets(outBytes, impl_->header);
+    return true;
+}
+
+bool MfH264Encoder::setBitrateKbps(int kbps, std::string& error) {
+    if (!isOpen() || !impl_->api) { error = "encoder.not_open"; return false; }
+    if (kbps <= 0) { error = "encoder.bad_bitrate"; return false; }
+    const HRESULT h = setU32(impl_->api, CODECAPI_AVEncCommonMeanBitRate, ULONG(kbps) * 1000UL);
+    if (FAILED(h)) { error = hr("encoder.set_bitrate", h); return false; }
+    cfg_.bitrateKbps = kbps;
     return true;
 }
 

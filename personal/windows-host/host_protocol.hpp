@@ -6,6 +6,7 @@
 // (VideoSettingsAck), the MRC1 input frames (ControlServer.isLegacyFirstHeader
 // lengths) and the MRM1 pointer, cursor and ping packets (MouseMoveUDPServer).
 // H2 adds MRC1 0x06 HOST_INFO (design D10), which only this host sends.
+// H6 adds the MRM1 0x41 NACK and 0x42 receiver report (the Mac's own).
 #pragma once
 
 #include <algorithm>
@@ -19,6 +20,10 @@
 #include <set>
 #include <string>
 #include <vector>
+
+// H6: the MRM1 0x42 receiver report and the ABR controller, shared with the
+// viewer (platform-free).
+#include "../windows-client/abr.hpp"
 
 namespace jlh {
 
@@ -326,6 +331,14 @@ constexpr uint8_t kViewerCapCaptureTime = 0x10;
 // when the viewer asks with MRM1 0x45. Only on an accepted VIDEO_CONFIG,
 // and not with --no-audio.
 constexpr uint8_t kAckFlagAudio = 0x80;
+// H6: ACK flags 0x20 and 0x40, as the macOS host sets them
+// (VideoSettingsController.swift): this host resends the packets a viewer
+// asks for with MRM1 0x41 NACK, and runs ABR on its MRM1 0x42 receiver
+// reports. Only on an accepted VIDEO_CONFIG, and not with --nack off or
+// --abr off. A viewer that sees neither never sends 0x41 or 0x42.
+constexpr uint8_t kAckFlagNack = 0x20;
+constexpr uint8_t kAckFlagAbr = 0x40;
+static_assert(kAckFlagAbr == jl::kAckFlagAbr, "the viewer reads ABR from the same bit");
 struct VideoConfigDecision {
     std::vector<uint8_t> ack;  // the 0x41 payload: 10 bytes, 11 when HOST_INFO follows
     bool accepted = false;
@@ -335,7 +348,7 @@ struct VideoConfigDecision {
     bool bitrateChanged = false;
 };
 inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int currentBitrateMbps, int width,
-                                             int height, bool audio = false) {
+                                             int height, bool audio = false, bool nack = false, bool abr = false) {
     VideoConfigDecision d;
     const bool shapeOk = n == 6 && p[0] == 1;
     const uint8_t codec = shapeOk ? p[1] : 0;
@@ -359,6 +372,8 @@ inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int cur
     if (codec == 2) flags |= 0x04;                 // asked for HEVC, got H.264
     const bool sized = width > 0 && height > 0 && width <= 0xFFFF && height <= 0xFFFF;
     if (sized) flags |= 0x08;
+    if (nack) flags |= kAckFlagNack;
+    if (abr) flags |= kAckFlagAbr;
     if (audio) flags |= kAckFlagAudio;
     ack(0, flags, selected, sized ? width : 0, sized ? height : 0);
     d.accepted = true;
@@ -1206,6 +1221,45 @@ inline int toAbsolute(int pixel, int origin, int size) {
 constexpr uint8_t kMrm1Pointer = 0x24, kMrm1Cursor = 0x31;
 constexpr uint8_t kMrm1KeyframeRequest = 0x40, kMrm1Ping = 0x43, kMrm1Pong = 0x44;
 constexpr uint8_t kMrm1AudioRequest = 0x45;
+// H6: NACK and receiver report (ABR), viewer -> host.
+constexpr uint8_t kMrm1Nack = 0x41, kMrm1ReceiverReport = 0x42;
+
+// One range of a MRM1 0x41 NACK: `count` packets from index `start`.
+// (0, 0xFFFF) asks for the whole frame (the viewer's strict recovery).
+struct NackRange {
+    uint16_t start = 0, count = 0;
+    bool wholeFrame() const { return start == 0 && count == 0xFFFF; }
+    bool operator==(const NackRange& o) const { return start == o.start && count == o.count; }
+};
+constexpr size_t kNackMaxRanges = 32;
+
+// MRM1 0x41 NACK, read as the macOS host reads it
+// (MouseMoveUDPServer.parseNack):
+//   0 "MRM1"  4 version 1  5 type 0x41  6 seq u32 BE
+//   10 frame id u64 BE  18 count u8 (1 to 32)
+//   19 count x (start u16 BE, len u16 BE)
+// The length must be exactly 19 + 4 x count and no range may be empty;
+// anything else is malformed.
+inline bool parseNack(const uint8_t* b, size_t n, uint64_t& frameId, std::vector<NackRange>& ranges) {
+    if (n < 19 || b[5] != kMrm1Nack) return false;
+    const size_t count = b[18];
+    if (count < 1 || count > kNackMaxRanges || n != 19 + 4 * count) return false;
+    uint64_t fid = 0;
+    for (size_t i = 10; i < 18; ++i) fid = fid << 8 | b[i];
+    std::vector<NackRange> r;
+    r.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        const uint8_t* o = b + 19 + 4 * k;
+        NackRange x;
+        x.start = uint16_t(uint16_t(o[0]) << 8 | o[1]);
+        x.count = uint16_t(uint16_t(o[2]) << 8 | o[3]);
+        if (x.count == 0) return false;
+        r.push_back(x);
+    }
+    frameId = fid;
+    ranges = std::move(r);
+    return true;
+}
 
 struct Mrm1Packet {
     uint8_t type = 0;
@@ -1213,12 +1267,17 @@ struct Mrm1Packet {
     uint16_t nx = 0, ny = 0;  // 0x24 only
     uint8_t audioFlags = 0;   // 0x45 only: 0x01 send audio, 0x02 Opus (audio_core.hpp)
     uint16_t audioPort = 0;   // 0x45 only: the viewer player socket's port
+    uint64_t nackFrameId = 0;           // 0x41 only
+    std::vector<NackRange> nackRanges;  // 0x41 only
+    jl::ReceiverReport report;          // 0x42 only
 };
 // Only the types this host handles, each at its exact length: 0x24 pointer
 // (14), 0x40 keyframe request (10), 0x43 ping (18), H4: 0x45 audio request
 // (13: flags u8, port u16 BE; as the Mac, a request to send with port 0 is
-// malformed and unknown flag bits are ignored). Anything else (NACK,
-// receiver report, junk) is dropped before it can touch host state.
+// malformed and unknown flag bits are ignored). H6: 0x41 NACK (parseNack)
+// and 0x42 receiver report (29 bytes or more, with the Mac's checks:
+// jl::decodeReceiverReport; trailing bytes ignored). Anything else is
+// dropped before it can touch host state.
 inline std::optional<Mrm1Packet> parseMrm1(const uint8_t* p, size_t n) {
     if (n < 10 || p[0] != 'M' || p[1] != 'R' || p[2] != 'M' || p[3] != '1' || p[4] != 1) return std::nullopt;
     Mrm1Packet m;
@@ -1237,6 +1296,14 @@ inline std::optional<Mrm1Packet> parseMrm1(const uint8_t* p, size_t n) {
         if (n != 14) return std::nullopt;
         m.nx = uint16_t((uint16_t(p[10]) << 8) | p[11]);
         m.ny = uint16_t((uint16_t(p[12]) << 8) | p[13]);
+        return m;
+    }
+    if (m.type == kMrm1Nack) {
+        if (!parseNack(p, n, m.nackFrameId, m.nackRanges)) return std::nullopt;
+        return m;
+    }
+    if (m.type == kMrm1ReceiverReport) {
+        if (!jl::decodeReceiverReport(p, n, m.report)) return std::nullopt;
         return m;
     }
     return std::nullopt;
