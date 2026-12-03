@@ -1041,7 +1041,7 @@ void testUploadLifecycleAndTakeover() {
             CHECK(gate.revocationEpoch() > ep0);
             // Policy revocation (voidAll) MUST also complete immediately while Thread 1 is hung!
             const uint64_t ep1 = gate.revocationEpoch();
-            broker.voidAll("policy_changed");
+            broker.voidAll(auth::CloseReason::Policy, true);
             CHECK(gate.revocationEpoch() > ep1);
             allowUnblock.set_value();
         });
