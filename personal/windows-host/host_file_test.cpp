@@ -2097,8 +2097,12 @@ void testLoopbackAllChannels() {
                     SID_AND_ATTRIBUTES disableSid{};
                     disableSid.Sid = adminSidBuf;
                     HANDLE restricted = nullptr;
-                    CHECK(CreateRestrictedToken(procTok, DISABLE_MAX_PRIVILEGE | LUA_TOKEN, 1, &disableSid, 0, nullptr,
-                                                0, nullptr, &restricted) &&
+                    // LUA_TOKEN (without DISABLE_MAX_PRIVILEGE) creates a genuine UAC
+                    // Medium-IL filtered token: strips admin privileges & marks
+                    // Administrators DENY_ONLY while preserving SeChangeNotifyPrivilege
+                    // so Windows DLL/loader initialization succeeds cleanly.
+                    CHECK(CreateRestrictedToken(procTok, LUA_TOKEN, 1, &disableSid, 0, nullptr, 0, nullptr,
+                                                &restricted) &&
                           restricted);
                     if (restricted) {
                         SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
@@ -2206,7 +2210,7 @@ void testLoopbackAllChannels() {
                         PROCESS_INFORMATION cliPi{};
                         const BOOL cliStarted =
                             CreateProcessAsUserW(restricted, protExe.c_str(), cliCmd.data(), nullptr, nullptr, FALSE,
-                                                 CREATE_NO_WINDOW, nullptr, nullptr, &cliSi, &cliPi);
+                                                 DETACHED_PROCESS, nullptr, nullptr, &cliSi, &cliPi);
                         if (!cliStarted) {
                             std::printf("  CreateProcessAsUserW failed err=%lu\n", (unsigned long)GetLastError());
                         }
