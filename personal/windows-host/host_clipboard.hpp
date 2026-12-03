@@ -32,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
@@ -65,7 +66,11 @@ public:
     template <class LiveFn, class ActionFn>
     bool commitIfLive(LiveFn&& isLive, ActionFn&& action) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (isLive && !isLive()) return false;
+        if constexpr (std::is_constructible_v<bool, LiveFn&>) {
+            if (static_cast<bool>(isLive) && !isLive()) return false;
+        } else {
+            if (!isLive()) return false;
+        }
         action();
         return true;
     }
