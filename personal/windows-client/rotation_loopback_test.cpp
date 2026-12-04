@@ -428,15 +428,60 @@ private:
 
 // ---- the viewer process, window and log ----
 
-std::string viewerLogPath() {
-    char b[MAX_PATH + 2]{};
-    const DWORD n = GetTempPathA(static_cast<DWORD>(sizeof(b)), b);
-    if (n == 0 || n >= sizeof(b)) return "jerislink-viewer.log";
-    return std::string(b, n) + "jerislink-viewer.log";
+// The viewer writes jerislink-viewer.log and jerislink-viewer-history.log in
+// its %TEMP% (viewer.cpp tempLogPath()). The viewer this test starts gets a
+// new directory of its own as TEMP and TMP, so a run never reads, empties or
+// deletes the viewer logs of a real session in the user's %TEMP% (review of
+// #100 r3, item 3). The test reads only the log in that directory, and on a
+// pass removes only the files the viewer makes there and the directory.
+std::wstring gTestDir;  // no trailing backslash; empty until makeTestDir()
+
+const wchar_t* const kViewerFiles[] = {L"jerislink-viewer.log", L"jerislink-viewer.log.old",
+                                       L"jerislink-viewer-history.log", L"jerislink-viewer-history.log.old"};
+
+std::string utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(size_t(n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring viewerLogPath() { return gTestDir + L"\\jerislink-viewer.log"; }
+
+// A directory under %TEMP% that did not exist before (CreateDirectoryW fails
+// on one that does), made the viewer's TEMP and TMP: GetTempPathA() in the
+// viewer reads TMP, then TEMP, and the viewer inherits this environment.
+bool makeTestDir() {
+    wchar_t b[MAX_PATH + 2]{};
+    const DWORD n = GetTempPathW(DWORD(sizeof(b) / sizeof(b[0])), b);
+    if (n == 0 || n >= sizeof(b) / sizeof(b[0])) return false;
+    const std::wstring base = std::wstring(b, n) + L"jerislink-rotation-test-" +
+                              std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    for (int i = 0; i < 100; ++i) {
+        const std::wstring dir = base + L"-" + std::to_wstring(i);
+        if (CreateDirectoryW(dir.c_str(), nullptr)) {
+            gTestDir = dir;
+            return SetEnvironmentVariableW(L"TMP", dir.c_str()) && SetEnvironmentVariableW(L"TEMP", dir.c_str());
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    }
+    return false;
+}
+
+// After a pass, with the viewer gone: the viewer's own files and the
+// directory, nothing else (a file this list does not know stays, and so
+// does the directory).
+void removeTestDir() {
+    if (gTestDir.empty()) return;
+    for (const wchar_t* name : kViewerFiles) DeleteFileW((gTestDir + L"\\" + name).c_str());
+    if (!RemoveDirectoryW(gTestDir.c_str()))
+        std::printf("note: left %s (error %lu)\n", utf8(gTestDir).c_str(), GetLastError());
 }
 
 std::string readViewerLog() {
-    HANDLE h = CreateFileA(viewerLogPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    if (gTestDir.empty()) return {};
+    HANDLE h = CreateFileW(viewerLogPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return {};
     std::string out;
@@ -481,7 +526,7 @@ bool waitLog(const std::string& needle, int timeoutMs) {
 }
 
 void dumpViewerLog() {
-    std::printf("---- %s ----\n%s\n---- end of viewer log ----\n", viewerLogPath().c_str(), readViewerLog().c_str());
+    std::printf("---- %s ----\n%s\n---- end of viewer log ----\n", utf8(viewerLogPath()).c_str(), readViewerLog().c_str());
     std::fflush(stdout);
 }
 
@@ -793,7 +838,11 @@ int run(const std::wstring& exe, const std::string& outDir) {
     }
     note("fake host control 127.0.0.1:" + std::to_string(host.port()) + ", viewer video port " +
          std::to_string(videoPort));
-    DeleteFileA(viewerLogPath().c_str());
+    if (!makeTestDir()) {
+        std::printf("FAIL setup: could not make the viewer's temp directory (error %lu)\n", GetLastError());
+        return 2;
+    }
+    note("viewer TEMP and TMP: " + utf8(gTestDir));
 
     const std::wstring args = L"--source-ip 127.0.0.1 --bind-ip 127.0.0.1 --port " + std::to_wstring(videoPort) +
                               L" --control-port " + std::to_wstring(host.port()) +
@@ -954,6 +1003,7 @@ int run(const std::wstring& exe, const std::string& outDir) {
     host.stop();
     gDone = true;
     if (gFailures) dumpViewerLog();
+    else removeTestDir();
     std::printf("%s: %d failed\n", gFailures ? "FAIL" : "OK", gFailures);
     return gFailures ? 1 : 0;
 }
