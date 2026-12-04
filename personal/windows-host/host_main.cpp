@@ -81,6 +81,7 @@
 // no tailnet address up yet the host waits for one.
 
 #include "capture.hpp"
+#include "capture_rotation.hpp"
 #include "color_convert.hpp"
 #include "encoder_mf.hpp"
 #include "frame_slot.hpp"
@@ -2047,6 +2048,20 @@ int runProbe(const Options& o) {
             logf("probe.outputs %s", jlh::describeOutputs(outs).c_str());
         else logf("probe.outputs FAIL %s", err.c_str());
         if (!displayConfigErr.empty()) logf("probe.outputs targets FAIL %s", displayConfigErr.c_str());
+        // Review of #100 r3: each output as GDI on it would read it again,
+        // checked against DXGI's entry (gdiOpenCheck(): place, size and
+        // monitors). On a desktop that does not change every one is ok;
+        // CI requires that, so the two reads are known to agree on Windows.
+        for (size_t i = 0; i < outs.size(); ++i) {
+            jlh::GdiOutputState g;
+            double readUs = 0;
+            const std::string why = jlh::checkGdiOutput(outs[i], displayConfigErr, g, readUs);
+            if (why.empty())
+                logf("probe.gdi_check %zu=%s ok gdi=%s orientation=%d %s read_us=%.0f", i, outs[i].device.c_str(),
+                     jlh::rectText(g.left, g.top, g.width, g.height).c_str(), g.orientation,
+                     jlh::targetsText(g.targets, g.targetsError).c_str(), readUs);
+            else logf("probe.gdi_check %zu=%s FAIL %s read_us=%.0f", i, outs[i].device.c_str(), why.c_str(), readUs);
+        }
     }
     if (!cap.open(o.capture, err)) {
         logf("probe.capture FAIL %s", err.c_str());
@@ -2443,6 +2458,9 @@ private:
             const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
+            // A rotated DDA frame is turned straight into the grab (review of
+            // #100): one pass over the picture, not a turn and then a copy.
+            f.turnInto = &work.bgra;
             int r = cap.acquire(waitMs, f, err);
             // DDA, nothing changed since the last frame, and none put under
             // this epoch (a new session on a still desktop): that frame is
@@ -2457,8 +2475,9 @@ private:
             }
             if (r == 1) {
                 const size_t row = size_t(f.width) * 4;
-                work.bgra.resize(row * size_t(f.height));  // a no-op once the three buffers have grown
-                if (f.stride == row) {
+                if (f.bgra == work.bgra.data()) {
+                    // Turned into the grab already (f.turnInto).
+                } else if (work.bgra.resize(row * size_t(f.height)); f.stride == row) {  // resize: a no-op once the three buffers have grown
                     std::memcpy(work.bgra.data(), f.bgra, row * size_t(f.height));
                 } else {
                     for (int y = 0; y < f.height; ++y)
@@ -2773,7 +2792,10 @@ void videoLoop(State& st) {
     uint64_t frameIndex = 0, nEncoded = 0, nKeys = 0, nPackets = 0, nConverted = 0;
     uint64_t sendFailTotal = 0;
     double encMsSum = 0;
-    jlh::DesktopRect desktop{};
+    // #99: the picture size and the desktop rectangle the stream runs at.
+    // A rotated output (read on every capture open) turns both; the viewer
+    // gets the new size in the stream and keeps its session.
+    jlh::StreamFollow follow;
     SessionView sv;
     uint64_t streamGen = 0, nSessionDrops = 0;
     // Capture pipeline (GDI 2026-11-29, DDA 2026-11-29 later): the grabs run
@@ -2819,13 +2841,17 @@ void videoLoop(State& st) {
                     pipe.reset();
                 }
                 enc.close();
+                // Review of #100 r2: capture kept to one output for this
+                // stream; the next starts again on the first output.
+                cap.newStream();
                 reopen = jlh::ReopenBackoff{};  // the next session opens capture at once
                 reopenAt = Clock::now();
             }
             Sleep(100);
             continue;
         }
-        if (!streaming || sv.s->generation != streamGen) {
+        const jlh::SessionPlan plan = jlh::planSession(streaming, streamGen, sv.s->generation, o.captureOutput);
+        if (plan.newSession) {
             // A new session (a new AUTH, a takeover): the viewer gets a
             // fresh IDR before anything else (the Mac newSessionHandler).
             if (!streaming) {
@@ -2834,6 +2860,23 @@ void videoLoop(State& st) {
             }
             streaming = true;
             needKey = true;
+            if (plan.restartCapture) {
+                // Review of #100 r3: a takeover is a new stream for capture
+                // too, as a session after idle is. Capture closes (the
+                // thread owns `cap` until stop()), forgets the output the
+                // last viewer's stream kept to, and opens at once on the
+                // first output as it is now; --capture-output keeps its pin
+                // and its capture.
+                if (pipe) {
+                    pipe->stop();
+                    pipe.reset();
+                }
+                cap.newStream();
+                reopen = jlh::ReopenBackoff{};
+                reopenAt = Clock::now();
+                if (plan.takeover)
+                    logf("capture.new_stream reason=takeover gen=%llu", (unsigned long long)sv.s->generation);
+            }
             if (pipe) {
                 // The new viewer's first IDR is encoded from a grab begun
                 // after this point, never from one begun before (still
@@ -2895,13 +2938,13 @@ void videoLoop(State& st) {
         }
         if (r == 1) {
             const jlh::DesktopRect dr = grab.desktop;
-            if (dr.left != desktop.left || dr.top != desktop.top || dr.width != desktop.width ||
-                dr.height != desktop.height) {
-                desktop = dr;
+            const jlh::StreamFollow::Change change = follow.take(f.width, f.height, dr);
+            if (change.desktop) {
                 st.input.setDesktop(dr);  // the pointer lands on the monitor the viewer sees
                 logf("input.desktop rect=%d,%d %dx%d", dr.left, dr.top, dr.width, dr.height);
             }
-            if (f.width != srcW || f.height != srcH) {
+            if (change.size) {
+                if (srcW != 0) logf("capture.size from=%dx%d to=%dx%d", srcW, srcH, f.width, f.height);
                 srcW = f.width;
                 srcH = f.height;
                 enc.close();

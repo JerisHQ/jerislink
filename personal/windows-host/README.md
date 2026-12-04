@@ -282,7 +282,11 @@ Log lines: `auth.ok`, `auth.fail`, `auth.locked`, `auth.blocked`,
 
 - Capture: DXGI Desktop Duplication of the first output, or the one
   `--capture-output` names; GDI BitBlt when duplication is not available
-  (`--capture auto`).
+  (`--capture auto`). A stream keeps to the output DDA opened first
+  (review of #100 r2): reopens, after a rotation that reorders DXGI's
+  outputs say, take only that output, and Auto's GDI fallback captures it
+  at its place rather than the primary screen; while it is gone capture
+  waits for it.
 - Capture pipeline (GDI 2026-11-29, DDA later that day): the grabs run on
   a thread of their own and the video thread converts, encodes and sends
   the newest one. One frame sits between them:

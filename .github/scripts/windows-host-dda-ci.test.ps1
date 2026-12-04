@@ -64,7 +64,7 @@ $other = @(
   'dda.duplicate hr=0x887a0004 (unsupported) extra'
   'dda.duplicate hr=0x887A0004 (UNSUPPORTED)'
   'dda.staging hr=0x887a0004 (unsupported)'
-  'dda.rotated rotation=2'
+  'dda.rotation_unknown rotation=9 output_rotation=9'
   'dda.disabled dda.format 87'
   'dda.no_output want=index 0 targets=0 have=0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1024x768 luid=0x69cc target=none'
   'dda.no_output want=index 1 have=0=\\.\DISPLAY1 "Microsoft Basic Render Driver" 0,0 1024x768 luid=0x69cc target=none'
@@ -172,7 +172,7 @@ function Pin([int]$code, [string[]]$lines) {
   }
 }
 $outs1 = L "probe.outputs $basic target=$mon"
-$open1 = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc target=$mon pinned"
+$open1 = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc rotation=0 target=$mon pinned"
 $ok = L 'probe.capture OK size=1024x768 stride=4096'
 Check 'one monitor: opened and pinned to it' { Pin 0 @($outs1, $open1, $ok) } "=pinned $mon"
 Check 'one monitor: reopened, pinned both times' {
@@ -202,7 +202,7 @@ Check 'cloned, one without identity: refused with targets=2' {
   Pin 2 @((L "probe.outputs $basic target=$mon target=$bare"),
     (L "probe.capture FAIL dda.no_output want=index 0 targets=2 have=$basic target=$mon target=$bare")) } '=refused 2'
 $outsE = L "probe.outputs $basic target=$edidOnly"
-$openE = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc target=$edidOnly pinned"
+$openE = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc rotation=0 target=$edidOnly pinned"
 $failE = L "probe.capture FAIL dda.no_output want=index 0 targets=1 target_identity=none have=$basic target=$edidOnly"
 Check 'EDID ids, no path: refused with target_identity=none' { Pin 2 @($outsE, $failE) } '=refused 1 target_identity=none'
 Check 'EDID ids, no path: opened fails' { Pin 0 @($outsE, $openE, $ok) } '!output 0 is on one target that names no monitor'
@@ -210,7 +210,7 @@ Check 'EDID ids, no path: exit 2 without target_identity=none fails' {
   Pin 2 @($outsE, (L "probe.capture FAIL dda.no_output want=index 0 targets=1 have=$basic target=$edidOnly")) } "!no 'probe.capture FAIL dda.no_output want=index 0 targets=1 target_identity=none have='"
 Check 'EDID ids, no path: exit 2 after it opened fails' { Pin 2 @($outsE, $openE, $failE) } '!output 0 is on one target that names no monitor'
 $outsM = L "probe.outputs $basic target=$mon2"
-$openM = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc target=$mon2 pinned"
+$openM = L "probe.capture backend=dda adapter=`"Microsoft Basic Render Driver`" output=`"\\.\DISPLAY1`" index=0 outputs=1 luid=0x69cc rotation=0 target=$mon2 pinned"
 Check 'a path and EDID ids: opened and pinned to it' { Pin 0 @($outsM, $openM, $ok) } "=pinned $mon2"
 $outsU = L "probe.outputs $basic target=$bare"
 $failU = L "probe.capture FAIL dda.no_output want=index 0 targets=1 target_identity=none have=$basic target=$bare"

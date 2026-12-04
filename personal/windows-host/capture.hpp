@@ -2,9 +2,15 @@
 //
 // DXGI Desktop Duplication of one output: the first output of the first
 // adapter that has one, or (2026-11-29, --capture-output with --capture dda)
-// the one named by index or device name. GDI BitBlt of the primary screen
-// as the fallback (and with --capture gdi), for a desktop where duplication
-// is not available. Both hand back BGRA in CPU memory: H1 converts and
+// the one named by index or device name; on a rotated output (#99) each
+// frame is turned to the desktop as the user sees it, the rotation read on
+// every open, never set by hand (capture_rotation.hpp). A stream keeps to
+// the output DDA opened first (review of #100 r2, OutputChoice): a reopen
+// after a rotation takes that output wherever DXGI lists it now, or waits
+// for it, never another one. GDI BitBlt as the fallback: of the primary
+// screen (and with --capture gdi) for a desktop where duplication is not
+// available, and of the output DDA had when DDA stops opening on it later
+// (autoFallback()). Both hand back BGRA in CPU memory: H1 converts and
 // encodes in software. Open, grab and close on one thread: ReleaseDC must be
 // called from the thread that called GetDC, and the D3D11 device is not
 // shared (the host's capture pipeline runs both on a thread of its own).
@@ -31,6 +37,12 @@ struct CapturedFrame {
     // LastPresentTime; GDI: the middle of the BitBlt. 0 when unknown, and
     // from repeat(): those pixels are an old picture again.
     uint64_t captureUs = 0;
+    // Set by the caller before acquire() or repeat() (review of #100): on a
+    // rotated DDA output the frame is turned straight into this buffer
+    // (resized to fit; bgra then points into it, rows width * 4 bytes), the
+    // only copy the caller then needs. Null: capture's own buffer, valid
+    // until the next acquire(). Unused unrotated and on GDI.
+    std::vector<uint8_t>* turnInto = nullptr;
 };
 
 class ScreenCapture {
@@ -51,22 +63,43 @@ public:
     // the outputs there are; Auto then uses GDI, so the host lets
     // --capture-output go only with --capture dda. The first open that finds
     // a named output pins it: later opens take only that output
-    // (OutputChoice), until the next setDdaOutput().
+    // (OutputChoice), until the next setDdaOutput(). Without
+    // --capture-output the output DDA opens is pinned the same way until
+    // newStream().
     void setDdaOutput(const OutputSpec& spec) { ddaOutput_.set(spec); }
+    // A new stream (review of #100 r2; the host calls it, with capture
+    // closed, when a stream goes idle and, review of #100 r3, when a new
+    // session starts, a takeover among them: planSession()): without
+    // --capture-output the next open takes the first output again, not the
+    // one the last stream had. It is also the only end to the pause of a pin
+    // made while Windows listed no monitor for the output (review of #100
+    // r5: dda.output_unverified, gdi.output_unverified ... target=unknown;
+    // r6: or a target with no device path, target_identity=none).
+    void newStream();
     // DDA (2026-11-29, review of #86): acquire() and repeat() wait for the
     // readback of a frame by polling, and give up (return 0) once *stop is
     // stopped. Null (the default): they poll until it is done. The capture
     // thread sets its own flag and clears it before it ends.
     void setStop(const StopFlag* stop) { stop_ = stop; }
     const char* backend() const;  // "dda", "gdi" or "none"
-    std::string describe() const; // adapter / output, for the log
+    std::string describe() const; // adapter / output / DDA rotation, for the log
     // Where the captured monitor sits on the virtual desktop, in pixels (H2
-    // places the pointer with it). Width and height follow the frames.
+    // places the pointer with it). Width and height follow the frames (on a
+    // rotated output: the turned frames, as the desktop is). GDI on the
+    // output DDA had: that output's place, not the primary screen's.
     DesktopRect desktopRect() const;
 
     // 1: a new frame; 0: nothing changed within timeoutMs (or stopped, see
     // setStop()); -1: error (call open() again, e.g. after ACCESS_LOST or a
-    // desktop switch).
+    // desktop switch; a rotation or another mode change is one of them, and
+    // DDA's frame changing size after the first is lost the same way). GDI
+    // that Auto opened after DDA had worked also returns -1 (gdi.dda_probe)
+    // when DDA is due to be tried again (DdaRecovery), and on the output DDA
+    // had once that output moves, changes mode, goes or is on other monitors
+    // (gdi.output_changed, gdi.output_lost, gdi.output_monitor; review of
+    // #100 r3: read after the copy, and that frame is dropped), and while
+    // Windows does not say which monitors it is on (gdi.output_unverified;
+    // review of #100 r4: the reopen fails the same way until it does).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,
@@ -83,6 +116,9 @@ private:
     // texture, pixel format). Reopening would hit it again, so Auto then
     // uses GDI for the rest of the process.
     std::string ddaUnusable_;
+    // Auto, once DDA has opened: a failed DDA open is retried before GDI,
+    // and GDI tries DDA again now and then (review of #100).
+    DdaRecovery ddaRecovery_;
     bool gdiCaptureBlt_ = true;
     OutputChoice ddaOutput_;
     const StopFlag* stop_ = nullptr;
@@ -93,5 +129,13 @@ private:
 // False with `error` when DXGI does not start; `displayConfigError` when
 // the monitors could not be read (the outputs then have none).
 bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError);
+
+// Review of #100 r3 (--probe): output `e`, one listDxgiOutputs() gave with
+// its displayConfigError, read again as GDI on it reads it: "" when GDI
+// would capture it there (gdiOpenCheck()), else why not. `state` gets
+// what was read and readUs how long the read took (GDI does it once a
+// frame).
+std::string checkGdiOutput(const OutputEntry& e, const std::string& displayConfigError, GdiOutputState& state,
+                           double& readUs);
 
 }  // namespace jlh

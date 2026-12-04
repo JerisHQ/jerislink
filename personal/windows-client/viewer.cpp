@@ -45,6 +45,7 @@
 #include "send_to_win.hpp"
 #include "h264_nal_summary.hpp"
 #include "cpu_frame.hpp"
+#include "picture_fit.hpp"
 #include "keymap.hpp"
 #include "key_holdback.hpp"
 #include "udp_tag.hpp"
@@ -746,22 +747,14 @@ static bool sendAbsolutePointer(HWND hwnd, POINT p) {
     if ((!gControl && !udpInput) || gRemoteWidth == 0 || gRemoteHeight == 0) return false;
     RECT client{};
     GetClientRect(hwnd, &client);
-    const int cw = std::max<LONG>(1, client.right - client.left);
-    const int ch = std::max<LONG>(1, client.bottom - client.top);
-    const double srcAspect = static_cast<double>(gRemoteWidth) / gRemoteHeight;
-    int dw = cw, dh = ch, dx = 0, dy = 0;
-    if (static_cast<double>(cw) / ch > srcAspect) {
-        dw = std::max(1, static_cast<int>(ch * srcAspect));
-        dx = (cw - dw) / 2;
-    } else {
-        dh = std::max(1, static_cast<int>(cw / srcAspect));
-        dy = (ch - dh) / 2;
-    }
-    if (p.x < dx || p.y < dy || p.x >= dx + dw || p.y >= dy + dh) return false;
-    const double nx = static_cast<double>(p.x - dx) / std::max(1, dw - 1);
-    const double ny = static_cast<double>(p.y - dy) / std::max(1, dh - 1);
-    const uint16_t qx = static_cast<uint16_t>(std::clamp<long>(std::lround(nx * 65535.0), 0, 65535));
-    const uint16_t qy = static_cast<uint16_t>(std::clamp<long>(std::lround(ny * 65535.0), 0, 65535));
+    // The rectangle the picture is drawn in (CpuPresenter::paintToDc uses the
+    // same jl::fitPicture), with the size the video thread last reported: a
+    // host that turns its display mid-session sends a new size, and the
+    // pointer follows it (review of #100).
+    uint16_t qx = 0, qy = 0;
+    if (!jl::pointerToPicture(client.right - client.left, client.bottom - client.top, gRemoteWidth, gRemoteHeight,
+                              p.x, p.y, qx, qy))
+        return false;
     // A click that waits for a control reconnect is queued with this. H2:
     // with the seq of its datagram, for the POINTER_SYNC of a Windows host.
     // H2 r9 (Pepper's review of 0d74abe, item 2): a Windows host takes these
@@ -4718,17 +4711,10 @@ public:
         if (frame_.hasPicture()) {
             const int srcW = static_cast<int>(frame_.width());
             const int srcH = static_cast<int>(frame_.height());
-            const double srcAspect = static_cast<double>(srcW) / srcH;
-            int dw = cw, dh = ch, dx = 0, dy = 0;
-            if (static_cast<double>(cw) / ch > srcAspect) {
-                dw = std::max(1, static_cast<int>(ch * srcAspect));
-                dx = (cw - dw) / 2;
-            } else {
-                dh = std::max(1, static_cast<int>(cw / srcAspect));
-                dy = (ch - dh) / 2;
-            }
+            // The pointer maps through the same rectangle (sendAbsolutePointer).
+            const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
             SetStretchBltMode(memDC_, COLORONCOLOR);
-            StretchDIBits(memDC_, dx, dy, dw, dh,
+            StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
                 0, 0, srcW, srcH,
                 frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
         }
