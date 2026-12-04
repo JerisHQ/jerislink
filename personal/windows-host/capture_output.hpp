@@ -142,6 +142,27 @@ inline std::string targetText(const DisplayTarget& t) {
     return s;
 }
 
+// Two reads of a target that say the same: every field alike, the device
+// path case-blind. Unlike sameTarget() also true for two targets that name
+// no monitor: it says nothing changed, not which monitor is there.
+inline bool equalTarget(const DisplayTarget& a, const DisplayTarget& b) {
+    return a.adapterLuid == b.adapterLuid && a.id == b.id && upperAscii(a.monitor) == upperAscii(b.monitor) &&
+           a.edidIds == b.edidIds && a.edidManufacturer == b.edidManufacturer && a.edidProduct == b.edidProduct;
+}
+
+// The same targets, in any order.
+inline bool equalTargets(const std::vector<DisplayTarget>& a, const std::vector<DisplayTarget>& b) {
+    if (a.size() != b.size()) return false;
+    std::vector<bool> used(b.size(), false);
+    for (const DisplayTarget& t : a) {
+        size_t i = 0;
+        while (i < b.size() && (used[i] || !equalTarget(t, b[i]))) ++i;
+        if (i == b.size()) return false;
+        used[i] = true;
+    }
+    return true;
+}
+
 // One DXGI output, in enumeration order.
 struct OutputEntry {
     std::string adapter;  // the adapter's description
@@ -248,14 +269,24 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // not there; Auto's GDI fallback captures that output too (autoFallback()),
 // never the primary screen in its place. The pin is the adapter LUID and
 // the GDI device name, and the monitor as above when the output was shown
-// on exactly one that its target identifies; when it was not (a VM's
-// display with no monitor device path, a cloned output, the monitors not
-// read), the LUID and device name only: the default must still stream
-// there, where --capture-output would refuse. HMONITOR is not part of it:
-// it is a handle Windows may give out again after a display change, not a
-// name for the monitor. newStream() forgets this pin, so the next viewer's
-// stream starts again on the first output as it is then. One thread at a
-// time.
+// on exactly one that its target identifies. When it was not, the default
+// must still stream there, where --capture-output would refuse; review of
+// #100 r5: the pin then holds the targets as they were read (a VM's display
+// with no monitor device path: its connector; a cloned output: each of
+// its targets), and a reopen takes the output only on the same targets
+// (equalTargets()). When none were read (the display paths could not be
+// read, or none had the device as its source), nothing in the pin says
+// which monitor the stream was on, and no later read can tell it from a
+// device of the same name on another monitor at the same place and size:
+// every reopen in that stream fails, DDA with dda.output_unverified and
+// GDI with gdi.output_unverified (gdiNoOutput()), and no frame comes until
+// newStream(). Before r5, such a pin was the LUID and device name only, and
+// after a loss (a rotation, a desktop switch) a device of that name on
+// another monitor passed both. HMONITOR is not part of it: it is a handle
+// Windows may give out again after a display change, not a name for the
+// monitor. newStream() forgets this pin (the host calls it when a new
+// session starts: planSession()), so the next viewer's stream starts again
+// on the first output as it is then. One thread at a time.
 class OutputChoice {
 public:
     void set(const OutputSpec& spec) {
@@ -264,6 +295,11 @@ public:
     }
     const OutputSpec& spec() const { return spec_; }
     bool pinned() const { return pinned_; }
+    // Review of #100 r5: the pin holds the monitors the output was shown on
+    // (a target or more), so a reopen can tell whether it is still there.
+    // False while nothing is pinned, and for a First pin made while none
+    // was read: find() then never finds it, until newStream().
+    bool knowsMonitors() const { return pinned_ && !targets_.empty(); }
 
     // A new stream (review of #100 r2): without --capture-output, the next
     // open takes the first output again. A named output stays pinned.
@@ -293,15 +329,19 @@ public:
     }
 
     // Where the pinned output is in `outs` now, or -1: not pinned, or not
-    // there as it was pinned.
+    // there as it was pinned, or (review of #100 r5) pinned with no monitor
+    // known (knowsMonitors()).
     int find(const std::vector<OutputEntry>& outs) const {
-        if (!pinned_) return -1;
+        if (!knowsMonitors()) return -1;
         for (size_t i = 0; i < outs.size(); ++i) {
             const OutputEntry& e = outs[i];
             if (e.adapterLuid != luid_ || upperAscii(e.device) != device_) continue;
             // sameTarget() is false for a target that does not say which
-            // monitor is on it, as well as for another monitor.
-            if (!monitorPinned_ || (e.targets.size() == 1 && sameTarget(e.targets[0], target_))) return int(i);
+            // monitor is on it, as well as for another monitor. Without the
+            // monitor (First): the same targets as when pinned, every one.
+            if (monitorPinned_ ? e.targets.size() == 1 && sameTarget(e.targets[0], targets_[0])
+                               : equalTargets(e.targets, targets_))
+                return int(i);
         }
         return -1;
     }
@@ -311,10 +351,13 @@ public:
     // and targets=1 target_identity=none when on one whose target does not
     // say which monitor it is. After it, have= shows each target as it is
     // now (target_identity=none on such a target). First: "dda.no_output"
-    // when there is no output at all, with pinned= once one was opened.
+    // when there is no output at all, with pinned= once one was opened, and
+    // dda.output_unverified (review of #100 r5) once pinned with no monitor
+    // known: find() never finds that pin.
     std::string missing(const std::vector<OutputEntry>& outs) const {
         if (spec_.kind == OutputSpec::Kind::First && !pinned_) return "dda.no_output";
-        std::string s = "dda.no_output want=" + outputSpecText(spec_);
+        std::string s = std::string(pinned_ && !knowsMonitors() ? "dda.output_unverified" : "dda.no_output") +
+                        " want=" + outputSpecText(spec_);
         if (pinned_) s += " pinned=" + pinText();
         else if (const int i = matchOutput(outs, spec_); i >= 0) {
             const std::vector<DisplayTarget>& t = outs[size_t(i)].targets;
@@ -325,35 +368,41 @@ public:
     }
 
     // \\.\DISPLAY2 luid=0x1a2b target=0x1a2b:4357 monitor="\\?\DISPLAY#..."
-    // edid=none; target=any when the monitor is not part of the pin (First,
-    // see above); "" while nothing is pinned.
+    // edid=none; without the monitor (First, see above) each target pinned,
+    // as describeOutputs() has them, or target=unknown when none was read;
+    // "" while nothing is pinned.
     std::string pinText() const {
         if (!pinned_) return std::string();
-        return device_ + " luid=" + luidText(luid_) + " target=" + (monitorPinned_ ? targetText(target_) : "any");
+        std::string s = device_ + " luid=" + luidText(luid_);
+        if (targets_.empty()) return s + " target=unknown";
+        for (const DisplayTarget& t : targets_) s += " target=" + targetText(t);
+        return s;
     }
 
 private:
+    // withMonitor: `e` is on exactly one target, which identifies its
+    // monitor. Either way the pin keeps `e`'s targets as read.
     void pin(const OutputEntry& e, bool withMonitor) {
         pinned_ = true;
         device_ = upperAscii(e.device);
         luid_ = e.adapterLuid;
         monitorPinned_ = withMonitor;
-        target_ = withMonitor ? e.targets[0] : DisplayTarget{};
+        targets_ = e.targets;
     }
     void unpin() {
         pinned_ = false;
         device_.clear();
         luid_ = 0;
         monitorPinned_ = false;
-        target_ = DisplayTarget{};
+        targets_.clear();
     }
 
     OutputSpec spec_;
     bool pinned_ = false;
     std::string device_;  // upper case
     uint64_t luid_ = 0;
-    bool monitorPinned_ = false;  // target_ is part of the pin (always with --capture-output)
-    DisplayTarget target_;
+    bool monitorPinned_ = false;  // one target, which names the monitor (always with --capture-output)
+    std::vector<DisplayTarget> targets_;  // as read when pinned; empty: none was read (First only)
 };
 
 // What the stream does when the viewer session it serves changes (review
@@ -507,8 +556,10 @@ private:
 // is pinned (OutputChoice), at its place on the desktop, and the primary
 // screen only when none is: DDA never opened (a VM, a session with no
 // duplication), or it opened on none in this stream yet. When the pinned
-// output is not there the open fails too (gdi.no_output): the caller waits
-// and tries again, DDA first, and capture never moves to another monitor.
+// output is not there the open fails too (gdi.no_output; review of #100
+// r5: gdi.output_unverified for a pin that holds no monitor, see
+// gdiNoOutput()): the caller waits and tries again, DDA first, and capture
+// never moves to another monitor.
 struct AutoFallback {
     enum class Kind { RetryDda, GdiPrimary, GdiOutput, NoOutput };
     Kind kind = Kind::GdiPrimary;
@@ -524,6 +575,15 @@ inline AutoFallback autoFallback(DdaRecovery& recovery, bool ddaUsable, const Ou
     return {AutoFallback::Kind::GdiOutput, i};
 }
 
+// The error for autoFallback()'s NoOutput: gdi.no_output while the pinned
+// output is not there as pinned, and (review of #100 r5)
+// gdi.output_unverified when the pin knows no monitor
+// (OutputChoice::knowsMonitors()), so no read can show it is there: no GDI
+// frame until the next stream.
+inline std::string gdiNoOutput(const OutputChoice& choice) {
+    return std::string(choice.pinned() && !choice.knowsMonitors() ? "gdi.output_unverified" : "gdi.no_output") +
+           " pinned=" + choice.pinText();
+}
 
 // A GDI device as Windows has it now (review of #100 r3): where its desktop
 // sits, how big it is and its orientation (EnumDisplaySettingsEx; a
@@ -536,27 +596,6 @@ struct GdiOutputState {
     std::vector<DisplayTarget> targets = {};
     std::string targetsError;  // the display paths could not be read (targets is empty)
 };
-
-// Two reads of a target that say the same: every field alike, the device
-// path case-blind. Unlike sameTarget() also true for two targets that name
-// no monitor: it says nothing changed, not which monitor is there.
-inline bool equalTarget(const DisplayTarget& a, const DisplayTarget& b) {
-    return a.adapterLuid == b.adapterLuid && a.id == b.id && upperAscii(a.monitor) == upperAscii(b.monitor) &&
-           a.edidIds == b.edidIds && a.edidManufacturer == b.edidManufacturer && a.edidProduct == b.edidProduct;
-}
-
-// The same targets, in any order.
-inline bool equalTargets(const std::vector<DisplayTarget>& a, const std::vector<DisplayTarget>& b) {
-    if (a.size() != b.size()) return false;
-    std::vector<bool> used(b.size(), false);
-    for (const DisplayTarget& t : a) {
-        size_t i = 0;
-        while (i < b.size() && (used[i] || !equalTarget(t, b[i]))) ++i;
-        if (i == b.size()) return false;
-        used[i] = true;
-    }
-    return true;
-}
 
 inline std::string rectText(int left, int top, int width, int height) {
     return std::to_string(left) + "," + std::to_string(top) + " " + std::to_string(width) + "x" +
@@ -582,22 +621,22 @@ inline bool gdiTargetsKnown(const std::vector<DisplayTarget>& targets, const std
     return error.empty() && !targets.empty();
 }
 
-// GDI on the pinned output (review of #100 r3, point 1): autoFallback()
-// gave GdiOutput, and `e` is that output as DXGI listed it, the entry
-// OutputChoice::find() matched to the pin (adapter, device name and, when
-// pinned with it, its monitor). `now` is the same device read again for
-// GDI, after that list. GDI captures `now`'s rectangle, and only when it is
-// `e`'s: the device has a mode, at the same place and size, on the same
-// monitors, and both reads said which monitors (gdiTargetsKnown()). Review
-// of #100 r4: a read that could not say (the display paths not read, or no
-// path from the device) fails the open with gdi.output_unverified; before,
+// GDI on the pinned output (review of #100 r3, point 1): autoFallback() gave
+// GdiOutput, and `e` is that output as DXGI listed it, the entry
+// OutputChoice::find() matched to the pin: adapter, device name and the
+// monitors the pin holds (review of #100 r5: a pin that holds none finds
+// nothing, so GDI never gets here with it). `now` is the same device read
+// again for GDI, after that list. GDI captures `now`'s rectangle, and only
+// when it is `e`'s: the device has a mode, at the same place and size, on the
+// same monitors, and both reads said which monitors (gdiTargetsKnown()).
+// Review of #100 r4: a read that could not say (the display paths not read, or
+// no path from the device) fails the open with gdi.output_unverified; before,
 // two such reads passed as the same monitors. Before r3, the BitBlt took
-// DXGI's rectangle while the frame check compared with a mode read later,
-// so a move between the two reads went unseen and capture kept the old
-// rectangle for good; and a device of the same name put on another monitor
-// in the same mode passed. "" when
-// they agree; else why not, and the open fails (the caller waits, lists the
-// outputs again and finds the pin again, DDA first).
+// DXGI's rectangle while the frame check compared with a mode read later, so a
+// move between the two reads went unseen and capture kept the old rectangle
+// for good; and a device of the same name put on another monitor in the same
+// mode passed. "" when they agree; else why not, and the open fails (the
+// caller waits, lists the outputs again and finds the pin again, DDA first).
 inline std::string gdiOpenCheck(const OutputEntry& e, const std::string& displayConfigError,
                                 const GdiOutputState& now) {
     const std::string out = " output=" + e.device;

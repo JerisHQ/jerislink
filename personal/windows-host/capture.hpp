@@ -71,7 +71,9 @@ public:
     // closed, when a stream goes idle and, review of #100 r3, when a new
     // session starts, a takeover among them: planSession()): without
     // --capture-output the next open takes the first output again, not the
-    // one the last stream had.
+    // one the last stream had. It is also the only end to the pause of a pin
+    // made while Windows listed no monitor for the output (review of #100
+    // r5: dda.output_unverified, gdi.output_unverified ... target=unknown).
     void newStream();
     // DDA (2026-11-29, review of #86): acquire() and repeat() wait for the
     // readback of a frame by polling, and give up (return 0) once *stop is

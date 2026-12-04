@@ -44,6 +44,10 @@
 //    and (r4) while a read cannot say which monitors (the display paths not
 //    read, or none from the device) GDI gives no frame from it, and frames
 //    come again once a read says the same monitors;
+//  - a pin made while the monitors were not read (review of #100 r5): it
+//    holds no monitor, so after a loss neither DDA nor GDI opens on the
+//    same device name (it may be on another monitor now), and no frame
+//    comes until the next stream; a pin's targets must all match on reopen;
 //  - a takeover (point 2): a new session on a stream that is still
 //    running starts the default output pin again (planSession()), so the
 //    new viewer is not left waiting for the old viewer's monitor; the pin
@@ -645,8 +649,8 @@ static void testSameConnection() {
 struct FakeAutoCapture {
     OutputChoice choice;
     DdaRecovery recovery;
-    std::vector<OutputEntry> outs = {
-        OutputEntry{"Fake adapter", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0x5a5a, {}}};
+    std::vector<OutputEntry> outs = {OutputEntry{"Fake adapter", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0x5a5a,
+                                                 {DisplayTarget{0x5a5a, 1, "\\\\?\\DISPLAY#FAK0001#4&0&UID1"}}}};
     std::string displayConfigError;  // the monitors could not be read
     std::string backend = "none";
     std::string device;   // the output open; "primary": GDI on the primary screen
@@ -660,6 +664,7 @@ struct FakeAutoCapture {
     // from) and frames dropped because the output changed under the copy.
     std::vector<DesktopRect> gdiFrames;
     int droppedFrames = 0;
+    int ddaFrames = 0;  // frames DDA handed out
 
     static DesktopRect rectOf(const OutputEntry& e) { return DesktopRect{e.left, e.top, e.width, e.height}; }
 
@@ -716,7 +721,7 @@ struct FakeAutoCapture {
             ++failedOpens;
             return false;
         case AutoFallback::Kind::NoOutput:
-            error = ddaError + "; gdi.no_output pinned=" + choice.pinText();
+            error = ddaError + "; " + gdiNoOutput(choice);
             ++failedOpens;
             return false;
         case AutoFallback::Kind::GdiOutput: {
@@ -750,8 +755,16 @@ struct FakeAutoCapture {
         ++gdiOpens;
         return true;
     }
-    // 1: a frame; -1: lost (the caller opens again).
+    // 1: a frame; -1: lost (the caller opens again), or nothing open.
     int acquire(std::string& error) {
+        if (backend == "none") {
+            error = "capture.closed";
+            return -1;
+        }
+        if (backend == "dda") {
+            ++ddaFrames;
+            return 1;
+        }
         if (backend == "gdi" && recovery.probeDue(now)) {
             error = "gdi.dda_probe";
             return -1;
@@ -1039,9 +1052,10 @@ static void testRetryExhaustionSameOutput() {
 // how long it lasts.
 static void testOutputPinScope() {
     using namespace twoMonitors;
-    // A VM's display: no monitor device path. Pinned by LUID and device
-    // name (the default must still stream there), so a reorder finds it
-    // and another output does not stand in for it.
+    // A VM's display: no monitor device path. Pinned by LUID, device name
+    // and the target as read (the default must still stream there), so a
+    // reorder finds it; another output, the same device on another target,
+    // or a read with no targets (review of #100 r5) does not stand in for it.
     {
         OutputChoice c;
         const OutputEntry v{"Microsoft Hyper-V Video", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0x1111,
@@ -1049,13 +1063,38 @@ static void testOutputPinScope() {
         const OutputEntry w{"Microsoft Hyper-V Video", "\\\\.\\DISPLAY2", true, 1920, 0, 1280, 1024, 0x1111, {}};
         CHECK(c.pick({v, w}) == 0 && !c.pinned());
         c.opened(v);
-        CHECK(c.pinned() && c.pinText() == "\\\\.\\DISPLAY1 luid=0x1111 target=any");
+        const std::string pin =
+            "\\\\.\\DISPLAY1 luid=0x1111 target=0x1111:1 monitor=\"\" edid=none target_identity=none";
+        CHECK(c.pinned() && c.knowsMonitors() && c.pinText() == pin);
         CHECK(c.pick({w, v}) == 1);
         OutputEntry vNoTargets = v;
         vNoTargets.targets.clear();  // the monitors could not be read this time
-        CHECK(c.pick({w, vNoTargets}) == 1);
+        CHECK(c.pick({w, vNoTargets}) == -1);
+        OutputEntry vMoved = v;
+        vMoved.targets = {DisplayTarget{0x1111, 2, ""}};  // DISPLAY1 now shown on another target
+        CHECK(c.pick({w, vMoved}) == -1);
+        CHECK(c.pick({vMoved, w, v}) == 2);
         CHECK(c.pick({w}) == -1);
-        CHECK(c.missing({w}).find("dda.no_output want=first pinned=\\\\.\\DISPLAY1 luid=0x1111 target=any have=") == 0);
+        CHECK(c.missing({w}).find("dda.no_output want=first pinned=" + pin + " have=") == 0);
+        CHECK(c.missing({w, vMoved}).find("dda.no_output want=first pinned=" + pin + " have=") == 0);
+    }
+    // A clone: one output on two monitors. Pinned by both; the same device
+    // name on other targets is not it (review of #100 r5).
+    {
+        OutputChoice c;
+        const OutputEntry clone{"Fake adapter", kA, true, 0, 0, 1920, 1200, kLuid, {mA, mB}};
+        c.opened(clone);
+        CHECK(c.pinned() && c.knowsMonitors());
+        CHECK(c.pinText() == kA + " luid=0x5a5a target=" + targetText(mA) + " target=" + targetText(mB));
+        OutputEntry swapped = clone;
+        swapped.targets = {mB, mA};
+        CHECK(c.pick({b(), swapped}) == 1);  // the same monitors, listed the other way round
+        OutputEntry other = clone;
+        other.targets = {mOther, mB};  // A's connector now has another monitor
+        CHECK(c.pick({other}) == -1);
+        OutputEntry one = clone;
+        one.targets = {mA};
+        CHECK(c.pick({one}) == -1);
     }
     // newStream(): the next stream starts on the first output as it is then.
     {
@@ -1280,26 +1319,33 @@ static void testGdiOutputMidStream() {
     // two unread lists passed as the same monitors and GDI gave frames, so a
     // device of the same name on another monitor at the same place and size
     // passed too. Now no GDI open and no frame while they stay unread; the
-    // pin holds no monitor either (DDA opened while they were not read).
+    // pin holds no monitor either (DDA opened while they were not read), so
+    // since review of #100 r5 neither DDA nor GDI finds it on a reopen
+    // (dda.output_unverified, gdi.output_unverified ... target=unknown).
     {
         FakeAutoCapture cap;
         ReopenBackoff reopen;
         std::string err;
         cap.displayConfigError = "display_config.query err=31";
         cap.outs = {a(), b()};
-        CHECK(cap.open(err) && cap.backend == "dda" && cap.choice.pinText().find("target=any") != npos);
+        CHECK(cap.open(err) && cap.backend == "dda");
+        CHECK(cap.choice.pinned() && !cap.choice.knowsMonitors());
+        CHECK(cap.choice.pinText() == kA + " luid=0x5a5a target=unknown");
         reopen.succeeded();
         cap.duplicateFailures = 1000;
         for (int i = 0; i < DdaRecovery::kRetries; ++i) {
             cap.now += reopen.failed(err.empty() ? "dda.acquire DXGI_ERROR_ACCESS_LOST" : err);
             CHECK(!cap.open(err) && err.find("dda.retry=") != npos);
+            CHECK(err.find("dda.output_unverified want=first pinned=" + kA + " luid=0x5a5a target=unknown have=") == 0);
         }
         for (int i = 0; i < 20; ++i) {
             cap.now += reopen.failed(err);
             CHECK(!cap.open(err));
-            CHECK(err.find("gdi.output_unverified output=" + kA + " dxgi=targets_unread gdi=targets_unread") != npos);
+            CHECK(err.find("dda.output_unverified want=first pinned=" + kA) == 0);
+            CHECK(err.find("; gdi.output_unverified pinned=" + kA + " luid=0x5a5a target=unknown") != npos);
             CHECK(cap.backend == "none" && cap.gdiFrames.empty());  // nothing open, no frame
         }
+        CHECK(cap.ddaOpens == 1 && cap.duplicateFailures == 1000);  // DuplicateOutput never even tried
         CHECK(cap.gdiOpens == 0 && cap.primaryOpens == 0 && cap.gdiFrames.empty() && cap.droppedFrames == 0);
         CHECK(reopen.failed(err) == std::chrono::milliseconds(1000));  // waits at the backoff's cap, not a busy loop
     }
@@ -1392,7 +1438,9 @@ static void testGdiOutputChecks() {
 // reopen fails (gdi.output_unverified), never GDI on the primary screen or
 // another output; once a read says the same monitors again, frames come
 // from the output's place. Before, an unread or empty list on both reads
-// passed as the same monitors.
+// passed as the same monitors. A pin made while none was read holds no
+// monitor (review of #100 r5): no read can show it is that output, so no
+// frame until the next stream, however the reads come back.
 static void testGdiOutputUnverified() {
     using namespace twoMonitors;
     const auto npos = std::string::npos;
@@ -1456,62 +1504,50 @@ static void testGdiOutputUnverified() {
         CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA);
         CHECK(cap.acquire(err) == 1 && cap.gdiFrames.size() == 2);
     }
-    // No path from the device from the start (the pin holds no monitor):
-    // no GDI open (dxgi=target=none), then frames once a path is listed.
-    {
+    // No path from the device from the start, or unread from the start (the
+    // pin holds no monitor: DDA opened while none was listed or read).
+    // Review of #100 r5: no DDA nor GDI open (dda.output_unverified,
+    // gdi.output_unverified), and still none once A is listed on its
+    // monitor and DuplicateOutput works, since nothing shows it is the
+    // monitor the stream started on; the next stream starts afresh.
+    for (const bool unread : {false, true}) {
         FakeAutoCapture cap;
         ReopenBackoff reopen;
         std::string err;
         OutputEntry bare = a();
         bare.targets.clear();
         cap.outs = {bare, b()};
-        CHECK(cap.open(err) && cap.backend == "dda" && cap.choice.pinText().find("target=any") != npos);
+        if (unread) {
+            cap.displayConfigError = err31;
+            cap.outs = {a(), b()};
+        }
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+        CHECK(cap.choice.pinText() == kA + " luid=0x5a5a target=unknown");
         reopen.succeeded();
         cap.duplicateFailures = 1000;
         err = "dda.acquire DXGI_ERROR_ACCESS_LOST";
         for (int i = 0; i < DdaRecovery::kRetries; ++i) {
             cap.now += reopen.failed(err);
-            CHECK(!cap.open(err));
+            CHECK(!cap.open(err) && err.find("dda.output_unverified want=first pinned=" + kA) == 0);
         }
         for (int i = 0; i < 5; ++i) {
             cap.now += reopen.failed(err);
             CHECK(!cap.open(err));
-            CHECK(err.find("gdi.output_unverified output=" + kA + " dxgi=target=none gdi=target=none") != npos);
+            CHECK(err.find("; gdi.output_unverified pinned=" + kA + " luid=0x5a5a target=unknown") != npos);
         }
         CHECK(cap.gdiOpens == 0 && cap.gdiFrames.empty() && cap.primaryOpens == 0);
         cap.outs = {a(), b()};
-        cap.now += reopen.failed(err);
-        CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA && cap.acquire(err) == 1);
-        CHECK(cap.gdiFrames.size() == 1);
-    }
-    // Unread from the start (the pin holds no monitor: DDA opened while the
-    // monitors were not read): no GDI open while unread, then frames once
-    // the query works again.
-    {
-        FakeAutoCapture cap;
-        ReopenBackoff reopen;
-        std::string err;
-        cap.displayConfigError = err31;
-        cap.outs = {a(), b()};
-        CHECK(cap.open(err) && cap.backend == "dda" && cap.choice.pinText().find("target=any") != npos);
-        reopen.succeeded();
-        cap.duplicateFailures = 1000;
-        err = "dda.acquire DXGI_ERROR_ACCESS_LOST";
-        for (int i = 0; i < DdaRecovery::kRetries; ++i) {
-            cap.now += reopen.failed(err);
-            CHECK(!cap.open(err));
-        }
+        cap.displayConfigError.clear();
+        cap.duplicateFailures = 0;  // DDA would open now
         for (int i = 0; i < 5; ++i) {
             cap.now += reopen.failed(err);
-            CHECK(!cap.open(err) && err.find("gdi.output_unverified output=" + kA) != npos);
+            CHECK(!cap.open(err) && err.find("gdi.output_unverified pinned=" + kA) != npos);
         }
-        CHECK(cap.gdiOpens == 0 && cap.gdiFrames.empty());
-        cap.displayConfigError.clear();
-        cap.now += reopen.failed(err);
-        CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA);
-        CHECK(sameRect(cap.rect, DesktopRect{1920, 0, 1920, 1200}));
-        for (int i = 0; i < 3; ++i) CHECK(cap.acquire(err) == 1);
-        CHECK(cap.gdiFrames.size() == 3 && cap.droppedFrames == 0 && cap.primaryOpens == 0);
+        CHECK(cap.ddaOpens == 1 && cap.gdiOpens == 0 && cap.gdiFrames.empty() && cap.ddaFrames == 0);
+        cap.choice.newStream();
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+        CHECK(cap.choice.pinText() == kA + " luid=0x5a5a target=" + targetText(mA));
+        CHECK(cap.acquire(err) == 1 && cap.ddaFrames == 1 && cap.primaryOpens == 0);
     }
     // Back, but A's device is now on another monitor at the same place and
     // size (swapped while unread): the pin is A's monitor, so still no
@@ -1674,6 +1710,116 @@ static void testTakeoverPin() {
     }
 }
 
+// Review of #100 r5: the monitors were not read when DDA first opened, so
+// the pin holds only the adapter LUID and the GDI device name. After a
+// loss A's device name is on another monitor (A's connector, at A's place
+// and size) and DuplicateOutput works on it. Before, find() took that
+// device on a reopen, DDA opened on it and GDI's check passed too, so the
+// stream went on from another monitor. Now neither DDA nor GDI opens:
+// no frame, whether the recovery's read says which monitor or not, and
+// none when A's own monitor comes back, since nothing shows it is the
+// monitor the stream started on. The next stream starts afresh.
+static void testUnverifiedPin() {
+    using namespace twoMonitors;
+    using namespace std::chrono;
+    const auto npos = std::string::npos;
+    const std::string err31 = "display_config.query err=31";
+    const std::string pin = kA + " luid=0x5a5a target=unknown";
+    for (const bool readAfter : {true, false}) {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        cap.displayConfigError = err31;  // the first open: the topology unread
+        cap.outs = {a(), b()};
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+        CHECK(cap.choice.pinned() && !cap.choice.knowsMonitors() && cap.choice.pinText() == pin);
+        reopen.succeeded();
+        CHECK(cap.acquire(err) == 1 && cap.acquire(err) == 1 && cap.ddaFrames == 2);
+        // Lost; A's device name now on another monitor, same place and size.
+        OutputEntry other = a();
+        other.targets = {mOther};
+        cap.outs = {other, b()};
+        if (readAfter) cap.displayConfigError.clear();
+        cap.duplicateFailures = 0;  // DuplicateOutput would work on it
+        err = "dda.acquire DXGI_ERROR_ACCESS_LOST";
+        for (int i = 0; i < DdaRecovery::kRetries; ++i) {
+            cap.now += reopen.failed(err);
+            CHECK(!cap.open(err) && cap.backend == "none");
+            CHECK(err.find("dda.output_unverified want=first pinned=" + pin + " have=") == 0);
+            CHECK(err.find(" dda.retry=" + std::to_string(i + 1)) != npos);
+        }
+        for (int i = 0; i < 20; ++i) {
+            cap.now += reopen.failed(err);
+            CHECK(!cap.open(err) && cap.backend == "none");
+            CHECK(err.find("dda.output_unverified want=first pinned=" + pin) == 0);
+            CHECK(err.find("; gdi.output_unverified pinned=" + pin) != npos);
+            CHECK(cap.acquire(err) == -1);  // nothing open: no frame
+        }
+        CHECK(cap.ddaOpens == 1 && cap.gdiOpens == 0 && cap.primaryOpens == 0);
+        CHECK(cap.ddaFrames == 2 && cap.gdiFrames.empty());
+        CHECK(reopen.failed(err) == milliseconds(1000));  // waits at the backoff's cap, not a busy loop
+        // A's monitor back: still no frame.
+        cap.outs = {a(), b()};
+        cap.displayConfigError.clear();
+        for (int i = 0; i < 3; ++i) {
+            cap.now += reopen.failed(err);
+            CHECK(!cap.open(err) && err.find("gdi.output_unverified pinned=" + pin) != npos);
+        }
+        CHECK(cap.ddaOpens == 1 && cap.gdiOpens == 0 && cap.ddaFrames == 2);
+        // The next stream: the first output as it is then, pinned with its monitor.
+        cap.choice.newStream();
+        CHECK(!cap.choice.pinned());
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+        CHECK(cap.choice.knowsMonitors() && cap.choice.pinText() == kA + " luid=0x5a5a target=" + targetText(mA));
+        CHECK(cap.acquire(err) == 1 && cap.ddaFrames == 3);
+    }
+    // In the stream loop: viewer 1's stream stays paused; a new session
+    // (planSession() restartCapture) starts afresh on the first output.
+    {
+        FakeStreamLoop loop;
+        loop.cap.displayConfigError = err31;
+        loop.cap.outs = {a(), b()};
+        CHECK(loop.pass(1) && loop.cap.device == kA && loop.cap.choice.pinText() == pin);
+        OutputEntry other = a();
+        other.targets = {mOther};
+        loop.cap.outs = {other, b()};
+        loop.cap.displayConfigError.clear();
+        loop.lost();
+        for (int i = 0; i < 30; ++i) CHECK(!loop.pass(1));
+        CHECK(loop.err.find("gdi.output_unverified pinned=" + pin) != npos);
+        CHECK(loop.frames == 1 && loop.cap.ddaFrames == 1 && loop.restarts == 1 && loop.cap.gdiOpens == 0);
+        CHECK(loop.pass(2) && loop.restarts == 2);  // the takeover: a new stream
+        CHECK(loop.cap.backend == "dda" && loop.cap.device == kA && loop.cap.choice.knowsMonitors());
+        CHECK(loop.cap.choice.pinText() == kA + " luid=0x5a5a target=" + targetText(mOther));
+    }
+    // A pin that holds a target with no monitor device path (a VM's
+    // display), read at the first open: the same device name on another
+    // target is not it either (dda.no_output, gdi.no_output).
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        OutputEntry vm = a();
+        vm.targets = {DisplayTarget{kLuid, 7, ""}};
+        cap.outs = {vm, b()};
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.choice.knowsMonitors());
+        reopen.succeeded();
+        vm.targets = {DisplayTarget{kLuid, 8, ""}};
+        cap.outs = {vm, b()};
+        cap.duplicateFailures = 0;
+        for (int i = 0; i < DdaRecovery::kRetries + 5; ++i) {
+            cap.now += reopen.failed(err.empty() ? "dda.acquire DXGI_ERROR_ACCESS_LOST" : err);
+            CHECK(!cap.open(err) && err.find("dda.no_output want=first pinned=" + kA) == 0);
+        }
+        CHECK(err.find("; gdi.no_output pinned=" + kA) != npos);
+        CHECK(cap.ddaOpens == 1 && cap.gdiOpens == 0 && cap.primaryOpens == 0);
+        vm.targets = {DisplayTarget{kLuid, 7, ""}};  // back on its target: DDA again
+        cap.outs = {vm, b()};
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA && cap.ddaOpens == 2);
+    }
+}
+
 // DdaGeometry on its own: the first frame may differ from the mode (the
 // staging copy is remade), a later one may not.
 static void testGeometry() {
@@ -1762,6 +1908,7 @@ int main() {
     run("testGdiOutputChecks", testGdiOutputChecks);
     run("testGdiOutputUnverified", testGdiOutputUnverified);
     run("testTakeoverPin", testTakeoverPin);
+    run("testUnverifiedPin", testUnverifiedPin);
     bench();
     std::printf("%s: %d checks, %d failed\n", gFailures ? "FAIL" : "OK", gChecks, gFailures);
     return gFailures ? 1 : 0;

@@ -393,7 +393,7 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             close();
             return false;
         case AutoFallback::Kind::NoOutput:
-            error = ddaError + "; gdi.no_output pinned=" + ddaOutput_.pinText();
+            error = ddaError + "; " + gdiNoOutput(ddaOutput_);  // review of #100 r5: or gdi.output_unverified
             if (!outsError.empty() && outsError != ddaError) error += " " + outsError;
             close();
             return false;
