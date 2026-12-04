@@ -300,7 +300,7 @@ jobs:
           exit 0
       - name: Service install script next to the host (for hand tests)
         shell: pwsh
-        run: Copy-Item personal/windows-host/tools/host-service-dev.ps1 personal/windows-host/build/Release/
+        run: Copy-Item tools/host-service-dev.ps1 build/Release/
       - uses: actions/upload-artifact@v4
         with:
           name: jerislink-windows-host-h5-unsigned
