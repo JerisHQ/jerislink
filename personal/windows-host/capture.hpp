@@ -73,7 +73,8 @@ public:
     // --capture-output the next open takes the first output again, not the
     // one the last stream had. It is also the only end to the pause of a pin
     // made while Windows listed no monitor for the output (review of #100
-    // r5: dda.output_unverified, gdi.output_unverified ... target=unknown).
+    // r5: dda.output_unverified, gdi.output_unverified ... target=unknown;
+    // r6: or a target with no device path, target_identity=none).
     void newStream();
     // DDA (2026-11-29, review of #86): acquire() and repeat() wait for the
     // readback of a frame by polling, and give up (return 0) once *stop is

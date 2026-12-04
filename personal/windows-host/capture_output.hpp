@@ -163,6 +163,22 @@ inline bool equalTargets(const std::vector<DisplayTarget>& a, const std::vector<
     return true;
 }
 
+// The same monitors, in any order: each target of `a` sameTarget() as its
+// own one of `b` (review of #100 r6). False when a target on either side
+// names no monitor: the same adapter and target id is only the same
+// connector, and another monitor on it would pass.
+inline bool sameTargets(const std::vector<DisplayTarget>& a, const std::vector<DisplayTarget>& b) {
+    if (a.size() != b.size()) return false;
+    std::vector<bool> used(b.size(), false);
+    for (const DisplayTarget& t : a) {
+        size_t i = 0;
+        while (i < b.size() && (used[i] || !sameTarget(t, b[i]))) ++i;
+        if (i == b.size()) return false;
+        used[i] = true;
+    }
+    return true;
+}
+
 // One DXGI output, in enumeration order.
 struct OutputEntry {
     std::string adapter;  // the adapter's description
@@ -271,18 +287,26 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // the GDI device name, and the monitor as above when the output was shown
 // on exactly one that its target identifies. When it was not, the default
 // must still stream there, where --capture-output would refuse; review of
-// #100 r5: the pin then holds the targets as they were read (a VM's display
-// with no monitor device path: its connector; a cloned output: each of
-// its targets), and a reopen takes the output only on the same targets
-// (equalTargets()). When none were read (the display paths could not be
-// read, or none had the device as its source), nothing in the pin says
-// which monitor the stream was on, and no later read can tell it from a
-// device of the same name on another monitor at the same place and size:
-// every reopen in that stream fails, DDA with dda.output_unverified and
-// GDI with gdi.output_unverified (gdiNoOutput()), and no frame comes until
-// newStream(). Before r5, such a pin was the LUID and device name only, and
-// after a loss (a rotation, a desktop switch) a device of that name on
-// another monitor passed both. HMONITOR is not part of it: it is a handle
+// #100 r5: the pin then holds the targets as they were read (a cloned
+// output: each of its targets), and a reopen takes the output only on the
+// same monitors (review of #100 r6: sameTargets(), each target with its
+// device path). When none were read (the display paths could not be read,
+// or none had the device as its source), or (r6) one of them names no
+// monitor (no device path: the adapter and target id are only a connector,
+// and another monitor on it passes them, EDID codes and all), nothing in
+// the pin says which monitor the stream was on, and no later read can tell
+// it from a device of the same name on another monitor at the same place
+// and size: every reopen in that stream fails, DDA with
+// dda.output_unverified and GDI with gdi.output_unverified (gdiNoOutput()),
+// and no frame comes until newStream(). Before r5, such a pin was the LUID
+// and device name only, and after a loss (a rotation, a desktop switch) a
+// device of that name on another monitor passed both; before r6 a pin on a
+// target with no device path passed the same adapter and target id
+// (equalTargets()). Virtual displays are not such targets: Windows gives
+// Hyper-V's display (MSH062E) and the Parsec virtual display (PSCCDD0) a
+// monitor device path and EDID codes (read on win01 and on the CI runner,
+// 2026-12-04), so their streams pin the monitor and reopen after a
+// rotation or a loss. HMONITOR is not part of it: it is a handle
 // Windows may give out again after a display change, not a name for the
 // monitor. newStream() forgets this pin (the host calls it when a new
 // session starts: planSession()), so the next viewer's stream starts again
@@ -298,8 +322,12 @@ public:
     // Review of #100 r5: the pin holds the monitors the output was shown on
     // (a target or more), so a reopen can tell whether it is still there.
     // False while nothing is pinned, and for a First pin made while none
-    // was read: find() then never finds it, until newStream().
-    bool knowsMonitors() const { return pinned_ && !targets_.empty(); }
+    // was read or (review of #100 r6) while one of its targets named no
+    // monitor (identifiesMonitor()): find() then never finds it, until
+    // newStream().
+    bool knowsMonitors() const {
+        return pinned_ && !targets_.empty() && std::all_of(targets_.begin(), targets_.end(), identifiesMonitor);
+    }
 
     // A new stream (review of #100 r2): without --capture-output, the next
     // open takes the first output again. A named output stays pinned.
@@ -317,7 +345,7 @@ public:
         const OutputEntry& e = outs[size_t(i)];
         // Which monitor is not clear: the next open looks again.
         if (e.targets.size() != 1 || !identifiesMonitor(e.targets[0])) return -1;
-        pin(e, true);
+        pin(e);
         return i;
     }
 
@@ -325,23 +353,23 @@ public:
     // stream keeps to it from now on.
     void opened(const OutputEntry& e) {
         if (pinned_ || spec_.kind != OutputSpec::Kind::First) return;
-        pin(e, e.targets.size() == 1 && identifiesMonitor(e.targets[0]));
+        pin(e);
     }
 
     // Where the pinned output is in `outs` now, or -1: not pinned, or not
-    // there as it was pinned, or (review of #100 r5) pinned with no monitor
-    // known (knowsMonitors()).
+    // there as it was pinned, or (review of #100 r5, r6) pinned with no
+    // monitor known (knowsMonitors()).
     int find(const std::vector<OutputEntry>& outs) const {
         if (!knowsMonitors()) return -1;
         for (size_t i = 0; i < outs.size(); ++i) {
             const OutputEntry& e = outs[i];
             if (e.adapterLuid != luid_ || upperAscii(e.device) != device_) continue;
-            // sameTarget() is false for a target that does not say which
-            // monitor is on it, as well as for another monitor. Without the
-            // monitor (First): the same targets as when pinned, every one.
-            if (monitorPinned_ ? e.targets.size() == 1 && sameTarget(e.targets[0], targets_[0])
-                               : equalTargets(e.targets, targets_))
-                return int(i);
+            // On the same monitors as when pinned, every one (one with
+            // --capture-output). sameTargets() is false for a target that
+            // does not say which monitor is on it, as well as for another
+            // monitor (review of #100 r6: before, a pin with no monitor
+            // took the same adapter and target id, equalTargets()).
+            if (sameTargets(e.targets, targets_)) return int(i);
         }
         return -1;
     }
@@ -380,20 +408,18 @@ public:
     }
 
 private:
-    // withMonitor: `e` is on exactly one target, which identifies its
-    // monitor. Either way the pin keeps `e`'s targets as read.
-    void pin(const OutputEntry& e, bool withMonitor) {
+    // The pin keeps `e`'s targets as read (with --capture-output exactly
+    // one, which identifies its monitor).
+    void pin(const OutputEntry& e) {
         pinned_ = true;
         device_ = upperAscii(e.device);
         luid_ = e.adapterLuid;
-        monitorPinned_ = withMonitor;
         targets_ = e.targets;
     }
     void unpin() {
         pinned_ = false;
         device_.clear();
         luid_ = 0;
-        monitorPinned_ = false;
         targets_.clear();
     }
 
@@ -401,8 +427,9 @@ private:
     bool pinned_ = false;
     std::string device_;  // upper case
     uint64_t luid_ = 0;
-    bool monitorPinned_ = false;  // one target, which names the monitor (always with --capture-output)
-    std::vector<DisplayTarget> targets_;  // as read when pinned; empty: none was read (First only)
+    // As read when pinned; empty: none was read (First only), and a target
+    // with no device path (First only) knows no monitor either.
+    std::vector<DisplayTarget> targets_;
 };
 
 // What the stream does when the viewer session it serves changes (review
