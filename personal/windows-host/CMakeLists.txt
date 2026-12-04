@@ -88,8 +88,16 @@ add_executable(JerisLinkHostFileTest host_file_test.cpp ${JERISLINK_HOST_H5_SOUR
 target_compile_definitions(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_DEFS})
 target_link_libraries(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_LIBS})
 
+# #99: DDA on a rotated output. The rotation read from DXGI, the turned
+# picture in all four orientations against a fake scan-out, the pointer on
+# it, and a rotation mid-session (ACCESS_LOST, reopen, the new size
+# followed, same session). Portable: no screen is captured.
+add_executable(JerisLinkHostRotationTest capture_rotation_test.cpp)
+target_compile_definitions(JerisLinkHostRotationTest PRIVATE ${JERISLINK_HOST_DEFS})
+
 if(MSVC)
     target_compile_options(JerisLinkHost PRIVATE /W3 /utf-8)
+    target_compile_options(JerisLinkHostRotationTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostAuthTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostFileTest PRIVATE /W3 /utf-8)

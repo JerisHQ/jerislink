@@ -147,6 +147,28 @@ jobs:
         # H2: 163 s on a784cd7 before the H2 viewer tests were added.
         timeout-minutes: 5
         run: build\Release\JerislinkControlReconnectTest.exe
+      - name: Build rotation loopback test
+        run: cmake --build build --config Release --target JerislinkRotationLoopbackTest
+      - name: Rotation loopback test (#99; real viewer, real H.264 1280x720 then 720x1280 on one connection; picture drawn, where a click lands, no reconnect; the viewer it starts has a new TEMP directory of its own, so the jerislink-viewer.log already in the user TEMP is left byte for byte as it was, from the r3 review of PR 100)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $shared = Join-Path ([IO.Path]::GetTempPath()) 'jerislink-viewer.log'
+          if (-not (Test-Path -LiteralPath $shared)) { Set-Content -LiteralPath $shared -Value "not the rotation test's log $([guid]::NewGuid())" -NoNewline }
+          $before = (Get-FileHash -LiteralPath $shared -Algorithm SHA256).Hash
+          build\Release\JerislinkRotationLoopbackTest.exe build\Release\Jerislink.exe "$env:RUNNER_TEMP\rotation-loopback"
+          $code = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath $shared)) { throw "the rotation test took away $shared" }
+          $after = (Get-FileHash -LiteralPath $shared -Algorithm SHA256).Hash
+          if ($after -ne $before) { throw "the rotation test changed $shared ($before -> $after)" }
+          Write-Host "OK: $shared as it was (sha256 $before)"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jerislink-rotation-loopback
+          path: ${{ runner.temp }}/rotation-loopback
+          if-no-files-found: ignore
       - name: Send to with no viewer running (Jerislink.exe --send-to, quiet, exit 21, no window)
         shell: pwsh
         run: |
