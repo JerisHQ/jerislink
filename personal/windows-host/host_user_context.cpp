@@ -371,6 +371,10 @@ void SessionContext::build() {
 }
 
 bool SessionContext::current() {
+    // As the agent itself: may() and the rest are also called inside run(),
+    // where the user's token holds no SeTcbPrivilege for WTSQueryUserToken.
+    ThreadTokenSwap self;
+    if (!self.to(nullptr)) return false;
     TokenHandle now;
     if (!WTSQueryUserToken(session_, &now.h)) return false;
     return logonId(now.h) == logon_;

@@ -50,12 +50,12 @@ std::string narrow(const std::wstring& w) {
     return s;
 }
 
-std::wstring widen(const std::string& s) {
+std::wstring widen(const std::string& s, UINT codePage) {
     if (s.empty()) return {};
-    // The service's options come from the command line in the ANSI code page.
-    const int n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), int(s.size()), nullptr, 0);
+    // CP_ACP: the service's options (main's argv). CP_UTF8: narrow()'s text.
+    const int n = MultiByteToWideChar(codePage, 0, s.c_str(), int(s.size()), nullptr, 0);
     std::wstring w(size_t(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_ACP, 0, s.c_str(), int(s.size()), w.data(), n);
+    if (n > 0) MultiByteToWideChar(codePage, 0, s.c_str(), int(s.size()), w.data(), n);
     return w;
 }
 
@@ -189,7 +189,7 @@ void slog(const char* fmt, ...) {
 void eventLog(WORD type, const std::string& text) {
     HANDLE h = RegisterEventSourceW(nullptr, kServiceName);
     if (!h) return;
-    const std::wstring w = L"JerisLinkHost service: " + widen(text);
+    const std::wstring w = L"JerisLinkHost service: " + widen(text, CP_UTF8);
     LPCWSTR strings[1] = {w.c_str()};
     ReportEventW(h, type, 0, 1, nullptr, 1, 0, strings, nullptr);
     DeregisterEventSource(h);
@@ -213,6 +213,9 @@ const char* sessionEventName(DWORD type) {
 
 struct Agent {
     Owned process;
+    // Its own job: a job that was terminated takes no new process, and
+    // closing it (KILL_ON_JOB_CLOSE) ends whatever the agent left running.
+    Owned job;
     DWORD pid = 0;
     SessionKey key;
     ULONGLONG started = 0;
@@ -243,7 +246,7 @@ private:
     std::mutex statusMutex_;
     SERVICE_STATUS st_{};
     DWORD checkpoint_ = 0;
-    Owned stop_, wake_, job_;
+    Owned stop_, wake_;
     std::wstring exe_, dir_;
 
     void report(DWORD state, uint32_t specific = 0, DWORD waitHint = 0) {
@@ -322,12 +325,7 @@ private:
         slog("service.start exe=%s options=%s", narrow(exe_).c_str(), joined.empty() ? "(none)" : joined.c_str() + 1);
         stop_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         wake_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        job_.reset(CreateJobObjectW(nullptr, nullptr));
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        // The agent ends with the service, however the service ends.
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!stop_.h || !wake_.h || !job_.h ||
-            !SetInformationJobObject(job_.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        if (!stop_.h || !wake_.h) {
             slog("service.setup FAIL err=%lu", GetLastError());
             return kServiceFailed;
         }
@@ -352,7 +350,7 @@ private:
             return false;
         }
         std::wstring cmd = quoteArg(exe_) + L" --agent";
-        for (const auto& s : args) cmd += L" " + quoteArg(widen(s));
+        for (const auto& s : args) cmd += L" " + quoteArg(widen(s, CP_ACP));
         // SYSTEM and Administrators as Windows gives them; anyone signed in
         // may ask its image path (PROCESS_QUERY_LIMITED_INFORMATION), as
         // the "--send-to" client does to know the pipe is this exe's.
@@ -378,11 +376,20 @@ private:
         }
         Owned thread(pi.hThread);
         a.process.reset(pi.hProcess);
-        if (!AssignProcessToJobObject(job_.h, pi.hProcess)) {
+        // The agent ends with the service, however the service ends. A new
+        // job each time: one that was terminated (end()) takes no process.
+        a.job.reset(CreateJobObjectW(nullptr, nullptr));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        const bool jobbed =
+            a.job.h && SetInformationJobObject(a.job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+            AssignProcessToJobObject(a.job.h, pi.hProcess);
+        if (!jobbed) {
             slog("service.agent_start FAIL step=job err=%lu", GetLastError());
             TerminateProcess(pi.hProcess, kEndedByService);
             WaitForSingleObject(pi.hProcess, kEndWaitMs);
             a.process.reset();
+            a.job.reset();
             return false;
         }
         ResumeThread(pi.hThread);
@@ -396,10 +403,11 @@ private:
 
     // Ends the agent (and anything it started) and waits for it.
     void end(Agent& a, const char* why) {
-        TerminateJobObject(job_.h, kEndedByService);
+        TerminateJobObject(a.job.h, kEndedByService);
         const DWORD w = WaitForSingleObject(a.process.h, kEndWaitMs);
         slog("agent.ended pid=%lu why=%s %s", (unsigned long)a.pid, why, w == WAIT_OBJECT_0 ? "gone" : "still_running");
         a.process.reset();
+        a.job.reset();
         a.pid = 0;
     }
 
@@ -423,6 +431,7 @@ private:
                              (unsigned long)code, exitKindName(exitKind(code)), (unsigned long long)ran,
                              (unsigned long long)delay);
                     agent.process.reset();
+                    agent.job.reset();  // ends anything it left running
                     agent.pid = 0;
                     nextStart = now + delay;
                 } else if (key != agent.key) {

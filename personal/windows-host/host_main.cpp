@@ -3420,6 +3420,8 @@ int main(int argc, char** argv) {
     if (pipeUser.empty()) {
         logf("sendto.pipe=off reason=no_user");
     } else {
+        // The agent runs as SYSTEM; the console user's "--send-to" opens the pipe.
+        if (o.agent) sendToOptions.clientSid = pipeUser;
         const bool sendToOn = sendToServer.start(
             o.agent ? jlh::fileswin::hostPipeName(pipeUser) : jlh::fileswin::hostPipeName(),
             [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); },

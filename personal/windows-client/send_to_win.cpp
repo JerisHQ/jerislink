@@ -139,10 +139,19 @@ bool Server::start(const std::wstring& name, Handler handler, ServerOptions opti
         error_ = ERROR_INVALID_PARAMETER;
         return false;
     }
-    // Protected DACL: full access for this user only (no inherited ACEs).
-    // The owner, when asked for, is set explicitly (see ServerOptions).
+    // Only a SID's own characters go into the SDDL below.
+    const std::wstring& client = options.clientSid;
+    if (!client.empty() &&
+        (client.rfind(L"S-1-", 0) != 0 || client.find_first_not_of(L"S-0123456789") != std::wstring::npos)) {
+        error_ = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    // Protected DACL: full access for this user, and for the client user
+    // when one is given (no inherited ACEs). The owner, when asked for, is
+    // set explicitly (see ServerOptions).
     const std::wstring owner = options.owner.empty() ? std::wstring() : L"O:" + options.owner;
-    const std::wstring sddl = owner + L"D:P(A;;GA;;;" + sid + L")";
+    std::wstring sddl = owner + L"D:P(A;;GA;;;" + sid + L")";
+    if (!client.empty() && client != sid) sddl += L"(A;;GA;;;" + client + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         error_ = GetLastError();

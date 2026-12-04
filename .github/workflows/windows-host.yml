@@ -285,12 +285,24 @@ jobs:
             if ($events.Count) { $events | ForEach-Object { Write-Host "event: $($_.Message)" } } else { Write-Host '::notice::no JerisLinkHost event in the Application log to show' }
             Write-Host 'OK: refused options (1) and an unsafe folder (2) stop the service before it writes anything'
           } finally {
-            foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
-            if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) { & $script -Uninstall }
+            if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) {
+              # Exit codes, what Windows logged when it is not running, and both logs.
+              & $script -Status
+              # A failed clean-up must not hide why the step failed.
+              try { & $script -Uninstall } catch { Write-Host "::warning::uninstall: $($_.Exception.Message)" }
+            } else {
+              foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
+            }
             & $authTest --ci-host-password clear
           }
           exit 0
+      - name: Service install script next to the host (for hand tests)
+        shell: pwsh
+        run: Copy-Item personal/windows-host/tools/host-service-dev.ps1 personal/windows-host/build/Release/
       - uses: actions/upload-artifact@v4
         with:
           name: jerislink-windows-host-h5-unsigned
-          path: personal/windows-host/build/Release/JerisLinkHost.exe
+          # Both at the top of the zip.
+          path: |
+            personal/windows-host/build/Release/JerisLinkHost.exe
+            personal/windows-host/build/Release/host-service-dev.ps1

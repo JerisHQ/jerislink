@@ -46,6 +46,10 @@ struct ServerOptions {
     // client can tell the pipe from one an unelevated program of the same
     // user made first. "": the creator's default owner.
     std::wstring owner;
+    // String SID ("S-1-5-21-...") of another user whose processes may open
+    // the pipe, e.g. the console user of a host agent that runs as SYSTEM.
+    // "": only this process's user, which the pipe always allows.
+    std::wstring clientSid;
     // Called on the server thread once the request is read, before it is
     // decoded; false: the client gets NotTrusted and the handler is not
     // called. ImpersonateNamedPipeClient works on `pipe` here.

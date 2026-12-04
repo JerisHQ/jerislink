@@ -260,6 +260,76 @@ void bothBuilds() {
     }
 }
 
+// The SIDs of a pipe's DACL, in order; empty when it is not protected or
+// has an ACE that is not access-allowed.
+std::vector<std::wstring> protectedDaclSids(const std::wstring& name) {
+    std::vector<std::wstring> sids;
+    HANDLE h = openPipe(name);
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (h != INVALID_HANDLE_VALUE &&
+        GetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd) ==
+            ERROR_SUCCESS) {
+        SECURITY_DESCRIPTOR_CONTROL control = 0;
+        DWORD revision = 0;
+        ACL_SIZE_INFORMATION info{};
+        if (dacl && GetSecurityDescriptorControl(sd, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+            GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+            for (DWORD i = 0; i < info.AceCount; ++i) {
+                void* ace = nullptr;
+                LPWSTR text = nullptr;
+                if (!GetAce(dacl, i, &ace) || static_cast<ACE_HEADER*>(ace)->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+                    !ConvertSidToStringSidW(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart, &text)) {
+                    sids.clear();
+                    break;
+                }
+                sids.push_back(text);
+                LocalFree(text);
+            }
+        }
+        LocalFree(sd);
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return sids;
+}
+
+// H7a: a host agent runs as SYSTEM and serves the console user, so the pipe
+// also allows that user (ServerOptions::clientSid); nothing but a SID gets
+// into the DACL.
+void clientSid() {
+    const auto handler = [](std::vector<std::wstring>&&) { return Reply::Started; };
+    const std::wstring users = L"S-1-5-32-545";
+    {
+        Server server;
+        ServerOptions options;
+        options.clientSid = users;
+        const std::wstring name = testPipe(L"client");
+        expect(server.start(name, handler, std::move(options)), "client sid: server listening");
+        const auto sids = protectedDaclSids(name);
+        std::printf("client sid: dacl aces=%zu\n", sids.size());
+        expect(sids == std::vector<std::wstring>{currentUserSid(), users},
+               "client sid: protected DACL allows this user and the client user, nothing else");
+        expect(sendItems(name, {L"C:\\a"}) == Reply::Started, "client sid: this user still gets through");
+    }
+    {
+        Server server;
+        ServerOptions options;
+        options.clientSid = currentUserSid();
+        const std::wstring name = testPipe(L"self");
+        expect(server.start(name, handler, std::move(options)) &&
+                   protectedDaclSids(name) == std::vector<std::wstring>{currentUserSid()},
+               "client sid: this user as the client user gives one ACE");
+    }
+    for (const std::wstring bad : {std::wstring(L"S-1-5-32-545)(A;;GA;;;WD"), std::wstring(L"WD"), std::wstring(L"S-1-")}) {
+        Server server;
+        ServerOptions options;
+        options.clientSid = bad;
+        const bool started = server.start(testPipe(L"bad"), handler, std::move(options));
+        expect(!started && (bad == L"S-1-" || server.error() == ERROR_INVALID_PARAMETER),
+               "client sid: refused: " + std::string(bad.begin(), bad.end()));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +347,7 @@ int main() {
     roundTrip();
     slowViewer();
     quietExit();
+    clientSid();
     commandLineRoundTrip();
     bothBuilds();
     std::printf("send to pipe: %d passed, %d failed\n", gPass, gFail);
