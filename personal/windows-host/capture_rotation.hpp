@@ -110,9 +110,11 @@ inline void rotateBgra(Rotation r, const uint8_t* src, int srcW, int srcH, size_
     rotatedSize(r, srcW, srcH, outW, outH);
     // Picture pixel (dx, dy) comes from scan-out pixel (dy, srcH-1-dx) at 90
     // and (srcW-1-dy, dx) at 270 (desktopToSource): along a picture row the
-    // source steps one row up (90) or down (270), at a fixed column.
+    // source goes one row up (90) or down (270), at a fixed column. Each
+    // source address is made from its own row (review of #100): a pointer
+    // stepped on after the last pixel of a row would point before the
+    // buffer (90) or past its end (270), which C++ leaves undefined.
     const bool r90 = r == Rotation::R90;
-    const ptrdiff_t step = r90 ? -ptrdiff_t(srcStride) : ptrdiff_t(srcStride);
     constexpr int kTile = 32;
     for (int ty = 0; ty < outH; ty += kTile) {
         const int yEnd = ty + kTile < outH ? ty + kTile : outH;
@@ -121,9 +123,11 @@ inline void rotateBgra(Rotation r, const uint8_t* src, int srcW, int srcH, size_
             for (int dy = ty; dy < yEnd; ++dy) {
                 uint8_t* d = dst + dstStride * size_t(dy) + size_t(tx) * 4;
                 const int sx = r90 ? dy : srcW - 1 - dy;
-                const int sy = r90 ? srcH - 1 - tx : tx;
-                const uint8_t* s = src + srcStride * size_t(sy) + size_t(sx) * 4;
-                for (int dx = tx; dx < xEnd; ++dx, d += 4, s += step) std::memcpy(d, s, 4);
+                const uint8_t* column = src + size_t(sx) * 4;
+                for (int dx = tx; dx < xEnd; ++dx, d += 4) {
+                    const int sy = r90 ? srcH - 1 - dx : dx;
+                    std::memcpy(d, column + srcStride * size_t(sy), 4);
+                }
             }
         }
     }
