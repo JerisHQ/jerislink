@@ -1,0 +1,219 @@
+// Console unit test for the CPU (GDI) presenter frame (cpu_frame.hpp). No Win32.
+// 1. Layout rules: display aperture, SPS crop hint, whole surface, and the
+//    bounds check that keeps every NV12 read inside the buffer.
+// 2. The lab case from issue #93: a viewer without a D3D11 video device
+//    starts its CPU presenter at 3712x2088, then the decoder's stream change
+//    brings the real size (1728x1088 surface, 1080 rows shown). A 6x4
+//    colour grid is drawn into the NV12 buffer and read back from the BGRA
+//    picture, like the lab's screen grid check (PASS needs 0.75).
+#include "cpu_frame.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using namespace jl;
+
+static int gFailures = 0;
+
+static void expect(bool ok, const char* what, int line) {
+    if (!ok) {
+        ++gFailures;
+        std::printf("FAIL line %d: %s\n", line, what);
+    }
+}
+#define EXPECT(cond) expect((cond), #cond, __LINE__)
+
+namespace {
+
+struct Rgb { int r, g, b; };
+
+// 24 distinct colours, one per grid cell (6 columns x 4 rows).
+std::vector<Rgb> gridColours() {
+    static const int kLevels[] = {40, 128, 216};
+    std::vector<Rgb> out;
+    for (int r : kLevels)
+        for (int g : kLevels)
+            for (int b : kLevels) {
+                if (out.size() == 24) return out;
+                if (r == g && g == b) continue;  // skip the greys
+                out.push_back({r, g, b});
+            }
+    return out;
+}
+
+constexpr int kCols = 6;
+constexpr int kRows = 4;
+
+int clampByte(double v) { return v < 0 ? 0 : (v > 255 ? 255 : static_cast<int>(v + 0.5)); }
+
+// BT.709 limited range, the inverse of Nv12ToBgra's maths.
+void toYuv(const Rgb& c, int* y, int* u, int* v) {
+    *y = clampByte(16 + (46.742 * c.r + 157.243 * c.g + 15.874 * c.b) / 256.0);
+    *u = clampByte(128 + (-25.765 * c.r - 86.674 * c.g + 112.439 * c.b) / 256.0);
+    *v = clampByte(128 + (112.439 * c.r - 102.129 * c.g - 10.310 * c.b) / 256.0);
+}
+
+Rgb cellColour(uint32_t x, uint32_t y, uint32_t picW, uint32_t picH) {
+    static const std::vector<Rgb> colours = gridColours();
+    if (x >= picW || y >= picH) return {0, 0, 0};  // alignment rows below the picture
+    const uint32_t col = x * kCols / picW;
+    const uint32_t row = y * kRows / picH;
+    return colours[row * kCols + col];
+}
+
+// Writes the grid picture (picW x picH) into an NV12 surface with the given
+// stride and storage height, at the front of `buf`. Returns the valid length.
+size_t writeGrid(std::vector<uint8_t>& buf, uint32_t picW, uint32_t picH,
+                 uint32_t stride, uint32_t storageH) {
+    Nv12Layout l{picW, picH, stride, storageH};
+    const size_t len = nv12BufferBytes(l);
+    if (buf.size() < len) buf.resize(len, 0);
+    uint8_t* uvPlane = buf.data() + static_cast<size_t>(stride) * storageH;
+    for (uint32_t y = 0; y < storageH; ++y) {
+        for (uint32_t x = 0; x < stride; ++x) {
+            int Y, U, V;
+            toYuv(cellColour(x, y, picW, picH), &Y, &U, &V);
+            buf[static_cast<size_t>(y) * stride + x] = static_cast<uint8_t>(Y);
+            if ((y % 2) == 0 && (x % 2) == 0 && x + 1 < stride) {
+                uint8_t* uv = uvPlane + static_cast<size_t>(y / 2) * stride + x;
+                uv[0] = static_cast<uint8_t>(U);
+                uv[1] = static_cast<uint8_t>(V);
+            }
+        }
+    }
+    return len;
+}
+
+// Cells whose centre pixel in the BGRA picture matches the grid colour.
+int gridMatches(const Nv12ToBgra& f) {
+    static const std::vector<Rgb> colours = gridColours();
+    const uint32_t w = f.width(), h = f.height();
+    if (!f.hasPicture() || w == 0 || h == 0) return 0;
+    int matches = 0;
+    for (int row = 0; row < kRows; ++row)
+        for (int col = 0; col < kCols; ++col) {
+            const uint32_t x = static_cast<uint32_t>((col * 2 + 1) * w / (kCols * 2));
+            const uint32_t y = static_cast<uint32_t>((row * 2 + 1) * h / (kRows * 2));
+            const uint8_t* p = f.bgra().data() + (static_cast<size_t>(y) * w + x) * 4;
+            const Rgb& want = colours[row * kCols + col];
+            if (std::abs(p[2] - want.r) <= 24 && std::abs(p[1] - want.g) <= 24 &&
+                std::abs(p[0] - want.b) <= 24)
+                ++matches;
+        }
+    return matches;
+}
+
+// The CPU decoder's output buffers are allocated for its initial size
+// (MfCpuDecoder::drain: max(cbSize, width * height * 3 / 2)), so reads past
+// the valid length land in zeroed, still-allocated memory: green in NV12.
+std::vector<uint8_t> decoderBuffer(uint32_t initW, uint32_t initH) {
+    return std::vector<uint8_t>(static_cast<size_t>(initW) * initH * 3 / 2, 0);
+}
+
+void testLayoutRules() {
+    // The lab stream: 1728x1080 in a 1728x1088 surface, no aperture, SPS crop known.
+    EXPECT((cpuNv12Layout(1728, 1088, 1728, 0, 0, 1728, 1080) == Nv12Layout{1728, 1080, 1728, 1088}));
+    // An aperture wins, also over the SPS hint, and keeps the decoder's stride.
+    EXPECT((cpuNv12Layout(1920, 1088, 1920, 1920, 1080, 0, 0) == Nv12Layout{1920, 1080, 1920, 1088}));
+    EXPECT((cpuNv12Layout(1920, 1088, 2048, 1920, 1080, 1918, 1078) == Nv12Layout{1920, 1080, 2048, 1088}));
+    // An aperture larger than the surface is ignored.
+    EXPECT((cpuNv12Layout(1728, 1088, 1728, 3712, 2088, 0, 0) == Nv12Layout{1728, 1088, 1728, 1088}));
+    // The first output type, before the stream change: the SPS size is far
+    // from the 3712x2088 surface, so it is not a crop and the surface is kept.
+    EXPECT((cpuNv12Layout(3712, 2088, 3712, 0, 0, 1728, 1080) == Nv12Layout{3712, 2088, 3712, 2088}));
+    // No stride in the type: the frame width.
+    EXPECT((cpuNv12Layout(1024, 768, 0, 0, 0, 0, 0) == Nv12Layout{1024, 768, 1024, 768}));
+
+    EXPECT(nv12LayoutUsable({1728, 1080, 1728, 1088}));
+    // The 2ec2886 presenter after the stream change: 3712x2088 shown with a
+    // 1728 stride and 1088 rows. Not usable: it reads past the buffer.
+    EXPECT(!nv12LayoutUsable({3712, 2088, 1728, 1088}));
+    EXPECT(!nv12LayoutUsable({1729, 1080, 1729, 1088}));  // last UV pair past the row
+    EXPECT(nv12LayoutUsable({1729, 1080, 1744, 1088}));
+    EXPECT(!nv12LayoutUsable({1728, 1089, 1728, 1088}));
+    EXPECT(!nv12LayoutUsable({0, 1080, 1728, 1088}));
+    EXPECT(nv12BufferBytes({1728, 1080, 1728, 1088}) == size_t{1728} * 1632);
+    EXPECT(nv12BufferBytes({1728, 1081, 1728, 1081}) == size_t{1728} * (1081 + 541));
+}
+
+// One stream change at the CPU fallback, then the grid read back.
+void runStreamChange(const char* name, uint32_t surfW, uint32_t surfH, uint32_t stride,
+                     uint32_t apW, uint32_t apH, uint32_t spsW, uint32_t spsH,
+                     uint32_t wantW, uint32_t wantH) {
+    const uint32_t initW = 3712, initH = 2088;  // viewer_options.hpp default, remote_size=0x0
+    Nv12ToBgra f;
+    f.setLayout(cpuNv12Layout(initW, initH, initW, 0, 0, spsW, spsH));
+    const bool resized = f.setLayout(cpuNv12Layout(surfW, surfH, stride, apW, apH, spsW, spsH));
+    std::vector<uint8_t> buf = decoderBuffer(initW, initH);
+    const size_t len = writeGrid(buf, wantW, wantH, stride, surfH);
+    const bool converted = f.convert(buf.data(), len);
+    const int matches = gridMatches(f);
+    std::printf("cpu %s: surface %ux%u stride %u aperture %ux%u sps %ux%u -> picture %ux%u "
+                "converted=%d grid=%d/24 (%.2f)\n",
+                name, surfW, surfH, stride, apW, apH, spsW, spsH, f.width(), f.height(),
+                converted ? 1 : 0, matches, matches / 24.0);
+    EXPECT(resized);
+    EXPECT(converted);
+    EXPECT(f.width() == wantW);
+    EXPECT(f.height() == wantH);
+    EXPECT(nv12BufferBytes(f.layout()) <= len);
+    EXPECT(matches * 4 >= 24 * 3);  // the lab's PASS line, 0.75
+    EXPECT(matches == 24);
+}
+
+void testStreamChanges() {
+    runStreamChange("laptop host 1728x1080", 1728, 1088, 1728, 0, 0, 1728, 1080, 1728, 1080);
+    runStreamChange("vm host 1920x1080 aperture", 1920, 1088, 1920, 1920, 1080, 1920, 1080, 1920, 1080);
+    runStreamChange("vm host 1024x768", 1024, 768, 1024, 0, 0, 1024, 768, 1024, 768);
+    runStreamChange("padded stride", 1728, 1088, 1792, 0, 0, 1728, 1080, 1728, 1080);
+}
+
+// A host restart at another size: the picture follows the second change too.
+void testSecondChange() {
+    Nv12ToBgra f;
+    f.setLayout(cpuNv12Layout(3712, 2088, 3712, 0, 0, 0, 0));
+    std::vector<uint8_t> buf = decoderBuffer(3712, 2088);
+    f.setLayout(cpuNv12Layout(1728, 1088, 1728, 0, 0, 1728, 1080));
+    EXPECT(f.convert(buf.data(), writeGrid(buf, 1728, 1080, 1728, 1088)));
+    EXPECT(gridMatches(f) == 24);
+    const bool resized = f.setLayout(cpuNv12Layout(1920, 1088, 1920, 1920, 1080, 1728, 1080));
+    EXPECT(resized);
+    EXPECT(!f.hasPicture());  // nothing old is drawn at the new size
+    EXPECT(f.convert(buf.data(), writeGrid(buf, 1920, 1080, 1920, 1088)));
+    EXPECT(f.width() == 1920 && f.height() == 1080);
+    EXPECT(gridMatches(f) == 24);
+    // Same size, new stride only: not a resize, the picture stays.
+    EXPECT(!f.setLayout(cpuNv12Layout(1920, 1088, 2048, 1920, 1080, 0, 0)));
+    EXPECT(f.hasPicture());
+}
+
+// Short buffers and unusable layouts are refused, nothing is read.
+void testRefusals() {
+    Nv12ToBgra f;
+    f.setLayout(cpuNv12Layout(1728, 1088, 1728, 0, 0, 1728, 1080));
+    std::vector<uint8_t> buf = decoderBuffer(3712, 2088);
+    const size_t len = writeGrid(buf, 1728, 1080, 1728, 1088);
+    EXPECT(!f.convert(buf.data(), len - 1));
+    EXPECT(!f.hasPicture());
+    EXPECT(!f.convert(nullptr, len));
+    Nv12ToBgra bad;
+    bad.setLayout({3712, 2088, 1728, 1088});
+    EXPECT(!bad.convert(buf.data(), buf.size()));
+    EXPECT(!bad.hasPicture());
+}
+
+}  // namespace
+
+int main() {
+    testLayoutRules();
+    testStreamChanges();
+    testSecondChange();
+    testRefusals();
+    if (gFailures) {
+        std::printf("%d check(s) FAILED\n", gFailures);
+        return 1;
+    }
+    std::printf("all cpu frame tests passed\n");
+    return 0;
+}

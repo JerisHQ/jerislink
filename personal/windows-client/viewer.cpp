@@ -44,6 +44,7 @@
 #include "file_panel.hpp"
 #include "send_to_win.hpp"
 #include "h264_nal_summary.hpp"
+#include "cpu_frame.hpp"
 #include "keymap.hpp"
 #include "key_holdback.hpp"
 #include "udp_tag.hpp"
@@ -4603,16 +4604,16 @@ static void optOutOfPowerThrottling() {
 
 class CpuPresenter {
 public:
+    // srcW x srcH is only the starting size (the default or negotiated one).
+    // The decoder's output type sets the real picture through setLayout().
     CpuPresenter(HWND hwnd, UINT32 srcW, UINT32 srcH, UINT32 outW, UINT32 outH)
-        : hwnd_(hwnd), srcW_(srcW), srcH_(srcH), outW_(outW), outH_(outH),
-          bgra_(static_cast<size_t>(srcW) * srcH * 4) {
+        : hwnd_(hwnd), outW_(outW), outH_(outH) {
         std::memset(&bmi_, 0, sizeof(bmi_));
         bmi_.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi_.bmiHeader.biWidth = static_cast<LONG>(srcW_);
-        bmi_.bmiHeader.biHeight = -static_cast<LONG>(srcH_);
         bmi_.bmiHeader.biPlanes = 1;
         bmi_.bmiHeader.biBitCount = 32;
         bmi_.bmiHeader.biCompression = BI_RGB;
+        applyLayout(jl::Nv12Layout{srcW, srcH, srcW, srcH});
         gCpuPresenter = this;
         ensureBackBuffer(static_cast<int>(outW_), static_cast<int>(outH_));
         logLine("present.path=cpu-nv12-gdi-doublebuffer");
@@ -4627,13 +4628,30 @@ public:
         if (gCpuPresenter == this) gCpuPresenter = nullptr;
     }
 
-    void setLayout(UINT32 stride, UINT32 storageHeight) {
-        stride_ = stride ? stride : srcW_;
-        storageHeight_ = storageHeight ? storageHeight : srcH_;
+    // Video thread, from the decoder's output type (start and every stream
+    // change). The picture follows the stream size: issue #93.
+    void setLayout(const jl::Nv12Layout& layout) {
+        bool resized = false;
+        {
+            std::lock_guard<std::mutex> lk(frameMu_);
+            resized = applyLayout(layout);
+        }
         std::ostringstream os;
-        os << "cpu.nv12_layout stride=" << stride_ << " storageHeight=" << storageHeight_;
+        os << "cpu.nv12_layout stride=" << layout.stride << " storageHeight=" << layout.storageHeight
+           << " picture=" << layout.width << "x" << layout.height
+           << (jl::nv12LayoutUsable(layout) ? "" : " usable=0");
         logLine(os.str());
+        if (resized) {
+            std::ostringstream src;
+            src << "present.source_active=" << layout.width << "x" << layout.height
+                << " surface=" << layout.stride << "x" << layout.storageHeight;
+            logLine(src.str());
+        }
     }
+
+    // Video thread only (the same thread calls setLayout).
+    UINT32 pictureWidth() const { return frame_.width(); }
+    UINT32 pictureHeight() const { return frame_.height(); }
 
     uint64_t presented() const { return presented_; }
     uint64_t busyDrops() const { return 0; }
@@ -4655,23 +4673,21 @@ public:
             ++bufferDrops_;
             return;
         }
-        const size_t required = static_cast<size_t>(stride_) * storageHeight_ * 3 / 2;
-        if (!data || curLen < required) {
-            buffer->Unlock();
-            ++bufferDrops_;
-            return;
-        }
-
         const auto t0 = std::chrono::steady_clock::now();
         {
             // present() runs on the video thread, paintToDc() on the main
-            // thread (WM_PAINT): bgra_ and hasFrame_ are shared.
+            // thread (WM_PAINT): frame_ and bmi_ are shared.
             std::lock_guard<std::mutex> lk(frameMu_);
+            // Refuses a buffer shorter than the layout needs, so no read
+            // goes past curLen.
+            if (!frame_.convert(data, curLen)) {
+                buffer->Unlock();
+                ++bufferDrops_;
+                return;
+            }
             if (presented_ == 0) logFirstFrameStats(data, curLen);
-            convertNv12ToBgra(data, stride_);
             // The BMP is a picture of the Mac screen: debug mode only.
             if (presented_ == 0 && debugMode()) dumpFirstFrameBmp();
-            hasFrame_ = true;
         }
         buffer->Unlock();
         drawFrame();
@@ -4683,7 +4699,7 @@ public:
 
         if (presented_ == 1) {
             std::ostringstream os;
-            os << "FIRST_PRESENT cpu-nv12-gdi size=" << srcW_ << "x" << srcH_;
+            os << "FIRST_PRESENT cpu-nv12-gdi size=" << frame_.width() << "x" << frame_.height();
             logLine(os.str());
         }
     }
@@ -4699,8 +4715,10 @@ public:
         RECT fill{0, 0, cw, ch};
         FillRect(memDC_, &fill, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         std::lock_guard<std::mutex> lk(frameMu_);
-        if (hasFrame_) {
-            const double srcAspect = static_cast<double>(srcW_) / srcH_;
+        if (frame_.hasPicture()) {
+            const int srcW = static_cast<int>(frame_.width());
+            const int srcH = static_cast<int>(frame_.height());
+            const double srcAspect = static_cast<double>(srcW) / srcH;
             int dw = cw, dh = ch, dx = 0, dy = 0;
             if (static_cast<double>(cw) / ch > srcAspect) {
                 dw = std::max(1, static_cast<int>(ch * srcAspect));
@@ -4711,13 +4729,21 @@ public:
             }
             SetStretchBltMode(memDC_, COLORONCOLOR);
             StretchDIBits(memDC_, dx, dy, dw, dh,
-                0, 0, static_cast<int>(srcW_), static_cast<int>(srcH_),
-                bgra_.data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
+                0, 0, srcW, srcH,
+                frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
         }
         BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY);
     }
 
 private:
+    // Caller holds frameMu_ (or is the constructor). True when resized.
+    bool applyLayout(const jl::Nv12Layout& layout) {
+        const bool resized = frame_.setLayout(layout);
+        bmi_.bmiHeader.biWidth = static_cast<LONG>(layout.width);
+        bmi_.bmiHeader.biHeight = -static_cast<LONG>(layout.height);
+        return resized;
+    }
+
     void ensureBackBuffer(int width, int height) {
         if (memDC_ && memBitmap_ && width == backW_ && height == backH_) return;
         if (memDC_) {
@@ -4748,14 +4774,16 @@ private:
     void logFirstFrameStats(const uint8_t* nv12, size_t curLen) {
         uint8_t ymin = 255, ymax = 0, umin = 255, umax = 0, vmin = 255, vmax = 0;
         uint64_t ysum = 0, usum = 0, vsum = 0, yc = 0, uvc = 0;
-        const uint8_t* uv = nv12 + static_cast<size_t>(stride_) * storageHeight_;
-        for (UINT y = 0; y < srcH_; y += 4) {
-            const uint8_t* row = nv12 + static_cast<size_t>(y) * stride_;
-            for (UINT x = 0; x < srcW_; x += 4) { ymin = std::min(ymin, row[x]); ymax = std::max(ymax, row[x]); ysum += row[x]; ++yc; }
+        // Called after a successful convert(): the layout fits in curLen.
+        const jl::Nv12Layout& l = frame_.layout();
+        const uint8_t* uv = nv12 + static_cast<size_t>(l.stride) * l.storageHeight;
+        for (UINT y = 0; y < l.height; y += 4) {
+            const uint8_t* row = nv12 + static_cast<size_t>(y) * l.stride;
+            for (UINT x = 0; x < l.width; x += 4) { ymin = std::min(ymin, row[x]); ymax = std::max(ymax, row[x]); ysum += row[x]; ++yc; }
         }
-        for (UINT y = 0; y < srcH_ / 2; y += 2) {
-            const uint8_t* row = uv + static_cast<size_t>(y) * stride_;
-            for (UINT x = 0; x + 1 < srcW_; x += 4) {
+        for (UINT y = 0; y < l.height / 2; y += 2) {
+            const uint8_t* row = uv + static_cast<size_t>(y) * l.stride;
+            for (UINT x = 0; x + 1 < l.width; x += 4) {
                 umin = std::min(umin, row[x]); umax = std::max(umax, row[x]); usum += row[x];
                 vmin = std::min(vmin, row[x + 1]); vmax = std::max(vmax, row[x + 1]); vsum += row[x + 1]; ++uvc;
             }
@@ -4773,51 +4801,16 @@ private:
         BITMAPFILEHEADER fh{};
         fh.bfType = 0x4D42;
         fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-        fh.bfSize = fh.bfOffBits + static_cast<DWORD>(bgra_.size());
+        const std::vector<uint8_t>& bgra = frame_.bgra();
+        fh.bfSize = fh.bfOffBits + static_cast<DWORD>(bgra.size());
         BITMAPINFOHEADER ih = bmi_.bmiHeader;
-        ih.biSizeImage = static_cast<DWORD>(bgra_.size());
+        ih.biSizeImage = static_cast<DWORD>(bgra.size());
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
         f.write(reinterpret_cast<const char*>(&ih), sizeof(ih));
-        f.write(reinterpret_cast<const char*>(bgra_.data()), static_cast<std::streamsize>(bgra_.size()));
+        f.write(reinterpret_cast<const char*>(bgra.data()), static_cast<std::streamsize>(bgra.size()));
         f.flush();
         logLine("firstframe.bmp=" + std::string(path));
-    }
-
-    static uint8_t clamp8(int v) {
-        return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-    }
-
-    void writePixel(uint8_t* dst, int y, int u, int v) {
-        int c = y - 16;
-        if (c < 0) c = 0;
-        const int d = u - 128;
-        const int e = v - 128;
-        const int r = (298 * c + 459 * e + 128) >> 8;
-        const int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
-        const int b = (298 * c + 541 * d + 128) >> 8;
-        dst[0] = clamp8(b);
-        dst[1] = clamp8(g);
-        dst[2] = clamp8(r);
-        dst[3] = 255;
-    }
-
-    void convertNv12ToBgra(const uint8_t* nv12, UINT stride) {
-        const uint8_t* yPlane = nv12;
-        const uint8_t* uvPlane = nv12 + static_cast<size_t>(stride) * storageHeight_;
-        for (UINT y = 0; y < srcH_; ++y) {
-            const uint8_t* yRow = yPlane + static_cast<size_t>(y) * stride;
-            const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * stride;
-            uint8_t* out = bgra_.data() + static_cast<size_t>(y) * srcW_ * 4;
-            for (UINT x = 0; x < srcW_; x += 2) {
-                const int u = uvRow[x];
-                const int v = uvRow[x + 1];
-                writePixel(out + static_cast<size_t>(x) * 4, yRow[x], u, v);
-                if (x + 1 < srcW_) {
-                    writePixel(out + static_cast<size_t>(x + 1) * 4, yRow[x + 1], u, v);
-                }
-            }
-        }
     }
 
     // Called on the video thread: only invalidate. The main thread paints on
@@ -4828,18 +4821,15 @@ private:
     }
 
     HWND hwnd_ = nullptr;
-    UINT32 srcW_, srcH_, outW_, outH_;
-    UINT32 stride_ = 0;
-    UINT32 storageHeight_ = 0;
+    UINT32 outW_, outH_;
     BITMAPINFO bmi_{};
     HDC memDC_ = nullptr;
     HBITMAP memBitmap_ = nullptr;
     HBITMAP oldBitmap_ = nullptr;
     int backW_ = 0;
     int backH_ = 0;
-    std::mutex frameMu_;  // bgra_ and hasFrame_
-    std::vector<uint8_t> bgra_;
-    bool hasFrame_ = false;
+    std::mutex frameMu_;  // frame_ and bmi_
+    jl::Nv12ToBgra frame_;
     uint64_t presented_ = 0;
     uint64_t bufferDrops_ = 0;
     double totalMs_ = 0.0;
@@ -4901,6 +4891,15 @@ public:
     uint64_t decodedFrames() const { return decodedFrames_; }
     uint64_t streamChanges() const { return streamChanges_; }
     uint64_t inputBackpressure() const { return inputBackpressure_; }
+
+    // The picture size from the stream's SPS (after cropping). Used to trim
+    // the alignment rows when the output type has no display aperture.
+    void setSizeHint(UINT32 w, UINT32 h) {
+        if (w == hintW_ && h == hintH_) return;
+        hintW_ = w;
+        hintH_ = h;
+        if (haveOutput_) applyLayout();
+    }
 
     void resetForNewStream() {
         if (!decoder_) return;
@@ -5020,25 +5019,58 @@ private:
         if (!chosen) throw std::runtime_error("decoder did not offer NV12 output");
         check(decoder_->SetOutputType(0, chosen.Get(), 0), "SetOutputType NV12");
 
+        UINT32 mtW = 0, mtH = 0;
+        (void)MFGetAttributeSize(chosen.Get(), MF_MT_FRAME_SIZE, &mtW, &mtH);
+        if (!mtW || !mtH) {
+            mtW = width_;
+            mtH = height_;
+        }
         UINT32 strideValue = 0;
         if (FAILED(chosen->GetUINT32(MF_MT_DEFAULT_STRIDE, &strideValue)) || strideValue == 0) {
             LONG computedStride = 0;
-            if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(MFVideoFormat_NV12.Data1, width_, &computedStride))) {
+            if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(MFVideoFormat_NV12.Data1, mtW, &computedStride))) {
                 strideValue = static_cast<UINT32>(computedStride < 0 ? -computedStride : computedStride);
             } else {
-                strideValue = width_;
+                strideValue = mtW;
             }
         }
-        UINT32 mtW = 0, mtH = 0;
-        (void)MFGetAttributeSize(chosen.Get(), MF_MT_FRAME_SIZE, &mtW, &mtH);
-        presenter_.setLayout(strideValue, mtH ? mtH : height_);
+        // MF_MT_DEFAULT_STRIDE is a signed value stored as UINT32.
+        if (static_cast<INT32>(strideValue) < 0) strideValue = static_cast<UINT32>(-static_cast<INT32>(strideValue));
+        UINT32 apW = 0, apH = 0;
+        for (const GUID& key : {MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE, MF_MT_PAN_SCAN_APERTURE}) {
+            MFVideoArea area{};
+            UINT32 bytes = 0;
+            if (SUCCEEDED(chosen->GetBlob(key, reinterpret_cast<UINT8*>(&area), sizeof(area), &bytes)) &&
+                bytes == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                apW = static_cast<UINT32>(area.Area.cx);
+                apH = static_cast<UINT32>(area.Area.cy);
+                break;
+            }
+        }
+        outW_ = mtW;
+        outH_ = mtH;
+        outStride_ = strideValue;
+        apertureW_ = apW;
+        apertureH_ = apH;
+        haveOutput_ = true;
         std::ostringstream os;
-        os << "decoder.output=NV12 " << mtW << "x" << mtH << " stride=" << strideValue;
+        os << "decoder.output=NV12 " << mtW << "x" << mtH << " stride=" << strideValue
+           << " aperture=" << apW << "x" << apH;
         logLine(os.str());
+        applyLayout();
+    }
+
+    void applyLayout() {
+        presenter_.setLayout(jl::cpuNv12Layout(outW_, outH_, outStride_, apertureW_, apertureH_,
+                                               hintW_, hintH_));
     }
 
     CpuPresenter& presenter_;
     UINT32 width_, height_, fps_;
+    // The current output type (setOutputType) and the SPS size hint.
+    bool haveOutput_ = false;
+    UINT32 outW_ = 0, outH_ = 0, outStride_ = 0, apertureW_ = 0, apertureH_ = 0;
+    UINT32 hintW_ = 0, hintH_ = 0;
     JerisVideoCodec codec_ = JerisVideoCodec::H264;
     ComPtr<IMFTransform> decoder_;
     bool finished_ = false;
@@ -5089,22 +5121,7 @@ public:
         if (hardware_) {
             try {
                 hardware_->submit(frameId, annexB, discontinuity);
-                const UINT32 activeW = hardware_->activeWidth();
-                const UINT32 activeH = hardware_->activeHeight();
-                if (activeW && activeH &&
-                    (activeW != reportedW_ || activeH != reportedH_)) {
-                    reportedW_ = activeW;
-                    reportedH_ = activeH;
-                    {
-                        // Applied to gRemoteWidth/Height on the main thread.
-                        std::lock_guard<std::mutex> lk(gVideoInfo.mu);
-                        gVideoInfo.sizeChanged = true;
-                        gVideoInfo.width = activeW;
-                        gVideoInfo.height = activeH;
-                    }
-                    logLine("input.remote_size=" + std::to_string(activeW) + "x" +
-                            std::to_string(activeH));
-                }
+                reportActiveSize(hardware_->activeWidth(), hardware_->activeHeight());
                 return;
             } catch (const std::exception& e) {
                 noteDecodeError("gpu", frameId, annexB, e.what());
@@ -5123,11 +5140,30 @@ public:
             logLine("gpu.fallback_keyframe_reacquired fid=" + std::to_string(frameId));
         }
         try {
+            cpuDecoder_->setSizeHint(spsW_, spsH_);
             cpuDecoder_->submit(frameId, annexB, discontinuity);
         } catch (const std::exception& e) {
             noteDecodeError("cpu", frameId, annexB, e.what());
             throw;
         }
+        // The CPU picture follows the decoder too: mouse mapping uses it.
+        reportActiveSize(cpuPresenter_->pictureWidth(), cpuPresenter_->pictureHeight());
+    }
+
+    // Video thread: the decoded picture size, sent once per change to the
+    // main thread (input mapping, connection info).
+    void reportActiveSize(UINT32 activeW, UINT32 activeH) {
+        if (!activeW || !activeH || (activeW == reportedW_ && activeH == reportedH_)) return;
+        reportedW_ = activeW;
+        reportedH_ = activeH;
+        {
+            // Applied to gRemoteWidth/Height on the main thread.
+            std::lock_guard<std::mutex> lk(gVideoInfo.mu);
+            gVideoInfo.sizeChanged = true;
+            gVideoInfo.width = activeW;
+            gVideoInfo.height = activeH;
+        }
+        logLine("input.remote_size=" + std::to_string(activeW) + "x" + std::to_string(activeH));
     }
 
     // H.264 diagnostics for the green-line investigation. Slice summaries only
@@ -5140,6 +5176,10 @@ public:
         const bool debug = debugMode();
         if (!debug && !discontinuity && !keyFrame) return;
         const jl::h264::FrameSummary summary = jl::h264::summarizeAnnexB(annexB);
+        if (summary.spsWidth > 0 && summary.spsHeight > 0) {
+            spsW_ = static_cast<UINT32>(summary.spsWidth);
+            spsH_ = static_cast<UINT32>(summary.spsHeight);
+        }
         // The decoder starts at width_ x height_ (from the host ACK or --width/
         // --height). A different SPS size made the H.264 MFT present undecoded
         // (green) rows when the host capped 4352x2448 to 3840x2160. Always on, capped.
@@ -5384,6 +5424,7 @@ private:
     UINT32 height_ = 0;
     UINT32 fps_ = 0;
     UINT32 reportedW_ = width_, reportedH_ = height_;  // last size sent to the main thread
+    UINT32 spsW_ = 0, spsH_ = 0;  // newest SPS picture size (H.264), the CPU path's crop hint
     std::string requestedBackend_;
     JerisVideoCodec codec_ = JerisVideoCodec::H264;
     std::string adapterName_;
