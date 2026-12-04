@@ -196,3 +196,14 @@ target_link_libraries(JerislinkAuthUiTest PRIVATE ws2_32 bcrypt crypt32 normaliz
 add_executable(JerislinkControlReconnectTest control_reconnect_test.cpp)
 target_compile_definitions(JerislinkControlReconnectTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(JerislinkControlReconnectTest PRIVATE ws2_32 bcrypt crypt32 normaliz)
+
+# Windows loopback test for #99 (review of #100 r2, item 2): the real viewer
+# (Jerislink.exe, CPU decode) against a fake host on 127.0.0.1 that sends real
+# H.264 (the host's Media Foundation encoder and MR02 packetizer) turning from
+# 1280x720 to 720x1280 on one connection: the picture drawn, where a click
+# lands, and no reconnect. CI passes it the Jerislink.exe it built.
+add_executable(JerislinkRotationLoopbackTest rotation_loopback_test.cpp ../windows-host/encoder_mf.cpp)
+# The host defines (no WIN32_LEAN_AND_MEAN): encoder_mf.cpp is built as the host builds it.
+target_compile_definitions(JerislinkRotationLoopbackTest PRIVATE UNICODE _UNICODE NOMINMAX
+    _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(JerislinkRotationLoopbackTest PRIVATE ${JERISLINK_LIBS})

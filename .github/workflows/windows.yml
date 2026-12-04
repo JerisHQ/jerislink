@@ -147,6 +147,17 @@ jobs:
         # H2: 163 s on a784cd7 before the H2 viewer tests were added.
         timeout-minutes: 5
         run: build\Release\JerislinkControlReconnectTest.exe
+      - name: Build rotation loopback test
+        run: cmake --build build --config Release --target JerislinkRotationLoopbackTest
+      - name: Rotation loopback test (#99; real viewer, real H.264 1280x720 then 720x1280 on one connection; picture drawn, where a click lands, no reconnect)
+        timeout-minutes: 6
+        run: build\Release\JerislinkRotationLoopbackTest.exe build\Release\Jerislink.exe "$env:RUNNER_TEMP\rotation-loopback"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jerislink-rotation-loopback
+          path: ${{ runner.temp }}/rotation-loopback
+          if-no-files-found: ignore
       - name: Send to with no viewer running (Jerislink.exe --send-to, quiet, exit 21, no window)
         shell: pwsh
         run: |
