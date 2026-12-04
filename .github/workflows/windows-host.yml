@@ -336,7 +336,7 @@ jobs:
             if (Test-Path -LiteralPath (Join-Path $unsafe 'JerisLinkHostDev')) { throw 'the refused install made a folder' }
             Install-Refused $installLink ([regex]::Escape($installLink) + ': a reparse point \(junction, symbolic link or mount point\)') 'a junction'
             if (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count) { throw "the refused install wrote in $linkTarget" }
-            Install-Refused (Join-Path $installLink 'JerisLinkHostDev') ([regex]::Escape($installLink) + ': a reparse point') 'a folder in a junction'
+            Install-Refused (Join-Path $installLink 'JerisLinkHostDev') ([regex]::Escape($installLink) + ': a reparse point \(junction, symbolic link or mount point\)') 'a folder in a junction'
             if (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count) { throw "the refused install wrote in $linkTarget" }
             Write-Host 'OK: refused at install, nothing written'
             # 7b. A path changed after the install: the service's own check refuses to start (2),
