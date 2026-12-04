@@ -9,13 +9,25 @@
 //   complete frame after a gap, and then waits for a keyframe (0x40).
 // - strict + NACK (host advertised 0x20): holes are requested again with an
 //   MRM1 0x41 message and later complete frames are held until the hole is
-//   repaired. A hole that is still open after holdMs (40 ms, D1-A) falls back
-//   to the strict behaviour. The deadline is checked before a packet is
-//   accepted, so a repair that comes too late never counts. At most 2 NACKs
-//   per frame, the second RTT-spaced; an index is NACKed only after a 2 ms
-//   reorder grace. Retransmits (flag 0x04) never look like a stream restart.
-//   While RTT + grace does not fit inside holdMs (e.g. DERP) a repair cannot
-//   arrive in time, so NACK pauses and the strict path runs, as with NACK off.
+//   repaired. A hole that is still open after its hold falls back to the
+//   strict behaviour. The hold follows the RTT (issue #94): one repair round
+//   trip after the reorder grace with a quarter RTT plus 5 ms of room, never
+//   shorter than holdMs (40 ms, D1-A) and never longer than maxHoldMs
+//   (120 ms). Each hole keeps the hold it opened with. The deadline is
+//   checked before a packet is accepted, so a repair that comes too late
+//   never counts. At most 2 NACKs per frame, the second RTT-spaced; an index
+//   is NACKed only after a 2 ms reorder grace. Retransmits (flag 0x04) never
+//   look like a stream restart. While the hold the RTT needs is above
+//   maxHoldMs (RTT above ~90 ms, e.g. a far relay or the RTT spike while
+//   connecting) NACK pauses and the strict path runs, as with NACK off.
+//   Frames behind a hole are held, at most maxHeldFrames of them; the hold
+//   must also fit in the time those frames last at the host's highest frame
+//   rate (heldWindowMs, 31 x 4.17 ms = 129 ms at 240 fps), or the frame cap
+//   would end it early. Above that NACK pauses too (Pepper r1 on PR #97).
+//   The keyframe fallback comes past maxHeldFrames (32) held frames, or past
+//   heldFramesInWindow (16) once the oldest held frame has held the others
+//   longer than heldWindowMs; at 60 fps that is the 16-frame fallback of
+//   before, at 240 fps a 120 ms hold keeps its 29 frames.
 //   Frames already held when NACK pauses keep their deadline: they are
 //   settled on the NACK path (no new NACKs) before the strict path takes over.
 // - All modes: frames never go backwards within one stream (a submitted
@@ -47,12 +59,30 @@ struct NackRange {
 struct ReceiverConfig {
     bool strict = true;          // --loss-recovery strict
     bool nack = false;           // only used together with strict
-    double holdMs = 40.0;        // D1-A: fixed hold per hole
+    // Hold per hole (#94): reorderGraceMs + holdRttFactor x RTT + holdMarginMs,
+    // at least holdMs (the D1-A 40 ms) and at most maxHoldMs. Above
+    // maxHoldMs NACK pauses. The host keeps frames for 250 ms (its cache).
+    double holdMs = 40.0;
+    double maxHoldMs = 120.0;
+    double holdRttFactor = 1.25;
+    double holdMarginMs = 5.0;
     double reorderGraceMs = 2.0; // a missing index is only NACKed after this long
     int maxNackAttempts = 2;     // NACK messages per frame
     double minRetryMs = 8.0;     // second NACK after max(1.2 x RTT, this)
     double defaultRttMs = 20.0;  // until a measured RTT is known
-    size_t maxHeldFrames = 16;
+    // Frames held behind a hole (the hole's frame and the ones after it);
+    // one more is a keyframe fallback. It bounds memory, and with maxFps it
+    // bounds how long a hold can last: heldWindowMs() = (maxHeldFrames - 1)
+    // frames at maxFps. 32 frames at 240 fps cover the 120 ms hold cap
+    // (16 frames lasted 62.5 ms there and cut a 90 ms RTT repair short).
+    size_t maxHeldFrames = 32;
+    // Past this many held frames the fallback also comes once the oldest
+    // held frame was first seen more than heldWindowMs() ago. Below ~110 fps
+    // that is the fallback 16 frames gave before (16 frames at 60 fps last
+    // 267 ms, past the window); at 240 fps 32 frames are held as the hold
+    // needs. A hold of at most holdLimitMs() never reaches the window.
+    size_t heldFramesInWindow = 16;
+    double maxFps = 240.0;       // the host's highest frame rate (Windows host --fps cap)
     size_t maxRangesPerNack = 32;
 };
 
@@ -80,8 +110,8 @@ struct ReceiverStats {
     uint64_t holesRecovered = 0;      // of those, filled while the frame was still held
     uint64_t originalPackets = 0;     // valid packets without flag 0x04 (loss % base)
     uint64_t framesRepaired = 0;      // frames completed after a NACK
-    uint64_t nackDeadlineMiss = 0;    // hole not repaired within holdMs -> keyframe
-    uint64_t nackPausedRtt = 0;       // times NACK paused because RTT + grace >= holdMs
+    uint64_t nackDeadlineMiss = 0;    // hole not repaired within its hold -> keyframe
+    uint64_t nackPausedRtt = 0;       // times NACK paused because the RTT needs a hold above maxHoldMs
     uint64_t heldCapMiss = 0;         // too many frames held -> keyframe
     uint64_t retransmitRx = 0;        // packets with flag 0x04
     uint64_t duplicatePackets = 0;
@@ -136,7 +166,8 @@ inline ReceiverLoss receiverLoss(uint64_t expected, uint64_t lostRaw, uint64_t l
 // no packet counter, so the sequence is (frame id, index): frame ids are
 // consecutive and each packet carries the frame's packet count. Duplicates
 // are ignored. A frame is finalized once it is kFinalizeLag frames behind the
-// newest one (well past the 40 ms hold); packets that come later count as
+// newest one (past the hold: 32 frames last 133 ms at 240 fps, the hold is
+// 120 ms at most); packets that come later count as
 // lost. A frame with no packet at all is counted with the mean size of the
 // frames seen so far (an estimate, also counted in wholeFrames).
 class PacketLossCounter {
@@ -264,21 +295,43 @@ public:
     const ReceiverStats& stats() const { return st_; }
     void setRttMs(double rtt) { if (rtt > 0) rttMs_ = rtt; }
     double rttMs() const { return rttMs_ > 0 ? rttMs_ : cfg_.defaultRttMs; }
-    // A repair needs about one RTT after the reorder grace. When that cannot fit
-    // inside holdMs (D1-A, e.g. DERP), holding only delays the keyframe that
-    // will come anyway: use the strict path (as with NACK off) until it fits.
-    bool nackCanFit() const { return rttMs() + cfg_.reorderGraceMs < cfg_.holdMs; }
+    // A repair needs about one RTT after the reorder grace; the hold adds a
+    // quarter RTT plus holdMarginMs for RTT jitter and the host's turnaround.
+    // Uncapped, at least holdMs.
+    double holdNeededMs(double rtt) const {
+        return std::max(cfg_.holdMs, cfg_.reorderGraceMs + cfg_.holdRttFactor * rtt + cfg_.holdMarginMs);
+    }
+    // How long frames can be held behind a hole before the frame cap ends
+    // the hold: the hole is seen when the frame after it arrives at the
+    // latest, and the cap trips when maxHeldFrames + 1 frames are held, so
+    // maxHeldFrames - 1 frame intervals at the highest frame rate.
+    double heldWindowMs() const {
+        if (cfg_.maxHeldFrames < 2 || cfg_.maxFps <= 0) return 0;
+        return double(cfg_.maxHeldFrames - 1) * 1000.0 / cfg_.maxFps;
+    }
+    // The longest hold NACK runs with: the cap, or the held window if that
+    // is shorter.
+    double holdLimitMs() const { return std::min(cfg_.maxHoldMs, heldWindowMs()); }
+    // The hold a hole opened now gets (#94: it used to be a fixed 40 ms).
+    double holdMs() const { return std::min(holdNeededMs(rttMs()), holdLimitMs()); }
+    // When the RTT needs a hold above holdLimitMs(), holding only delays the
+    // keyframe that will come anyway (the frame cap or the stall cap would
+    // end it first): use the strict path (as with NACK off) until it fits.
+    bool nackCanFit() const { return holdNeededMs(rttMs()) <= holdLimitMs(); }
     // Logs and counts each switch between NACK and the strict fallback.
     bool nackUsable() {
         const bool fit = nackCanFit();
         if (fit == nackPaused_) {
             nackPaused_ = !fit;
             if (nackPaused_) ++st_.nackPausedRtt;
-            // Frames held behind a hole keep their 40 ms deadline after the
+            // Frames held behind a hole keep their deadline after the
             // switch; they are settled on the NACK path (no new NACKs).
             settling_ = nackPaused_ && holdingHole();
+            // hold_ms: the hold the RTT needs (paused: above max_hold_ms,
+            // the smaller of the cap and the held-frame window).
             log(std::string(nackPaused_ ? "loss.nack_paused" : "loss.nack_resumed") +
-                " rtt_ms=" + std::to_string(int(rttMs())) + " hold_ms=" + std::to_string(int(cfg_.holdMs)));
+                " rtt_ms=" + std::to_string(int(rttMs())) + " hold_ms=" + std::to_string(int(holdNeededMs(rttMs()))) +
+                " max_hold_ms=" + std::to_string(int(holdLimitMs())));
         }
         return fit;
     }
@@ -390,6 +443,8 @@ private:
         size_t received = 0;
         int maxIndex = -1;
         double holeMs = -1;        // first time a hole was seen (deadline base)
+        double seenMs = -1;        // first packet or hole of this frame (heldSpanMs before a hole)
+        double holdMs = 0;         // the hold set when the hole opened (deadline = holeMs + holdMs)
         double lastPacketMs = 0;
         double lastNackMs = -1;
         double firstNackMs = -1;
@@ -448,9 +503,19 @@ private:
             if (!e.second.complete() && !e.second.expired && e.second.holeMs >= 0) return true;
         return false;
     }
+    // The first hole of a frame fixes its deadline: the hold for the RTT now.
+    void openHole(Frame& fr, double now) const {
+        if (fr.seenMs < 0) fr.seenMs = now;
+        if (fr.holeMs >= 0) return;
+        fr.holeMs = now;
+        fr.holdMs = holdMs();
+    }
+    bool pastDeadline(const Frame& fr, double now) const {
+        return fr.holeMs >= 0 && now - fr.holeMs > fr.holdMs;
+    }
     // While NACK is paused, held frames are settled on the NACK path until
     // no hole is held any more: each one is either completed in time or
-    // expired by its 40 ms deadline (counted). This holds while waiting for a
+    // expired by its deadline (counted). This holds while waiting for a
     // keyframe too (startup or recovery): a held keyframe keeps its deadline.
     void updateSettling() {
         if (settling_ && !holdingHole()) {
@@ -547,7 +612,7 @@ private:
                       const uint8_t* payload, uint16_t len, double now) {
         const bool key = (flags & 0x01) != 0;
         const bool retransmit = (flags & 0x04) != 0;
-        // Deadlines first: a hole that is already past holdMs must fall back
+        // Deadlines first: a hole that is already past its hold must fall back
         // to a keyframe even if this very packet would have closed it.
         // After a fallback this packet is handled like any packet that arrives
         // while waiting for a keyframe.
@@ -575,7 +640,7 @@ private:
             } else {
                 for (uint64_t f = from; f < fid; ++f) {
                     auto& ph = assembling_[f];
-                    if (ph.count == 0 && ph.holeMs < 0) ph.holeMs = now;
+                    if (ph.count == 0) openHole(ph, now);
                 }
             }
         }
@@ -584,9 +649,11 @@ private:
         Frame& fr = assembling_[fid];
         if (fr.count == 0) {
             auto c = carried_.find(fid);
+            const double seen = fr.seenMs;  // a placeholder's hole time
             if (c != carried_.end() && c->second.count == cnt) fr = std::move(c->second);
             else fr.init(cnt);
             if (c != carried_.end()) carried_.erase(c);
+            fr.seenMs = seen >= 0 ? seen : now;
         } else if (fr.count != cnt) {
             ++st_.bad;
             return;
@@ -683,7 +750,7 @@ private:
             if (!it->second.complete()) ++st_.incompleteDropped;
             if (it->second.count && it->second.key && !it->second.complete()) {
                 Frame kept = std::move(it->second);
-                if (kept.holeMs >= 0 && now - kept.holeMs > cfg_.holdMs) kept.expired = true;
+                if (pastDeadline(kept, now)) kept.expired = true;
                 carried_[it->first] = std::move(kept);
             }
             it = assembling_.erase(it);
@@ -696,8 +763,26 @@ private:
         requestKeyframe();
     }
 
+    // How long the oldest held frame has held the ones after it: since its
+    // hole was seen (the base of its deadline, so a hold of at most
+    // holdLimitMs() stays inside heldWindowMs()), or since its first packet
+    // while no hole is seen in it yet.
+    double heldSpanMs(double now) const {
+        if (assembling_.empty()) return 0;
+        const Frame& oldest = assembling_.begin()->second;
+        const double since = oldest.holeMs >= 0 ? oldest.holeMs : oldest.seenMs;
+        return since >= 0 ? now - since : 0;
+    }
+    // Too many frames held for the hold to still be useful (review of #97:
+    // a count alone either cut 240 fps holds short or, at 32, held 60 fps
+    // frames for half a second).
+    bool heldCapReached(double now) const {
+        const size_t held = assembling_.size();
+        return held > cfg_.maxHeldFrames || (held > cfg_.heldFramesInWindow && heldSpanMs(now) > heldWindowMs());
+    }
+
     void service(double now) {
-        if (assembling_.size() > cfg_.maxHeldFrames && !waiting_) {
+        if (!waiting_ && heldCapReached(now)) {
             ++st_.heldCapMiss;
             enterRecovery("nack_held_cap held=" + std::to_string(assembling_.size()), false, now);
             drain();
@@ -707,14 +792,14 @@ private:
         if (!nackPaused_) sendNacks(now);
     }
 
-    // Marks newly visible holes and enforces holdMs (D1-A) from the moment a
-    // hole was first seen. True when it fell back to a keyframe.
+    // Marks newly visible holes and enforces each frame's hold from the
+    // moment its first hole was seen. True when it fell back to a keyframe.
     bool expireDeadlines(double now) {
         for (auto& e : assembling_) {
             Frame& fr = e.second;
             if (fr.complete() || fr.expired) continue;
             markHoles(e.first, fr, now);
-            if (fr.holeMs >= 0 && now - fr.holeMs > cfg_.holdMs) {
+            if (pastDeadline(fr, now)) {
                 enterRecovery("nack_deadline fid=" + std::to_string(e.first), true, now, e.first);
                 drain();
                 return true;
@@ -728,14 +813,14 @@ private:
     // later frame arrived.
     void markHoles(uint64_t fid, Frame& fr, double now) {
         if (fr.count == 0) {
-            if (fr.holeMs < 0) fr.holeMs = now;
+            openHole(fr, now);
             return;
         }
         const int limit = newest_ > fid ? int(fr.count) : fr.maxIndex;
         for (int i = 0; i < limit; ++i) {
             if (fr.present[i] || fr.missSinceMs[i] >= 0) continue;
             fr.missSinceMs[i] = now;
-            if (fr.holeMs < 0) fr.holeMs = now;
+            openHole(fr, now);
         }
     }
 
