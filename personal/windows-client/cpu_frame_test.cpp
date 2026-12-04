@@ -6,6 +6,10 @@
 //    brings the real size (1728x1088 surface, 1080 rows shown). A 6x4
 //    colour grid is drawn into the NV12 buffer and read back from the BGRA
 //    picture, like the lab's screen grid check (PASS needs 0.75).
+// 3. The race behind it (lab r2): the host answers the viewer's video
+//    config before its first frame on the first session after a host start,
+//    so remote_size is 0x0 on one connect and 1728x1080 on the next one to
+//    the same host. Both starts have to end in the same picture.
 #include "cpu_frame.hpp"
 
 #include <cstdio>
@@ -188,6 +192,42 @@ void testSecondChange() {
     EXPECT(f.hasPicture());
 }
 
+// Lab r2, laptop host -> Hyper-V viewer, the same 1728x1080 stream twice:
+//  - connect 1: video.negotiated remote_size=1728x1080, decoder.output
+//    1728x1080 then 1728x1088, FIRST_PRESENT 1728x1080 (grid 1.0);
+//  - after a host restart: remote_size=0x0 (the host answered before its
+//    first frame), decoder.output 3712x2088 then 1728x1088, FIRST_PRESENT
+//    3712x2088 on 2ec2886 (grid 0.38).
+// The presenter follows the decoder's output types, so where it starts does
+// not matter: both end at 1728x1080 with the whole grid.
+void testStartSizeRace() {
+    struct Start {
+        const char* name;
+        uint32_t initW, initH;  // what startCpu() is built with
+    };
+    const Start starts[] = {{"remote_size=1728x1080", 1728, 1080}, {"remote_size=0x0 (default 3712x2088)", 3712, 2088}};
+    for (const Start& st : starts) {
+        Nv12ToBgra f;
+        // The decoder's first output type is its starting size; the stream's
+        // SPS (1728x1080) is known from the first keyframe.
+        f.setLayout(cpuNv12Layout(st.initW, st.initH, st.initW, 0, 0, 1728, 1080));
+        // MF_E_TRANSFORM_STREAM_CHANGE: the 16-row aligned surface.
+        f.setLayout(cpuNv12Layout(1728, 1088, 1728, 0, 0, 1728, 1080));
+        // MfCpuDecoder::drain sizes its buffers for the starting size or the
+        // sample, whichever is larger.
+        std::vector<uint8_t> buf = decoderBuffer(st.initW > 1728 ? st.initW : 1728, st.initH > 1088 ? st.initH : 1088);
+        const size_t len = writeGrid(buf, 1728, 1080, 1728, 1088);
+        const bool converted = f.convert(buf.data(), len);
+        const int matches = gridMatches(f);
+        std::printf("cpu start %s: picture %ux%u converted=%d grid=%d/24 (%.2f)\n", st.name, f.width(), f.height(),
+                    converted ? 1 : 0, matches, matches / 24.0);
+        EXPECT(converted);
+        EXPECT(f.width() == 1728 && f.height() == 1080);
+        EXPECT(f.layout().storageHeight == 1088);
+        EXPECT(matches == 24);
+    }
+}
+
 // Short buffers and unusable layouts are refused, nothing is read.
 void testRefusals() {
     Nv12ToBgra f;
@@ -209,6 +249,7 @@ int main() {
     testLayoutRules();
     testStreamChanges();
     testSecondChange();
+    testStartSizeRace();
     testRefusals();
     if (gFailures) {
         std::printf("%d check(s) FAILED\n", gFailures);
