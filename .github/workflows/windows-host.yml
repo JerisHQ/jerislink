@@ -227,10 +227,7 @@ jobs:
             Write-Host "service pid $($svc.ProcessId) session 0; agent pid $($a.Pid): $identity"
             if ($identity -notmatch 'agent\.identity user=S-1-5-18 session=(\d+) console=(\d+) winsta=WinSta0 desktop=Default$') { throw "agent identity: $identity" }
             if ($Matches[1] -ne $Matches[2] -or $Matches[1] -eq '0' -or [int]$Matches[1] -ne $a.Session) { throw "agent not in the console session: $identity" }
-            $agentProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($a.Pid)"
-            $owner = Invoke-CimMethod -InputObject $agentProc -MethodName GetOwner
-            if ($owner.User -ne 'SYSTEM' -or $agentProc.SessionId -ne $a.Session -or $agentProc.ParentProcessId -ne $svc.ProcessId) { throw "agent process: $($owner.Domain)\$($owner.User) session $($agentProc.SessionId) parent $($agentProc.ParentProcessId)" }
-            Write-Host "OK: agent $($a.Pid) runs as $($owner.Domain)\$($owner.User) in session $($agentProc.SessionId), started by the service"
+            # The process itself is checked in 3: with no password it exits in a few ms.
             # 2. No password: exit 78, retried every 30 s, nothing listens.
             $exit = Wait-Line $svcLog "agent\.exit pid=$($a.Pid) code=78 kind=config ran_ms=\d+ next_ms=30000" 30
             if (-not $exit) { throw 'no agent.exit code=78 kind=config next_ms=30000' }
@@ -247,6 +244,11 @@ jobs:
             $a = Last-Agent
             if (-not (Wait-Listener $a.Pid 30)) { throw "agent $($a.Pid) does not listen on 127.0.0.1:38400" }
             Write-Host "OK: agent $($a.Pid) listens on 127.0.0.1:38400"
+            $agentProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($a.Pid)"
+            if (-not $agentProc) { throw "agent $($a.Pid) is gone right after listening" }
+            $owner = Invoke-CimMethod -InputObject $agentProc -MethodName GetOwner
+            if ($owner.User -ne 'SYSTEM' -or $agentProc.SessionId -ne $a.Session -or $agentProc.ParentProcessId -ne $svc.ProcessId) { throw "agent process: $($owner.Domain)\$($owner.User) session $($agentProc.SessionId) parent $($agentProc.ParentProcessId)" }
+            Write-Host "OK: agent $($a.Pid) runs as $($owner.Domain)\$($owner.User) in session $($agentProc.SessionId), started by the service"
             # 4. Killed: started again at once, listening again.
             $before = (Read-Log $svcLog).Count
             Stop-Process -Id $a.Pid -Force
