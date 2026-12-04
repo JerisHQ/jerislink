@@ -983,11 +983,17 @@ public:
     Sim(SimConfig c, bool nack, bool abr = false, AbrSimOptions o = {})
         : c_(c), nack_(nack), abr_(abr), o_(o), rng_(c.seed), slope_(1000.0 / 60), ctl_(18000),
           hostRng_(c.seed * 7919 + 1), hostSlope_(1000.0 / 60) {}
+    // Changes the receiver config before the run (default: none).
+    Sim& tune(void (*f)(ReceiverConfig&)) {
+        tune_ = f;
+        return *this;
+    }
 
     SimResult run() {
         ReceiverConfig rc;
         rc.strict = true;
         rc.nack = nack_;
+        if (tune_) tune_(rc);
         ReceiverHooks h;
         h.submit = [this](uint64_t fid, const std::vector<uint8_t>&, bool disc, bool key) { onSubmit(fid, disc, key); };
         h.resetForNewStream = [] {};
@@ -1268,6 +1274,7 @@ private:
 
     SimConfig c_;
     bool nack_;
+    void (*tune_)(ReceiverConfig&) = nullptr;
     bool abr_;
     AbrSimOptions o_;
     std::mt19937 rng_;
@@ -1302,6 +1309,15 @@ private:
     SlopeFilter slopeFilter_;
     double relayLastMs_ = 0;
 };
+
+// The held-frame rule as it was before review r1 of PR #97 (4f1af89): a
+// keyframe fallback past 16 held frames, the hold capped only by
+// maxHoldMs (a 60 fps window, 15 x 16.7 = 250 ms, never limits it).
+static void oldHeldRule(ReceiverConfig& c) {
+    c.maxHeldFrames = 16;
+    c.heldFramesInWindow = 16;
+    c.maxFps = 60;
+}
 
 static void runSimulation() {
     const SimConfig scenarios[] = {
@@ -1354,6 +1370,25 @@ static void runSimulation() {
             // RTT past the cap: NACK pauses and the strict path runs, as off.
             CHECK(on.nackTx == 0);
             CHECK(on.forcedIdr == off.forcedIdr && on.framesShown == off.framesShown);
+        }
+        // Review r1 of PR #97: the held-frame window may only change what a
+        // 240 fps host gets. At 60 fps every run matches the 16-frame rule
+        // exactly; at 240 fps it needs fewer forced keyframes and shows more.
+        if (s.hostFrameMs <= 0 && fits) {
+            const SimResult old = Sim(s, true).tune(oldHeldRule).run();
+            CHECK(on.forcedIdr == old.forcedIdr && on.framesShown == old.framesShown);
+            CHECK(on.nackTx == old.nackTx && on.repaired == old.repaired);
+            CHECK(on.deadlineMiss == old.deadlineMiss && on.hostMiss == old.hostMiss);
+        } else if (s.hostFrameMs > 0) {
+            const SimResult old = Sim(s, true).tune(oldHeldRule).run();
+            std::printf("%-20s %-5s %8llu %8llu %7llu %8llu %8llu %7llu %7llu  (16-frame rule of 4f1af89)\n", s.name,
+                        "old", (unsigned long long)old.forcedIdr, (unsigned long long)old.framesShown,
+                        (unsigned long long)old.corrupt, (unsigned long long)old.nackTx,
+                        (unsigned long long)old.repaired, (unsigned long long)old.deadlineMiss,
+                        (unsigned long long)old.hostMiss);
+            CHECK(old.corrupt == 0);
+            CHECK(on.forcedIdr * 2 <= old.forcedIdr);
+            CHECK(on.framesShown > old.framesShown);
         }
     }
 }

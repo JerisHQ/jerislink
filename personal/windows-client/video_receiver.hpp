@@ -24,6 +24,10 @@
 //   must also fit in the time those frames last at the host's highest frame
 //   rate (heldWindowMs, 31 x 4.17 ms = 129 ms at 240 fps), or the frame cap
 //   would end it early. Above that NACK pauses too (Pepper r1 on PR #97).
+//   The keyframe fallback comes past maxHeldFrames (32) held frames, or past
+//   heldFramesInWindow (16) once the oldest held frame has held the others
+//   longer than heldWindowMs; at 60 fps that is the 16-frame fallback of
+//   before, at 240 fps a 120 ms hold keeps its 29 frames.
 //   Frames already held when NACK pauses keep their deadline: they are
 //   settled on the NACK path (no new NACKs) before the strict path takes over.
 // - All modes: frames never go backwards within one stream (a submitted
@@ -72,6 +76,12 @@ struct ReceiverConfig {
     // frames at maxFps. 32 frames at 240 fps cover the 120 ms hold cap
     // (16 frames lasted 62.5 ms there and cut a 90 ms RTT repair short).
     size_t maxHeldFrames = 32;
+    // Past this many held frames the fallback also comes once the oldest
+    // held frame was first seen more than heldWindowMs() ago. Below ~110 fps
+    // that is the fallback 16 frames gave before (16 frames at 60 fps last
+    // 267 ms, past the window); at 240 fps 32 frames are held as the hold
+    // needs. A hold of at most holdLimitMs() never reaches the window.
+    size_t heldFramesInWindow = 16;
     double maxFps = 240.0;       // the host's highest frame rate (Windows host --fps cap)
     size_t maxRangesPerNack = 32;
 };
@@ -433,6 +443,7 @@ private:
         size_t received = 0;
         int maxIndex = -1;
         double holeMs = -1;        // first time a hole was seen (deadline base)
+        double seenMs = -1;        // first packet or hole of this frame (heldSpanMs before a hole)
         double holdMs = 0;         // the hold set when the hole opened (deadline = holeMs + holdMs)
         double lastPacketMs = 0;
         double lastNackMs = -1;
@@ -494,6 +505,7 @@ private:
     }
     // The first hole of a frame fixes its deadline: the hold for the RTT now.
     void openHole(Frame& fr, double now) const {
+        if (fr.seenMs < 0) fr.seenMs = now;
         if (fr.holeMs >= 0) return;
         fr.holeMs = now;
         fr.holdMs = holdMs();
@@ -637,9 +649,11 @@ private:
         Frame& fr = assembling_[fid];
         if (fr.count == 0) {
             auto c = carried_.find(fid);
+            const double seen = fr.seenMs;  // a placeholder's hole time
             if (c != carried_.end() && c->second.count == cnt) fr = std::move(c->second);
             else fr.init(cnt);
             if (c != carried_.end()) carried_.erase(c);
+            fr.seenMs = seen >= 0 ? seen : now;
         } else if (fr.count != cnt) {
             ++st_.bad;
             return;
@@ -749,8 +763,26 @@ private:
         requestKeyframe();
     }
 
+    // How long the oldest held frame has held the ones after it: since its
+    // hole was seen (the base of its deadline, so a hold of at most
+    // holdLimitMs() stays inside heldWindowMs()), or since its first packet
+    // while no hole is seen in it yet.
+    double heldSpanMs(double now) const {
+        if (assembling_.empty()) return 0;
+        const Frame& oldest = assembling_.begin()->second;
+        const double since = oldest.holeMs >= 0 ? oldest.holeMs : oldest.seenMs;
+        return since >= 0 ? now - since : 0;
+    }
+    // Too many frames held for the hold to still be useful (review of #97:
+    // a count alone either cut 240 fps holds short or, at 32, held 60 fps
+    // frames for half a second).
+    bool heldCapReached(double now) const {
+        const size_t held = assembling_.size();
+        return held > cfg_.maxHeldFrames || (held > cfg_.heldFramesInWindow && heldSpanMs(now) > heldWindowMs());
+    }
+
     void service(double now) {
-        if (assembling_.size() > cfg_.maxHeldFrames && !waiting_) {
+        if (!waiting_ && heldCapReached(now)) {
             ++st_.heldCapMiss;
             enterRecovery("nack_held_cap held=" + std::to_string(assembling_.size()), false, now);
             drain();
