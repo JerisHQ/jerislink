@@ -302,15 +302,16 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // and device name only, and after a loss (a rotation, a desktop switch) a
 // device of that name on another monitor passed both; before r6 a pin on a
 // target with no device path passed the same adapter and target id
-// (equalTargets()). Virtual displays are not such targets: Windows gives
-// Hyper-V's display (MSH062E) and the Parsec virtual display (PSCCDD0) a
-// monitor device path and EDID codes (read on win01 and on the CI runner,
-// 2026-12-04), so their streams pin the monitor and reopen after a
-// rotation or a loss. HMONITOR is not part of it: it is a handle
-// Windows may give out again after a display change, not a name for the
-// monitor. newStream() forgets this pin (the host calls it when a new
-// session starts: planSession()), so the next viewer's stream starts again
-// on the first output as it is then. One thread at a time.
+// (equalTargets()). A virtual display (a Hyper-V-like VM's display, a
+// virtual display driver's) is no such target when Windows gives its
+// monitor a device path and EDID codes: its stream pins that monitor, and
+// a reopen after a rotation or a loss takes it only while Windows reports
+// the same adapter and target with the same device path and EDID codes
+// again. HMONITOR is not part of it: it is a handle Windows may give out
+// again after a display change, not a name for the monitor. newStream()
+// forgets this pin (the host calls it when a new session starts:
+// planSession()), so the next viewer's stream starts again on the first
+// output as it is then. One thread at a time.
 class OutputChoice {
 public:
     void set(const OutputSpec& spec) {

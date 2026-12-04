@@ -1403,7 +1403,7 @@ static void testGdiOutputChecks() {
     CHECK(equalTarget(mA, lower));
     DisplayTarget edid = mA;
     edid.edidIds = true;
-    edid.edidManufacturer = 0x6836;
+    edid.edidManufacturer = 0x2b2b;
     CHECK(!equalTarget(mA, edid));
     DisplayTarget otherId = mA;
     otherId.id = 4359;
@@ -1826,8 +1826,8 @@ static void testUnverifiedPin() {
 // (knowsMonitors()): after a loss target 7 comes back as before, with EDID
 // codes, or with a device path, and neither DDA nor GDI opens, whether
 // DuplicateOutput works or not; no frame comes until the next stream
-// (dda.output_unverified, gdi.output_unverified). The virtual displays
-// Morris streams from have a path: testVirtualDisplayReopen.
+// (dda.output_unverified, gdi.output_unverified). A virtual display whose
+// target has a path still reopens: testVirtualDisplayReopen.
 static void testSameTargetIdUnverified() {
     using namespace twoMonitors;
     using namespace std::chrono;
@@ -1925,36 +1925,33 @@ static void testSameTargetIdUnverified() {
     }
 }
 
-// The virtual displays Morris streams from, with the targets Windows gave
-// them on win01 (review of #100 r6; the host's log, 2026-12-01): Hyper-V's
-// display, \\.\DISPLAY1 on target 0x5c4e:5527112 with monitor MSH062E (the
-// GitHub windows-host runner's Hyper-V display has the same path and
-// codes), and the Parsec virtual display, \\.\DISPLAY2 on target
-// 0xe1b8:256 with monitor PSCCDD0. Places, sizes and adapter names are made
-// up. Both targets have a monitor device path, so the stream pins its
-// monitor, with --capture-output \\.\DISPLAY2 (as win01's host runs) or
-// without, and r6 does not pause them: a rotation reopens DDA on it, the
-// turn read from the output (no flag); once DDA's retries are spent GDI
-// opens on it and gives frames, and the probe brings DDA back. Another
-// monitor on the same target id is not taken for it.
-namespace win01 {
+// Two virtual displays (review of #100 r6): a Hyper-V-like VM's display,
+// \\.\DISPLAY1, and a virtual display driver's, \\.\DISPLAY2, each on
+// its own adapter. Every value here is synthetic: what matters is that
+// Windows gives each target a monitor device path and EDID codes, as it
+// does for such displays. So the stream pins the monitor, with
+// --capture-output \\.\DISPLAY2 or without, and r6 does not pause them:
+// a rotation reopens DDA on it, the turn read from the output (no flag);
+// once DDA's retries are spent GDI opens on it and gives frames, and the
+// probe brings DDA back. Another monitor on the same target id is not
+// taken for it.
+namespace virtualDisplays {
 const std::string kGuid = "#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
-const DisplayTarget kHyperV{0x5c4e, 5527112, "\\\\?\\DISPLAY#MSH062E#5&1a097cd8&0&UID5527112" + kGuid, true, 0x6836,
-                            0x062e};
-const DisplayTarget kVdd{0xe1b8, 256, "\\\\?\\DISPLAY#PSCCDD0#1&28a6823a&0&UID256" + kGuid, true, 0x6342, 0xcdd0};
-const std::string kHyperVName = "\\\\.\\DISPLAY1", kVddName = "\\\\.\\DISPLAY2";
-inline OutputEntry hyperV(int w = 1920, int h = 1080) {
-    return OutputEntry{"Microsoft Hyper-V Video", kHyperVName, true, 0, 0, w, h, 0x5c4e, {kHyperV}};
+const DisplayTarget kVm{0x3c3c, 61441, "\\\\?\\DISPLAY#VMD0001#5&0&0&UID61441" + kGuid, true, 0x5a4d, 0x0001};
+const DisplayTarget kVdd{0x4d4d, 512, "\\\\?\\DISPLAY#VDD0001#1&0&0&UID512" + kGuid, true, 0x5a44, 0x0002};
+const std::string kVmName = "\\\\.\\DISPLAY1", kVddName = "\\\\.\\DISPLAY2";
+inline OutputEntry vm(int w = 1920, int h = 1080) {
+    return OutputEntry{"VM display adapter", kVmName, true, 0, 0, w, h, 0x3c3c, {kVm}};
 }
 inline OutputEntry vdd(int w = 1920, int h = 1080) {
-    return OutputEntry{"Parsec Virtual Display Adapter", kVddName, true, 1920, 0, w, h, 0xe1b8, {kVdd}};
+    return OutputEntry{"Virtual display driver", kVddName, true, 1920, 0, w, h, 0x4d4d, {kVdd}};
 }
-}  // namespace win01
+}  // namespace virtualDisplays
 
 static void testVirtualDisplayReopen() {
-    using namespace win01;
+    using namespace virtualDisplays;
     const auto npos = std::string::npos;
-    CHECK(identifiesMonitor(kHyperV) && identifiesMonitor(kVdd));
+    CHECK(identifiesMonitor(kVm) && identifiesMonitor(kVdd));
     OutputSpec named;
     CHECK(parseOutputSpec(kVddName, named));
     struct Case {
@@ -1964,12 +1961,12 @@ static void testVirtualDisplayReopen() {
         DisplayTarget target;
     };
     const Case cases[] = {
-        // win01's host: --capture-output \\.\DISPLAY2.
-        {named, {hyperV(), vdd()}, {vdd(1080, 1920), hyperV()}, kVddName, kVdd},
-        // No --capture-output, the VDD listed first; after the turn DXGI lists Hyper-V's first.
-        {OutputSpec{}, {vdd(), hyperV()}, {hyperV(), vdd(1080, 1920)}, kVddName, kVdd},
-        // Hyper-V's display alone (the VDD unplugged, as on the CI runner).
-        {OutputSpec{}, {hyperV()}, {hyperV(1080, 1920)}, kHyperVName, kHyperV},
+        // --capture-output \\.\DISPLAY2, the virtual display driver's.
+        {named, {vm(), vdd()}, {vdd(1080, 1920), vm()}, kVddName, kVdd},
+        // No --capture-output, the VDD listed first; after the turn DXGI lists the VM's first.
+        {OutputSpec{}, {vdd(), vm()}, {vm(), vdd(1080, 1920)}, kVddName, kVdd},
+        // The VM's display alone (no virtual display driver).
+        {OutputSpec{}, {vm()}, {vm(1080, 1920)}, kVmName, kVm},
     };
     for (const Case& k : cases) {
         FakeAutoCapture cap;
