@@ -130,7 +130,7 @@ inline std::optional<std::string> serviceOptionRefusal(const std::vector<std::st
                                            "--video-bench", "--snapshot",            "--seconds",
                                            "--send-to",     "--send-to-too-many",    "--install-send-to",
                                            "--service",     "--agent",               "--audio-probe-keepalive-fault",
-                                           "--check-service-path"};
+                                           "--check-service-path", "--check-service-folder"};
     for (const auto& a : args)
         for (const char* r : kRefused)
             if (a == r) return a + " does not go with --service";
@@ -223,6 +223,11 @@ enum class PathRole {
     Exe,        // the exe itself: nobody else may change or replace it
     ExeFolder,  // its folder: nobody else may add a file (a DLL the exe would load), rename or replace one
     Ancestor,   // every folder above: nobody else may rename it or what is in it, or take it over
+    // Review of #102 (round 2, item 1): the folder the install script is to
+    // make the exe's folder in: as Ancestor, and nobody else may add a
+    // folder or file there either, so nobody can take the name (as a
+    // junction, say) between the check and the script making it.
+    NewFolderParent,
 };
 
 inline uint32_t forbiddenFor(PathRole role) {
@@ -235,6 +240,9 @@ inline uint32_t forbiddenFor(PathRole role) {
                kGenericWrite;
     case PathRole::Ancestor:
         return kDeleteChild | kDelete | kWriteDac | kWriteOwner | kGenericAll;
+    case PathRole::NewFolderParent:
+        return kWriteData | kAppendData | kDeleteChild | kDelete | kWriteDac | kWriteOwner | kGenericAll |
+               kGenericWrite;
     }
     return 0;
 }
@@ -285,6 +293,25 @@ inline std::vector<std::wstring> parentFolders(const std::wstring& exe) {
     const size_t last = exe.find_last_of(L'\\');
     const std::wstring file = exe.substr(last + 1);
     if (file.empty() || file == L"." || file == L"..") return {};
+    return out;
+}
+
+// "C:\..." for "\\?\C:\..." (GetModuleFileNameW and GetFinalPathNameByHandleW
+// may give a path that way); any other path as it is ("\\?\UNC\..." too,
+// which parentFolders then refuses).
+inline std::wstring withoutLongPrefix(const std::wstring& p) {
+    if (p.size() >= 7 && p.compare(0, 4, L"\\\\?\\") == 0 && p[5] == L':' && p[6] == L'\\') return p.substr(4);
+    return p;
+}
+
+// Review of #102 (round 2, item 1): the install folder and the folders
+// above it ("C:\a\b" -> "C:\a\b", "C:\a", "C:\"), nearest first, for the check
+// the install script makes before it writes anything; empty for a drive
+// root or a path parentFolders refuses. One "\" at the end is dropped.
+inline std::vector<std::wstring> installFolders(std::wstring folder) {
+    if (folder.size() > 3 && folder.back() == L'\\') folder.pop_back();
+    auto out = parentFolders(folder + L"\\JerisLinkHost.exe");
+    if (out.size() < 2) return {};
     return out;
 }
 

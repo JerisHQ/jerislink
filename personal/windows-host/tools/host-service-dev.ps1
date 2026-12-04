@@ -10,15 +10,22 @@
 
     "<Folder>\JerisLinkHost.exe" --service --log "<Folder>\host.log" [-HostOptions ...]
 
-  Before it registers the service, it runs the build's JerisLinkHost.exe
-  --check-service-path on the copy: the check the service makes each time
-  it starts (who may change the exe, its folder and every folder above).
-  A path anyone but SYSTEM and Administrators may change is refused there:
-  the copy is deleted (and -Folder, when this run made it and it is
-  empty), no service is registered, and the script stops with "refused to
-  install the JerisLinkHost service: service path unsafe: ...". The
-  service still refuses to start from such a path (service exit code 2),
-  for a path changed after the install.
+  Before it writes or removes anything, it runs the build's
+  JerisLinkHost.exe --check-service-folder on -Folder: -Folder and every
+  folder above it, as written and from the drive down, must be no link
+  (junction, symbolic link, mount point) and changeable only by SYSTEM,
+  Administrators and TrustedInstaller; a -Folder that is not there yet
+  must be in a folder nobody else may add to. Before it registers the
+  service, it runs --check-service-path on the copy: the check the service
+  makes each time it starts (the same, for the exe and its folders, and
+  the exe's path must be the one Windows resolves it to). Either refusal
+  stops the script with "refused to install the JerisLinkHost service:
+  service path unsafe: ..." and no service is registered (the copy is
+  deleted, and -Folder when this run made it and it is empty). The
+  service is registered with exactly the path --check-service-path
+  printed, read back from the SCM. The service still refuses to start
+  from an unsafe path (service exit code 2), for a path changed after the
+  install.
 
   -Install also registers the JerisLinkHost event source in the
   Application log, so Windows shows the text of the service's events.
@@ -160,9 +167,24 @@ switch ($PSCmdlet.ParameterSetName) {
     'Install' {
         Assert-Admin
         $src = (Resolve-Path -LiteralPath $Exe).Path
+        $Folder = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Folder)
+        # Review of #102 (round 2, item 1): before anything is written or
+        # removed, the build's exe checks -Folder and every folder above it
+        # as written, from the drive down: none may be a link (junction,
+        # symbolic link, mount point; never followed), and only SYSTEM,
+        # Administrators and TrustedInstaller may change them. A -Folder that
+        # is there already must be one only they may change (a file someone
+        # else put in it, a DLL say, would run as LocalSystem); one that is
+        # not there yet must be in a folder nobody else may add to.
+        $pre = (& $src --check-service-folder $Folder) -join ' '
+        $preExit = $LASTEXITCODE
+        if ($preExit -ne 0 -or $pre -notmatch '^service folder ok: ') {
+            throw "refused to install the $Name service: $pre (exit $preExit)"
+        }
         if (Remove-HostService) { Write-Host "removed the old $Name service" }
         $madeFolder = -not (Test-Path -LiteralPath $Folder)
-        New-Item -ItemType Directory -Force -Path $Folder | Out-Null
+        # Made here, never reused: a folder that appeared since the check is an error.
+        if ($madeFolder) { New-Item -ItemType Directory -Path $Folder | Out-Null }
         # Owned by Administrators; only SYSTEM and Administrators may write,
         # Users read and run. Nothing inherited from above.
         Invoke-Native 'icacls.exe' @($Folder, '/setowner', '*S-1-5-32-544', '/C', '/Q')
@@ -178,22 +200,31 @@ switch ($PSCmdlet.ParameterSetName) {
         Set-InheritedAcl $dest
         # The check the service makes when it starts, made now, before there
         # is a service: by the build's exe (the copy is never run), on the
-        # copy where the service would run it.
+        # copy where the service would run it. It prints the path it checked,
+        # as Windows spells it: that path, and only that, is registered.
         $check = (& $src --check-service-path $dest) -join ' '
         $checkExit = $LASTEXITCODE
-        if ($checkExit -ne 0 -or $check -notmatch '^service path ok: ') {
+        $verified = if ($checkExit -eq 0 -and $check -match '^service path ok: (.+)$') { $Matches[1] } else { $null }
+        if (-not $verified -or -not [string]::Equals($verified, $dest, [StringComparison]::OrdinalIgnoreCase)) {
             Remove-Item -LiteralPath $dest -Force
             if ($madeFolder -and -not (Get-ChildItem -LiteralPath $Folder -Force)) { Remove-Item -LiteralPath $Folder -Force }
             throw "refused to install the $Name service: $check (exit $checkExit)"
         }
         Write-Host $check
         Register-EventSource
-        $parts = @((ConvertTo-ArgText $dest), '--service', '--log', (ConvertTo-ArgText (Join-Path $Folder 'host.log')))
+        $logPath = Join-Path (Split-Path -Parent $verified) 'host.log'
+        $parts = @((ConvertTo-ArgText $verified), '--service', '--log', (ConvertTo-ArgText $logPath))
         $parts += @($HostOptions | ForEach-Object { ConvertTo-ArgText $_ })
         $binPath = $parts -join ' '
         New-Service -Name $Name -BinaryPathName $binPath -DisplayName 'JerisLink Host (dev)' `
             -Description 'JerisLink host (unsigned dev build): starts the host in the console session.' `
             -StartupType Automatic | Out-Null
+        # What the SCM starts is that command line, read back.
+        $registered = (Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'").PathName
+        if ($registered -cne $binPath) {
+            Remove-HostService | Out-Null
+            throw "refused to install the $Name service: the SCM has [$registered], not [$binPath]"
+        }
         # The service itself restarts its agent; this is for the service.
         Invoke-Native 'sc.exe' @('failure', $Name, 'reset=', '86400', 'actions=', 'restart/5000/restart/30000/restart/60000')
         Write-Host "installed $Name`: $binPath"

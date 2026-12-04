@@ -3249,6 +3249,9 @@ int main(int argc, char** argv) {
     // exe whether the copy it is about to register as a service is safe
     // (the service's own start check), before the service exists.
     if (argc >= 2 && std::strcmp(argv[1], "--check-service-path") == 0) return jlh::service::checkServicePath();
+    // Review of #102 (round 2, item 1): and, before it writes anything,
+    // whether it may make or use the install folder.
+    if (argc >= 2 && std::strcmp(argv[1], "--check-service-folder") == 0) return jlh::service::checkServiceFolder();
     // H7a: the service. The host options after --service are its agent's;
     // the service refuses to start on any the host would refuse.
     if (argc >= 2 && std::strcmp(argv[1], "--service") == 0) {

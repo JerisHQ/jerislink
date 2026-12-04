@@ -155,7 +155,7 @@ std::string checkOne(const std::wstring& path, PathRole role, bool folder) {
     if (!h.h) return "open err=" + std::to_string(GetLastError());
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(h.h, &info)) return "info err=" + std::to_string(GetLastError());
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return "link";
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return "a reparse point (junction, symbolic link or mount point)";
     if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != folder) return folder ? "not a folder" : "a folder";
     PSECURITY_DESCRIPTOR sd = nullptr;
     const DWORD got = GetSecurityInfo(h.h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
@@ -524,53 +524,131 @@ std::string processIdentity() {
            " desktop=" + narrow(objectName(GetThreadDesktop(GetCurrentThreadId())));
 }
 
-std::string exePathProblem(const std::wstring& exe, std::wstring& finalPath) {
-    finalPath.clear();
-    Owned h(CreateFileW(exe.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (!h.h) return "exe open err=" + std::to_string(GetLastError());
+namespace {
+
+// The full path Windows resolves `path` to, opened as itself; "" when it
+// is the same path (letter case aside: no short name, subst drive or other
+// alias in it), else why not. `resolved` gets it, without "\\?\".
+std::string resolvesTo(const std::wstring& path, bool folder, std::wstring& resolved) {
+    resolved.clear();
+    Owned h(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | (folder ? FILE_FLAG_BACKUP_SEMANTICS : 0),
+                        nullptr));
+    if (!h.h) return "open err=" + std::to_string(GetLastError());
     std::wstring full(32768, L'\0');
     const DWORD n = GetFinalPathNameByHandleW(h.h, full.data(), DWORD(full.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (n == 0 || n >= full.size()) return "exe path err=" + std::to_string(GetLastError());
+    if (n == 0 || n >= full.size()) return "path err=" + std::to_string(GetLastError());
     full.resize(n);
-    if (full.rfind(L"\\\\?\\", 0) == 0) full = full.substr(4);
-    const auto folders = parentFolders(full);
-    if (folders.empty()) return "exe path " + narrow(full) + " is not on a local drive";
-    if (std::string bad = checkOne(full, PathRole::Exe, false); !bad.empty()) return narrow(full) + ": " + bad;
-    for (size_t i = 0; i < folders.size(); ++i) {
-        const std::string bad = checkOne(folders[i], i == 0 ? PathRole::ExeFolder : PathRole::Ancestor, true);
-        if (!bad.empty()) return narrow(folders[i]) + ": " + bad;
-    }
-    finalPath = full;
+    full = withoutLongPrefix(full);
+    if (CompareStringOrdinal(full.c_str(), int(full.size()), path.c_str(), int(path.size()), TRUE) != CSTR_EQUAL)
+        return "resolves to " + narrow(full);
+    resolved = full;
     return {};
 }
 
-int checkServicePath() {
+// The folders of a chain (nearest first, as parentFolders gives them) from
+// index `from` up, checked from the drive down: each is known to be no
+// link, and one only SYSTEM, Administrators and TrustedInstaller may
+// change, before anything in it is opened.
+std::string foldersProblem(const std::vector<std::wstring>& folders, size_t from, PathRole nearest) {
+    for (size_t i = folders.size(); i-- > from;) {
+        const std::string bad = checkOne(folders[i], i == from ? nearest : PathRole::Ancestor, true);
+        if (!bad.empty()) return narrow(folders[i]) + ": " + bad;
+    }
+    return {};
+}
+
+// The one argument after the mode ("--check-service-path <x>") as a full
+// path: 0, or the exit code after printing why there is none.
+int fullPathArg(const char* usage, std::wstring& full) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::vector<std::wstring> args;
     for (int i = 0; argv && i < argc; ++i) args.emplace_back(argv[i]);
     if (argv) LocalFree(argv);
     if (args.size() != 3 || args[2].empty()) {
-        std::fprintf(stderr, "usage: JerisLinkHost --check-service-path <path of the exe the service will run>\n");
+        std::fprintf(stderr, "usage: %s\n", usage);
         return 64;
     }
-    std::wstring full(32768, L'\0');
+    full.assign(32768, L'\0');
     const DWORD n = GetFullPathNameW(args[2].c_str(), DWORD(full.size()), full.data(), nullptr);
     if (n == 0 || n >= full.size()) {
         std::printf("service path unsafe: %s: path err=%lu\n", narrow(args[2]).c_str(), (unsigned long)GetLastError());
         return int(kServiceUnsafePath);
     }
     full.resize(n);
+    return 0;
+}
+
+const char kUnsafeAdvice[] = ". Install it where only SYSTEM and Administrators may write (Program Files).";
+
+}  // namespace
+
+std::string exePathProblem(const std::wstring& exe, std::wstring& finalPath) {
+    finalPath.clear();
+    // Review of #102 (round 2, item 1): the path as written (the one the
+    // SCM starts, the one the install script registers), part by part;
+    // never the path it resolves to, which a link in it makes another one.
+    const std::wstring path = withoutLongPrefix(exe);
+    const auto folders = parentFolders(path);
+    if (folders.empty()) return "exe path " + narrow(path) + " is not on a local drive";
+    if (std::string bad = foldersProblem(folders, 0, PathRole::ExeFolder); !bad.empty()) return bad;
+    if (std::string bad = checkOne(path, PathRole::Exe, false); !bad.empty()) return narrow(path) + ": " + bad;
+    std::wstring resolved;
+    if (std::string bad = resolvesTo(path, false, resolved); !bad.empty()) return narrow(path) + ": " + bad;
+    finalPath = resolved;
+    return {};
+}
+
+std::string installFolderProblem(const std::wstring& folder, std::wstring& finalFolder) {
+    finalFolder.clear();
+    const auto folders = installFolders(withoutLongPrefix(folder));
+    if (folders.empty()) return "folder " + narrow(folder) + " is not a folder on a local drive";
+    const std::wstring& path = folders[0];
+    std::wstring resolved;
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // There already: it must be what the script would leave (a file
+        // someone else put in it, a DLL say, would run as LocalSystem).
+        if (std::string bad = foldersProblem(folders, 0, PathRole::ExeFolder); !bad.empty()) return bad;
+        if (std::string bad = resolvesTo(path, true, resolved); !bad.empty()) return narrow(path) + ": " + bad;
+        finalFolder = resolved;
+        return {};
+    }
+    if (const DWORD err = GetLastError(); err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
+        return narrow(path) + ": attributes err=" + std::to_string(err);
+    // Not there yet: the script makes it, in a folder nobody else may add
+    // to (a folder above that is missing fails here, opened as itself).
+    if (std::string bad = foldersProblem(folders, 1, PathRole::NewFolderParent); !bad.empty()) return bad;
+    if (std::string bad = resolvesTo(folders[1], true, resolved); !bad.empty()) return narrow(folders[1]) + ": " + bad;
+    finalFolder = path;
+    return {};
+}
+
+int checkServicePath() {
+    std::wstring full;
+    if (const int bad = fullPathArg("JerisLinkHost --check-service-path <path of the exe the service will run>", full))
+        return bad;
     std::wstring finalPath;
     const std::string problem = exePathProblem(full, finalPath);
     if (!problem.empty()) {
-        std::printf("service path unsafe: %s. Install it where only SYSTEM and Administrators may write "
-                    "(Program Files).\n",
-                    problem.c_str());
+        std::printf("service path unsafe: %s%s\n", problem.c_str(), kUnsafeAdvice);
         return int(kServiceUnsafePath);
     }
     std::printf("service path ok: %s\n", narrow(finalPath).c_str());
+    return 0;
+}
+
+int checkServiceFolder() {
+    std::wstring full;
+    if (const int bad = fullPathArg("JerisLinkHost --check-service-folder <folder the install copies the exe to>", full))
+        return bad;
+    std::wstring finalFolder;
+    const std::string problem = installFolderProblem(full, finalFolder);
+    if (!problem.empty()) {
+        std::printf("service path unsafe: %s%s\n", problem.c_str(), kUnsafeAdvice);
+        return int(kServiceUnsafePath);
+    }
+    std::printf("service folder ok: %s\n", narrow(finalFolder).c_str());
     return 0;
 }
 

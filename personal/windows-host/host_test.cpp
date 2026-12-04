@@ -5737,7 +5737,7 @@ static void testServiceOptionRefusal() {
                              "--video-bench", "--snapshot",            "--seconds",
                              "--send-to",     "--send-to-too-many",    "--install-send-to",
                              "--service",     "--agent",               "--audio-probe-keepalive-fault",
-                             "--check-service-path"};
+                             "--check-service-path", "--check-service-folder"};
     for (const char* r : refused) {
         const auto why = serviceOptionRefusal({"--fps", "30", r, "1"});
         CHECK(why && why->find(r) == 0);
@@ -5811,7 +5811,7 @@ static void testServicePathTrust() {
     const std::string AU = "S-1-5-11", Users = "S-1-5-32-545", Everyone = "S-1-1-0", CreatorOwner = "S-1-3-0";
     const std::string AppPackages = "S-1-15-2-1", Someone = "S-1-5-21-1-2-3-1001";
     const uint32_t full = 0x1F01FF, modify = 0x1301BF, rx = 0x1200A9;
-    const PathRole roles[] = {PathRole::Exe, PathRole::ExeFolder, PathRole::Ancestor};
+    const PathRole roles[] = {PathRole::Exe, PathRole::ExeFolder, PathRole::Ancestor, PathRole::NewFolderParent};
 
     // The install folder as the dev script leaves it, and the exe in it.
     const ObjectSecurity installed = svcSec(BA, {svcAce(SY, full), svcAce(BA, full), svcAce(Users, rx)});
@@ -5822,6 +5822,7 @@ static void testServicePathTrust() {
                     svcAce(CreatorOwner, 0x10000000, true, true), svcAce(AppPackages, rx)});
     CHECK(!pathTrust(programFiles, PathRole::Ancestor));
     CHECK(!pathTrust(programFiles, PathRole::ExeFolder));
+    CHECK(!pathTrust(programFiles, PathRole::NewFolderParent));   // the install folder may be made there
     // "C:\": anyone signed in may make a folder there (append data on this
     // folder, modify on what they make): fine above, not as the exe's folder.
     const ObjectSecurity driveRoot =
@@ -5829,6 +5830,9 @@ static void testServicePathTrust() {
                     svcAce(AU, modify, true, true), svcAce(CreatorOwner, 0x10000000, true, true)});
     CHECK(!pathTrust(driveRoot, PathRole::Ancestor));
     CHECK(pathTrust(driveRoot, PathRole::ExeFolder) == std::optional<std::string>("grant S-1-5-11 0x4"));
+    // Review of #102 (round 2, item 1): nor as the folder the install folder
+    // is made in: anyone could take the name first.
+    CHECK(pathTrust(driveRoot, PathRole::NewFolderParent) == std::optional<std::string>("grant S-1-5-11 0x4"));
 
     // The owner: only SYSTEM, Administrators or TrustedInstaller.
     for (PathRole r : roles) {
@@ -5858,20 +5862,20 @@ static void testServicePathTrust() {
 
     // Each forbidden right, alone, granted to someone else; each allowed
     // one too. The table is winnt.h's, per role.
-    struct Bit { uint32_t mask; bool exe, folder, ancestor; };
+    struct Bit { uint32_t mask; bool exe, folder, ancestor, newParent; };
     const Bit bits[] = {
-        {access::kWriteData, true, true, false},     {access::kAppendData, true, true, false},
-        {access::kDeleteChild, false, true, true},   {access::kDelete, true, true, true},
-        {access::kWriteDac, true, true, true},       {access::kWriteOwner, true, true, true},
-        {access::kGenericAll, true, true, true},     {access::kGenericWrite, true, true, false},
-        {0x0001, false, false, false} /* read data */, {0x0020, false, false, false} /* execute, traverse */,
-        {0x0080, false, false, false} /* read attributes */, {0x0100, false, false, false} /* write attributes */,
-        {0x0010, false, false, false} /* write EA */, {0x00020000, false, false, false} /* read control */,
-        {0x00100000, false, false, false} /* synchronize */, {0x80000000u, false, false, false} /* generic read */,
+        {access::kWriteData, true, true, false, true},     {access::kAppendData, true, true, false, true},
+        {access::kDeleteChild, false, true, true, true},   {access::kDelete, true, true, true, true},
+        {access::kWriteDac, true, true, true, true},       {access::kWriteOwner, true, true, true, true},
+        {access::kGenericAll, true, true, true, true},     {access::kGenericWrite, true, true, false, true},
+        {0x0001, false, false, false, false} /* read data */, {0x0020, false, false, false, false} /* execute, traverse */,
+        {0x0080, false, false, false, false} /* read attributes */, {0x0100, false, false, false, false} /* write attributes */,
+        {0x0010, false, false, false, false} /* write EA */, {0x00020000, false, false, false, false} /* read control */,
+        {0x00100000, false, false, false, false} /* synchronize */, {0x80000000u, false, false, false, false} /* generic read */,
     };
     for (const Bit& b : bits) {
-        const bool forbidden[] = {b.exe, b.folder, b.ancestor};
-        for (int i = 0; i < 3; ++i) {
+        const bool forbidden[] = {b.exe, b.folder, b.ancestor, b.newParent};
+        for (int i = 0; i < 4; ++i) {
             char hex[16];
             std::snprintf(hex, sizeof(hex), "0x%x", unsigned(b.mask));
             const auto got = pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Users, rx | b.mask)}), roles[i]);
@@ -5911,6 +5915,23 @@ static void testServiceParentFolders() {
                              L"C:\\a\\..\\x.exe", L"C:\\a\\.\\x.exe", L"C:\\..\\x.exe", L"C:\\a\\", L"C:\\a\\.",
                              L"C:\\a\\.."})
         CHECK(parentFolders(p).empty());
+
+    // Review of #102 (round 2, item 1).
+    using jlh::service::installFolders;
+    using jlh::service::withoutLongPrefix;
+    CHECK(withoutLongPrefix(L"\\\\?\\C:\\Program Files\\x.exe") == L"C:\\Program Files\\x.exe");
+    CHECK(withoutLongPrefix(L"\\\\?\\d:\\") == L"d:\\");
+    for (const wchar_t* p : {L"C:\\a\\x.exe", L"\\\\?\\UNC\\server\\share\\x.exe", L"\\\\?\\C:", L"\\\\.\\C:\\x.exe", L"\\\\?\\Volume{1}\\x.exe", L""})
+        CHECK(withoutLongPrefix(p) == p);
+    CHECK(installFolders(L"C:\\Program Files\\JerisLinkHostDev") ==
+          (V{L"C:\\Program Files\\JerisLinkHostDev", L"C:\\Program Files", L"C:\\"}));
+    CHECK(installFolders(L"C:\\Program Files\\JerisLinkHostDev\\") ==
+          (V{L"C:\\Program Files\\JerisLinkHostDev", L"C:\\Program Files", L"C:\\"}));
+    CHECK(installFolders(L"d:\\a") == (V{L"d:\\a", L"d:\\"}));
+    // A drive root, or a path that is not a plain local folder: none (the script refuses it).
+    for (const wchar_t* p : {L"", L"C:", L"C:\\", L"C:\\a\\\\", L"\\\\server\\share\\a", L"\\\\?\\C:\\a", L"a",
+                             L"C:\\a\\..", L"C:\\a\\.", L"C:\\a/b"})
+        CHECK(installFolders(p).empty());
 }
 
 int main() {
