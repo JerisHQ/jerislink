@@ -129,7 +129,8 @@ inline std::optional<std::string> serviceOptionRefusal(const std::vector<std::st
     static const char* const kRefused[] = {"--probe",       "--connection-settings", "--audio-probe",
                                            "--video-bench", "--snapshot",            "--seconds",
                                            "--send-to",     "--send-to-too-many",    "--install-send-to",
-                                           "--service",     "--agent",               "--audio-probe-keepalive-fault"};
+                                           "--service",     "--agent",               "--audio-probe-keepalive-fault",
+                                           "--check-service-path"};
     for (const auto& a : args)
         for (const char* r : kRefused)
             if (a == r) return a + " does not go with --service";
@@ -157,6 +158,25 @@ S quoteArg(const S& a) {
     out.append(slashes * 2, C('\\'));
     out.push_back(C('"'));
     return out;
+}
+
+// ---- The desktop the agent shows and drives
+
+// Review of #102 (item 4): the agent runs as SYSTEM, which may open the
+// secure desktops ("Winlogon": the UAC prompt, the lock screen, the sign-in
+// screen). H7a captures and injects only while the user's own desktop
+// ("Default") takes the input; any other name, or "" (the input desktop
+// could not be opened), means no picture and no input. H7b and H7c decide
+// the secure desktops.
+inline bool normalDesktop(const std::wstring& inputDesktop) {
+    static const wchar_t kDefault[] = L"default";
+    if (inputDesktop.size() != sizeof(kDefault) / sizeof(kDefault[0]) - 1) return false;
+    for (size_t i = 0; i < inputDesktop.size(); ++i) {
+        wchar_t c = inputDesktop[i];
+        if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+        if (c != kDefault[i]) return false;
+    }
+    return true;
 }
 
 // ---- Who may change the exe and the folders above it

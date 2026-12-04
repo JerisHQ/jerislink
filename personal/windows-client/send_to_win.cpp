@@ -7,6 +7,7 @@
 #include <sddl.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <memory>
 
 namespace jl::sendto {
@@ -151,7 +152,13 @@ bool Server::start(const std::wstring& name, Handler handler, ServerOptions opti
     // set explicitly (see ServerOptions).
     const std::wstring owner = options.owner.empty() ? std::wstring() : L"O:" + options.owner;
     std::wstring sddl = owner + L"D:P(A;;GA;;;" + sid + L")";
-    if (!client.empty() && client != sid) sddl += L"(A;;GA;;;" + client + L")";
+    // Review of #102 (item 2): the client user gets a client's rights only
+    // (kClientAccess): no server instance, DACL or owner of its own.
+    if (!client.empty() && client != sid) {
+        wchar_t mask[16];
+        swprintf(mask, 16, L"0x%08lx", static_cast<unsigned long>(kClientAccess));
+        sddl += L"(A;;" + std::wstring(mask) + L";;;" + client + L")";
+    }
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         error_ = GetLastError();
@@ -259,7 +266,7 @@ Reply sendItems(const std::wstring& name, const std::vector<std::wstring>& items
     Handle pipe;
     for (;;) {
         // Identification only: the viewer can see who we are, not act as us.
-        HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        HANDLE h = CreateFileW(name.c_str(), kClientAccess, 0, nullptr, OPEN_EXISTING,
                                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             pipe.reset(h);

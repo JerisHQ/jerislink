@@ -10,16 +10,31 @@
 
     "<Folder>\JerisLinkHost.exe" --service --log "<Folder>\host.log" [-HostOptions ...]
 
-  The service refuses to start from a folder anyone else may write to
-  (service exit code 2), so do not point it at a build folder.
+  Before it registers the service, it runs the build's JerisLinkHost.exe
+  --check-service-path on the copy: the check the service makes each time
+  it starts (who may change the exe, its folder and every folder above).
+  A path anyone but SYSTEM and Administrators may change is refused there:
+  the copy is deleted (and -Folder, when this run made it and it is
+  empty), no service is registered, and the script stops with "refused to
+  install the JerisLinkHost service: service path unsafe: ...". The
+  service still refuses to start from such a path (service exit code 2),
+  for a path changed after the install.
+
+  -Install also registers the JerisLinkHost event source in the
+  Application log, so Windows shows the text of the service's events.
+  Read them with:
+
+    Get-WinEvent -LogName Application -MaxEvents 10 -FilterXPath "*[System[Provider[@Name='JerisLinkHost']]]"
+
   The service writes service.log and its agent (the host itself, in the
   console session) host.log, both in -Folder. The agent listens only once
   the host has a password: JerisLinkHost.exe --connection-settings.
 
   -Uninstall stops and deletes the service, then deletes the files this
   script and the service made in -Folder (JerisLinkHost.exe, host.log,
-  service.log) and the folder when it is empty. The host's settings and
-  password in the registry stay.
+  service.log) and the folder when it is empty, and removes the event
+  source (Windows then no longer shows the text of earlier events: read
+  them first). The host's settings and password in the registry stay.
 
   -Status shows the service, its exit codes, when it is not running what
   Windows logged about it in the last hour, and the last lines of both logs.
@@ -50,6 +65,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Name = 'JerisLinkHost'
 $Files = @('JerisLinkHost.exe', 'host.log', 'service.log')
+$EventSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$Name"
+# The service's events, in the Application log (the same query as in .DESCRIPTION).
+$EventXPath = "*[System[Provider[@Name='$Name']]]"
 
 function Assert-Admin {
     $p = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -103,17 +121,39 @@ function Set-InheritedAcl([string]$Path) {
     Invoke-Native 'icacls.exe' @($Path, '/reset', '/C', '/Q')
 }
 
-# Why the service is not running: what the Service Control Manager (System
-# log) and the service (Application log) said since -Since.
-function Show-ServiceEvents([datetime]$Since) {
-    $filters = @(
-        @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $Since },
-        @{ LogName = 'Application'; ProviderName = $Name; StartTime = $Since })
-    foreach ($f in $filters) {
-        Get-WinEvent -FilterHashtable $f -MaxEvents 20 -ErrorAction SilentlyContinue |
-            Where-Object { $f.LogName -eq 'Application' -or $_.Message -match 'JerisLink' } |
-            Select-Object -First 5 | ForEach-Object { Write-Host "event $($_.LogName) $($_.Id): $($_.Message)" }
+# The source the service's events (ReportEvent, one string each) are shown
+# with: the .NET message file, whose every event ID is "%1".
+function Register-EventSource {
+    if (-not (Test-Path -LiteralPath $EventSourceKey)) { New-Item -Path $EventSourceKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $EventSourceKey -Name EventMessageFile -PropertyType ExpandString -Force -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
+    New-ItemProperty -LiteralPath $EventSourceKey -Name TypesSupported -PropertyType DWord -Value 7 -Force | Out-Null
+}
+
+function Unregister-EventSource {
+    if (-not (Test-Path -LiteralPath $EventSourceKey)) { return $false }
+    Remove-Item -LiteralPath $EventSourceKey -Recurse -Force
+    return $true
+}
+
+# The newest events matching an XPath query; none is an empty list, any
+# other error stops the script.
+function Get-EventsByXPath([string]$Log, [string]$XPath, [int]$Max) {
+    try {
+        Get-WinEvent -LogName $Log -FilterXPath $XPath -MaxEvents $Max -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
     }
+}
+
+# Why the service is not running: what the Service Control Manager (System
+# log) said about it and what the service (Application log) said, since -Since.
+function Show-ServiceEvents([datetime]$Since) {
+    $scm = @(Get-EventsByXPath 'System' "*[System[Provider[@Name='Service Control Manager']]]" 50 |
+        Where-Object { $_.TimeCreated -ge $Since -and $_.Message -match 'JerisLink' } | Select-Object -First 5)
+    $own = @(Get-EventsByXPath 'Application' $EventXPath 20 |
+        Where-Object { $_.TimeCreated -ge $Since } | Select-Object -First 5)
+    foreach ($e in $scm + $own) { Write-Host "event $($e.LogName) $($e.Id) $($e.TimeCreated.ToString('s')): $($e.Message)" }
+    if (-not ($scm.Count + $own.Count)) { Write-Host "no event about $Name since $($Since.ToString('s'))" }
 }
 
 switch ($PSCmdlet.ParameterSetName) {
@@ -121,6 +161,7 @@ switch ($PSCmdlet.ParameterSetName) {
         Assert-Admin
         $src = (Resolve-Path -LiteralPath $Exe).Path
         if (Remove-HostService) { Write-Host "removed the old $Name service" }
+        $madeFolder = -not (Test-Path -LiteralPath $Folder)
         New-Item -ItemType Directory -Force -Path $Folder | Out-Null
         # Owned by Administrators; only SYSTEM and Administrators may write,
         # Users read and run. Nothing inherited from above.
@@ -135,6 +176,18 @@ switch ($PSCmdlet.ParameterSetName) {
         }
         Copy-Item -LiteralPath $src -Destination $dest -Force
         Set-InheritedAcl $dest
+        # The check the service makes when it starts, made now, before there
+        # is a service: by the build's exe (the copy is never run), on the
+        # copy where the service would run it.
+        $check = (& $src --check-service-path $dest) -join ' '
+        $checkExit = $LASTEXITCODE
+        if ($checkExit -ne 0 -or $check -notmatch '^service path ok: ') {
+            Remove-Item -LiteralPath $dest -Force
+            if ($madeFolder -and -not (Get-ChildItem -LiteralPath $Folder -Force)) { Remove-Item -LiteralPath $Folder -Force }
+            throw "refused to install the $Name service: $check (exit $checkExit)"
+        }
+        Write-Host $check
+        Register-EventSource
         $parts = @((ConvertTo-ArgText $dest), '--service', '--log', (ConvertTo-ArgText (Join-Path $Folder 'host.log')))
         $parts += @($HostOptions | ForEach-Object { ConvertTo-ArgText $_ })
         $binPath = $parts -join ' '
@@ -161,6 +214,7 @@ switch ($PSCmdlet.ParameterSetName) {
     'Uninstall' {
         Assert-Admin
         if (Remove-HostService) { Write-Host "removed the $Name service" } else { Write-Host "no $Name service" }
+        if (Unregister-EventSource) { Write-Host "removed the $Name event source" }
         foreach ($f in $Files) {
             $p = Join-Path $Folder $f
             if (Test-Path -LiteralPath $p) {

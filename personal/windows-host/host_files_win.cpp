@@ -1,6 +1,7 @@
 #include "host_files_win.hpp"
 
 #include "../windows-client/file_path_safety.hpp"
+#include "../windows-client/send_to_win.hpp"  // kClientAccess
 
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -1900,7 +1901,9 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
     fsw::Handle pipe;
     for (;;) {
         // Identification only: the host can see who we are, not act as us.
-        HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        // Review of #102 (item 2): a client's rights only (kClientAccess),
+        // what the agent's pipe grants the console user.
+        HANDLE h = CreateFileW(name.c_str(), jl::sendto::kClientAccess, 0, nullptr, OPEN_EXISTING,
                                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             pipe = fsw::Handle(h);

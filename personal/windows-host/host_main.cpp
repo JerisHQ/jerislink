@@ -103,6 +103,7 @@
 #include "audio_wasapi.hpp"  // H4; its windows.h after the Winsock headers
 // H5: clipboard text and files, Send to (host_files_win.hpp says how).
 #include "host_files_win.hpp"
+#include "desktop_gate_win.hpp"    // H7a, review of #102 (item 4)
 #include "host_service_win.hpp"  // H7a
 #include "../windows-client/send_to_win.hpp"
 #include <shellapi.h>  // CommandLineToArgvW
@@ -3244,6 +3245,10 @@ int main(int argc, char** argv) {
                       std::strcmp(argv[1], "--install-send-to") == 0)) {
         return runSendToCommand();
     }
+    // H7a, review of #102 (item 1): the install script asks the build's own
+    // exe whether the copy it is about to register as a service is safe
+    // (the service's own start check), before the service exists.
+    if (argc >= 2 && std::strcmp(argv[1], "--check-service-path") == 0) return jlh::service::checkServicePath();
     // H7a: the service. The host options after --service are its agent's;
     // the service refuses to start on any the host would refuse.
     if (argc >= 2 && std::strcmp(argv[1], "--service") == 0) {
@@ -3288,7 +3293,13 @@ int main(int argc, char** argv) {
     logf("JerisLinkHost %s (H5: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
          "loopback Opus audio + clipboard text and files)",
          JERISLINK_VERSION_STRING);
-    if (o.agent) logf("agent.identity %s", jlh::service::processIdentity().c_str());
+    if (o.agent) {
+        logf("agent.identity %s", jlh::service::processIdentity().c_str());
+        // Review of #102 (item 4): only the user's own desktop is captured
+        // and driven (desktop_gate_win.hpp); each switch is logged.
+        jlh::desktopgate::enable([](const std::string& line) { logf("%s", line.c_str()); });
+        logf("agent.desktop_gate on");
+    }
     if (o.probe) {
         const int rc = runProbe(o);
         MFShutdown();

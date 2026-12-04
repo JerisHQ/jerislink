@@ -7,9 +7,13 @@
 #include <sddl.h>
 #include <wtsapi32.h>
 
+#include <shellapi.h>  // CommandLineToArgvW
+
 #include <cstdarg>
 #include <cstdio>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 namespace jlh::service {
 
@@ -360,39 +364,66 @@ private:
             slog("service.agent_start FAIL step=sd err=%lu", GetLastError());
             return false;
         }
+        std::unique_ptr<void, decltype(&LocalFree)> sdHold(sd, &LocalFree);
         SECURITY_ATTRIBUTES pa{sizeof(pa), sd, FALSE};
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        wchar_t desktop[] = L"winsta0\\default";
-        si.lpDesktop = desktop;
-        PROCESS_INFORMATION pi{};
-        const BOOL made = CreateProcessAsUserW(primary.h, exe_.c_str(), cmd.data(), &pa, nullptr, FALSE,
-                                               CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, dir_.c_str(), &si, &pi);
-        const DWORD madeErr = GetLastError();
-        LocalFree(sd);
-        if (!made) {
-            slog("service.agent_start FAIL step=create_process err=%lu", madeErr);
-            return false;
-        }
-        Owned thread(pi.hThread);
-        a.process.reset(pi.hProcess);
         // The agent ends with the service, however the service ends. A new
         // job each time: one that was terminated (end()) takes no process.
         a.job.reset(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        const bool jobbed =
-            a.job.h && SetInformationJobObject(a.job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
-            AssignProcessToJobObject(a.job.h, pi.hProcess);
-        if (!jobbed) {
+        if (!a.job.h ||
+            !SetInformationJobObject(a.job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
             slog("service.agent_start FAIL step=job err=%lu", GetLastError());
+            a.job.reset();
+            return false;
+        }
+        // Review of #102 (item 3): the agent is made inside the job
+        // (PROC_THREAD_ATTRIBUTE_JOB_LIST), never a moment outside it.
+        SIZE_T listSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &listSize);
+        std::vector<unsigned char> listBuf(listSize ? listSize : 1);
+        auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(listBuf.data());
+        if (listSize == 0 || !InitializeProcThreadAttributeList(list, 1, 0, &listSize)) {
+            slog("service.agent_start FAIL step=attribute_list err=%lu", GetLastError());
+            a.job.reset();
+            return false;
+        }
+        HANDLE jobs[1] = {a.job.h};
+        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, sizeof(jobs), nullptr, nullptr)) {
+            slog("service.agent_start FAIL step=job_list err=%lu", GetLastError());
+            DeleteProcThreadAttributeList(list);
+            a.job.reset();
+            return false;
+        }
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        wchar_t desktop[] = L"winsta0\\default";
+        si.StartupInfo.lpDesktop = desktop;
+        si.lpAttributeList = list;
+        PROCESS_INFORMATION pi{};
+        const BOOL made =
+            CreateProcessAsUserW(primary.h, exe_.c_str(), cmd.data(), &pa, nullptr, FALSE,
+                                 CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, dir_.c_str(),
+                                 &si.StartupInfo, &pi);
+        const DWORD madeErr = GetLastError();
+        DeleteProcThreadAttributeList(list);
+        if (!made) {
+            slog("service.agent_start FAIL step=create_process err=%lu", madeErr);
+            a.job.reset();
+            return false;
+        }
+        Owned thread(pi.hThread);
+        a.process.reset(pi.hProcess);
+        BOOL inJob = FALSE;
+        if (!IsProcessInJob(pi.hProcess, a.job.h, &inJob) || !inJob) {
+            slog("service.agent_start FAIL step=job_check err=%lu", GetLastError());
+            TerminateJobObject(a.job.h, kEndedByService);
             TerminateProcess(pi.hProcess, kEndedByService);
             WaitForSingleObject(pi.hProcess, kEndWaitMs);
             a.process.reset();
             a.job.reset();
             return false;
         }
-        ResumeThread(pi.hThread);
         a.pid = pi.dwProcessId;
         a.key = key;
         a.started = GetTickCount64();
@@ -512,6 +543,35 @@ std::string exePathProblem(const std::wstring& exe, std::wstring& finalPath) {
     }
     finalPath = full;
     return {};
+}
+
+int checkServicePath() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::wstring> args;
+    for (int i = 0; argv && i < argc; ++i) args.emplace_back(argv[i]);
+    if (argv) LocalFree(argv);
+    if (args.size() != 3 || args[2].empty()) {
+        std::fprintf(stderr, "usage: JerisLinkHost --check-service-path <path of the exe the service will run>\n");
+        return 64;
+    }
+    std::wstring full(32768, L'\0');
+    const DWORD n = GetFullPathNameW(args[2].c_str(), DWORD(full.size()), full.data(), nullptr);
+    if (n == 0 || n >= full.size()) {
+        std::printf("service path unsafe: %s: path err=%lu\n", narrow(args[2]).c_str(), (unsigned long)GetLastError());
+        return int(kServiceUnsafePath);
+    }
+    full.resize(n);
+    std::wstring finalPath;
+    const std::string problem = exePathProblem(full, finalPath);
+    if (!problem.empty()) {
+        std::printf("service path unsafe: %s. Install it where only SYSTEM and Administrators may write "
+                    "(Program Files).\n",
+                    problem.c_str());
+        return int(kServiceUnsafePath);
+    }
+    std::printf("service path ok: %s\n", narrow(finalPath).c_str());
+    return 0;
 }
 
 int runService(const std::vector<std::string>& args, const OptionCheck& check) {

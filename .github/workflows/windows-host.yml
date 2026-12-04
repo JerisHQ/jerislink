@@ -172,7 +172,7 @@ jobs:
             default { Write-Host "OK: --capture-output 0 opened and pinned to $($r.Target)" }
           }
           exit 0
-      - name: Service (H7a; tools/host-service-dev.ps1 installs it under Program Files; its agent runs as SYSTEM in the console session on WinSta0\Default; with no password the agent exits 78 and the service tries again every 30 s; with a CI-only password and ListenMode loopback the agent listens on 127.0.0.1:38400, is started again when killed and ends with the service; host options the host refuses stop the service with exit code 1, a folder Users may change with 2, and nothing is written there)
+      - name: Service (H7a; tools/host-service-dev.ps1 installs it under Program Files; its agent runs as SYSTEM in the console session on WinSta0\Default; with no password the agent exits 78 and the service tries again every 30 s; with a CI-only password and ListenMode loopback the agent listens on 127.0.0.1:38400, is started again when killed and ends with the service; host options the host refuses stop the service with exit code 1; a folder Users may change is refused at install (no service), and a path changed to one after the install stops the service with 2, nothing written there and an Application log event saying why)
         shell: pwsh
         timeout-minutes: 8
         run: |
@@ -280,20 +280,42 @@ jobs:
             Start-Refused 1 'service with --bind 0.0.0.0'
             if (Test-Path -LiteralPath $svcLog) { throw 'service.log written although the options were refused' }
             & $script -Uninstall
-            # 7. A folder Users may change: the service does not start (2), and writes nothing there.
+            # 7. A folder Users may change (review of #102, item 1).
             $bad = Join-Path $env:RUNNER_TEMP 'jlh-unsafe'
             New-Item -ItemType Directory -Force -Path $bad | Out-Null
-            Copy-Item -LiteralPath $exe -Destination $bad -Force
             icacls.exe $bad /grant '*S-1-5-32-545:(OI)(CI)M' /T /Q | Out-Null
-            New-Service -Name JerisLinkHost -BinaryPathName ('"' + (Join-Path $bad 'JerisLinkHost.exe') + '" --service') -StartupType Manual | Out-Null
+            # 7a. Refused at install, before there is a service: nothing registered, nothing left.
+            $badDir = Join-Path $bad 'JerisLinkHostDev'
+            $refused = ''
+            try { & $script -Install -Exe $exe -Folder $badDir -NoStart } catch { $refused = $_.Exception.Message }
+            Write-Host "install: $refused"
+            if ($refused -notmatch '^refused to install the JerisLinkHost service: service path unsafe: .+ Install it where only SYSTEM and Administrators may write') { throw 'the install in a folder Users may change was not refused' }
+            if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) { throw 'a service was registered although the install was refused' }
+            if (Test-Path -LiteralPath $badDir) { throw "the refused install left $badDir" }
+            # 7b. A path changed after the install: the service's own check refuses to start (2),
+            # writes nothing there, and its Application log event says why.
+            & $script -Install -Exe $exe -NoStart
+            Copy-Item -LiteralPath $exe -Destination $bad -Force
+            $svc = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+            $changed = Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments @{ PathName = ('"' + (Join-Path $bad 'JerisLinkHost.exe') + '" --service') }
+            if ($changed.ReturnValue -ne 0) { throw "Win32_Service.Change returned $($changed.ReturnValue)" }
+            $since = (Get-Date).AddSeconds(-2)
             Start-Refused 2 'service in a folder Users may change'
             $written = @(Get-ChildItem -LiteralPath $bad -Force | Where-Object { $_.Name -ne 'JerisLinkHost.exe' })
             if ($written.Count) { throw "written in the unsafe folder: $($written.Name -join ', ')" }
+            $xpath = "*[System[Provider[@Name='JerisLinkHost']]]"
+            $why = $null
+            for ($i = 0; $i -lt 20 -and -not $why; $i++) {
+              $events = @()
+              try { $events = @(Get-WinEvent -LogName Application -FilterXPath $xpath -MaxEvents 10 -ErrorAction Stop) } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+              $why = $events | Where-Object { $_.TimeCreated -ge $since -and $_.Message -match 'not started: .+ Install it where only SYSTEM and Administrators may write' } | Select-Object -First 1
+              if (-not $why) { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $why) { throw 'no JerisLinkHost event in the Application log saying why the service did not start' }
+            Write-Host "event $($why.Id) $($why.LevelDisplayName): $($why.Message)"
             & $script -Uninstall
-            $events = @()
-            try { $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisLinkHost' } -MaxEvents 4 -ErrorAction SilentlyContinue) } catch { }
-            if ($events.Count) { $events | ForEach-Object { Write-Host "event: $($_.Message)" } } else { Write-Host '::notice::no JerisLinkHost event in the Application log to show' }
-            Write-Host 'OK: refused options (1) and an unsafe folder (2) stop the service before it writes anything'
+            if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\JerisLinkHost') { throw '-Uninstall left the event source' }
+            Write-Host 'OK: refused options (1), an unsafe folder refused at install, and an unsafe path at start (2) with its event'
           } finally {
             if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) {
               # Exit codes, what Windows logged when it is not running, and both logs.

@@ -1,5 +1,7 @@
 #include "input_win.hpp"
 
+#include "desktop_gate_win.hpp"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -26,6 +28,13 @@ static_assert(vk::Oem1 == VK_OEM_1 && vk::OemPlus == VK_OEM_PLUS && vk::OemComma
 namespace {
 
 bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
+    // H7a, review of #102 (item 4): nothing goes to a secure desktop (the
+    // UAC prompt, the lock or sign-in screen) while the agent's gate is on;
+    // the event counts as one Windows did not take.
+    if (!desktopgate::open()) {
+        lastError = ERROR_ACCESS_DENIED;
+        return false;
+    }
     if (SendInput(n, in, sizeof(INPUT)) == n) return true;
     lastError = GetLastError();
     return false;

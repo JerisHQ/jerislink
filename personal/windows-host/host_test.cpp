@@ -5736,12 +5736,29 @@ static void testServiceOptionRefusal() {
     const char* refused[] = {"--probe",       "--connection-settings", "--audio-probe",
                              "--video-bench", "--snapshot",            "--seconds",
                              "--send-to",     "--send-to-too-many",    "--install-send-to",
-                             "--service",     "--agent",               "--audio-probe-keepalive-fault"};
+                             "--service",     "--agent",               "--audio-probe-keepalive-fault",
+                             "--check-service-path"};
     for (const char* r : refused) {
         const auto why = serviceOptionRefusal({"--fps", "30", r, "1"});
         CHECK(why && why->find(r) == 0);
     }
     CHECK(!serviceOptionRefusal({"--probes"}));   // exact names only; the host's parser refuses the rest
+}
+
+// Review of #102 (item 4): the agent shows and drives only the user's own
+// desktop; the UAC prompt, lock and sign-in screens ("Winlogon"), a screen
+// saver and a desktop it cannot name are not.
+static void testServiceNormalDesktop() {
+    using jlh::service::normalDesktop;
+    CHECK(normalDesktop(L"Default"));
+    CHECK(normalDesktop(L"default"));
+    CHECK(normalDesktop(L"DEFAULT"));
+    CHECK(!normalDesktop(L"Winlogon"));
+    CHECK(!normalDesktop(L"Screen-saver"));
+    CHECK(!normalDesktop(L"Disconnect"));
+    CHECK(!normalDesktop(L""));
+    CHECK(!normalDesktop(L"Default2"));
+    CHECK(!normalDesktop(L"Defaul"));
 }
 
 static void testServiceQuoteArg() {
@@ -5977,6 +5994,7 @@ int main() {
     testServiceLogExit();
     testServiceSessionKey();
     testServiceOptionRefusal();
+    testServiceNormalDesktop();
     testServiceQuoteArg();
     testServicePathTrust();
     testServiceParentFolders();

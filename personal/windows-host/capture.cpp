@@ -1,6 +1,7 @@
 #include "capture.hpp"
 
 #include "capture_rotation.hpp"
+#include "desktop_gate_win.hpp"
 #include "frame_slot.hpp"
 
 #include <windows.h>
@@ -475,6 +476,11 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     if (m.backend == CaptureMode::Gdi) {
         // GDI has no change signal: every call is a new frame; the caller paces.
         (void)timeoutMs;
+        // H7a, review of #102 (item 4): nothing from a secure desktop (the
+        // UAC prompt, the lock or sign-in screen) while the agent's gate is
+        // on: no new frame. Asked before the copy and again after it, so a
+        // copy made while the desktop switched is dropped too.
+        if (!desktopgate::open()) return 0;
         // Auto fell back here after DDA had worked: now and then the caller
         // opens again so DDA is tried first (review of #100).
         if (ddaRecovery_.probeDue(std::chrono::steady_clock::now())) {
@@ -506,6 +512,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
                 return -1;
             }
         }
+        if (!desktopgate::open()) return 0;
         out.bgra = static_cast<const uint8_t*>(m.bits);
         out.width = m.w;
         out.height = m.h;
@@ -517,12 +524,19 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     if (m.mapped) { m.ctx->Unmap(m.staging, 0); m.mapped = false; }
     if (m.frameHeld) { m.dup->ReleaseFrame(); m.frameHeld = false; }
     // Every exit below with 0 leaves the staging copy as it was (repeat()).
+    // H7a, review of #102 (item 4): as for GDI, no frame from a secure
+    // desktop, asked before the acquire and again before the copy.
+    if (!desktopgate::open()) return 0;
     DXGI_OUTDUPL_FRAME_INFO fi{};
     IDXGIResource* res = nullptr;
     HRESULT h = m.dup->AcquireNextFrame(UINT(timeoutMs), &fi, &res);
     if (h == DXGI_ERROR_WAIT_TIMEOUT) return 0;
     if (FAILED(h)) { error = hr("dda.acquire", h); return -1; }
     m.frameHeld = true;
+    if (!desktopgate::open()) {
+        release(res);
+        return 0;
+    }
     if (fi.LastPresentTime.QuadPart == 0) {  // pointer-only update: no new pixels
         release(res);
         return 0;

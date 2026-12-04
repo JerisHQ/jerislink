@@ -34,4 +34,12 @@ std::string processIdentity();
 // the exe's real full path (no "\\?\").
 std::string exePathProblem(const std::wstring& exe, std::wstring& finalPath);
 
+// Review of #102 (item 1): "JerisLinkHost.exe --check-service-path <exe>",
+// run by tools/host-service-dev.ps1 -Install with the build's own exe on the
+// copy it is about to register, before the service exists: the check the
+// service makes when it starts (exePathProblem). Prints one line; returns 0
+// when the path is safe, kServiceUnsafePath (2) when it is not, 64 for a
+// wrong command line. The exe at <exe> is never run.
+int checkServicePath();
+
 }  // namespace jlh::service

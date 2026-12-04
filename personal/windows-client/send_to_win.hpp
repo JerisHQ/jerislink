@@ -39,6 +39,15 @@ std::wstring currentPipeName();
 // name cannot be read.
 bool currentPackageFamily(std::wstring& family);
 
+// What a client opens the pipe with, and all a ServerOptions::clientSid
+// user is granted (review of #102, item 2): read and write the messages,
+// set message mode (FILE_WRITE_ATTRIBUTES), read the pipe's owner and
+// server (READ_CONTROL, FILE_READ_ATTRIBUTES), wait. Never
+// FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA on a pipe: a server instance
+// of its own), WRITE_DAC, WRITE_OWNER or DELETE.
+constexpr DWORD kClientAccess =
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+
 // How a server checks more than the DACL (JerisLink Host, H5).
 struct ServerOptions {
     // SDDL owner of the pipe, e.g. "BA": only a process whose token has
@@ -47,8 +56,9 @@ struct ServerOptions {
     // user made first. "": the creator's default owner.
     std::wstring owner;
     // String SID ("S-1-5-21-...") of another user whose processes may open
-    // the pipe, e.g. the console user of a host agent that runs as SYSTEM.
-    // "": only this process's user, which the pipe always allows.
+    // the pipe as a client (kClientAccess, nothing more), e.g. the console
+    // user of a host agent that runs as SYSTEM. "": only this process's
+    // user, which the pipe always allows.
     std::wstring clientSid;
     // Called on the server thread once the request is read, before it is
     // decoded; false: the client gets NotTrusted and the handler is not
