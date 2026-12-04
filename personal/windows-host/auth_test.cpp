@@ -1711,6 +1711,15 @@ static void testPreAuthFuzz(const Vector& v) {
         if (len != kResponseBytes && len != kResumeResponseBytes) return HeaderKind::BadResponse;
         return HeaderKind::ResponseBody;
     };
+    // Bytes the host reads from wire before replying and closing: 8 for
+    // legacy / bad_header / bad_response; 8 + length for a full response.
+    auto hostReadBytes = [&](const Bytes& wire) -> size_t {
+        if (wire.size() < 8) return wire.size();
+        if (classifyHeader(wire.data()) == HeaderKind::ResponseBody) {
+            return size_t(8) + size_t(uint16_t(wire[6]) << 8 | wire[7]);
+        }
+        return 8;
+    };
 
     // ---- Layer 1: pure decoder and first-header classification ----
 
@@ -1893,20 +1902,26 @@ static void testPreAuthFuzz(const Vector& v) {
             CHECK(replyPayload[0] != uint8_t(Status::Ok));
         }
 
+        const bool unreadTail = wire.size() > hostReadBytes(wire);
+        // Windows sends RST when a socket closes with unread received data,
+        // and the client loses the buffered reply; accept a missing reply only
+        // when wire has trailing bytes past what the host reads.
+        const bool failReplyOk =
+            replyType == kMsgResult && replyPayload.size() == 2 && replyPayload[0] == uint8_t(Status::Fail);
+        const bool authReqOk = replyType == kMsgResult && replyPayload == Bytes{uint8_t(Status::AuthRequired)};
+
         if (expectedFailReason) {
             CHECK(h.counters.failures.load() == failBefore + 1);
             CHECK(h.count(failPrefix) == failLinesBefore + 1);
-            CHECK(gotReply && replyType == kMsgResult && replyPayload.size() == 2 &&
-                  replyPayload[0] == uint8_t(Status::Fail));
+            CHECK(gotReply ? failReplyOk : unreadTail);
         } else if (expectOldViewer) {
             CHECK(h.counters.oldViewers.load() == oldBefore + 1);
             CHECK(h.counters.failures.load() == failBefore);
-            CHECK(gotReply && replyType == kMsgResult && replyPayload == Bytes{uint8_t(Status::AuthRequired)});
+            CHECK(gotReply ? authReqOk : unreadTail);
         } else if (expectProbe) {
             CHECK(h.counters.probes.load() == probeBefore + 1);
             CHECK(h.counters.failures.load() == failBefore);
-            CHECK(gotReply && replyType == kMsgResult && replyPayload.size() == 2 &&
-                  replyPayload[0] == uint8_t(Status::Fail));
+            CHECK(gotReply ? failReplyOk : unreadTail);
         } else {
             CHECK(h.counters.failures.load() == failBefore);
             CHECK(h.counters.oldViewers.load() == oldBefore);
@@ -2038,6 +2053,7 @@ static void testPreAuthFuzz(const Vector& v) {
         const char* expectedReason = nullptr;
         int failLinesBefore = 0;
         bool expectProbe = false;
+        bool unreadTail = false;
         {
             Viewer vw;
             const bool ready = vw.open(h.port) && vw.readChallenge();
@@ -2061,6 +2077,7 @@ static void testPreAuthFuzz(const Vector& v) {
                 Bytes wire = frame(kMsgResponse, body);
                 CHECK(byteIdx < wire.size());
                 wire[byteIdx] ^= uint8_t(1u << (bitIdx & 7u));
+                unreadTail = wire.size() > hostReadBytes(wire);
 
                 const HeaderKind kind = classifyHeader(wire.data());
                 if (kind == HeaderKind::BadHeader) {
@@ -2102,16 +2119,21 @@ static void testPreAuthFuzz(const Vector& v) {
         if (gotReply && replyType == kMsgResult && !replyPayload.empty()) {
             CHECK(replyPayload[0] != uint8_t(Status::Ok));
         }
+        // Windows sends RST when a socket closes with unread received data,
+        // and the client loses the buffered reply; accept a missing reply only
+        // when wire has trailing bytes past what the host reads.
+        const bool failReplyOk =
+            replyType == kMsgResult && replyPayload.size() == 2 && replyPayload[0] == uint8_t(Status::Fail);
         if (expectedReason) {
             const std::string failPrefix =
                 std::string("auth.fail peer=127.0.0.1 chan=unknown reason=") + expectedReason;
             CHECK(h.counters.failures.load() == failBefore + 1);
             CHECK(h.count(failPrefix) == failLinesBefore + 1);
-            CHECK(gotReply && replyType == kMsgResult && replyPayload.size() == 2 &&
-                  replyPayload[0] == uint8_t(Status::Fail));
+            CHECK(gotReply ? failReplyOk : unreadTail);
         } else if (expectProbe) {
             CHECK(h.counters.probes.load() == probeBefore + 1);
             CHECK(h.counters.failures.load() == failBefore);
+            CHECK(gotReply ? failReplyOk : unreadTail);
         } else {
             CHECK(h.counters.failures.load() == failBefore);
         }
