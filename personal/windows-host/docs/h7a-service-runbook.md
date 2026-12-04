@@ -907,6 +907,12 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 ### Step 4.6 — UAC Prompt (Desktop Gate — Blocked in H7a) [Human Required · PASS / FAIL]
 
 > **Expected in H7a (PASS / FAIL):** Secure desktop support belongs to **H7b/H7c** (not in this build). In H7a, the agent's desktop gate pauses capture and drops input while the input desktop is not `Default`. Showing the UAC prompt in the viewer, or letting viewer clicks/keystrokes reach UAC, is **FAIL**.
+>
+> **Precondition:** UAC must use the secure desktop (the Windows default). The gate keys on the input desktop, so with `PromptOnSecureDesktop = 0` the prompt opens on `Default` and is not gated: record that as a finding, not as a gate FAIL. Check it in elevated PowerShell before step 1 (expected `1`):
+>
+> ```powershell
+> (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').PromptOnSecureDesktop
+> ```
 
 1. While connected from `<viewer-machine>`, trigger a UAC prompt from `<test-admin>`'s non-elevated desktop (e.g., right-click **Command Prompt** -> **Run as administrator**, or run `Start-Process cmd -Verb RunAs` in a non-elevated PowerShell).
 2. Observe `<viewer-machine>` for ~5–10 seconds while the UAC prompt is open on `<test-host>`, and try moving the mouse, clicking, and pressing keys in the viewer.
