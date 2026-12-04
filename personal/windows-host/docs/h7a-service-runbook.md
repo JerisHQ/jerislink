@@ -1,6 +1,6 @@
 # JerisLink Windows Host — H7a Service and Per-Session Agent Hand-Test Runbook
 
-This runbook guides a tester through manually verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `874c983`) on a disposable Windows 10/11 x64 machine or VM. It is self-contained: you do not need to read the source code to run it.
+This runbook guides a tester through manually verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `0ce074c`) on a disposable Windows 10/11 x64 machine or VM. It is self-contained: you do not need to read the source code to run it.
 
 ## Scope: What H7a Does and Does Not Include
 
@@ -33,7 +33,7 @@ Replace placeholders with values for your disposable test environment:
 
 ## Assumptions
 
-- **CI artifact contents:** On head `874c983`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages only `JerisLinkHost.exe`. This runbook assumes you fetch `personal/windows-host/tools/host-service-dev.ps1` separately from the PR branch into `C:\h7a-test`.
+- **CI artifact contents:** On head `0ce074c`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip (no separate script download). `JerisLinkHostAuthTest.exe` is still not included in the zip.
 - **Interactive desktop for password setup:** Because `JerisLinkHostAuthTest.exe --ci-host-password` is CI-only and not in the artifact zip, this runbook assumes you have an interactive desktop (such as a VM console or RDP GUI, even with no physical screen) to run `JerisLinkHost.exe --connection-settings` in Step 3.2.
 - **Console session control:** Steps 3.4, 3.5, 4.6, and 4.7 assume you can interact with the Windows console session (for example via a VM console) to sign out, switch users, dismiss UAC, and unlock the screen.
 - **Unverified SYSTEM-agent desktop features:** Section 4 items (capture, input, clipboard, audio, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent) have not been hand-tested yet and are therefore marked **Observe and Record** rather than strict PASS/FAIL.
@@ -89,9 +89,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '100.*'
 
 ### Step 1.2 — Download and Unpack the Build and Dev Script
 
-1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`874c983` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
-   - **Important:** On head `874c983`, this CI artifact zip contains **only `JerisLinkHost.exe`** (`.github/workflows/windows-host.yml` uploads only `personal/windows-host/build/Release/JerisLinkHost.exe`). It does **not** contain `tools/host-service-dev.ps1` or `JerisLinkHostAuthTest.exe`.
-2. Download `personal/windows-host/tools/host-service-dev.ps1` from the same PR branch (`feat/h7a-service-agent`, commit `874c983`) and save it as `C:\h7a-test\host-service-dev.ps1`.
+1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`0ce074c` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
+   - On head `0ce074c`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
 
 Unpack and unblock both files in elevated PowerShell, and allow running the dev script in this PowerShell window only (`-Scope Process` does not change persistent machine policy):
 
@@ -171,6 +170,7 @@ Then check status with the script:
   - `ServiceSpecificExitCode : 0`
   - `PathName : "C:\Program Files\JerisLinkHostDev\JerisLinkHost.exe" --service --log "C:\Program Files\JerisLinkHostDev\host.log"`
 - Both `C:\Program Files\JerisLinkHostDev\service.log` and `C:\Program Files\JerisLinkHostDev\host.log` exist.
+- *(Diagnostic note: if `-Install` fails to start the service, or whenever `-Status` sees `State` is not `Running`, the script now automatically prints the service exit codes and recent `System` (`Service Control Manager`) and `Application` (`JerisLinkHost`) event log lines.)*
 
 **PASS / FAIL:**
 - **PASS:** `-Install` succeeds with exit code `0`, `-Status` reports `State : Running`, `StartName : LocalSystem`, `StartMode : Auto`, and both `service.log` and `host.log` are created under `%ProgramFiles%\JerisLinkHostDev`.
@@ -198,8 +198,10 @@ $svcOwner = Invoke-CimMethod -InputObject $svcProc -MethodName GetOwner
     ServiceSession = $svcProc.SessionId
 } | Format-List
 
-# Confirm folder ACL (owned by Administrators; only SYSTEM & Administrators may write)
+# Confirm folder and executable ACLs (owned by Administrators; only SYSTEM & Administrators may write;
+# JerisLinkHost.exe inherits ACEs cleanly so Users can still read/run it)
 icacls.exe $dir
+icacls.exe (Join-Path $dir 'JerisLinkHost.exe')
 
 # Inspect service.log and host.log for agent launch and identity
 Write-Host '=== service.log ==='
@@ -210,7 +212,8 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log')
 
 **What to look for:**
 - Service process: `ServiceState = Running`, `ServiceAccount = LocalSystem`, `ServiceOwner = NT AUTHORITY\SYSTEM`, `ServiceSession = 0`.
-- `icacls` shows only `NT AUTHORITY\SYSTEM:(OI)(CI)(F)`, `BUILTIN\Administrators:(OI)(CI)(F)`, and `BUILTIN\Users:(OI)(CI)(RX)` (no write access for `Users` or `Everyone`).
+- `icacls` on `$dir` shows only `NT AUTHORITY\SYSTEM:(OI)(CI)(F)`, `BUILTIN\Administrators:(OI)(CI)(F)`, and `BUILTIN\Users:(OI)(CI)(RX)` (no write access for `Users` or `Everyone`).
+- `icacls` on `JerisLinkHost.exe` shows inherited file grants only — `NT AUTHORITY\SYSTEM:(I)(F)`, `BUILTIN\Administrators:(I)(F)`, and `BUILTIN\Users:(I)(RX)` (no explicit `(OI)(CI)` entries on the file, so non-elevated users can still read and run it).
 - `service.log` contains:
   - `service.start exe=C:\Program Files\JerisLinkHostDev\JerisLinkHost.exe options=--log C:\Program Files\JerisLinkHostDev\host.log`
   - `agent.started pid=<AGENT_PID> session=<S> logon=user` (where `<S>` matches `<test-admin>`'s console session ID from `query user`, `> 0`)
@@ -221,8 +224,8 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log')
     - `winsta=WinSta0 desktop=Default`.
 
 **PASS / FAIL:**
-- **PASS:** Service runs as `NT AUTHORITY\SYSTEM` in Session `0`; `service.log` shows `agent.started` in the console session (`session > 0`, `logon=user`); `host.log` shows `agent.identity user=S-1-5-18 session=<S> console=<S> winsta=WinSta0 desktop=Default` with matching `<S>`.
-- **FAIL:** Service is not in Session `0` or not `SYSTEM`, `agent.identity` is missing, `user` is not `S-1-5-18`, `session` does not match `console` or equals `0`, or `winsta`/`desktop` is not `WinSta0`/`Default`.
+- **PASS:** Service runs as `NT AUTHORITY\SYSTEM` in Session `0`; `$dir` has `(OI)(CI)` grants and `JerisLinkHost.exe` has inherited `(I)` grants for `SYSTEM`/`Administrators` (`F`) and `Users` (`RX`) only; `service.log` shows `agent.started` in the console session (`session > 0`, `logon=user`); `host.log` shows `agent.identity user=S-1-5-18 session=<S> console=<S> winsta=WinSta0 desktop=Default` with matching `<S>`.
+- **FAIL:** Service is not in Session `0` or not `SYSTEM`, folder/file ACL grants write access to `Users`/`Everyone` or leaves explicit `(OI)(CI)` entries on `JerisLinkHost.exe`, `agent.identity` is missing, `user` is not `S-1-5-18`, `session` does not match `console` or equals `0`, or `winsta`/`desktop` is not `WinSta0`/`Default`.
 
 ---
 
@@ -665,6 +668,7 @@ Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisL
 - Application Event Log (`ProviderName = JerisLinkHost`, `Id = 1`, `Level = Error`):
   - For `--bind 0.0.0.0`: `EventText` contains `JerisLinkHost service: not started: --bind must be a tailnet IPv4 on this PC (100.64.0.0/10), got 0.0.0.0`
   - For `--probe`: `EventText` contains `JerisLinkHost service: not started: --probe does not go with --service`
+  - *(Note: running `& $script -Status` while the service is stopped now also prints these last-hour `System` (`Service Control Manager`) and `Application` (`JerisLinkHost`) events directly.)*
 
 #### Step 3.7c — Unsafe Install Folder (Writable by `Users`) -> Service Exit Code `2` (Win32 `1066`), Nothing Written There
 
@@ -717,7 +721,7 @@ Remove-Item -LiteralPath $badDir -Recurse -Force
 - `ServiceSpecificExitCode : 2`
 - `ExtraFilesWritten : 0` (neither `service.log` nor `host.log` is written into `C:\h7a-unsafe`).
 - Application Event Log (`ProviderName = JerisLinkHost`, `Id = 1`, `Level = Error`):
-  - `EventText` contains `JerisLinkHost service: not started:`, `grant S-1-5-32-545`, and `Install it where only SYSTEM and Administrators may write (Program Files).`
+  - `EventText` contains `JerisLinkHost service: not started:`, `grant S-1-5-32-545`, and `Install it where only SYSTEM and Administrators may write (Program Files).` *(Event messages are now converted from UTF-8, so non-ASCII folder paths also render cleanly, and `& $script -Status` shows the last hour's `System`/`Application` events while the service is stopped.)*
 
 *(Reference: other service-specific exit codes are `3` = not running as LocalSystem and `4` = service setup failed; you do not need to trigger `3` or `4` manually.)*
 
@@ -863,7 +867,7 @@ Test all four file paths while `<test-admin>` (non-built-in local admin) is at t
      Write-Host "send-to exit: $LASTEXITCODE"
      Remove-Item Env:JERISLINK_SENDTO_QUIET -ErrorAction SilentlyContinue
      ```
-     *(Exit code `0` = started; `21`–`29` = refused/failed, e.g. `21` = NotConnected, `29` = NotTrusted.)*
+     *(On `0ce074c`, the agent's protected pipe DACL grants access to both `SYSTEM` (`S-1-5-18`) and the console user's SID with owner `Administrators`, so non-elevated `<test-admin>` is expected to open the pipe and exit `0` when a viewer is connected — not `29` (`NotTrusted`). Exit codes `21`–`29` indicate refusal/failure, e.g. `21` = NotConnected, `29` = NotTrusted; record any non-zero exit as a finding.)*
 5. Inspect file and Send to log lines in `host.log` (elevated PowerShell):
 
 ```powershell
@@ -945,7 +949,7 @@ Copy-Item -LiteralPath (Join-Path $svcDir 'host.log') -Destination (Join-Path $e
 # 2. Service config, status, ACL, sessions, OS info
 sc.exe qc JerisLinkHost | Out-File -FilePath (Join-Path $evDir 'sc-qc.txt') -Encoding utf8
 sc.exe queryex JerisLinkHost | Out-File -FilePath (Join-Path $evDir 'sc-queryex.txt') -Encoding utf8
-icacls.exe $svcDir | Out-File -FilePath (Join-Path $evDir 'icacls.txt') -Encoding utf8
+@(icacls.exe $svcDir; icacls.exe (Join-Path $svcDir 'JerisLinkHost.exe')) | Out-File -FilePath (Join-Path $evDir 'icacls.txt') -Encoding utf8
 query user | Out-File -FilePath (Join-Path $evDir 'query-user.txt') -Encoding utf8
 Get-CimInstance Win32_OperatingSystem |
     Select-Object Caption, Version, BuildNumber, OSArchitecture |
@@ -976,7 +980,7 @@ Copy and fill out this table when reporting test results:
 ## H7a Hand-Test Results
 
 - **Date:** YYYY-MM-DD
-- **PR / Commit SHA:** PR #102 (`874c983`)
+- **PR / Commit SHA:** PR #102 (`0ce074c`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
@@ -1039,13 +1043,13 @@ Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkHostDev')
 ```
 
 **What to look for:**
-- `-Uninstall` reports removing the `JerisLinkHost` service, deleting `JerisLinkHost.exe`, `host.log`, `service.log`, and deleting `%ProgramFiles%\JerisLinkHostDev`.
+- `-Uninstall` stops the service, waits for the service process itself to exit (up to 30 s; throws if it outlives the wait), deletes the `JerisLinkHost` service, resets inherited ACLs on `JerisLinkHost.exe`, `host.log`, and `service.log` before removing them, and deletes `%ProgramFiles%\JerisLinkHostDev`. It succeeds cleanly even if the service was still `Running` when invoked.
 - `Get-Service` and `Get-Process` return nothing.
 - `Test-Path` returns `False`.
 
 **PASS / FAIL:**
-- **PASS:** Service is deleted, no `JerisLinkHost` process runs, and `%ProgramFiles%\JerisLinkHostDev` is removed.
-- **FAIL:** Service still exists (close `services.msc` if open and retry), process still runs, or `%ProgramFiles%\JerisLinkHostDev` still contains service files.
+- **PASS:** `-Uninstall` exits `0` without file-lock or ACL errors, service is deleted, no `JerisLinkHost` process runs, and `%ProgramFiles%\JerisLinkHostDev` is removed.
+- **FAIL:** `-Uninstall` throws (e.g., process still running after 30 s or delete failure), service still exists (close `services.msc` if open and retry), process still runs, or `%ProgramFiles%\JerisLinkHostDev` still contains service files.
 
 ---
 
