@@ -1419,7 +1419,7 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
     // with the host's token, out of the user context: reading another
     // process's token is not file work. The files stay where they landed.
     DWORD pid = 0;
-    if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid)) return shell;
+    if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid, ctx_)) return shell;
     if (cfg_.openFolder) cfg_.openFolder(f.path);   // still held
     else openInUserShell(f.path, std::move(held), pid, log_, transfer);
     return "ok";
@@ -1782,7 +1782,10 @@ const char* shellTokenVerdict(HANDLE token, PSID user, DWORD session) {
     return nullptr;
 }
 
-const char* desktopShellVerdict(DWORD& pid) {
+namespace {
+
+// desktopShellVerdict's body: the shell checked against `user`.
+const char* shellVerdictFor(DWORD& pid, PSID user) {
     pid = 0;
     // Asked with the host's own token only: a thread that impersonates is
     // not told yes.
@@ -1799,11 +1802,30 @@ const char* desktopShellVerdict(DWORD& pid) {
     HANDLE token = nullptr;
     if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return "shell_unverified";
     fsw::Handle holdToken(token);
-    auto me = processUser();
-    return shellTokenVerdict(token, userSid(me), mySession());
+    return shellTokenVerdict(token, user, mySession());
 }
 
-bool clientIsUser(HANDLE pipe) {
+}  // namespace
+
+const char* desktopShellVerdict(DWORD& pid) {
+    auto me = processUser();
+    return shellVerdictFor(pid, userSid(me));
+}
+
+const char* desktopShellVerdict(DWORD& pid, UserContext& ctx) {
+    pid = 0;
+    PSID user = nullptr;
+    const std::wstring text = ctx.userSid();
+    if (text.empty() || !ConvertStringSidToSidW(text.c_str(), &user) || !user) return "shell_unverified";
+    const char* verdict = shellVerdictFor(pid, user);
+    LocalFree(user);
+    return verdict;
+}
+
+namespace {
+
+// clientIsUser's body: `isUser` says whether the client's token user is the one.
+bool clientIs(HANDLE pipe, const std::function<bool(PSID)>& isUser) {
     const DWORD session = mySession();
     ULONG clientSession = ULONG(-1);
     if (session == DWORD(-1) || !GetNamedPipeClientSessionId(pipe, &clientSession) || clientSession != session)
@@ -1820,9 +1842,20 @@ bool clientIsUser(HANDLE pipe) {
     if (!GetTokenInformation(token, TokenSessionId, &tokenSession, sizeof(tokenSession), &got) || tokenSession != session)
         return false;
     auto theirs = tokenUser(token);
+    const PSID a = userSid(theirs);
+    return a && isUser(a);
+}
+
+}  // namespace
+
+bool clientIsUser(HANDLE pipe) {
     auto mine = processUser();
-    const PSID a = userSid(theirs), b = userSid(mine);
-    return a && b && EqualSid(a, b);
+    const PSID b = userSid(mine);
+    return clientIs(pipe, [b](PSID a) { return b && EqualSid(a, b) != FALSE; });
+}
+
+bool clientIsUser(HANDLE pipe, UserContext& ctx) {
+    return clientIs(pipe, [&ctx](PSID a) { return ctx.isUser(a); });
 }
 
 bool serverIsHost(HANDLE pipe, std::string* why) {
@@ -1901,8 +1934,9 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
     return reply;
 }
 
-std::wstring hostPipeName() {
-    const std::wstring sid = sessionSid();
+std::wstring hostPipeName() { return hostPipeName(sessionSid()); }
+
+std::wstring hostPipeName(const std::wstring& sid) {
     DWORD session = 0;
     if (sid.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session)) return {};
     return L"\\\\.\\pipe\\JerisLinkHost.SendTo." + sid + L"." + std::to_wstring(session);

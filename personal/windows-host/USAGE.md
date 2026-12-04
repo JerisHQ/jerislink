@@ -55,6 +55,35 @@ Listen address selection order (in `tailnet` mode; when `--bind` is omitted and 
 
 The host never binds `0.0.0.0` or non-tailnet interfaces. In `tailnet` mode, any explicit `--bind` address (which forces `tailnet` mode) or registry `BindIP` address must be an active IPv4 address on this PC: if that specific address is not up, the host logs `net.waiting` once and retries every 2 seconds indefinitely without falling back to another active tailnet IPv4 (the same wait applies when no address is specified and no tailnet IPv4 is up). This bind-address wait runs before the streaming loop, so `--seconds` does not time it out. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start when `--bind` is not passed) binds `127.0.0.1` directly for local testing without checking `BindIP`.
 
+### 2a. Or run it as a Windows service (H7a, dev builds)
+
+The `JerisLinkHost` service runs as LocalSystem and never listens itself. It starts one **agent** (`JerisLinkHost.exe --agent`, the host itself, as SYSTEM) in the console session on `WinSta0\Default` and keeps it running:
+
+- A logon, logoff, user switch, or a remote session taking the console ends the agent and starts a new one at once for the new session (a connected viewer is disconnected). At the sign-in screen the agent runs with no user: file transfers are refused and Send to is off.
+- An agent that exits with `64`, `77`, or `78` (for example no password yet) is started again every 30 seconds (logged once per code, then every 10 minutes). Any other exit is retried after 1, 2, 4 … 60 seconds, back to 1 second once an agent ran for 60 seconds.
+- Stopping the service ends the agent (a job object), however the service ends.
+
+File actions run as the user logged on to the console session (`files.user_context token=session`).
+
+Install, check, and remove it from an elevated PowerShell:
+
+```powershell
+.\tools\host-service-dev.ps1 -Install -Exe .\build\Release\JerisLinkHost.exe   # optional: -HostOptions '--fps','60'
+.\tools\host-service-dev.ps1 -Status
+.\tools\host-service-dev.ps1 -Uninstall
+```
+
+`-Install` copies the exe to `%ProgramFiles%\JerisLinkHostDev` (owned by Administrators; only SYSTEM and Administrators may write) and registers `"<folder>\JerisLinkHost.exe" --service --log "<folder>\host.log" [host options]`, automatic start. The service writes `service.log` and the agent `host.log` in that folder. The password is still set with `--connection-settings`; until then the agent exits `78` and nothing listens.
+
+The service refuses to start (service-specific exit code, `sc query JerisLinkHost` shows it; the reason goes to the Application event log):
+
+| Code | Meaning |
+| --- | --- |
+| `1` | A host option after `--service` that the host refuses, or one that does not serve (`--probe`, `--audio-probe`, `--video-bench`, `--connection-settings`, `--snapshot`, `--seconds`, `--send-to`, `--agent`, …). |
+| `2` | The exe, its folder, or a folder above it is a link, or someone other than SYSTEM, Administrators, or TrustedInstaller owns it or may change it. Nothing is written there. |
+| `3` | Not running as LocalSystem. |
+| `4` | The service's own setup failed (its log or the job object). |
+
 ### 3. Connect from the viewer
 
 On the viewer PC, enter this Windows host's Tailscale IPv4 address and the connection password.
@@ -129,7 +158,7 @@ Removed H1 flags: `--dev-no-password` and `--allow` were removed in H3 and alway
 | `3` | Encoder failed (`--probe` / `--video-bench`), or `--audio-probe` could not initialize audio/sockets/Opus. |
 | `4` | `--video-bench` produced no frame within 10 seconds. |
 | `21`–`29` | `--send-to` / `--send-to-too-many` did not start a push (`20 + Reply` code, e.g. not connected, busy, too many items, bad request, not trusted, failed). |
-| `64` | Invalid, missing, removed, or conflicting command-line arguments. |
+| `64` | Invalid, missing, removed, or conflicting command-line arguments; `--service` not started by the service control manager; `--agent` not run as SYSTEM (only the service starts it). |
 | `77` | Not elevated (host mode requires Administrator; `--connection-settings` UAC prompt refused). |
 | `78` | No connection password set, or invalid `ListenMode` / `BindIP` registry configuration. |
 
@@ -226,9 +255,9 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 - **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`).
 - **ABR and RTT-trend limits (H6):** ABR adjusts bitrate only (it does not lower frame rate or enforce an IDR size cap). Below 35 fps (including default `--fps 30`), when the viewer's own delay slope is unmeasured, `RttTrend` relies on 1/8-smoothed ping RTT: congestion step-down reacts slower than at 60 fps, climbing back waits first for the smoothed RTT to settle and build at least 3 s of flat history (range ≤ 2 ms within `RttTrend`'s 4 s window; tens of seconds after a queue drains) and then separately for 3 s of accumulated qualifying clear reports in `AbrController` before stepping up, and paths whose smoothed RTT jitters by more than 2 ms over 4 s do not climb back. On real lossy, narrow, or DERP-relayed networks, H6 and viewer #90 have not yet been field-tested end to end (verified by unit tests, simulated-link loopbacks, and synthetic-loss host runs).
 - **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
-- **No secure desktop or Windows service yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. The host currently runs manually elevated in the logged-in user's session rather than as a Windows service.
+- **No secure desktop yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. H7a adds the service and its per-session agent (section 2a) but the agent still captures and injects on `WinSta0\Default` only; the secure desktop comes in H7b. Clipboard, sound, capture, input, and Explorer reveal from the SYSTEM agent have not yet been hand-tested on a real console session.
 - **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`), so which branch automated runs cover depends on the runner account's elevation type, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
-- **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer or service package exists yet.
+- **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer exists yet (the service is installed with `tools\host-service-dev.ps1`, dev builds only).
 - **Capture and input edge cases:**
   - Rotated displays are not supported by DDA (`auto` falls back to GDI; `--capture dda` fails).
   - AltGr characters on European keyboard layouts are not supported (Right Alt arrives as Alt).

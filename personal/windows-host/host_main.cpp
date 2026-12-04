@@ -102,6 +102,7 @@
 #include "audio_wasapi.hpp"  // H4; its windows.h after the Winsock headers
 // H5: clipboard text and files, Send to (host_files_win.hpp says how).
 #include "host_files_win.hpp"
+#include "host_service_win.hpp"  // H7a
 #include "../windows-client/send_to_win.hpp"
 #include <shellapi.h>  // CommandLineToArgvW
 // H4: --audio-probe plays what it sends through the viewer's own parser
@@ -182,6 +183,9 @@ struct Options {
     bool nack = true, abr = true;
     double testDropPct = 0;
     int testLinkMbps = 0;
+    // H7a: started by the service (host_service_win.hpp) in the console
+    // session, as SYSTEM: file work runs as that session's user.
+    bool agent = false;
 };
 
 std::mutex gLogMutex;
@@ -239,6 +243,7 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (k == "--probe") o.probe = true;
         else if (k == "--connection-settings") o.connectionSettings = true;
+        else if (k == "--agent") o.agent = true;
         else if (k == "--no-audio") o.audio = false;
         else if (k == "--audio-probe") {
             if (!val(v)) return false;
@@ -317,6 +322,12 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     if (int(o.probe) + int(o.connectionSettings) + int(o.audioProbeSeconds > 0) +
         int(o.videoBenchSeconds > 0) > 1) {
         err = "--probe, --audio-probe, --video-bench and --connection-settings do not go together";
+        return false;
+    }
+    if (o.agent && (o.probe || o.connectionSettings || o.audioProbeSeconds > 0 || o.videoBenchSeconds > 0 ||
+                    !o.snapshotPath.empty() || o.seconds != 0)) {
+        err = "--agent serves only: no --probe, --audio-probe, --video-bench, --connection-settings, --snapshot or "
+              "--seconds";
         return false;
     }
     if (o.audioProbeSeconds > 0 && !o.audio) {
@@ -3190,6 +3201,17 @@ int main(int argc, char** argv) {
                       std::strcmp(argv[1], "--install-send-to") == 0)) {
         return runSendToCommand();
     }
+    // H7a: the service. The host options after --service are its agent's;
+    // the service refuses to start on any the host would refuse.
+    if (argc >= 2 && std::strcmp(argv[1], "--service") == 0) {
+        const std::vector<std::string> rest(argv + 2, argv + argc);
+        return jlh::service::runService(rest, [](const std::vector<std::string>& args, std::string& why) {
+            std::vector<char*> av{const_cast<char*>("JerisLinkHost")};
+            for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+            Options checked;
+            return parseArgs(int(av.size()), av.data(), checked, why);
+        });
+    }
     Options o;
     std::string err;
     if (!parseArgs(argc, argv, o, err)) {
@@ -3204,7 +3226,12 @@ int main(int argc, char** argv) {
                      "[--max-size WxH]\n"
                      "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n"
                      "       JerisLinkHost --send-to <files>\n"
-                     "       JerisLinkHost --install-send-to\n");
+                     "       JerisLinkHost --install-send-to\n"
+                     "       JerisLinkHost --service [host options] (as a Windows service only)\n");
+        return 64;
+    }
+    if (o.agent && !jlh::service::processIsSystem()) {
+        std::fprintf(stderr, "JerisLinkHost: --agent is started by the JerisLinkHost service only\n");
         return 64;
     }
     if (o.connectionSettings) return runSettings();
@@ -3218,6 +3245,7 @@ int main(int argc, char** argv) {
     logf("JerisLinkHost %s (H5: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
          "loopback Opus audio + clipboard text and files)",
          JERISLINK_VERSION_STRING);
+    if (o.agent) logf("agent.identity %s", jlh::service::processIdentity().c_str());
     if (o.probe) {
         const int rc = runProbe(o);
         MFShutdown();
@@ -3338,9 +3366,17 @@ int main(int argc, char** argv) {
     st.mrm1BadTag = &mrm1BadTag;
     st.sendDrops = &sendDrops;
     // H5: every file action runs inside the user's context: the user's own
-    // unelevated rights (host_user_context.hpp); until H7 made from the
-    // host's token for the logged-on user.
-    static jlh::SelfContext user;
+    // unelevated rights (host_user_context.hpp). Run by hand, made from the
+    // host's own token; H7a's agent (SYSTEM), from the token of the user
+    // logged on to its session.
+    static jlh::SelfContext selfUser;
+    static std::optional<jlh::SessionContext> sessionUser;
+    if (o.agent) {
+        DWORD session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        sessionUser.emplace(session);
+    }
+    jlh::UserContext& user = o.agent ? static_cast<jlh::UserContext&>(*sessionUser) : selfUser;
     static jlh::fileswin::Memory fileMemory;
     static jlh::files::Shared files;
     static jlh::files::PushBroker pushBroker(jlh::files::monoMs, logLine);
@@ -3348,8 +3384,11 @@ int main(int argc, char** argv) {
     st.fileMemory = &fileMemory;
     st.files = &files;
     st.pushBroker = &pushBroker;
-    logf("files.user_context token=%s%s%s", user.tokenKind(), user.failure().empty() ? "" : " failed=",
-         user.failure().c_str());
+    {
+        const std::string failed = o.agent ? sessionUser->failure() : selfUser.failure();
+        logf("files.user_context token=%s%s%s", o.agent ? sessionUser->tokenKind() : selfUser.tokenKind(),
+             failed.empty() ? "" : " failed=", failed.c_str());
+    }
     {
         // The staging ledger's key: "machine" when the elevated host keeps
         // it in HKLM out of the user's reach, else "run" and why. Loaded
@@ -3361,12 +3400,15 @@ int main(int argc, char** argv) {
     }
     // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
     // The pipe is owned by Administrators (the client checks that), and a
-    // request is taken only from this user in this session.
+    // request is taken only from this user in this session. H7a's agent:
+    // the pipe of the user logged on to its session, none at the sign-in
+    // screen.
     static jl::sendto::Server sendToServer;
     jl::sendto::ServerOptions sendToOptions;
     sendToOptions.owner = L"BA";
     sendToOptions.trustClient = [](HANDLE pipe) {
-        const bool ok = jlh::fileswin::clientIsUser(pipe);
+        const bool ok = gState->opt.agent ? jlh::fileswin::clientIsUser(pipe, *gState->user)
+                                          : jlh::fileswin::clientIsUser(pipe);
         if (!ok) {
             ULONG session = ULONG(-1);
             GetNamedPipeClientSessionId(pipe, &session);
@@ -3374,10 +3416,16 @@ int main(int argc, char** argv) {
         }
         return ok;
     };
-    const bool sendToOn = sendToServer.start(
-        jlh::fileswin::hostPipeName(),
-        [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); }, std::move(sendToOptions));
-    logf("sendto.pipe=%s err=%lu", sendToOn ? "on" : "off", sendToOn ? 0ul : (unsigned long)sendToServer.error());
+    const std::wstring pipeUser = o.agent ? user.userSid() : L"self";
+    if (pipeUser.empty()) {
+        logf("sendto.pipe=off reason=no_user");
+    } else {
+        const bool sendToOn = sendToServer.start(
+            o.agent ? jlh::fileswin::hostPipeName(pipeUser) : jlh::fileswin::hostPipeName(),
+            [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); },
+            std::move(sendToOptions));
+        logf("sendto.pipe=%s err=%lu", sendToOn ? "on" : "off", sendToOn ? 0ul : (unsigned long)sendToServer.error());
+    }
     SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 
     SOCKET ctl = listenOn(st.bindAddr, kControlPort, SOCK_STREAM);

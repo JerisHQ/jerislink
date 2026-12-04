@@ -34,7 +34,7 @@ jobs:
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
       - name: Host file test (H5; uploads, the Explorer copy announce and Send to pushes against an in-memory disk, then the real disk under %TEMP% with the clipboard and Explorer injected; junctions refused or skipped, never followed; no write over an existing name; name (2).ext on a clash; a swapped file not served; Mark of the Web on landed files; BCrypt SHA-256)
         run: build\Release\JerisLinkHostFileTest.exe
-      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64)
+      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64); H7a, --service not started by the service control manager and --agent not run as SYSTEM (64)
         shell: pwsh
         run: |
           $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
@@ -73,7 +73,11 @@ jobs:
             @('--capture dda --capture-output 01', 64),
             @('--capture dda --capture-output DISPLAY0', 64),
             @('--capture dda --capture-output \\.\DISPLAY', 64),
-            @('--capture dda --capture-output MONITOR2', 64)
+            @('--capture dda --capture-output MONITOR2', 64),
+            @('--service', 64),
+            @('--fps 30 --service', 64),
+            @('--agent', 64),
+            @('--agent --probe', 64)
           )
           foreach ($c in $cases) {
             $a = @()
@@ -158,6 +162,132 @@ jobs:
               else { Write-Host "::notice::output 0 is on one target that names no monitor here (no device path): checked that --capture-output 0 is refused (targets=1 target_identity=none), not that it opens" }
             }
             default { Write-Host "OK: --capture-output 0 opened and pinned to $($r.Target)" }
+          }
+          exit 0
+      - name: Service (H7a; tools/host-service-dev.ps1 installs it under Program Files; its agent runs as SYSTEM in the console session on WinSta0\Default; with no password the agent exits 78 and the service tries again every 30 s; with a CI-only password and ListenMode loopback the agent listens on 127.0.0.1:38400, is started again when killed and ends with the service; host options the host refuses stop the service with exit code 1, a folder Users may change with 2, and nothing is written there)
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = (Resolve-Path tools\host-service-dev.ps1).Path
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          $authTest = (Resolve-Path build\Release\JerisLinkHostAuthTest.exe).Path
+          $dir = Join-Path $env:ProgramFiles 'JerisLinkHostDev'
+          $svcLog = Join-Path $dir 'service.log'
+          $hostLog = Join-Path $dir 'host.log'
+          function Read-Log($p) { if (Test-Path -LiteralPath $p) { @(Get-Content -LiteralPath $p) } else { @() } }
+          function Wait-Line($p, $pattern, $seconds, $skip = 0) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $hit = Read-Log $p | Select-Object -Skip $skip | Where-Object { $_ -match $pattern } | Select-Object -First 1
+              if ($hit) { return $hit }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            return $null
+          }
+          function Get-Listener { Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 38400 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          function Wait-Listener($procId, $seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $l = Get-Listener
+              if ($l -and $l.OwningProcess -eq $procId) { return $l }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            return $null
+          }
+          function Wait-Stopped($seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $s = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+              if ($s.State -eq 'Stopped') { return $s }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            throw "service still $($s.State) after $seconds s"
+          }
+          function Start-Refused($want, $what) {
+            try { Start-Service -Name JerisLinkHost } catch { Write-Host "Start-Service: $($_.Exception.Message)" }
+            $s = Wait-Stopped 20
+            Write-Host "$what`: exit $($s.ExitCode) service-specific $($s.ServiceSpecificExitCode)"
+            if ($s.ExitCode -ne 1066 -or $s.ServiceSpecificExitCode -ne $want) { throw "$what`: want exit 1066 (service-specific) with $want" }
+          }
+          function Last-Agent { $m = Read-Log $svcLog | Where-Object { $_ -match 'agent\.started pid=(\d+) session=(\d+)' } | Select-Object -Last 1; if ($m -and $m -match 'pid=(\d+) session=(\d+)') { [pscustomobject]@{ Pid = [int]$Matches[1]; Session = [int]$Matches[2] } } }
+          & $authTest --ci-host-password clear
+          if ($LASTEXITCODE -ne 0) { throw "--ci-host-password clear exit $LASTEXITCODE" }
+          try {
+            # 1. Installed, started: one agent, SYSTEM, in the console session.
+            & $script -Install -Exe $exe
+            $started = Wait-Line $svcLog 'agent\.started |service\.waiting ' 30
+            if (-not $started) { throw 'no agent.started or service.waiting in service.log within 30 s' }
+            if ($started -match 'service\.waiting') { throw "no console session on this runner: $started" }
+            $a = Last-Agent
+            $svc = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+            $svcProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($svc.ProcessId)"
+            if ($svc.StartName -ne 'LocalSystem' -or $svcProc.SessionId -ne 0) { throw "service: $($svc.StartName) session $($svcProc.SessionId), want LocalSystem in session 0" }
+            $identity = Wait-Line $hostLog 'agent\.identity ' 30
+            Write-Host "service pid $($svc.ProcessId) session 0; agent pid $($a.Pid): $identity"
+            if ($identity -notmatch 'agent\.identity user=S-1-5-18 session=(\d+) console=(\d+) winsta=WinSta0 desktop=Default$') { throw "agent identity: $identity" }
+            if ($Matches[1] -ne $Matches[2] -or $Matches[1] -eq '0' -or [int]$Matches[1] -ne $a.Session) { throw "agent not in the console session: $identity" }
+            $agentProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($a.Pid)"
+            $owner = Invoke-CimMethod -InputObject $agentProc -MethodName GetOwner
+            if ($owner.User -ne 'SYSTEM' -or $agentProc.SessionId -ne $a.Session -or $agentProc.ParentProcessId -ne $svc.ProcessId) { throw "agent process: $($owner.Domain)\$($owner.User) session $($agentProc.SessionId) parent $($agentProc.ParentProcessId)" }
+            Write-Host "OK: agent $($a.Pid) runs as $($owner.Domain)\$($owner.User) in session $($agentProc.SessionId), started by the service"
+            # 2. No password: exit 78, retried every 30 s, nothing listens.
+            $exit = Wait-Line $svcLog "agent\.exit pid=$($a.Pid) code=78 kind=config ran_ms=\d+ next_ms=30000" 30
+            if (-not $exit) { throw 'no agent.exit code=78 kind=config next_ms=30000' }
+            if (Get-Listener) { throw 'something listens on 127.0.0.1:38400 with no password' }
+            Write-Host "OK: $exit"
+            # 3. A password (CI only) and loopback: the next try listens.
+            $env:JLH_CI_PASSWORD = 'Ci-' + [guid]::NewGuid().ToString('N') + '!'
+            Write-Host "::add-mask::$env:JLH_CI_PASSWORD"
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            $before = (Read-Log $svcLog).Count
+            $next = Wait-Line $svcLog 'agent\.started pid=' 45 $before
+            if (-not $next) { throw 'the agent was not started again within 45 s of the password' }
+            $a = Last-Agent
+            if (-not (Wait-Listener $a.Pid 30)) { throw "agent $($a.Pid) does not listen on 127.0.0.1:38400" }
+            Write-Host "OK: agent $($a.Pid) listens on 127.0.0.1:38400"
+            # 4. Killed: started again at once, listening again.
+            $before = (Read-Log $svcLog).Count
+            Stop-Process -Id $a.Pid -Force
+            $crash = Wait-Line $svcLog "agent\.exit pid=$($a.Pid) code=\d+ kind=crash" 15 $before
+            $next = Wait-Line $svcLog 'agent\.started pid=' 15 $before
+            if (-not $crash -or -not $next) { throw "after killing agent $($a.Pid): exit [$crash] start [$next]" }
+            $b = Last-Agent
+            if ($b.Pid -eq $a.Pid -or -not (Wait-Listener $b.Pid 30)) { throw "the new agent $($b.Pid) does not listen" }
+            Write-Host "OK: killed $($a.Pid), the service started $($b.Pid), which listens"
+            # 5. The service stops: so does its agent, and nothing listens.
+            Stop-Service -Name JerisLinkHost
+            Start-Sleep -Seconds 1
+            if (Get-Process -Id $b.Pid -ErrorAction SilentlyContinue) { throw "agent $($b.Pid) outlived the service" }
+            if (Get-Listener) { throw 'something still listens on 127.0.0.1:38400' }
+            if (-not (Wait-Line $svcLog "agent\.ended pid=$($b.Pid) why=service_stop gone" 1) -or -not (Wait-Line $svcLog 'service\.stopped' 1)) { throw 'no agent.ended why=service_stop gone / service.stopped' }
+            Write-Host 'OK: the agent ended with the service'
+            foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
+            # 6. Host options the host refuses: the service does not start (1).
+            & $script -Uninstall
+            & $script -Install -Exe $exe -HostOptions '--bind', '0.0.0.0' -NoStart
+            Start-Refused 1 'service with --bind 0.0.0.0'
+            if (Test-Path -LiteralPath $svcLog) { throw 'service.log written although the options were refused' }
+            & $script -Uninstall
+            # 7. A folder Users may change: the service does not start (2), and writes nothing there.
+            $bad = Join-Path $env:RUNNER_TEMP 'jlh-unsafe'
+            New-Item -ItemType Directory -Force -Path $bad | Out-Null
+            Copy-Item -LiteralPath $exe -Destination $bad -Force
+            icacls.exe $bad /grant '*S-1-5-32-545:(OI)(CI)M' /T /Q | Out-Null
+            New-Service -Name JerisLinkHost -BinaryPathName ('"' + (Join-Path $bad 'JerisLinkHost.exe') + '" --service') -StartupType Manual | Out-Null
+            Start-Refused 2 'service in a folder Users may change'
+            $written = @(Get-ChildItem -LiteralPath $bad -Force | Where-Object { $_.Name -ne 'JerisLinkHost.exe' })
+            if ($written.Count) { throw "written in the unsafe folder: $($written.Name -join ', ')" }
+            & $script -Uninstall
+            $events = @()
+            try { $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisLinkHost' } -MaxEvents 4 -ErrorAction SilentlyContinue) } catch { }
+            if ($events.Count) { $events | ForEach-Object { Write-Host "event: $($_.Message)" } } else { Write-Host '::notice::no JerisLinkHost event in the Application log to show' }
+            Write-Host 'OK: refused options (1) and an unsafe folder (2) stop the service before it writes anything'
+          } finally {
+            foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
+            if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) { & $script -Uninstall }
+            & $authTest --ci-host-password clear
           }
           exit 0
       - uses: actions/upload-artifact@v4

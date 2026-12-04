@@ -1123,6 +1123,8 @@ public:
     }
     std::wstring knownFolder(const KNOWNFOLDERID&) override { return {}; }
     bool may(HANDLE, ACCESS_MASK) override { return true; }
+    bool isUser(PSID) override { return false; }
+    std::wstring userSid() override { return {}; }
 };
 
 // A folder or file made with the security descriptor `sddl`.

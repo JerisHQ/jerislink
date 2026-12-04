@@ -47,6 +47,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace jlh {
 
@@ -68,6 +69,10 @@ public:
     // The user's token is granted all of `want` on the object `h` is open
     // on (h needs READ_CONTROL). False when that cannot be told.
     virtual bool may(HANDLE h, ACCESS_MASK want) = 0;
+    // H7a: `sid` is this context's user (false when there is none).
+    virtual bool isUser(PSID sid) = 0;
+    // That user's SID as text ("S-1-5-21-..."), "" when there is none.
+    virtual std::wstring userSid() = 0;
 };
 
 // This process (H1-H6: the user's session, started by hand), run with the
@@ -83,6 +88,8 @@ public:
     bool run(const std::function<void()>& f) override;
     std::wstring knownFolder(const KNOWNFOLDERID& id) override;
     bool may(HANDLE h, ACCESS_MASK want) override;
+    bool isUser(PSID sid) override;
+    std::wstring userSid() override;
 
     // Which token run() and may() use: "linked" (elevated through UAC, the
     // user's rights as above), "filtered" (not split, made from the host's
@@ -99,6 +106,53 @@ private:
     bool tried_ = false;
     HANDLE impersonate_ = nullptr;  // what run() impersonates and may() asks (AccessCheck)
     const char* kind_ = "none";
+    std::string failure_;
+};
+
+// H7a: the agent the service starts (host_service.hpp) runs as SYSTEM in
+// the console session; its file work runs as the user logged on there.
+// The user's token comes from WTSQueryUserToken(session) once, at first
+// use, and is made into the same restricted token as SelfContext's "not
+// split" case (admin groups deny-only, every privilege but
+// SeChangeNotifyPrivilege gone, Medium, owner the user, default DACL the
+// user and SYSTEM); the token from WTSQueryUserToken is the user's
+// unelevated one already. Every run(), may(), isUser() and knownFolder()
+// asks Windows again who is logged on there: no one, or another logon than
+// the one the token is of, and it fails (the service starts a new agent
+// for the new logon). No user logged on (the sign-in screen): kind "none",
+// all file work fails.
+class SessionContext final : public UserContext {
+public:
+    explicit SessionContext(DWORD session) : session_(session) {}
+    ~SessionContext() override;
+    SessionContext(const SessionContext&) = delete;
+    SessionContext& operator=(const SessionContext&) = delete;
+
+    const char* name() const override { return "session"; }
+    bool run(const std::function<void()>& f) override;
+    std::wstring knownFolder(const KNOWNFOLDERID& id) override;
+    bool may(HANDLE h, ACCESS_MASK want) override;
+    bool isUser(PSID sid) override;
+    std::wstring userSid() override;
+
+    // "session" (the user's token was made), "none" (no user, or it could
+    // not be made: everything fails).
+    const char* tokenKind();
+    // For "none": why ("no_user err=1008", "restrict err=5"); "" otherwise.
+    std::string failure();
+    DWORD session() const { return session_; }
+
+private:
+    void build();
+    // The logon the token is of is still the one logged on in session_.
+    bool current();
+    std::mutex m_;
+    const DWORD session_;
+    bool tried_ = false;
+    HANDLE user_ = nullptr;         // WTSQueryUserToken's primary token (knownFolder)
+    HANDLE impersonate_ = nullptr;  // the restricted one run() and may() use
+    uint64_t logon_ = 0;            // its logon id
+    std::vector<uint8_t> sid_;      // its user SID
     std::string failure_;
 };
 

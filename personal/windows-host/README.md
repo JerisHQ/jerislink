@@ -989,6 +989,15 @@ Limits in H5:
   through. That rule is for a Windows host only: for a Mac host every V
   press is eaten while a Cmd+V is held or refused, as before H5. No host
   change.
+- H7a: the host can also run as a Windows service (USAGE.md 2a): the
+  service (LocalSystem, session 0, never listens) keeps one agent, the
+  host itself as SYSTEM, in the console session, and starts a new one on
+  a logon, logoff or user switch. The agent's file actions run as the
+  user logged on there (SessionContext: that user's token from Windows,
+  checked again before each action, refused once another logon has the
+  session). The service refuses an exe in a folder anyone but SYSTEM,
+  Administrators and TrustedInstaller may change. Still on
+  WinSta0\Default only: the secure desktop is H7b.
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for

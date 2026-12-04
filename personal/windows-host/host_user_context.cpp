@@ -2,6 +2,7 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <wtsapi32.h>
 
 #include <cstring>
 #include <vector>
@@ -80,61 +81,30 @@ private:
     bool armed_ = false;
 };
 
-thread_local const SelfContext* tActive = nullptr;
+thread_local const UserContext* tActive = nullptr;
 
 struct Active {
-    explicit Active(const SelfContext* c) : before(tActive) { tActive = c; }
+    explicit Active(const UserContext* c) : before(tActive) { tActive = c; }
     ~Active() { tActive = before; }
-    const SelfContext* before;
+    const UserContext* before;
 };
 
-}  // namespace
-
-bool isAdminGroup(PSID sid) { return adminGroup(sid); }
-
-SelfContext::~SelfContext() {
-    if (impersonate_) CloseHandle(impersonate_);
-}
-
-std::wstring SelfContext::knownFolder(const KNOWNFOLDERID& id) {
-    PWSTR p = nullptr;
-    std::wstring out;
-    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &p)) && p) out = p;
-    if (p) CoTaskMemFree(p);
-    return out;
-}
-
-void SelfContext::build() {
-    tried_ = true;
-    // Why the token could not be made (kind "none"), for the log.
-    const auto fail = [this](const char* step) {
+// The user's own rights as an impersonation token, made from `source`
+// (the header: SelfContext, SessionContext). `linked`: the source's
+// unelevated linked token (an elevated host), nullptr when not split.
+// nullptr, and `failure` says why, when it cannot be made.
+HANDLE restrictedToken(HANDLE source, HANDLE linked, std::string& failure) {
+    const auto fail = [&failure](const char* step) -> HANDLE {
         const DWORD e = GetLastError();
-        failure_ = std::string(step) + " err=" + std::to_string(e);
+        failure = std::string(step) + " err=" + std::to_string(e);
+        return nullptr;
     };
-    TokenHandle self;
-    // TOKEN_ADJUST_DEFAULT: the restricted token's handle has the same access
-    // as this one, and its integrity level, owner and default DACL are set
-    // below.
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT, &self.h))
-        return fail("open_process_token");
-    TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
     DWORD got = 0;
-    if (!GetTokenInformation(self.h, TokenElevationType, &type, sizeof(type), &got)) return fail("elevation_type");
-    TokenHandle linked;
-    if (type == TokenElevationTypeFull) {
-        TOKEN_LINKED_TOKEN lt{};
-        if (GetTokenInformation(self.h, TokenLinkedToken, &lt, sizeof(lt), &got)) linked.h = lt.LinkedToken;
-        if (!linked.h) return fail("linked_token");   // elevated, but the user's own token cannot be seen
-    }
-    // Not split (no linked token: UAC off, the built-in Administrator, or
-    // not elevated): the same is made from the host's own token, never the
-    // host's token itself.
-
     // Groups: deny-only what the linked token has deny-only or lacks, and
     // the admin groups.
-    std::vector<uint8_t> mine = tokenInfo(self.h, TokenGroups);
-    std::vector<uint8_t> theirs = linked.h ? tokenInfo(linked.h, TokenGroups) : std::vector<uint8_t>();
-    if (mine.empty() || (linked.h && theirs.empty())) return fail("groups");
+    std::vector<uint8_t> mine = tokenInfo(source, TokenGroups);
+    std::vector<uint8_t> theirs = linked ? tokenInfo(linked, TokenGroups) : std::vector<uint8_t>();
+    if (mine.empty() || (linked && theirs.empty())) return fail("groups");
     const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(mine.data());
     const auto* linkedGroups = theirs.empty() ? nullptr : reinterpret_cast<const TOKEN_GROUPS*>(theirs.data());
     std::vector<SID_AND_ATTRIBUTES> disable;
@@ -156,12 +126,12 @@ void SelfContext::build() {
     }
     TokenHandle restricted;
     // DISABLE_MAX_PRIVILEGE: every privilege but SeChangeNotifyPrivilege goes.
-    if (!CreateRestrictedToken(self.h, DISABLE_MAX_PRIVILEGE, DWORD(disable.size()), disable.empty() ? nullptr : disable.data(),
+    if (!CreateRestrictedToken(source, DISABLE_MAX_PRIVILEGE, DWORD(disable.size()), disable.empty() ? nullptr : disable.data(),
                                0, nullptr, 0, nullptr, &restricted.h))
         return fail("restrict");
 
     // Integrity level: the linked token's, else Medium.
-    std::vector<uint8_t> label = linked.h ? tokenInfo(linked.h, TokenIntegrityLevel) : std::vector<uint8_t>();
+    std::vector<uint8_t> label = linked ? tokenInfo(linked, TokenIntegrityLevel) : std::vector<uint8_t>();
     PSID medium = nullptr;
     SID_IDENTIFIER_AUTHORITY mandatory = SECURITY_MANDATORY_LABEL_AUTHORITY;
     if (!AllocateAndInitializeSid(&mandatory, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &medium))
@@ -175,13 +145,13 @@ void SelfContext::build() {
     if (!labelled) return fail("integrity_level");
 
     // Owner of what it makes: the user.
-    std::vector<uint8_t> user = tokenInfo(self.h, TokenUser);
+    std::vector<uint8_t> user = tokenInfo(source, TokenUser);
     if (user.empty()) return fail("token_user");
     TOKEN_OWNER owner{reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid};
     if (!SetTokenInformation(restricted.h, TokenOwner, &owner, sizeof(owner))) return fail("owner");
 
     // Default DACL: the linked token's, else the user and SYSTEM.
-    std::vector<uint8_t> dacl = linked.h ? tokenInfo(linked.h, TokenDefaultDacl) : std::vector<uint8_t>();
+    std::vector<uint8_t> dacl = linked ? tokenInfo(linked, TokenDefaultDacl) : std::vector<uint8_t>();
     if (!dacl.empty()) {
         SetTokenInformation(restricted.h, TokenDefaultDacl, dacl.data(), DWORD(dacl.size()));
     } else {
@@ -223,8 +193,98 @@ void SelfContext::build() {
         CloseHandle(imp);
         return fail("impersonation_level");
     }
-    impersonate_ = imp;
-    kind_ = linked.h ? "linked" : "filtered";
+    return imp;
+}
+
+// AccessCheck of `token` for `want` on the file `h` is open on.
+bool accessCheck(HANDLE token, HANDLE h, ACCESS_MASK want) {
+    if (!token || !h) return false;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const SECURITY_INFORMATION what =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    if (GetSecurityInfo(h, SE_FILE_OBJECT, what, nullptr, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS || !sd)
+        return false;
+    GENERIC_MAPPING map{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    DWORD desired = want;
+    MapGenericMask(&desired, &map);
+    std::vector<uint8_t> privs(sizeof(PRIVILEGE_SET) + 8 * sizeof(LUID_AND_ATTRIBUTES));
+    DWORD privLen = DWORD(privs.size());
+    DWORD granted = 0;
+    BOOL status = FALSE;
+    const BOOL ok = AccessCheck(sd, token, desired, &map, reinterpret_cast<PPRIVILEGE_SET>(privs.data()), &privLen,
+                                &granted, &status);
+    LocalFree(sd);
+    return ok && status && (granted & desired) == desired;
+}
+
+// Runs `f` on this thread impersonating `token` (inside `ctx`).
+bool runAs(const UserContext* ctx, HANDLE token, const std::function<void()>& f) {
+    ThreadTokenSwap swap;
+    if (!swap.to(token)) return false;
+    Active active(ctx);
+    f();
+    return true;
+}
+
+std::wstring sidText(PSID sid) {
+    LPWSTR s = nullptr;
+    if (!sid || !IsValidSid(sid) || !ConvertSidToStringSidW(sid, &s) || !s) return {};
+    std::wstring out = s;
+    LocalFree(s);
+    return out;
+}
+
+uint64_t logonId(HANDLE token) {
+    TOKEN_STATISTICS st{};
+    DWORD got = 0;
+    if (!GetTokenInformation(token, TokenStatistics, &st, sizeof(st), &got)) return 0;
+    return (uint64_t(uint32_t(st.AuthenticationId.HighPart)) << 32) | st.AuthenticationId.LowPart;
+}
+
+}  // namespace
+
+bool isAdminGroup(PSID sid) { return adminGroup(sid); }
+
+// ---- SelfContext
+
+SelfContext::~SelfContext() {
+    if (impersonate_) CloseHandle(impersonate_);
+}
+
+std::wstring SelfContext::knownFolder(const KNOWNFOLDERID& id) {
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &p)) && p) out = p;
+    if (p) CoTaskMemFree(p);
+    return out;
+}
+
+void SelfContext::build() {
+    tried_ = true;
+    const auto fail = [this](const char* step) {
+        const DWORD e = GetLastError();
+        failure_ = std::string(step) + " err=" + std::to_string(e);
+    };
+    TokenHandle self;
+    // TOKEN_ADJUST_DEFAULT: the restricted token's handle has the same access
+    // as this one, and its integrity level, owner and default DACL are set
+    // in restrictedToken.
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT, &self.h))
+        return fail("open_process_token");
+    TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+    DWORD got = 0;
+    if (!GetTokenInformation(self.h, TokenElevationType, &type, sizeof(type), &got)) return fail("elevation_type");
+    TokenHandle linked;
+    if (type == TokenElevationTypeFull) {
+        TOKEN_LINKED_TOKEN lt{};
+        if (GetTokenInformation(self.h, TokenLinkedToken, &lt, sizeof(lt), &got)) linked.h = lt.LinkedToken;
+        if (!linked.h) return fail("linked_token");   // elevated, but the user's own token cannot be seen
+    }
+    // Not split (no linked token: UAC off, the built-in Administrator, or
+    // not elevated): the same is made from the host's own token, never the
+    // host's token itself.
+    impersonate_ = restrictedToken(self.h, linked.h, failure_);
+    if (impersonate_) kind_ = linked.h ? "linked" : "filtered";
 }
 
 const char* SelfContext::tokenKind() {
@@ -251,11 +311,7 @@ bool SelfContext::run(const std::function<void()>& f) {
         if (!impersonate_) return false;   // none: never run as the process
         token = impersonate_;
     }
-    ThreadTokenSwap swap;
-    if (!swap.to(token)) return false;
-    Active active(this);
-    f();
-    return true;
+    return runAs(this, token, f);
 }
 
 bool SelfContext::may(HANDLE h, ACCESS_MASK want) {
@@ -265,23 +321,122 @@ bool SelfContext::may(HANDLE h, ACCESS_MASK want) {
         if (!tried_) build();
         token = impersonate_;
     }
-    if (!token || !h) return false;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    const SECURITY_INFORMATION what =
-        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
-    if (GetSecurityInfo(h, SE_FILE_OBJECT, what, nullptr, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS || !sd)
-        return false;
-    GENERIC_MAPPING map{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
-    DWORD desired = want;
-    MapGenericMask(&desired, &map);
-    std::vector<uint8_t> privs(sizeof(PRIVILEGE_SET) + 8 * sizeof(LUID_AND_ATTRIBUTES));
-    DWORD privLen = DWORD(privs.size());
-    DWORD granted = 0;
-    BOOL status = FALSE;
-    const BOOL ok = AccessCheck(sd, token, desired, &map, reinterpret_cast<PPRIVILEGE_SET>(privs.data()), &privLen,
-                                &granted, &status);
-    LocalFree(sd);
-    return ok && status && (granted & desired) == desired;
+    return accessCheck(token, h, want);
+}
+
+bool SelfContext::isUser(PSID sid) {
+    TokenHandle t;
+    if (!sid || !IsValidSid(sid) || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t.h)) return false;
+    std::vector<uint8_t> user = tokenInfo(t.h, TokenUser);
+    if (user.empty()) return false;
+    return EqualSid(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, sid) != FALSE;
+}
+
+std::wstring SelfContext::userSid() {
+    TokenHandle t;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t.h)) return {};
+    std::vector<uint8_t> user = tokenInfo(t.h, TokenUser);
+    return user.empty() ? std::wstring() : sidText(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
+}
+
+// ---- SessionContext
+
+SessionContext::~SessionContext() {
+    if (impersonate_) CloseHandle(impersonate_);
+    if (user_) CloseHandle(user_);
+}
+
+void SessionContext::build() {
+    tried_ = true;
+    TokenHandle user;
+    // SeTcbPrivilege: the agent runs as SYSTEM. ERROR_NO_TOKEN: nobody is
+    // logged on there.
+    if (!WTSQueryUserToken(session_, &user.h)) {
+        failure_ = "no_user err=" + std::to_string(GetLastError());
+        return;
+    }
+    const uint64_t logon = logonId(user.h);
+    std::vector<uint8_t> sid = tokenInfo(user.h, TokenUser);
+    if (logon == 0 || sid.empty()) {
+        failure_ = "token_user err=" + std::to_string(GetLastError());
+        return;
+    }
+    HANDLE imp = restrictedToken(user.h, nullptr, failure_);
+    if (!imp) return;
+    impersonate_ = imp;
+    user_ = user.h;
+    user.h = nullptr;
+    logon_ = logon;
+    sid_ = std::move(sid);
+}
+
+bool SessionContext::current() {
+    TokenHandle now;
+    if (!WTSQueryUserToken(session_, &now.h)) return false;
+    return logonId(now.h) == logon_;
+}
+
+const char* SessionContext::tokenKind() {
+    std::lock_guard<std::mutex> g(m_);
+    if (!tried_) build();
+    return impersonate_ ? "session" : "none";
+}
+
+std::string SessionContext::failure() {
+    std::lock_guard<std::mutex> g(m_);
+    if (!tried_) build();
+    return failure_;
+}
+
+bool SessionContext::run(const std::function<void()>& f) {
+    if (tActive == this) {
+        f();
+        return true;
+    }
+    HANDLE token = nullptr;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        if (!tried_) build();
+        if (!impersonate_ || !current()) return false;
+        token = impersonate_;
+    }
+    return runAs(this, token, f);
+}
+
+bool SessionContext::may(HANDLE h, ACCESS_MASK want) {
+    HANDLE token = nullptr;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        if (!tried_) build();
+        if (!impersonate_ || !current()) return false;
+        token = impersonate_;
+    }
+    return accessCheck(token, h, want);
+}
+
+std::wstring SessionContext::knownFolder(const KNOWNFOLDERID& id) {
+    std::lock_guard<std::mutex> g(m_);
+    if (!tried_) build();
+    if (!user_ || !current()) return {};
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, user_, &p)) && p) out = p;
+    if (p) CoTaskMemFree(p);
+    return out;
+}
+
+bool SessionContext::isUser(PSID sid) {
+    std::lock_guard<std::mutex> g(m_);
+    if (!tried_) build();
+    if (sid_.empty() || !sid || !IsValidSid(sid) || !current()) return false;
+    return EqualSid(reinterpret_cast<TOKEN_USER*>(sid_.data())->User.Sid, sid) != FALSE;
+}
+
+std::wstring SessionContext::userSid() {
+    std::lock_guard<std::mutex> g(m_);
+    if (!tried_) build();
+    if (sid_.empty() || !current()) return {};
+    return sidText(reinterpret_cast<TOKEN_USER*>(sid_.data())->User.Sid);
 }
 
 }  // namespace jlh

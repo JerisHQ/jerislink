@@ -170,6 +170,9 @@ const char* shellTokenVerdict(HANDLE token, PSID user, DWORD session);
 // shellTokenVerdict for the session's desktop shell (GetShellWindow's
 // process) against this process's user and session; `pid` gets its pid.
 const char* desktopShellVerdict(DWORD& pid);
+// H7a: the same against the user of `ctx` (the agent runs as SYSTEM; its
+// user is the session's, SessionContext) in this process's session.
+const char* desktopShellVerdict(DWORD& pid, UserContext& ctx);
 
 struct DiskConfig {
     // Where pastes stage: "" means %LOCALAPPDATA%\JerisLinkHost\incoming.
@@ -276,13 +279,20 @@ struct PushBuild {
 // read, opened as themselves (a folder, link or anything else: BadRequest).
 PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items);
 jl::sendto::Reply pipeReply(files::PushReply r);
-// \\.\pipe\JerisLinkHost.SendTo.<user sid>.<session>
+// \\.\pipe\JerisLinkHost.SendTo.<user sid>.<session>, this process's
+// user (the "--send-to" client, a host started by hand).
 std::wstring hostPipeName();
+// H7a: the same for the user `sid` (the agent: its context's user) in this
+// process's session; "" when `sid` is "".
+std::wstring hostPipeName(const std::wstring& sid);
 // The host's pipe server, for each client once its request is read: the
 // client's session (as Windows reports it for the pipe, and its token's)
 // is the host's, and its token's user is the host's user. The pipe is
 // made owned by Administrators (ServerOptions::owner "BA").
 bool clientIsUser(HANDLE pipe);
+// H7a: the same with the client's user checked against `ctx`'s user, not
+// this process's (the agent runs as SYSTEM).
+bool clientIsUser(HANDLE pipe, UserContext& ctx);
 // The "--send-to" client, before it sends anything: the server is in this
 // session, the pipe is owned by Administrators or SYSTEM (an unelevated
 // program cannot make that, so not a squatter that took the name first),

@@ -13,6 +13,9 @@
 // H6: the NACK cache, retransmit budget, ABR (the shared golden trace) and
 // test link (host_netq.hpp), and a simulated link between the host sender
 // and the viewer's own receiver: NACK repair and ABR down and up.
+// H7a: the service's restart policy, the options it refuses, command-line
+// quoting (against CommandLineToArgvW on Windows) and who may change the
+// exe and the folders above it.
 // Nothing here injects input, captures the screen or opens a sound device.
 
 #include "color_convert.hpp"
@@ -22,6 +25,7 @@
 #include "capture_output.hpp" // 2026-11-29: --capture-output and its pin, DXGI error names, reopen backoff
 #include "host_netq.hpp"      // H6: NACK cache, retransmit budget, ABR, test link
 #include "host_auth.hpp"      // H6: kTagBytes, the tag each MR02 datagram carries
+#include "host_service.hpp"   // H7a: the service's restart policy, option refusal, quoting, exe path trust
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -36,6 +40,7 @@
 #include <windows.h>
 #include <mfapi.h>
 #include <objbase.h>
+#include <shellapi.h>  // H7a: CommandLineToArgvW
 #endif
 
 #include <algorithm>
@@ -5632,6 +5637,265 @@ static void testEncoderLiveBitrate() {
 }
 #endif
 
+// ---- H7a: the service's decisions (host_service.hpp)
+
+static void testServiceExitKind() {
+    using namespace jlh::service;
+    CHECK(exitKind(64) == ExitKind::Config);
+    CHECK(exitKind(77) == ExitKind::Config);
+    CHECK(exitKind(78) == ExitKind::Config);
+    for (uint32_t c : {0u, 1u, 2u, 3u, 63u, 65u, 76u, 79u, 0xC0000005u, 0x4A4C0001u, 0xFFFFFFFFu})
+        CHECK(exitKind(c) == ExitKind::Crash);
+    CHECK(std::string(exitKindName(ExitKind::Config)) == "config");
+    CHECK(std::string(exitKindName(ExitKind::Crash)) == "crash");
+}
+
+static void testServiceSupervisor() {
+    using jlh::service::Supervisor;
+    {
+        // A crash backs off 1, 2, 4 ... and stays at 60 s.
+        Supervisor s;
+        const uint64_t want[] = {1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000};
+        for (uint64_t w : want) CHECK(s.exited(2, 0) == w);
+        CHECK(s.crashes() == 9);
+    }
+    {
+        // A settings exit waits 30 s and leaves the crash backoff alone.
+        Supervisor s;
+        CHECK(s.exited(78, 0) == 30000);
+        CHECK(s.exited(64, 0) == 30000);
+        CHECK(s.exited(77, 0) == 30000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(1, 0) == 1000);
+        CHECK(s.exited(1, 0) == 2000);
+        CHECK(s.exited(78, 0) == 30000);
+        CHECK(s.crashes() == 2);
+        CHECK(s.exited(1, 0) == 4000);
+    }
+    {
+        // An agent that ran 60 s resets the backoff; 59.999 s does not.
+        Supervisor s;
+        s.exited(1, 0);
+        s.exited(1, 0);
+        CHECK(s.exited(1, 59999) == 4000);
+        CHECK(s.exited(1, 60000) == 1000);
+        CHECK(s.exited(1, 0) == 2000);
+        CHECK(s.exited(78, 60000) == 30000);
+        CHECK(s.crashes() == 0);
+    }
+    {
+        // A new session or user starts the next agent with a fresh backoff.
+        Supervisor s;
+        for (int i = 0; i < 5; ++i) s.exited(2, 0);
+        s.sessionChanged();
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(2, 0) == 1000);
+    }
+}
+
+static void testServiceLogExit() {
+    using jlh::service::Supervisor;
+    Supervisor s;
+    // A crash is always logged.
+    CHECK(s.logExit(2, 0));
+    CHECK(s.logExit(2, 1));
+    // A settings exit: once, then again only every 10 minutes.
+    CHECK(s.logExit(78, 1000));
+    CHECK(!s.logExit(78, 31000));
+    CHECK(!s.logExit(78, 600999));
+    CHECK(s.logExit(78, 601000));
+    CHECK(!s.logExit(78, 631000));
+    // Another settings code is logged at once, and so is the first again.
+    CHECK(s.logExit(64, 632000));
+    CHECK(s.logExit(78, 633000));
+    // A crash between two settings exits: the next one is logged.
+    CHECK(s.logExit(0xC0000005u, 634000));
+    CHECK(s.logExit(78, 635000));
+    CHECK(!s.logExit(78, 636000));
+}
+
+static void testServiceSessionKey() {
+    using namespace jlh::service;
+    CHECK(!runnable(SessionKey{}));
+    CHECK(!runnable(SessionKey{kNoSession, 0}));
+    CHECK(!runnable(SessionKey{0, 0}));
+    CHECK(!runnable(SessionKey{0, 7}));
+    CHECK(runnable(SessionKey{1, 0}));   // the sign-in screen: an agent, with no user
+    CHECK(runnable(SessionKey{2, 7}));
+    CHECK((SessionKey{1, 5} == SessionKey{1, 5}));
+    CHECK((SessionKey{1, 5} != SessionKey{1, 6}));   // another user (or logon) in the same session
+    CHECK((SessionKey{1, 5} != SessionKey{2, 5}));
+    CHECK((SessionKey{1, 0} != SessionKey{1, 5}));   // a logon at the sign-in screen
+}
+
+static void testServiceOptionRefusal() {
+    using jlh::service::serviceOptionRefusal;
+    CHECK(!serviceOptionRefusal({}));
+    CHECK(!serviceOptionRefusal({"--bind", "100.64.0.1", "--fps", "60", "--log", "C:\\x\\host.log", "--no-audio"}));
+    CHECK(!serviceOptionRefusal({"--capture", "dda", "--capture-output", "0", "--nack", "off"}));
+    const char* refused[] = {"--probe",       "--connection-settings", "--audio-probe",
+                             "--video-bench", "--snapshot",            "--seconds",
+                             "--send-to",     "--send-to-too-many",    "--install-send-to",
+                             "--service",     "--agent",               "--audio-probe-keepalive-fault"};
+    for (const char* r : refused) {
+        const auto why = serviceOptionRefusal({"--fps", "30", r, "1"});
+        CHECK(why && why->find(r) == 0);
+    }
+    CHECK(!serviceOptionRefusal({"--probes"}));   // exact names only; the host's parser refuses the rest
+}
+
+static void testServiceQuoteArg() {
+    using jlh::service::quoteArg;
+    CHECK(quoteArg(std::string("abc")) == "abc");
+    CHECK(quoteArg(std::string("C:\\a\\b.exe")) == "C:\\a\\b.exe");
+    CHECK(quoteArg(std::string("")) == "\"\"");
+    CHECK(quoteArg(std::string("a b")) == "\"a b\"");
+    CHECK(quoteArg(std::string("a\tb")) == "\"a\tb\"");
+    CHECK(quoteArg(std::string("a\"b")) == "\"a\\\"b\"");
+    CHECK(quoteArg(std::string("a\\\"b")) == "\"a\\\\\\\"b\"");
+    CHECK(quoteArg(std::string("a\\b c")) == "\"a\\b c\"");
+    CHECK(quoteArg(std::string("C:\\Program Files\\x\\")) == "\"C:\\Program Files\\x\\\\\"");
+    CHECK(quoteArg(std::wstring(L"C:\\Program Files\\x.exe")) == L"\"C:\\Program Files\\x.exe\"");
+#ifdef _WIN32
+    // What CommandLineToArgvW (and so the C runtime) reads back.
+    const std::wstring tricky[] = {L"",           L"a",        L"a b",        L"a\"b",          L"a\\\"b",
+                                   L"a\\\\\"b",   L"a\\b c",   L"trail\\",    L"trail sp\\",    L"x\\\\",
+                                   L"\"",         L"\\\"",     L"C:\\Program Files\\JerisLinkHostDev\\host.log"};
+    for (const auto& t : tricky) {
+        const std::wstring line = L"x.exe " + quoteArg(t) + L" next";
+        int n = 0;
+        LPWSTR* av = CommandLineToArgvW(line.c_str(), &n);
+        CHECK(av && n == 3 && t == av[1] && std::wstring(L"next") == av[2]);
+        if (av) LocalFree(av);
+    }
+#endif
+}
+
+static jlh::service::ObjectSecurity svcSec(const std::string& owner, std::vector<jlh::service::Ace> aces) {
+    jlh::service::ObjectSecurity s;
+    s.owner = owner;
+    s.daclPresent = true;
+    s.aces = std::move(aces);
+    return s;
+}
+
+static jlh::service::Ace svcAce(const std::string& sid, uint32_t mask, bool allow = true, bool inheritOnly = false) {
+    jlh::service::Ace a;
+    a.sid = sid;
+    a.mask = mask;
+    a.allow = allow;
+    a.inheritOnly = inheritOnly;
+    return a;
+}
+
+static void testServicePathTrust() {
+    using namespace jlh::service;
+    const std::string SY = sid::kSystem, BA = sid::kAdministrators, TI = sid::kTrustedInstaller;
+    const std::string AU = "S-1-5-11", Users = "S-1-5-32-545", Everyone = "S-1-1-0", CreatorOwner = "S-1-3-0";
+    const std::string AppPackages = "S-1-15-2-1", Someone = "S-1-5-21-1-2-3-1001";
+    const uint32_t full = 0x1F01FF, modify = 0x1301BF, rx = 0x1200A9;
+    const PathRole roles[] = {PathRole::Exe, PathRole::ExeFolder, PathRole::Ancestor};
+
+    // The install folder as the dev script leaves it, and the exe in it.
+    const ObjectSecurity installed = svcSec(BA, {svcAce(SY, full), svcAce(BA, full), svcAce(Users, rx)});
+    for (PathRole r : roles) CHECK(!pathTrust(installed, r));
+    // "C:\Program Files" (TrustedInstaller's, with the app package groups).
+    const ObjectSecurity programFiles =
+        svcSec(TI, {svcAce(TI, full), svcAce(SY, modify), svcAce(BA, modify), svcAce(Users, rx),
+                    svcAce(CreatorOwner, 0x10000000, true, true), svcAce(AppPackages, rx)});
+    CHECK(!pathTrust(programFiles, PathRole::Ancestor));
+    CHECK(!pathTrust(programFiles, PathRole::ExeFolder));
+    // "C:\": anyone signed in may make a folder there (append data on this
+    // folder, modify on what they make): fine above, not as the exe's folder.
+    const ObjectSecurity driveRoot =
+        svcSec(TI, {svcAce(BA, full), svcAce(SY, full), svcAce(Users, rx), svcAce(AU, 0x4),
+                    svcAce(AU, modify, true, true), svcAce(CreatorOwner, 0x10000000, true, true)});
+    CHECK(!pathTrust(driveRoot, PathRole::Ancestor));
+    CHECK(pathTrust(driveRoot, PathRole::ExeFolder) == std::optional<std::string>("grant S-1-5-11 0x4"));
+
+    // The owner: only SYSTEM, Administrators or TrustedInstaller.
+    for (PathRole r : roles) {
+        CHECK(pathTrust(svcSec("", {svcAce(SY, full)}), r) == std::optional<std::string>("owner unknown"));
+        CHECK(pathTrust(svcSec(Someone, {svcAce(SY, full)}), r) == "owner " + Someone);
+        CHECK(pathTrust(svcSec(Users, {svcAce(SY, full)}), r) == "owner " + Users);
+        CHECK(!pathTrust(svcSec(SY, {svcAce(SY, full)}), r));
+        CHECK(!pathTrust(svcSec(TI, {svcAce(SY, full)}), r));
+    }
+    // No DACL or a NULL one lets everyone in.
+    for (PathRole r : roles) {
+        ObjectSecurity none = svcSec(BA, {});
+        none.daclPresent = false;
+        CHECK(pathTrust(none, r) == std::optional<std::string>("no dacl"));
+        ObjectSecurity nullDacl = svcSec(BA, {});
+        nullDacl.nullDacl = true;
+        CHECK(pathTrust(nullDacl, r) == std::optional<std::string>("no dacl"));
+        CHECK(!pathTrust(svcSec(BA, {}), r));   // an empty DACL: nobody may do anything
+    }
+    // An ACE type the check does not know (an object or callback ACE): unsafe,
+    // even for a trusted group.
+    for (PathRole r : roles) {
+        Ace odd = svcAce(SY, full);
+        odd.known = false;
+        CHECK(pathTrust(svcSec(BA, {svcAce(SY, full), odd}), r) == std::optional<std::string>("ace type unknown"));
+    }
+
+    // Each forbidden right, alone, granted to someone else; each allowed
+    // one too. The table is winnt.h's, per role.
+    struct Bit { uint32_t mask; bool exe, folder, ancestor; };
+    const Bit bits[] = {
+        {access::kWriteData, true, true, false},     {access::kAppendData, true, true, false},
+        {access::kDeleteChild, false, true, true},   {access::kDelete, true, true, true},
+        {access::kWriteDac, true, true, true},       {access::kWriteOwner, true, true, true},
+        {access::kGenericAll, true, true, true},     {access::kGenericWrite, true, true, false},
+        {0x0001, false, false, false} /* read data */, {0x0020, false, false, false} /* execute, traverse */,
+        {0x0080, false, false, false} /* read attributes */, {0x0100, false, false, false} /* write attributes */,
+        {0x0010, false, false, false} /* write EA */, {0x00020000, false, false, false} /* read control */,
+        {0x00100000, false, false, false} /* synchronize */, {0x80000000u, false, false, false} /* generic read */,
+    };
+    for (const Bit& b : bits) {
+        const bool forbidden[] = {b.exe, b.folder, b.ancestor};
+        for (int i = 0; i < 3; ++i) {
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "0x%x", unsigned(b.mask));
+            const auto got = pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Users, rx | b.mask)}), roles[i]);
+            if (forbidden[i]) CHECK(got == "grant " + Users + " " + hex);
+            else CHECK(!got);
+            // The same right to SYSTEM, Administrators or TrustedInstaller is fine.
+            for (const std::string& t : {SY, BA, TI}) CHECK(!pathTrust(svcSec(BA, {svcAce(t, b.mask)}), roles[i]));
+            // Inherit-only: for what is made inside later, not this object.
+            CHECK(!pathTrust(svcSec(BA, {svcAce(Users, b.mask, true, true)}), roles[i]));
+            // A deny ACE is never a grant, and never makes a grant safe.
+            CHECK(!pathTrust(svcSec(BA, {svcAce(Everyone, b.mask, false)}), roles[i]));
+            const auto denied = pathTrust(svcSec(BA, {svcAce(Users, b.mask, false), svcAce(Users, b.mask)}), roles[i]);
+            CHECK(bool(denied) == forbidden[i]);
+        }
+    }
+    // Only the forbidden bits of a wider grant are named.
+    CHECK(pathTrust(svcSec(BA, {svcAce(AU, modify)}), PathRole::Exe) ==
+          std::optional<std::string>("grant S-1-5-11 0x10006"));
+    CHECK(pathTrust(svcSec(BA, {svcAce(AU, modify)}), PathRole::Ancestor) ==
+          std::optional<std::string>("grant S-1-5-11 0x10000"));
+    // The first unsafe ACE is the one named.
+    CHECK(pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Everyone, access::kWriteDac), svcAce(AU, access::kDelete)}),
+                    PathRole::Ancestor) == std::optional<std::string>("grant S-1-1-0 0x40000"));
+}
+
+static void testServiceParentFolders() {
+    using jlh::service::parentFolders;
+    using V = std::vector<std::wstring>;
+    CHECK(parentFolders(L"C:\\Program Files\\JerisLinkHostDev\\JerisLinkHost.exe") ==
+          (V{L"C:\\Program Files\\JerisLinkHostDev", L"C:\\Program Files", L"C:\\"}));
+    CHECK(parentFolders(L"C:\\x.exe") == (V{L"C:\\"}));
+    CHECK(parentFolders(L"d:\\a\\b.exe") == (V{L"d:\\a", L"d:\\"}));
+    CHECK(parentFolders(L"C:\\a\\..x.exe") == (V{L"C:\\a", L"C:\\"}));
+    // Not a plain local drive path: nothing to check, the service refuses it.
+    for (const wchar_t* p : {L"", L"C:\\", L"x.exe", L"C:x.exe", L"C:/a/x.exe", L"C:\\a/b\\x.exe", L"1:\\x.exe",
+                             L"\\\\server\\share\\x.exe", L"\\\\?\\C:\\x.exe", L"\\\\.\\C:\\x.exe", L"C:\\a\\\\x.exe",
+                             L"C:\\a\\..\\x.exe", L"C:\\a\\.\\x.exe", L"C:\\..\\x.exe", L"C:\\a\\", L"C:\\a\\.",
+                             L"C:\\a\\.."})
+        CHECK(parentFolders(p).empty());
+}
+
 int main() {
     testPacketizeRoundTrip();
     testCaptureTimePackets();
@@ -5707,6 +5971,15 @@ int main() {
     testNackLoopbackRandomLoss();
     testAbrLoopbackLimit();
     testAbrLoopbackDelay();
+    // H7a
+    testServiceExitKind();
+    testServiceSupervisor();
+    testServiceLogExit();
+    testServiceSessionKey();
+    testServiceOptionRefusal();
+    testServiceQuoteArg();
+    testServicePathTrust();
+    testServiceParentFolders();
 #ifdef _WIN32
     testEncoderLoopback();
     testEncoderLiveBitrate();  // H6

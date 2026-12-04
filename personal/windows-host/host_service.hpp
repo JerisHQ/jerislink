@@ -1,0 +1,271 @@
+#pragma once
+
+// H7a: the JerisLinkHost service's decisions, with no Windows calls, so
+// host_test.cpp checks them on any platform. host_service_win.cpp does the
+// Windows side.
+//
+// The service ("JerisLinkHost.exe --service [host options]") runs as
+// LocalSystem in session 0 and never listens on the network. It starts one
+// agent ("JerisLinkHost.exe --agent [host options]") in the console
+// session, as SYSTEM, on winsta0\default, inside a job object that ends it
+// with the service, and keeps exactly one running:
+//   - The console session or the user logged on there changed (a logon, a
+//     logoff, a user switch, a remote session taking the console): the
+//     agent is ended and a new one starts at once for the new session.
+//   - No console session (0xFFFFFFFF, or session 0 while Windows starts or
+//     ends): no agent until there is one.
+//   - The agent ended by itself: started again after a delay
+//     (Supervisor). A settings problem (64 bad options, 77 not elevated,
+//     78 no password or no listen address) is retried every 30 s, logged
+//     once per code and then every 10 minutes; anything else (2 a port
+//     taken, a crash) backs off 1, 2, 4 ... 60 s, back to 1 s once an agent
+//     ran for 60 s.
+// The agent is the host itself (host_main.cpp): it needs a password before
+// it listens, as always. Its file work runs as the console session's user
+// (host_user_context.hpp, SessionContext).
+//
+// The exe and every folder above it must be writable only by SYSTEM,
+// Administrators and TrustedInstaller (pathTrust): a SYSTEM service started
+// from a folder a user can write to would run that user's code.
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace jlh::service {
+
+// ---- Exit codes
+
+// The host's (and so the agent's) exits the supervisor tells apart.
+constexpr uint32_t kHostBadOptions = 64;
+constexpr uint32_t kHostNotElevated = 77;
+constexpr uint32_t kHostNotConfigured = 78;   // no password, or no listen address
+constexpr uint32_t kHostBindFailed = 2;
+// The service's own, as its service-specific exit code (sc query shows it).
+constexpr uint32_t kServiceBadOptions = 1;
+constexpr uint32_t kServiceUnsafePath = 2;
+constexpr uint32_t kServiceNotSystem = 3;
+constexpr uint32_t kServiceFailed = 4;        // the service's own setup (job object, log) failed
+// "JerisLinkHost.exe --service" started from a console, not by the service
+// control manager.
+constexpr int kNotFromScm = 64;
+
+enum class ExitKind { Config, Crash };
+
+inline ExitKind exitKind(uint32_t code) {
+    return code == kHostBadOptions || code == kHostNotElevated || code == kHostNotConfigured ? ExitKind::Config
+                                                                                            : ExitKind::Crash;
+}
+
+inline const char* exitKindName(ExitKind k) { return k == ExitKind::Config ? "config" : "crash"; }
+
+// ---- Restart policy
+
+class Supervisor {
+public:
+    static constexpr uint64_t kConfigRetryMs = 30'000;
+    static constexpr uint64_t kCrashFirstMs = 1'000;
+    static constexpr uint64_t kCrashMaxMs = 60'000;
+    static constexpr uint64_t kStableMs = 60'000;   // an agent that ran this long resets the backoff
+    static constexpr uint64_t kConfigLogEveryMs = 600'000;
+
+    // The agent ended with `code` after `ranMs`: how long to wait before
+    // the next one.
+    uint64_t exited(uint32_t code, uint64_t ranMs) {
+        if (ranMs >= kStableMs) crashes_ = 0;
+        if (exitKind(code) == ExitKind::Config) return kConfigRetryMs;
+        const int n = std::min(crashes_, 6);   // 1 << 6 s = 64 s, capped below
+        ++crashes_;
+        return std::min<uint64_t>(kCrashFirstMs << n, kCrashMaxMs);
+    }
+    // A new console session or user: the next agent starts at once, with
+    // a fresh backoff.
+    void sessionChanged() { crashes_ = 0; }
+    int crashes() const { return crashes_; }
+
+    // Whether to log this exit: always for a crash; a settings exit once
+    // per code, and again every 10 minutes while it lasts.
+    bool logExit(uint32_t code, uint64_t nowMs) {
+        if (exitKind(code) == ExitKind::Crash) {
+            lastConfig_.reset();
+            return true;
+        }
+        if (lastConfig_ && *lastConfig_ == code && nowMs - lastConfigLogMs_ < kConfigLogEveryMs) return false;
+        lastConfig_ = code;
+        lastConfigLogMs_ = nowMs;
+        return true;
+    }
+
+private:
+    int crashes_ = 0;
+    std::optional<uint32_t> lastConfig_;
+    uint64_t lastConfigLogMs_ = 0;
+};
+
+// ---- What the agent runs for
+
+constexpr uint32_t kNoSession = 0xFFFFFFFFu;
+
+struct SessionKey {
+    uint32_t session = kNoSession;   // WTSGetActiveConsoleSessionId
+    uint64_t logon = 0;              // the logon id of the user logged on there; 0 none (the sign-in screen)
+    bool operator==(const SessionKey& o) const { return session == o.session && logon == o.logon; }
+    bool operator!=(const SessionKey& o) const { return !(*this == o); }
+};
+
+// An agent can run there: a real console session (not 0, the services'
+// session, and not "none").
+inline bool runnable(const SessionKey& k) { return k.session != kNoSession && k.session != 0; }
+
+// ---- The host options the service passes on to the agent
+
+// Options that make the host do something else than serve (or that only
+// the service adds) are refused in the service's command line; everything
+// else is checked by the host's own option parser.
+inline std::optional<std::string> serviceOptionRefusal(const std::vector<std::string>& args) {
+    static const char* const kRefused[] = {"--probe",       "--connection-settings", "--audio-probe",
+                                           "--video-bench", "--snapshot",            "--seconds",
+                                           "--send-to",     "--send-to-too-many",    "--install-send-to",
+                                           "--service",     "--agent",               "--audio-probe-keepalive-fault"};
+    for (const auto& a : args)
+        for (const char* r : kRefused)
+            if (a == r) return a + " does not go with --service";
+    return std::nullopt;
+}
+
+// One argument for a Windows command line, quoted so CommandLineToArgvW
+// and the C runtime read it back unchanged.
+template <class S>
+S quoteArg(const S& a) {
+    using C = typename S::value_type;
+    if (!a.empty() && a.find_first_of(S{C(' '), C('\t'), C('\n'), C('\v'), C('"')}) == S::npos) return a;
+    S out(1, C('"'));
+    size_t slashes = 0;
+    for (C c : a) {
+        if (c == C('\\')) {
+            ++slashes;
+            continue;
+        }
+        if (c == C('"')) out.append(slashes * 2 + 1, C('\\'));
+        else out.append(slashes, C('\\'));
+        slashes = 0;
+        out.push_back(c);
+    }
+    out.append(slashes * 2, C('\\'));
+    out.push_back(C('"'));
+    return out;
+}
+
+// ---- Who may change the exe and the folders above it
+
+namespace sid {
+inline const std::string kSystem = "S-1-5-18";
+inline const std::string kAdministrators = "S-1-5-32-544";
+inline const std::string kTrustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+}  // namespace sid
+
+inline bool trustedSid(const std::string& s) {
+    return s == sid::kSystem || s == sid::kAdministrators || s == sid::kTrustedInstaller;
+}
+
+// Access bits as winnt.h has them (a file's and a folder's share values:
+// FILE_WRITE_DATA is FILE_ADD_FILE, FILE_APPEND_DATA FILE_ADD_SUBDIRECTORY).
+namespace access {
+constexpr uint32_t kWriteData = 0x0002;        // FILE_WRITE_DATA, FILE_ADD_FILE
+constexpr uint32_t kAppendData = 0x0004;       // FILE_APPEND_DATA, FILE_ADD_SUBDIRECTORY
+constexpr uint32_t kDeleteChild = 0x0040;      // FILE_DELETE_CHILD
+constexpr uint32_t kDelete = 0x00010000;       // DELETE
+constexpr uint32_t kWriteDac = 0x00040000;     // WRITE_DAC
+constexpr uint32_t kWriteOwner = 0x00080000;   // WRITE_OWNER
+constexpr uint32_t kGenericAll = 0x10000000;   // GENERIC_ALL
+constexpr uint32_t kGenericWrite = 0x40000000; // GENERIC_WRITE
+}  // namespace access
+
+struct Ace {
+    std::string sid;
+    uint32_t mask = 0;
+    bool allow = true;          // false: an access-denied ACE (never a grant)
+    bool inheritOnly = false;   // applies to children only, not to this object
+    bool known = true;          // an ACE type this check knows (allowed or denied)
+};
+
+struct ObjectSecurity {
+    std::string owner;   // "" when it could not be read
+    bool daclPresent = false;
+    bool nullDacl = false;
+    std::vector<Ace> aces;
+};
+
+enum class PathRole {
+    Exe,        // the exe itself: nobody else may change or replace it
+    ExeFolder,  // its folder: nobody else may add a file (a DLL the exe would load), rename or replace one
+    Ancestor,   // every folder above: nobody else may rename it or what is in it, or take it over
+};
+
+inline uint32_t forbiddenFor(PathRole role) {
+    using namespace access;
+    switch (role) {
+    case PathRole::Exe:
+        return kWriteData | kAppendData | kDelete | kWriteDac | kWriteOwner | kGenericAll | kGenericWrite;
+    case PathRole::ExeFolder:
+        return kWriteData | kAppendData | kDeleteChild | kDelete | kWriteDac | kWriteOwner | kGenericAll |
+               kGenericWrite;
+    case PathRole::Ancestor:
+        return kDeleteChild | kDelete | kWriteDac | kWriteOwner | kGenericAll;
+    }
+    return 0;
+}
+
+// Why the object is unsafe ("owner S-...", "grant S-... 0x..."), or
+// nullopt when only SYSTEM, Administrators and TrustedInstaller may
+// change it in the way `role` forbids. A deny ACE never makes an object
+// safe (the grant check ignores it); a DACL that is missing or NULL lets
+// everybody in; an ACE type this check does not know is unsafe.
+inline std::optional<std::string> pathTrust(const ObjectSecurity& s, PathRole role) {
+    if (s.owner.empty()) return std::string("owner unknown");
+    if (!trustedSid(s.owner)) return "owner " + s.owner;
+    if (!s.daclPresent || s.nullDacl) return std::string("no dacl");
+    const uint32_t bad = forbiddenFor(role);
+    for (const auto& a : s.aces) {
+        if (!a.known) return std::string("ace type unknown");
+        if (a.inheritOnly || !a.allow) continue;
+        if (trustedSid(a.sid)) continue;
+        if (a.mask & bad) {
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "0x%x", unsigned(a.mask & bad));
+            return "grant " + a.sid + " " + hex;
+        }
+    }
+    return std::nullopt;
+}
+
+// The folders to check for an exe's full path ("C:\a\b\x.exe" -> "C:\a\b",
+// "C:\a", "C:\"), nearest first; empty for a path that is not a plain
+// local drive path ("\\server\share\...", "\\?\...", relative).
+inline std::vector<std::wstring> parentFolders(const std::wstring& exe) {
+    std::vector<std::wstring> out;
+    if (exe.size() < 4 || exe[1] != L':' || exe[2] != L'\\') return out;
+    const wchar_t d = exe[0];
+    if (!((d >= L'A' && d <= L'Z') || (d >= L'a' && d <= L'z'))) return out;
+    if (exe.find(L'/') != std::wstring::npos || exe.find(L"\\\\") != std::wstring::npos) return out;
+    for (size_t i = exe.size(); i-- > 3;) {
+        if (exe[i] != L'\\') continue;
+        out.push_back(exe.substr(0, i));
+    }
+    out.push_back(exe.substr(0, 3));
+    // A component "." or ".." would make the chain not the real one.
+    for (const auto& f : out) {
+        const size_t last = f.find_last_of(L'\\');
+        const std::wstring name = last == std::wstring::npos ? f : f.substr(last + 1);
+        if (name == L"." || name == L"..") return {};
+    }
+    const size_t last = exe.find_last_of(L'\\');
+    const std::wstring file = exe.substr(last + 1);
+    if (file.empty() || file == L"." || file == L"..") return {};
+    return out;
+}
+
+}  // namespace jlh::service
