@@ -6,7 +6,8 @@
 //    cache 250 ms / 4 MiB / 32 frames, 20% retransmit budget, D2-B) talks to
 //    the real VideoReceiver over a lossy link. Each scenario runs once with
 //    NACK and once without, with the same loss pattern seed, and compares
-//    the number of forced IDRs.
+//    the number of forced IDRs. #94: relay RTTs 55 / 90 ms (NACK on, the hold
+//    follows the RTT) and 100 ms (past the 120 ms cap, NACK pauses).
 // 3. ABR v1: report layout, arrival slope, controller rules, and the same
 //    simulation with a bottleneck link (drop-tail queue, capacity that drops
 //    for a while) run with ABR off and on.
@@ -328,10 +329,11 @@ static void testDeadlineEnforcedBeforeRepair() {
 }
 
 static void testHighRttSkipsHold() {
-    // RTT 60 ms cannot fit the 40 ms hold: NACK pauses, strict behaviour.
+    // RTT 100 ms needs a 132 ms hold, above the 120 ms cap (#94): NACK
+    // pauses, strict behaviour.
     Recorder rec;
     VideoReceiver r(nackConfig(), rec.hooks());
-    r.setRttMs(60);
+    r.setRttMs(100);
     r.start();
     feed(r, 1, 2, true, 0);
     const int keyBefore = rec.keyframeRequests;
@@ -353,6 +355,124 @@ static void testHighRttSkipsHold() {
     feed(r2, 2, 4, false, 16, {1});
     r2.tick(18.5);
     CHECK(rec2.nacks.size() == 1 && r2.stats().nackPausedRtt == 0);
+}
+
+// #94: the hold follows the RTT. On the lab's relay links (RTT ~55 ms) NACK
+// used to pause for good (RTT + 2 ms grace had to fit the fixed 40 ms hold),
+// so every lost packet became a keyframe wait. Public API only.
+static void testRttAdaptiveHold() {
+    // Which RTTs NACK runs at: hold = max(40, 2 + 1.25 x RTT + 5) <= 120.
+    for (double rtt : {1.0, 10.0, 30.0, 37.0, 38.0, 55.0, 60.0, 90.0}) {
+        VideoReceiver r(nackConfig(), ReceiverHooks{});
+        r.setRttMs(rtt);
+        CHECK(r.nackCanFit());
+    }
+    for (double rtt : {91.0, 100.0, 180.0, 230.0}) {
+        VideoReceiver r(nackConfig(), ReceiverHooks{});
+        r.setRttMs(rtt);
+        CHECK(!r.nackCanFit());
+    }
+
+    // The lab case: RTT 55 ms, one packet lost. NACK goes out after the
+    // grace, the repair comes one RTT later and frames 2 and 3 are shown
+    // with no keyframe request.
+    auto lab = [](Recorder& rec, VideoReceiver& r) {
+        r.setRttMs(55);
+        r.start();
+        feed(r, 1, 2, true, 0);
+        feed(r, 2, 4, false, 16, {1});  // hole at 16 ms
+        r.tick(18.5);
+        feed(r, 3, 2, false, 33);       // held behind the hole
+        CHECK(rec.nacks.size() == 1);
+        CHECK(rec.subs.size() == 1);
+    };
+    {   Recorder rec;
+        VideoReceiver r(nackConfig(), rec.hooks());
+        lab(rec, r);
+        const int keyBefore = rec.keyframeRequests;
+        for (double t = 19; t < 18.5 + 55; t += 1) r.tick(t);
+        auto p = packet(2, 1, 4, false, true);
+        r.onPacket(p.data(), p.size(), 18.5 + 55 + 1, 0);  // 58.5 ms after the hole
+        CHECK(rec.subs.size() == 3 && rec.subs.back().fid == 3 && !rec.subs.back().disc);
+        CHECK(r.stats().framesRepaired == 1 && r.stats().nackDeadlineMiss == 0);
+        CHECK(r.stats().nackPausedRtt == 0 && r.stats().strictRecoveryEvents == 0);
+        CHECK(rec.keyframeRequests == keyBefore);
+    }
+    {   // Its deadline is 2 + 68.75 + 5 = 75.75 ms after the hole, not 40 ms.
+        Recorder rec;
+        VideoReceiver r(nackConfig(), rec.hooks());
+        lab(rec, r);
+        r.tick(16 + 41);
+        r.tick(16 + 75.5);
+        CHECK(r.stats().nackDeadlineMiss == 0);
+        r.tick(16 + 76);
+        CHECK(r.stats().nackDeadlineMiss == 1);
+        CHECK(rec.subs.size() == 1);
+    }
+    {   // A repair after the deadline is refused, as before.
+        Recorder rec;
+        VideoReceiver r(nackConfig(), rec.hooks());
+        lab(rec, r);
+        auto p = packet(2, 1, 4, false, true);
+        r.onPacket(p.data(), p.size(), 16 + 77, 0);
+        CHECK(r.stats().nackDeadlineMiss == 1 && r.stats().framesRepaired == 0);
+        CHECK(rec.subs.size() == 1);
+    }
+    {   // Each hole keeps the hold it opened with: opened at 55 ms RTT, the
+        // RTT then drops to 10 ms (hold 40 ms); a repair 70 ms after the
+        // hole still counts.
+        Recorder rec;
+        VideoReceiver r(nackConfig(), rec.hooks());
+        lab(rec, r);
+        r.setRttMs(10);
+        r.tick(16 + 50);
+        CHECK(r.stats().nackDeadlineMiss == 0);
+        auto p = packet(2, 1, 4, false, true);
+        r.onPacket(p.data(), p.size(), 16 + 70, 0);
+        CHECK(r.stats().framesRepaired == 1 && rec.subs.size() == 3);
+    }
+    {   // And the other way: opened at the default 20 ms RTT (40 ms hold), the
+        // RTT rises to 80 ms (still fits, 107 ms hold): the hole keeps 40 ms.
+        Recorder rec;
+        VideoReceiver r(nackConfig(), rec.hooks());
+        r.start();
+        feed(r, 1, 2, true, 0);
+        feed(r, 2, 4, false, 16, {1});
+        r.tick(18.5);
+        r.setRttMs(80);
+        r.tick(16 + 40);
+        CHECK(r.stats().nackDeadlineMiss == 0);
+        r.tick(16 + 41);
+        CHECK(r.stats().nackDeadlineMiss == 1);
+        CHECK(r.stats().nackPausedRtt == 0);
+    }
+
+    // The viewer starts with the connect RTT (180-230 ms in the lab) until the
+    // first ping echo: NACK is paused, then resumes once the smoothed RTT is
+    // ~55 ms. Before #94 it never resumed on those links.
+    {   Recorder rec;
+        std::vector<std::string> lines;
+        ReceiverHooks h = rec.hooks();
+        h.log = [&lines](const std::string& s) { lines.push_back(s); };
+        ReceiverConfig c = nackConfig();
+        c.defaultRttMs = 180;
+        VideoReceiver r(c, h);
+        r.start();
+        feed(r, 1, 2, true, 0);
+        CHECK(r.stats().nackPausedRtt == 1);
+        r.setRttMs(55);
+        r.tick(10);
+        bool paused = false, resumed = false;
+        for (const auto& l : lines) {
+            if (l.rfind("loss.nack_paused rtt_ms=180", 0) == 0) paused = true;
+            if (l.rfind("loss.nack_resumed rtt_ms=55", 0) == 0) resumed = true;
+        }
+        CHECK(paused && resumed);
+        feed(r, 2, 4, false, 16, {1});
+        r.tick(18.5);
+        CHECK(rec.nacks.size() == 1);
+        for (const auto& l : lines) std::printf("  %s\n", l.c_str());
+    }
 }
 
 static void testPresentedFps() {
@@ -447,11 +567,11 @@ static void testRecoveryNeverGoesBackwards() {
     feed(r, 13, 3, true, 70);
     CHECK(rec.subs.size() == 12 && rec.subs.back().fid == 13 && rec.subs.back().disc);
 
-    // Same on the strict path (NACK paused at RTT 60 ms): a retransmit from an
+    // Same on the strict path (NACK paused at RTT 100 ms): a retransmit from an
     // earlier NACK arriving during the wait is not shown either.
     Recorder rec2;
     VideoReceiver r2(nackConfig(), rec2.hooks());
-    r2.setRttMs(60);
+    r2.setRttMs(100);
     r2.start();
     feed(r2, 1, 2, true, 0);
     feed(r2, 2, 2, false, 16);
@@ -471,7 +591,8 @@ static void testRecoveryNeverGoesBackwards() {
 }
 
 // Second review item 3: frames already held when RTT rises and NACK pauses
-// keep the 40 ms deadline, and the miss is counted.
+// keep the hold they opened with (40 ms at the default 20 ms RTT), and the
+// miss is counted.
 static void testPauseKeepsHeldDeadline() {
     auto setup = [](Recorder& rec, VideoReceiver& r) {
         r.start();
@@ -480,7 +601,7 @@ static void testPauseKeepsHeldDeadline() {
         r.tick(18.5);                   // NACK sent
         feed(r, 3, 2, false, 33);       // held
         CHECK(rec.nacks.size() == 1 && rec.subs.size() == 1);
-        r.setRttMs(60);                 // NACK cannot fit any more
+        r.setRttMs(100);                // NACK cannot fit any more
     };
     {   // repair 44 ms after the hole: too late
         Recorder rec;
@@ -535,7 +656,7 @@ static void testStrictLateOriginalNeverGoesBackwards() {
     CHECK(rec.subs.size() == 11 && rec.subs.back().fid == 11);
     feed(r, 12, 4, false, 12, {1});  // hole at 12 ms
     r.tick(14.5);                    // NACK sent
-    r.setRttMs(60);
+    r.setRttMs(100);
     r.tick(20);                      // NACK paused, frame 12 settling
     r.tick(12 + 41);                 // deadline: recovery, then strict path
     CHECK(r.stats().nackDeadlineMiss == 1);
@@ -563,7 +684,7 @@ static void testPauseDeadlineWhileWaiting() {
         feed(r, 1, 4, true, 16, {1});
         r.tick(18.5);
         CHECK(rec.nacks.size() == 1);
-        r.setRttMs(60);
+        r.setRttMs(100);
         r.tick(30);  // switch to paused while waiting for the first keyframe
         CHECK(r.stats().nackPausedRtt == 1);
     };
@@ -604,7 +725,7 @@ static void testPauseDeadlineWhileWaiting() {
         CHECK(r.stats().nackDeadlineMiss == 1);
         feed(r, 4, 4, true, 80, {1});
         r.tick(82.5);
-        r.setRttMs(60);
+        r.setRttMs(100);
         r.tick(90);
         CHECK(r.stats().nackPausedRtt == 1);
         CHECK(rec.subs.size() == 2);
@@ -648,7 +769,7 @@ static void testPacketLossAllModes() {
         return r.stats();
     };
     ReceiverConfig off;  // strict, NACK off
-    for (const ReceiverStats& st : {run(off, 0), run(nackConfig(), 60)}) {
+    for (const ReceiverStats& st : {run(off, 0), run(nackConfig(), 100)}) {
         const ReceiverLoss l = receiverLoss(st.lossExpected, st.lossRaw, st.lossAfterNack);
         CHECK(st.lossExpected == 400);
         CHECK(std::fabs(l.rawPct - 25.0) < 1e-9);
@@ -1063,6 +1184,11 @@ static void runSimulation() {
         {"direct_1pct", 0.01, 0, 0, 5, 60, 13},
         {"direct_burst4", 0.0005, 0.0005, 4, 5, 60, 14},
         {"derp_0.5pct_rtt60", 0.005, 0, 0, 30, 60, 15},
+        // #94: the lab RTT (~55 ms), the edge of the 120 ms hold cap (90 ms),
+        // and past it (100 ms: NACK pauses, same as off).
+        {"relay_0.5pct_rtt55", 0.005, 0, 0, 27.5, 60, 16},
+        {"relay_0.5pct_rtt90", 0.005, 0, 0, 45, 60, 17},
+        {"relay_0.5pct_rtt100", 0.005, 0, 0, 50, 60, 18},
     };
     std::printf("\nloss simulation, 60 s at 60 fps, 28-packet P frames, 250-packet IDR\n");
     std::printf("%-20s %-5s %8s %8s %7s %8s %8s %7s %7s %7s %8s %8s %9s %9s\n", "scenario", "nack", "forced", "shown",
@@ -1082,17 +1208,22 @@ static void runSimulation() {
         CHECK(off.corrupt == 0);
         CHECK(on.corrupt == 0);
         CHECK(off.nackTx == 0);
-        if (s.oneWayMs * 2 < 40 && off.forcedIdr >= 5) {
-            // Direct path: NACK must remove most forced IDRs.
+        // #94: the hold follows the RTT up to the 120 ms cap (RTT ~90 ms).
+        VideoReceiver probe(nackConfig(), ReceiverHooks{});
+        probe.setRttMs(2 * s.oneWayMs);
+        const bool fits = probe.nackCanFit();
+        if (fits && off.forcedIdr >= 5) {
+            // NACK must remove most forced IDRs, also over a relay.
             CHECK(on.forcedIdr * 2 <= off.forcedIdr);
         }
         CHECK(on.forcedIdr <= off.forcedIdr);
-        if (s.oneWayMs * 2 < 40) {
+        if (fits) {
             CHECK(on.framesShown >= off.framesShown);
+            CHECK(on.nackTx > 0);
         } else {
-            // RTT above the fixed 40 ms hold (D1-A): NACK cannot repair in time and
-            // falls back to IDR as today. The hold costs a few frames; allow 10%.
-            CHECK(on.framesShown * 10 >= off.framesShown * 9);
+            // RTT past the cap: NACK pauses and the strict path runs, as off.
+            CHECK(on.nackTx == 0);
+            CHECK(on.forcedIdr == off.forcedIdr && on.framesShown == off.framesShown);
         }
     }
 }
@@ -2116,6 +2247,7 @@ int main() {
     testDeadlineEnforcedBeforeRepair();
     testLossPercent();
     testHighRttSkipsHold();
+    testRttAdaptiveHold();
     testRebuiltFrameKeepsQuotaAndDeadline();
     testRecoveryNeverGoesBackwards();
     testPauseKeepsHeldDeadline();
