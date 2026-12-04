@@ -7,6 +7,15 @@ project(JerisLinkHost LANGUAGES C CXX)
 # (WASAPI loopback audio, Opus, MRA1 v2) and H5 (clipboard text and files,
 # Send to).
 # Dev builds are unsigned (design doc D14, 2026-11-27).
+
+# Static C runtime (/MT), like the viewer: JerisLinkHost.exe starts on a PC
+# without the Visual C++ Redistributable (#95). CI checks the imports with
+# dumpbin (.github/scripts/check-no-dynamic-crt.ps1). Set before any target so
+# the vendored opus library uses the same runtime.
+option(JERISLINK_STATIC_CRT "Link the MSVC runtime statically (/MT)" ON)
+if(JERISLINK_STATIC_CRT)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
