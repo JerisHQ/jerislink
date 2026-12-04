@@ -10,6 +10,10 @@
 //    config before its first frame on the first session after a host start,
 //    so remote_size is 0x0 on one connect and 1728x1080 on the next one to
 //    the same host. Both starts have to end in the same picture.
+// 4. The display area (Pepper r1 on PR #96): the picture can start away from
+//    the top-left corner (aperture offset), and the pan/scan aperture counts
+//    only when MF_MT_PAN_SCAN_ENABLED is set. The grid is drawn at an offset,
+//    even and odd, inside a surface with a black border, and read back.
 #include "cpu_frame.hpp"
 
 #include <cstdio>
@@ -78,6 +82,34 @@ size_t writeGrid(std::vector<uint8_t>& buf, uint32_t picW, uint32_t picH,
         for (uint32_t x = 0; x < stride; ++x) {
             int Y, U, V;
             toYuv(cellColour(x, y, picW, picH), &Y, &U, &V);
+            buf[static_cast<size_t>(y) * stride + x] = static_cast<uint8_t>(Y);
+            if ((y % 2) == 0 && (x % 2) == 0 && x + 1 < stride) {
+                uint8_t* uv = uvPlane + static_cast<size_t>(y / 2) * stride + x;
+                uv[0] = static_cast<uint8_t>(U);
+                uv[1] = static_cast<uint8_t>(V);
+            }
+        }
+    }
+    return len;
+}
+
+// The grid picture (picW x picH) at (ox, oy) inside a surface with the given
+// stride and storage height; everything around it is black. Returns the
+// valid length.
+size_t writeGridAt(std::vector<uint8_t>& buf, uint32_t picW, uint32_t picH, uint32_t ox, uint32_t oy,
+                   uint32_t stride, uint32_t storageH) {
+    Nv12Layout l{picW, picH, stride, storageH};
+    const size_t len = nv12BufferBytes(l);
+    if (buf.size() < len) buf.resize(len, 0);
+    auto colourAt = [&](uint32_t x, uint32_t y) -> Rgb {
+        if (x < ox || y < oy) return {0, 0, 0};
+        return cellColour(x - ox, y - oy, picW, picH);
+    };
+    uint8_t* uvPlane = buf.data() + static_cast<size_t>(stride) * storageH;
+    for (uint32_t y = 0; y < storageH; ++y) {
+        for (uint32_t x = 0; x < stride; ++x) {
+            int Y, U, V;
+            toYuv(colourAt(x, y), &Y, &U, &V);
             buf[static_cast<size_t>(y) * stride + x] = static_cast<uint8_t>(Y);
             if ((y % 2) == 0 && (x % 2) == 0 && x + 1 < stride) {
                 uint8_t* uv = uvPlane + static_cast<size_t>(y / 2) * stride + x;
@@ -228,6 +260,128 @@ void testStartSizeRace() {
     }
 }
 
+Nv12Area areaAt(int32_t x, int32_t y, int32_t w, int32_t h) {
+    Nv12Area a;
+    a.present = true;
+    a.x = x;
+    a.y = y;
+    a.w = w;
+    a.h = h;
+    return a;
+}
+
+// Which display area is the picture: the Media Foundation rule.
+void testApertureRule() {
+    const Nv12Area pan = areaAt(240, 0, 1440, 1080);
+    const Nv12Area minDisp = areaAt(0, 4, 1920, 1080);
+    const Nv12Area geo = areaAt(8, 8, 1904, 1072);
+    Nv12Area got;
+
+    Nv12Apertures a;
+    EXPECT(pickNv12Area(a, &got) == Nv12AreaSource::None);
+    EXPECT(!got.present);
+
+    // Pan/scan present but not enabled: never used (2ec2886..5c2204b took it
+    // when it was the only aperture).
+    a.panScan = pan;
+    EXPECT(pickNv12Area(a, &got) == Nv12AreaSource::None);
+    a.geometric = geo;
+    EXPECT(pickNv12Area(a, &got) == Nv12AreaSource::Geometric);
+    EXPECT(got.x == 8 && got.y == 8 && got.w == 1904 && got.h == 1072);
+    a.minimumDisplay = minDisp;
+    EXPECT(pickNv12Area(a, &got) == Nv12AreaSource::MinimumDisplay);
+    EXPECT(got.x == 0 && got.y == 4 && got.w == 1920 && got.h == 1080);
+
+    // Pan/scan enabled: it wins over the others.
+    a.panScanEnabled = true;
+    EXPECT(pickNv12Area(a, &got) == Nv12AreaSource::PanScan);
+    EXPECT(got.x == 240 && got.y == 0 && got.w == 1440 && got.h == 1080);
+    // Enabled without a pan/scan aperture: the minimum display one.
+    a.panScan = Nv12Area{};
+    EXPECT(pickNv12Area(a, &got) == Nv12AreaSource::MinimumDisplay);
+}
+
+// The area's offset is kept in the layout and bounds-checked with it.
+void testOffsetLayout() {
+    EXPECT((cpuNv12Layout(1920, 1088, 1920, areaAt(0, 8, 1920, 1080), 0, 0) ==
+            Nv12Layout{1920, 1080, 1920, 1088, 0, 8}));
+    EXPECT((cpuNv12Layout(1408, 800, 1408, areaAt(64, 36, 1280, 720), 1280, 720) ==
+            Nv12Layout{1280, 720, 1408, 800, 64, 36}));
+    // Offset plus size past the surface, or a negative offset: ignored, the
+    // whole surface is shown.
+    EXPECT((cpuNv12Layout(1920, 1088, 1920, areaAt(8, 8, 1920, 1080), 0, 0) ==
+            Nv12Layout{1920, 1088, 1920, 1088, 0, 0}));
+    EXPECT((cpuNv12Layout(1920, 1088, 1920, areaAt(0, 16, 1920, 1080), 0, 0) ==
+            Nv12Layout{1920, 1088, 1920, 1088, 0, 0}));
+    EXPECT((cpuNv12Layout(1920, 1088, 1920, areaAt(-2, 0, 1280, 720), 0, 0) ==
+            Nv12Layout{1920, 1088, 1920, 1088, 0, 0}));
+
+    EXPECT(nv12LayoutUsable({1280, 720, 1408, 800, 64, 36}));
+    EXPECT(nv12LayoutUsable({1280, 720, 1408, 800, 128, 80}));   // right and bottom edges exactly
+    EXPECT(!nv12LayoutUsable({1280, 720, 1408, 800, 128, 81}));  // one row past the surface
+    EXPECT(!nv12LayoutUsable({1280, 720, 1408, 800, 129, 80}));  // the last UV pair past the row
+    EXPECT(nv12LayoutUsable({1279, 720, 1408, 800, 129, 80}));   // odd offset, odd width, fits
+}
+
+// An offset picture converted from its offset: the whole grid, no black
+// border, also for an odd offsetX (the chroma pair of an even column).
+void runOffsetPicture(const char* name, uint32_t surfW, uint32_t surfH, uint32_t stride, const Nv12Apertures& ap,
+                      uint32_t picW, uint32_t picH, uint32_t ox, uint32_t oy) {
+    Nv12Area area;
+    const Nv12AreaSource source = pickNv12Area(ap, &area);
+    Nv12ToBgra f;
+    f.setLayout(cpuNv12Layout(3712, 2088, 3712, 0, 0, 0, 0));
+    f.setLayout(cpuNv12Layout(surfW, surfH, stride, area, 0, 0));
+    std::vector<uint8_t> buf = decoderBuffer(3712, 2088);
+    const size_t len = writeGridAt(buf, picW, picH, ox, oy, stride, surfH);
+    const bool converted = f.convert(buf.data(), len);
+    const int matches = gridMatches(f);
+    // The corners of the BGRA picture are picture pixels, not the border.
+    bool cornersLit = converted;
+    if (converted) {
+        const uint32_t w = f.width(), h = f.height();
+        const uint32_t xs[] = {0, w - 1}, ys[] = {0, h - 1};
+        for (uint32_t y : ys)
+            for (uint32_t x : xs) {
+                const uint8_t* p = f.bgra().data() + (static_cast<size_t>(y) * w + x) * 4;
+                if (p[0] < 20 && p[1] < 20 && p[2] < 20) cornersLit = false;
+            }
+    }
+    std::printf("cpu offset %s: surface %ux%u stride %u area %s %dx%d+%d+%d -> picture %ux%u+%u+%u "
+                "converted=%d grid=%d/24 corners_lit=%d\n",
+                name, surfW, surfH, stride, nv12AreaSourceName(source), area.w, area.h, area.x, area.y,
+                f.width(), f.height(), f.layout().offsetX, f.layout().offsetY, converted ? 1 : 0, matches,
+                cornersLit ? 1 : 0);
+    EXPECT(converted);
+    EXPECT(f.width() == picW && f.height() == picH);
+    EXPECT(f.layout().offsetX == ox && f.layout().offsetY == oy);
+    EXPECT(matches == 24);
+    EXPECT(cornersLit);
+}
+
+void testOffsetPictures() {
+    Nv12Apertures centred;
+    centred.minimumDisplay = areaAt(64, 36, 1280, 720);
+    runOffsetPicture("minimum display, even offset", 1408, 800, 1408, centred, 1280, 720, 64, 36);
+    Nv12Apertures odd;
+    odd.geometric = areaAt(33, 7, 1279, 719);
+    runOffsetPicture("geometric only, odd offset", 1408, 800, 1408, odd, 1279, 719, 33, 7);
+    Nv12Apertures topCrop;
+    topCrop.minimumDisplay = areaAt(0, 8, 1920, 1080);
+    runOffsetPicture("8 rows cropped at the top", 1920, 1088, 2048, topCrop, 1920, 1080, 0, 8);
+    Nv12Apertures panOn;
+    panOn.panScanEnabled = true;
+    panOn.panScan = areaAt(240, 0, 1440, 1080);
+    panOn.minimumDisplay = areaAt(0, 0, 1920, 1080);
+    runOffsetPicture("pan/scan enabled", 1920, 1088, 1920, panOn, 1440, 1080, 240, 0);
+    // Pan/scan aperture present but not enabled: the whole 1920x1080 picture
+    // is shown, not the 1440-wide window into it.
+    Nv12Apertures panOff;
+    panOff.panScan = areaAt(240, 0, 1440, 1080);
+    panOff.minimumDisplay = areaAt(0, 0, 1920, 1080);
+    runOffsetPicture("pan/scan present, not enabled", 1920, 1088, 1920, panOff, 1920, 1080, 0, 0);
+}
+
 // Short buffers and unusable layouts are refused, nothing is read.
 void testRefusals() {
     Nv12ToBgra f;
@@ -251,6 +405,9 @@ int main() {
     testSecondChange();
     testStartSizeRace();
     testRefusals();
+    testApertureRule();
+    testOffsetLayout();
+    testOffsetPictures();
     if (gFailures) {
         std::printf("%d check(s) FAILED\n", gFailures);
         return 1;

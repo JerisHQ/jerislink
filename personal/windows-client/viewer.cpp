@@ -4638,8 +4638,8 @@ public:
         }
         std::ostringstream os;
         os << "cpu.nv12_layout stride=" << layout.stride << " storageHeight=" << layout.storageHeight
-           << " picture=" << layout.width << "x" << layout.height
-           << (jl::nv12LayoutUsable(layout) ? "" : " usable=0");
+           << " picture=" << layout.width << "x" << layout.height << "+" << layout.offsetX << "+"
+           << layout.offsetY << (jl::nv12LayoutUsable(layout) ? "" : " usable=0");
         logLine(os.str());
         if (resized) {
             std::ostringstream src;
@@ -4775,14 +4775,15 @@ private:
         uint8_t ymin = 255, ymax = 0, umin = 255, umax = 0, vmin = 255, vmax = 0;
         uint64_t ysum = 0, usum = 0, vsum = 0, yc = 0, uvc = 0;
         // Called after a successful convert(): the layout fits in curLen.
+        // Samples the picture area only (from its offset).
         const jl::Nv12Layout& l = frame_.layout();
         const uint8_t* uv = nv12 + static_cast<size_t>(l.stride) * l.storageHeight;
         for (UINT y = 0; y < l.height; y += 4) {
-            const uint8_t* row = nv12 + static_cast<size_t>(y) * l.stride;
+            const uint8_t* row = nv12 + static_cast<size_t>(l.offsetY + y) * l.stride + l.offsetX;
             for (UINT x = 0; x < l.width; x += 4) { ymin = std::min(ymin, row[x]); ymax = std::max(ymax, row[x]); ysum += row[x]; ++yc; }
         }
         for (UINT y = 0; y < l.height / 2; y += 2) {
-            const uint8_t* row = uv + static_cast<size_t>(y) * l.stride;
+            const uint8_t* row = uv + static_cast<size_t>(l.offsetY / 2 + y) * l.stride + (l.offsetX & ~1u);
             for (UINT x = 0; x + 1 < l.width; x += 4) {
                 umin = std::min(umin, row[x]); umax = std::max(umax, row[x]); usum += row[x];
                 vmin = std::min(vmin, row[x + 1]); vmax = std::max(vmax, row[x + 1]); vsum += row[x + 1]; ++uvc;
@@ -5036,40 +5037,53 @@ private:
         }
         // MF_MT_DEFAULT_STRIDE is a signed value stored as UINT32.
         if (static_cast<INT32>(strideValue) < 0) strideValue = static_cast<UINT32>(-static_cast<INT32>(strideValue));
-        UINT32 apW = 0, apH = 0;
-        for (const GUID& key : {MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE, MF_MT_PAN_SCAN_APERTURE}) {
+        // All display areas with their offsets; cpu_frame.hpp picks one by
+        // the Media Foundation rule (pan/scan only when enabled).
+        auto readArea = [&](const GUID& key) {
+            jl::Nv12Area a;
             MFVideoArea area{};
             UINT32 bytes = 0;
             if (SUCCEEDED(chosen->GetBlob(key, reinterpret_cast<UINT8*>(&area), sizeof(area), &bytes)) &&
                 bytes == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
-                apW = static_cast<UINT32>(area.Area.cx);
-                apH = static_cast<UINT32>(area.Area.cy);
-                break;
+                a.present = true;
+                a.x = area.OffsetX.value;
+                a.y = area.OffsetY.value;
+                a.w = static_cast<int32_t>(area.Area.cx);
+                a.h = static_cast<int32_t>(area.Area.cy);
             }
-        }
+            return a;
+        };
+        jl::Nv12Apertures apertures;
+        apertures.panScanEnabled = MFGetAttributeUINT32(chosen.Get(), MF_MT_PAN_SCAN_ENABLED, FALSE) != FALSE;
+        apertures.panScan = readArea(MF_MT_PAN_SCAN_APERTURE);
+        apertures.minimumDisplay = readArea(MF_MT_MINIMUM_DISPLAY_APERTURE);
+        apertures.geometric = readArea(MF_MT_GEOMETRIC_APERTURE);
+        jl::Nv12Area area;
+        const jl::Nv12AreaSource source = jl::pickNv12Area(apertures, &area);
         outW_ = mtW;
         outH_ = mtH;
         outStride_ = strideValue;
-        apertureW_ = apW;
-        apertureH_ = apH;
+        area_ = area;
         haveOutput_ = true;
         std::ostringstream os;
         os << "decoder.output=NV12 " << mtW << "x" << mtH << " stride=" << strideValue
-           << " aperture=" << apW << "x" << apH;
+           << " aperture=" << area.w << "x" << area.h << "+" << area.x << "+" << area.y
+           << " aperture_source=" << jl::nv12AreaSourceName(source)
+           << " pan_scan_enabled=" << (apertures.panScanEnabled ? 1 : 0);
         logLine(os.str());
         applyLayout();
     }
 
     void applyLayout() {
-        presenter_.setLayout(jl::cpuNv12Layout(outW_, outH_, outStride_, apertureW_, apertureH_,
-                                               hintW_, hintH_));
+        presenter_.setLayout(jl::cpuNv12Layout(outW_, outH_, outStride_, area_, hintW_, hintH_));
     }
 
     CpuPresenter& presenter_;
     UINT32 width_, height_, fps_;
     // The current output type (setOutputType) and the SPS size hint.
     bool haveOutput_ = false;
-    UINT32 outW_ = 0, outH_ = 0, outStride_ = 0, apertureW_ = 0, apertureH_ = 0;
+    UINT32 outW_ = 0, outH_ = 0, outStride_ = 0;
+    jl::Nv12Area area_;
     UINT32 hintW_ = 0, hintH_ = 0;
     JerisVideoCodec codec_ = JerisVideoCodec::H264;
     ComPtr<IMFTransform> decoder_;

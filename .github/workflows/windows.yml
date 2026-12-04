@@ -94,7 +94,7 @@ jobs:
         run: build\Release\JerislinkNalSummaryTest.exe
       - name: Build CPU presenter frame test
         run: cmake --build build --config Release --target JerislinkCpuFrameTest
-      - name: CPU presenter frame test (follows the decoder output type after a stream change, display aperture, SPS crop, padded stride, bounds check, colour grid 24/24)
+      - name: CPU presenter frame test (follows the decoder output type after a stream change, display area with its offset and pan/scan only when enabled, SPS crop, padded stride, bounds check, colour grid 24/24)
         run: build\Release\JerislinkCpuFrameTest.exe
       - name: Build keymap golden test
         run: cmake --build build --config Release --target JerislinkKeymapTest
