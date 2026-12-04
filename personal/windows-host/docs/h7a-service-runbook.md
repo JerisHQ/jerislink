@@ -1,6 +1,6 @@
 # JerisLink Windows Host — H7a Service and Per-Session Agent Hand-Test Runbook
 
-This runbook guides a tester through manually verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `0ce074c`) on a disposable Windows 10/11 x64 machine or VM. It is self-contained: you do not need to read the source code to run it.
+This runbook guides a tester through manually verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `3c25613`) on a disposable Windows 10/11 x64 machine or VM. It is self-contained: you do not need to read the source code to run it.
 
 ## Scope: What H7a Does and Does Not Include
 
@@ -33,7 +33,7 @@ Replace placeholders with values for your disposable test environment:
 
 ## Assumptions
 
-- **CI artifact contents:** On head `0ce074c`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip (no separate script download). `JerisLinkHostAuthTest.exe` is still not included in the zip.
+- **CI artifact contents:** On head `3c25613`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip (no separate script download). `JerisLinkHostAuthTest.exe` is still not included in the zip.
 - **Interactive desktop for password setup:** Because `JerisLinkHostAuthTest.exe --ci-host-password` is CI-only and not in the artifact zip, this runbook assumes you have an interactive desktop (such as a VM console or RDP GUI, even with no physical screen) to run `JerisLinkHost.exe --connection-settings` in Step 3.2.
 - **Console session control:** Steps 3.4, 3.5, 4.6, and 4.7 assume you can interact with the Windows console session (for example via a VM console) to sign out, switch users, dismiss UAC, and unlock the screen.
 - **Unverified SYSTEM-agent desktop features:** Section 4 items (capture, input, clipboard, audio, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent) have not been hand-tested yet and are therefore marked **Observe and Record** rather than strict PASS/FAIL.
@@ -89,8 +89,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '100.*'
 
 ### Step 1.2 — Download and Unpack the Build and Dev Script
 
-1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`0ce074c` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
-   - On head `0ce074c`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
+1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`3c25613` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
+   - On head `3c25613`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
 
 Unpack and unblock both files in elevated PowerShell, and allow running the dev script in this PowerShell window only (`-Scope Process` does not change persistent machine policy):
 
@@ -867,7 +867,7 @@ Test all four file paths while `<test-admin>` (non-built-in local admin) is at t
      Write-Host "send-to exit: $LASTEXITCODE"
      Remove-Item Env:JERISLINK_SENDTO_QUIET -ErrorAction SilentlyContinue
      ```
-     *(On `0ce074c`, the agent's protected pipe DACL grants access to both `SYSTEM` (`S-1-5-18`) and the console user's SID with owner `Administrators`, so non-elevated `<test-admin>` is expected to open the pipe and exit `0` when a viewer is connected — not `29` (`NotTrusted`). Exit codes `21`–`29` indicate refusal/failure, e.g. `21` = NotConnected, `29` = NotTrusted; record any non-zero exit as a finding.)*
+     *(On `3c25613`, the agent's protected pipe DACL grants access to both `SYSTEM` (`S-1-5-18`) and the console user's SID with owner `Administrators`, so non-elevated `<test-admin>` is expected to open the pipe and exit `0` when a viewer is connected — not `29` (`NotTrusted`). Exit codes `21`–`29` indicate refusal/failure, e.g. `21` = NotConnected, `29` = NotTrusted; record any non-zero exit as a finding.)*
 5. Inspect file and Send to log lines in `host.log` (elevated PowerShell):
 
 ```powershell
@@ -980,7 +980,7 @@ Copy and fill out this table when reporting test results:
 ## H7a Hand-Test Results
 
 - **Date:** YYYY-MM-DD
-- **PR / Commit SHA:** PR #102 (`0ce074c`)
+- **PR / Commit SHA:** PR #102 (`3c25613`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
