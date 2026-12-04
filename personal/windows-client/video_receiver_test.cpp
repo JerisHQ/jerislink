@@ -8,6 +8,8 @@
 //    NACK and once without, with the same loss pattern seed, and compares
 //    the number of forced IDRs. #94: relay RTTs 55 / 90 ms (NACK on, the hold
 //    follows the RTT) and 100 ms (past the 120 ms cap, NACK pauses).
+//    Pepper r1 on PR #97: the same at 240 fps, where 16 held frames lasted
+//    only 62.5 ms and cut a 90 ms RTT repair short.
 // 3. ABR v1: report layout, arrival slope, controller rules, and the same
 //    simulation with a bottleneck link (drop-tail queue, capacity that drops
 //    for a while) run with ABR off and on.
@@ -472,6 +474,130 @@ static void testRttAdaptiveHold() {
         r.tick(18.5);
         CHECK(rec.nacks.size() == 1);
         for (const auto& l : lines) std::printf("  %s\n", l.c_str());
+    }
+}
+
+// Pepper r1 on PR #97: at 240 fps the 16-frame cap ended a hold after
+// 62.5 ms, so a 90 ms RTT repair never arrived in time although
+// nackCanFit() said it would. nackCanFit() now also needs the hold to fit
+// the held-frame window, and the default cap (32) covers the 120 ms hold.
+// Frames come every 1000/240 ms; the last packet of frame 2 is lost, so the
+// hole is seen only when frame 3 arrives (the latest a hole can be seen).
+struct HighFpsRun {
+    bool fitAtHole = false;
+    size_t nacks = 0;
+    int keyframeRequests = 0;
+    ReceiverStats st;
+    size_t subs = 0;
+    bool inOrder = true;
+};
+
+static HighFpsRun runHighFps(ReceiverConfig c, double rtt, double repairAfterHoleMs, double untilMs) {
+    const double frameMs = 1000.0 / 240.0;
+    Recorder rec;
+    VideoReceiver r(c, rec.hooks());
+    r.setRttMs(rtt);
+    r.start();
+    HighFpsRun out;
+    feed(r, 1, 4, true, 0);
+    feed(r, 2, 4, false, frameMs, {3});
+    const double holeAt = 2 * frameMs;  // frame 3 shows the hole
+    out.fitAtHole = r.nackCanFit();
+    const int keyBefore = rec.keyframeRequests;
+    bool repaired = false;
+    uint64_t fid = 3;
+    for (double t = holeAt; t <= untilMs; t += 0.5) {
+        while (fid * frameMs - frameMs <= t + 1e-9) {  // frame fid arrives at (fid - 1) x frameMs
+            feed(r, fid, 4, false, (fid - 1) * frameMs);
+            ++fid;
+        }
+        if (!repaired && t >= holeAt + repairAfterHoleMs) {
+            repaired = true;
+            if (!rec.nacks.empty()) {
+                auto p = packet(2, 3, 4, false, true);
+                r.onPacket(p.data(), p.size(), t, 0);
+            }
+        }
+        r.tick(t);
+    }
+    out.nacks = rec.nacks.size();
+    out.keyframeRequests = rec.keyframeRequests - keyBefore;
+    out.st = r.stats();
+    out.subs = rec.subs.size();
+    for (size_t i = 1; i < rec.subs.size(); ++i)
+        if (rec.subs[i].fid <= rec.subs[i - 1].fid) out.inOrder = false;
+    return out;
+}
+
+static void testHighFpsHold() {
+    {   // Defaults: 31 frames at 240 fps = 129 ms, so the 120 ms cap is the limit.
+        VideoReceiver r(nackConfig(), ReceiverHooks{});
+        CHECK(std::fabs(r.heldWindowMs() - 31 * 1000.0 / 240) < 1e-9);
+        CHECK(r.heldWindowMs() >= nackConfig().maxHoldMs);
+        CHECK(r.holdLimitMs() == 120.0);
+        r.setRttMs(90);
+        CHECK(r.nackCanFit() && std::fabs(r.holdMs() - 119.5) < 1e-9);
+    }
+    {   // The review case: 240 fps, RTT 90 ms. The repair comes one RTT after
+        // the NACK; frames 3.. keep coming and are held. Before: the 17th held
+        // frame (62.5 ms after the hole) forced a keyframe.
+        const HighFpsRun h = runHighFps(nackConfig(), 90, 2 + 90 + 1, 400);
+        std::printf("240 fps rtt 90: fit=%d nacks=%zu repaired=%llu held_cap_miss=%llu deadline_miss=%llu "
+                    "keyframe_req=%d shown=%zu\n",
+                    h.fitAtHole ? 1 : 0, h.nacks, (unsigned long long)h.st.framesRepaired,
+                    (unsigned long long)h.st.heldCapMiss, (unsigned long long)h.st.nackDeadlineMiss,
+                    h.keyframeRequests, h.subs);
+        CHECK(h.fitAtHole);
+        CHECK(h.nacks == 1);
+        CHECK(h.st.framesRepaired == 1);
+        CHECK(h.st.heldCapMiss == 0 && h.st.nackDeadlineMiss == 0 && h.st.strictRecoveryEvents == 0);
+        CHECK(h.keyframeRequests == 0);
+        CHECK(h.inOrder);
+        CHECK(h.subs >= 95);  // every frame up to 400 ms, none dropped
+    }
+    // nackCanFit() agrees with what the receiver can hold, for any cap: when
+    // it says yes, a repair just inside the hold always lands (no frame-cap
+    // fallback); when it says no, NACK is paused and the strict path asks for
+    // a keyframe at once.
+    int fitCases = 0, pausedCases = 0;
+    for (size_t cap : {size_t(16), size_t(24), size_t(32)}) {
+        for (double rtt = 1; rtt <= 110; rtt += 1) {
+            ReceiverConfig c = nackConfig();
+            c.maxHeldFrames = cap;
+            VideoReceiver probe(c, ReceiverHooks{});
+            probe.setRttMs(rtt);
+            const double hold = probe.holdMs();
+            const HighFpsRun h = runHighFps(c, rtt, hold - 1.0, 260);
+            if (h.fitAtHole) {
+                ++fitCases;
+                CHECK(hold <= probe.heldWindowMs() && hold <= c.maxHoldMs);
+                CHECK(h.nacks >= 1 && h.st.framesRepaired == 1);
+                CHECK(h.st.heldCapMiss == 0 && h.st.nackDeadlineMiss == 0);
+                CHECK(h.keyframeRequests == 0 && h.inOrder);
+                if (h.st.heldCapMiss) std::printf("  cap %zu rtt %.0f hold %.2f: held cap hit\n", cap, rtt, hold);
+            } else {
+                ++pausedCases;
+                CHECK(h.nacks == 0 && h.st.nackPausedRtt == 1);
+                CHECK(h.keyframeRequests >= 1);
+            }
+        }
+    }
+    std::printf("240 fps hold vs held-frame window: %d fit, %d paused (caps 16/24/32, rtt 1..110 ms)\n", fitCases,
+                pausedCases);
+    {   // Where NACK stops at 240 fps: cap 16 -> hold 62.5 ms (RTT up to 44 ms),
+        // cap 32 -> the 120 ms hold cap (RTT up to 90 ms).
+        ReceiverConfig c16 = nackConfig();
+        c16.maxHeldFrames = 16;
+        VideoReceiver r16(c16, ReceiverHooks{});
+        r16.setRttMs(44);
+        CHECK(r16.nackCanFit());
+        r16.setRttMs(45);
+        CHECK(!r16.nackCanFit());
+        VideoReceiver r32(nackConfig(), ReceiverHooks{});
+        r32.setRttMs(90);
+        CHECK(r32.nackCanFit());
+        r32.setRttMs(91);
+        CHECK(!r32.nackCanFit());
     }
 }
 
@@ -1189,8 +1315,12 @@ static void runSimulation() {
         {"relay_0.5pct_rtt55", 0.005, 0, 0, 27.5, 60, 16},
         {"relay_0.5pct_rtt90", 0.005, 0, 0, 45, 60, 17},
         {"relay_0.5pct_rtt100", 0.005, 0, 0, 50, 60, 18},
+        // Pepper r1 on PR #97: a 240 fps host (7-packet P frames at 18 Mbps)
+        // at the lab RTT and at the edge of the cap.
+        {"relay_0.5pct_rtt55_240fps", 0.005, 0, 0, 27.5, 60, 19, 0, 0, 0, 0, 0, 1000.0 / 240},
+        {"relay_0.5pct_rtt90_240fps", 0.005, 0, 0, 45, 60, 20, 0, 0, 0, 0, 0, 1000.0 / 240},
     };
-    std::printf("\nloss simulation, 60 s at 60 fps, 28-packet P frames, 250-packet IDR\n");
+    std::printf("\nloss simulation, 60 s at 60 fps (240 fps where named), 28-packet P frames, 250-packet IDR\n");
     std::printf("%-20s %-5s %8s %8s %7s %8s %8s %7s %7s %7s %8s %8s %9s %9s\n", "scenario", "nack", "forced", "shown",
                 "corrupt", "nack_tx", "repaired", "dl_miss", "h_miss", "budget", "rep_p50", "rep_p95", "loss_raw", "loss_left");
     for (const auto& s : scenarios) {
@@ -2248,6 +2378,7 @@ int main() {
     testLossPercent();
     testHighRttSkipsHold();
     testRttAdaptiveHold();
+    testHighFpsHold();
     testRebuiltFrameKeepsQuotaAndDeadline();
     testRecoveryNeverGoesBackwards();
     testPauseKeepsHeldDeadline();

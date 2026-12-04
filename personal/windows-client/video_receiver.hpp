@@ -20,6 +20,10 @@
 //   look like a stream restart. While the hold the RTT needs is above
 //   maxHoldMs (RTT above ~90 ms, e.g. a far relay or the RTT spike while
 //   connecting) NACK pauses and the strict path runs, as with NACK off.
+//   Frames behind a hole are held, at most maxHeldFrames of them; the hold
+//   must also fit in the time those frames last at the host's highest frame
+//   rate (heldWindowMs, 31 x 4.17 ms = 129 ms at 240 fps), or the frame cap
+//   would end it early. Above that NACK pauses too (Pepper r1 on PR #97).
 //   Frames already held when NACK pauses keep their deadline: they are
 //   settled on the NACK path (no new NACKs) before the strict path takes over.
 // - All modes: frames never go backwards within one stream (a submitted
@@ -62,7 +66,13 @@ struct ReceiverConfig {
     int maxNackAttempts = 2;     // NACK messages per frame
     double minRetryMs = 8.0;     // second NACK after max(1.2 x RTT, this)
     double defaultRttMs = 20.0;  // until a measured RTT is known
-    size_t maxHeldFrames = 16;
+    // Frames held behind a hole (the hole's frame and the ones after it);
+    // one more is a keyframe fallback. It bounds memory, and with maxFps it
+    // bounds how long a hold can last: heldWindowMs() = (maxHeldFrames - 1)
+    // frames at maxFps. 32 frames at 240 fps cover the 120 ms hold cap
+    // (16 frames lasted 62.5 ms there and cut a 90 ms RTT repair short).
+    size_t maxHeldFrames = 32;
+    double maxFps = 240.0;       // the host's highest frame rate (Windows host --fps cap)
     size_t maxRangesPerNack = 32;
 };
 
@@ -146,7 +156,8 @@ inline ReceiverLoss receiverLoss(uint64_t expected, uint64_t lostRaw, uint64_t l
 // no packet counter, so the sequence is (frame id, index): frame ids are
 // consecutive and each packet carries the frame's packet count. Duplicates
 // are ignored. A frame is finalized once it is kFinalizeLag frames behind the
-// newest one (well past the hold, 120 ms at most); packets that come later count as
+// newest one (past the hold: 32 frames last 133 ms at 240 fps, the hold is
+// 120 ms at most); packets that come later count as
 // lost. A frame with no packet at all is counted with the mean size of the
 // frames seen so far (an estimate, also counted in wholeFrames).
 class PacketLossCounter {
@@ -280,12 +291,23 @@ public:
     double holdNeededMs(double rtt) const {
         return std::max(cfg_.holdMs, cfg_.reorderGraceMs + cfg_.holdRttFactor * rtt + cfg_.holdMarginMs);
     }
+    // How long frames can be held behind a hole before the frame cap ends
+    // the hold: the hole is seen when the frame after it arrives at the
+    // latest, and the cap trips when maxHeldFrames + 1 frames are held, so
+    // maxHeldFrames - 1 frame intervals at the highest frame rate.
+    double heldWindowMs() const {
+        if (cfg_.maxHeldFrames < 2 || cfg_.maxFps <= 0) return 0;
+        return double(cfg_.maxHeldFrames - 1) * 1000.0 / cfg_.maxFps;
+    }
+    // The longest hold NACK runs with: the cap, or the held window if that
+    // is shorter.
+    double holdLimitMs() const { return std::min(cfg_.maxHoldMs, heldWindowMs()); }
     // The hold a hole opened now gets (#94: it used to be a fixed 40 ms).
-    double holdMs() const { return std::min(holdNeededMs(rttMs()), cfg_.maxHoldMs); }
-    // When the RTT needs a hold above maxHoldMs, holding only delays the
-    // keyframe that will come anyway, and longer than the stall cap: use the
-    // strict path (as with NACK off) until it fits.
-    bool nackCanFit() const { return holdNeededMs(rttMs()) <= cfg_.maxHoldMs; }
+    double holdMs() const { return std::min(holdNeededMs(rttMs()), holdLimitMs()); }
+    // When the RTT needs a hold above holdLimitMs(), holding only delays the
+    // keyframe that will come anyway (the frame cap or the stall cap would
+    // end it first): use the strict path (as with NACK off) until it fits.
+    bool nackCanFit() const { return holdNeededMs(rttMs()) <= holdLimitMs(); }
     // Logs and counts each switch between NACK and the strict fallback.
     bool nackUsable() {
         const bool fit = nackCanFit();
@@ -295,10 +317,11 @@ public:
             // Frames held behind a hole keep their deadline after the
             // switch; they are settled on the NACK path (no new NACKs).
             settling_ = nackPaused_ && holdingHole();
-            // hold_ms: the hold the RTT needs (paused: above max_hold_ms).
+            // hold_ms: the hold the RTT needs (paused: above max_hold_ms,
+            // the smaller of the cap and the held-frame window).
             log(std::string(nackPaused_ ? "loss.nack_paused" : "loss.nack_resumed") +
                 " rtt_ms=" + std::to_string(int(rttMs())) + " hold_ms=" + std::to_string(int(holdNeededMs(rttMs()))) +
-                " max_hold_ms=" + std::to_string(int(cfg_.maxHoldMs)));
+                " max_hold_ms=" + std::to_string(int(holdLimitMs())));
         }
         return fit;
     }
