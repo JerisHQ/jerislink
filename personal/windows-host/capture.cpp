@@ -1,5 +1,6 @@
 #include "capture.hpp"
 
+#include "capture_rotation.hpp"
 #include "frame_slot.hpp"
 
 #include <windows.h>
@@ -206,8 +207,15 @@ struct ScreenCapture::Impl {
     bool staged = false;  // staging holds the frame acquire() last returned 1 for (repeat())
     const uint8_t* mappedBits = nullptr;
     size_t mappedPitch = 0;
+    // #99: the output's rotation, the scan-out size and the turned picture
+    // (capture_rotation.hpp). On a rotated output repeat() turns the mapped
+    // copy into `turned` once per frame.
+    DdaGeometry geo;
+    std::vector<uint8_t> turned;
+    bool turnedValid = false;
+    // GDI: the primary screen
     int w = 0, h = 0;
-    int left = 0, top = 0;  // DesktopCoordinates of the output (GDI: the primary screen, 0,0)
+    int left = 0, top = 0;
     // GDI
     HDC screenDc = nullptr, memDc = nullptr;
     HBITMAP bitmap = nullptr;
@@ -227,6 +235,7 @@ std::string ScreenCapture::describe() const { return impl_ ? impl_->description 
 
 DesktopRect ScreenCapture::desktopRect() const {
     if (!impl_ || impl_->backend == CaptureMode::Auto) return DesktopRect{};
+    if (impl_->backend == CaptureMode::Dda) return impl_->geo.desktopRect();
     return DesktopRect{impl_->left, impl_->top, impl_->w, impl_->h};
 }
 
@@ -268,13 +277,12 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             const OutputEntry& e = outs.entries[size_t(pick)];
             IDXGIAdapter1* adapter = outs.adapters[size_t(pick)];
             IDXGIOutput* output = outs.outputs[size_t(pick)];
-            impl_->description = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
-                                 std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
-                                 " luid=" + luidText(e.adapterLuid);
-            for (const DisplayTarget& tg : e.targets) impl_->description += " target=" + targetText(tg);
-            if (ddaOutput_.pinned()) impl_->description += " pinned";
-            impl_->left = e.left;
-            impl_->top = e.top;
+            const std::string head = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
+                                     std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
+                                     " luid=" + luidText(e.adapterLuid);
+            std::string tail;
+            for (const DisplayTarget& tg : e.targets) tail += " target=" + targetText(tg);
+            if (ddaOutput_.pinned()) tail += " pinned";
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
             HRESULT h = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                           levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &impl_->device, nullptr,
@@ -286,11 +294,20 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             release(out1);
             DXGI_OUTDUPL_DESC dd{};
             if (impl_->dup) impl_->dup->GetDesc(&dd);
-            // DDA hands back the unrotated scan-out image. H1 does not rotate
-            // it: a rotated screen goes to GDI (Auto) or fails (Dda).
-            if (impl_->dup && dd.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
-                dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
-                ddaError = "dda.rotated rotation=" + std::to_string(int(dd.Rotation));
+            // #99: DDA hands back the unrotated scan-out image. Its rotation
+            // is read here, on every open (so again after a rotation
+            // mid-session lost the duplication), never set by hand, and
+            // repeat() turns each frame to the desktop.
+            static_assert(DXGI_MODE_ROTATION_UNSPECIFIED == 0 && DXGI_MODE_ROTATION_IDENTITY == 1 &&
+                              DXGI_MODE_ROTATION_ROTATE90 == 2 && DXGI_MODE_ROTATION_ROTATE180 == 3 &&
+                              DXGI_MODE_ROTATION_ROTATE270 == 4,
+                          "rotationFromDxgi() takes DXGI_MODE_ROTATION values");
+            DXGI_OUTPUT_DESC od{};
+            output->GetDesc(&od);
+            Rotation rot = Rotation::R0;
+            if (impl_->dup && !rotationFromDxgi(int(dd.Rotation), int(od.Rotation), rot)) {
+                ddaError = "dda.rotation_unknown rotation=" + std::to_string(int(dd.Rotation)) +
+                           " output_rotation=" + std::to_string(int(od.Rotation));
                 release(impl_->dup);
             }
             // Staging is made here so a device that cannot make one sends Auto
@@ -301,8 +318,9 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
                 release(impl_->dup);
             }
             if (impl_->dup) {
-                impl_->w = int(dd.ModeDesc.Width);
-                impl_->h = int(dd.ModeDesc.Height);
+                impl_->geo.open(rot, int(dd.ModeDesc.Width), int(dd.ModeDesc.Height),
+                                DesktopRect{e.left, e.top, e.width, e.height});
+                impl_->description = head + " rotation=" + std::to_string(rotationDegrees(rot)) + tail;
                 impl_->backend = CaptureMode::Dda;
                 return true;
             }
@@ -395,6 +413,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     // the frame DDA actually returned, not from the mode description.
     D3D11_TEXTURE2D_DESC td{};
     tex->GetDesc(&td);
+    const int srcW = m.geo.sourceWidth(), srcH = m.geo.sourceHeight();
     // These two would fail the same way after a reopen: mark DDA unusable
     // so Auto moves to GDI instead of reopening DDA forever.
     if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
@@ -402,7 +421,9 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         release(tex);
         return -1;
     }
-    if (int(td.Width) != m.w || int(td.Height) != m.h) {
+    switch (m.geo.frame(int(td.Width), int(td.Height))) {
+    case DdaGeometry::Frame::Same: break;
+    case DdaGeometry::Frame::Resized:  // the first frame of this open
         m.staged = false;
         release(m.staging);
         h = makeStaging(m.device, td.Width, td.Height, &m.staging);
@@ -411,13 +432,21 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
             release(tex);
             return -1;
         }
-        m.w = int(td.Width);
-        m.h = int(td.Height);
+        break;
+    case DdaGeometry::Frame::ModeChanged:
+        // #99: a mode change (a rotation among them) that came without
+        // ACCESS_LOST. Lost like one: the next open reads the rotation and
+        // the sizes again.
+        error = "dda.mode_changed from=" + std::to_string(srcW) + "x" + std::to_string(srcH) +
+                " to=" + std::to_string(td.Width) + "x" + std::to_string(td.Height);
+        release(tex);
+        return -1;
     }
     m.ctx->CopyResource(m.staging, tex);
     m.ctx->Flush();  // submit the copy now: repeat() polls for it instead of waiting in Map
     release(tex);
     m.staged = true;
+    m.turnedValid = false;
     // LastPresentTime is a QueryPerformanceCounter value: when this
     // picture was put on the screen.
     const uint64_t presentUs = qpcTicksToUs(uint64_t(fi.LastPresentTime.QuadPart), qpcFrequency());
@@ -446,10 +475,25 @@ int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
         m.mappedBits = static_cast<const uint8_t*>(map.pData);
         m.mappedPitch = map.RowPitch;
     }
-    out.bgra = m.mappedBits;
-    out.width = m.w;
-    out.height = m.h;
-    out.stride = m.mappedPitch;
+    const Rotation rot = m.geo.rotation();
+    if (rot == Rotation::R0) {
+        out.bgra = m.mappedBits;
+        out.stride = m.mappedPitch;
+    } else {
+        // #99: turned once per frame, on the CPU, straight from the mapped
+        // copy; a repeat of the same frame reuses it.
+        const size_t row = size_t(m.geo.width()) * 4;
+        if (!m.turnedValid) {
+            m.turned.resize(row * size_t(m.geo.height()));
+            rotateBgra(rot, m.mappedBits, m.geo.sourceWidth(), m.geo.sourceHeight(), m.mappedPitch, m.turned.data(),
+                       row);
+            m.turnedValid = true;
+        }
+        out.bgra = m.turned.data();
+        out.stride = row;
+    }
+    out.width = m.geo.width();
+    out.height = m.geo.height();
     out.captureUs = 0;  // an old picture again; acquire() sets it for a new one
     return 1;
 }

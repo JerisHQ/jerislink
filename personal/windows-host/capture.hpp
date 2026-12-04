@@ -2,7 +2,10 @@
 //
 // DXGI Desktop Duplication of one output: the first output of the first
 // adapter that has one, or (2026-11-29, --capture-output with --capture dda)
-// the one named by index or device name. GDI BitBlt of the primary screen
+// the one named by index or device name; on a rotated output (#99) each
+// frame is turned to the desktop as the user sees it, the rotation read on
+// every open, never set by hand (capture_rotation.hpp). GDI BitBlt of the
+// primary screen
 // as the fallback (and with --capture gdi), for a desktop where duplication
 // is not available. Both hand back BGRA in CPU memory: H1 converts and
 // encodes in software. Open, grab and close on one thread: ReleaseDC must be
@@ -59,14 +62,16 @@ public:
     // thread sets its own flag and clears it before it ends.
     void setStop(const StopFlag* stop) { stop_ = stop; }
     const char* backend() const;  // "dda", "gdi" or "none"
-    std::string describe() const; // adapter / output, for the log
+    std::string describe() const; // adapter / output / DDA rotation, for the log
     // Where the captured monitor sits on the virtual desktop, in pixels (H2
-    // places the pointer with it). Width and height follow the frames.
+    // places the pointer with it). Width and height follow the frames (on a
+    // rotated output: the turned frames, as the desktop is).
     DesktopRect desktopRect() const;
 
     // 1: a new frame; 0: nothing changed within timeoutMs (or stopped, see
     // setStop()); -1: error (call open() again, e.g. after ACCESS_LOST or a
-    // desktop switch).
+    // desktop switch; a rotation or another mode change is one of them, and
+    // DDA's frame changing size after the first is lost the same way).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,

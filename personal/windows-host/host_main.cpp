@@ -81,6 +81,7 @@
 // no tailnet address up yet the host waits for one.
 
 #include "capture.hpp"
+#include "capture_rotation.hpp"
 #include "color_convert.hpp"
 #include "encoder_mf.hpp"
 #include "frame_slot.hpp"
@@ -2773,7 +2774,10 @@ void videoLoop(State& st) {
     uint64_t frameIndex = 0, nEncoded = 0, nKeys = 0, nPackets = 0, nConverted = 0;
     uint64_t sendFailTotal = 0;
     double encMsSum = 0;
-    jlh::DesktopRect desktop{};
+    // #99: the picture size and the desktop rectangle the stream runs at.
+    // A rotated output (read on every capture open) turns both; the viewer
+    // gets the new size in the stream and keeps its session.
+    jlh::StreamFollow follow;
     SessionView sv;
     uint64_t streamGen = 0, nSessionDrops = 0;
     // Capture pipeline (GDI 2026-11-29, DDA 2026-11-29 later): the grabs run
@@ -2895,13 +2899,13 @@ void videoLoop(State& st) {
         }
         if (r == 1) {
             const jlh::DesktopRect dr = grab.desktop;
-            if (dr.left != desktop.left || dr.top != desktop.top || dr.width != desktop.width ||
-                dr.height != desktop.height) {
-                desktop = dr;
+            const jlh::StreamFollow::Change change = follow.take(f.width, f.height, dr);
+            if (change.desktop) {
                 st.input.setDesktop(dr);  // the pointer lands on the monitor the viewer sees
                 logf("input.desktop rect=%d,%d %dx%d", dr.left, dr.top, dr.width, dr.height);
             }
-            if (f.width != srcW || f.height != srcH) {
+            if (change.size) {
+                if (srcW != 0) logf("capture.size from=%dx%d to=%dx%d", srcW, srcH, f.width, f.height);
                 srcW = f.width;
                 srcH = f.height;
                 enc.close();

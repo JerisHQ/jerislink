@@ -135,7 +135,7 @@ Removed H1 flags: `--dev-no-password` and `--allow` were removed in H3 and alway
 
 ## Choosing a capture mode
 
-- **`--capture auto` (default):** Opens DXGI Desktop Duplication (DDA) on the first DXGI output. If DDA cannot open (for example, unsupported graphics driver, rotated display, staging texture failure, or unsupported pixel format), it falls back to GDI BitBlt on the primary screen.
+- **`--capture auto` (default):** Opens DXGI Desktop Duplication (DDA) on the first DXGI output. If DDA cannot open (for example, unsupported graphics driver, staging texture failure, or unsupported pixel format), it falls back to GDI BitBlt on the primary screen. A rotated display (portrait, or a tablet turned) stays on DDA: the host reads the rotation itself and sends the picture the right way up, and when the rotation changes during a session it follows within about a second without the viewer reconnecting (the stream changes size).
 - **`--capture dda`:** Requires DXGI Desktop Duplication and never falls back to GDI. DDA waits in `AcquireNextFrame` for desktop changes (up to one frame interval, capped at 100 ms) on a dedicated capture thread, using a non-blocking `Map(..., D3D11_MAP_FLAG_DO_NOT_WAIT)` poll so stopping or reopening does not hang.
   - **Selecting a specific monitor or virtual display (`--capture-output`):**
     1. Run `build\Release\JerisLinkHost.exe --probe` to see the available DXGI outputs in the `probe.outputs` log line (showing index `0..N`, device name `\\.\DISPLAYn`, adapter description, geometry, adapter LUID, and active monitor targets).
