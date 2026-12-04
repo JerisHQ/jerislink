@@ -1,6 +1,6 @@
 # JerisLink Windows Host — H7a Service and Per-Session Agent Hand-Test Runbook
 
-This runbook guides a tester through manually verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `3c25613`) on a disposable Windows 10/11 x64 machine or VM. It is self-contained: you do not need to read the source code to run it.
+This runbook guides a tester through manually verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `a8c4d55`) on a disposable Windows 10/11 x64 machine or VM. It is self-contained: you do not need to read the source code to run it.
 
 ## Scope: What H7a Does and Does Not Include
 
@@ -8,14 +8,15 @@ H7 is split into three phases. **Only H7a is in this build:**
 
 - **In H7a (this build):**
   - `JerisLinkHost.exe --service [host options]` runs as a Windows service (`JerisLinkHost`, `LocalSystem`, Session `0`) and **never listens on the network**.
-  - The service spawns and supervises one **agent** (`JerisLinkHost.exe --agent [host options]`, the host itself, running as `NT AUTHORITY\SYSTEM`) in the active console session on `WinSta0\Default`, inside a Windows Job Object (`KILL_ON_JOB_CLOSE`) so the agent ends whenever the service stops.
+  - The service spawns and supervises one **agent** (`JerisLinkHost.exe --agent [host options]`, the host itself, running as `NT AUTHORITY\SYSTEM`) in the active console session on `WinSta0\Default`, created inside its own Windows Job Object (`KILL_ON_JOB_CLOSE`) so the agent ends whenever the service stops.
+  - Normal-desktop gate (`agent.desktop_gate on`): capture hands out frames and viewer input reaches Windows only while the active input desktop is the user's own (`Default`). On UAC prompts, the lock screen, and the sign-in screen (`Winlogon`), capture pauses (viewer stays frozen on the last normal-desktop frame) and viewer input is dropped (`desktop.gate input_desktop=Winlogon capture=paused input=dropped` -> `desktop.gate input_desktop=Default capture=on input=on`).
   - Session following: on logon, logoff, user switch, or a remote session taking the console, the service terminates the old agent and immediately starts a new agent for the new console session/user. At the sign-in screen (no user logged on), the agent runs without a user context: file transfers are refused and Explorer `Send to` is disabled.
   - Restart policy: configuration/settings exits (`64` bad options, `77` not elevated, `78` no password or invalid listen settings) retry every **30 s** (logged once per exit code, then every 10 minutes). All other exits (crashes, killed process, bind failure `2`) back off exponentially: **1, 2, 4, 8, 16, 32, 60 s**, resetting back to **1 s** once an agent stays alive for at least **60 s**.
-  - Startup guards: the service refuses to start (and writes nothing to the install folder) if host options are invalid or non-serving (service-specific exit code `1`), if the executable or any ancestor folder is a link/reparse point or owned/writable by anyone other than `SYSTEM`, `Administrators`, or `TrustedInstaller` (exit code `2`), if not running as `LocalSystem` (exit code `3`), or if service setup fails (exit code `4`). The reason is written to the Windows **Application** event log (provider `JerisLinkHost`, Event ID `1`).
+  - Install-time and startup guards: `host-service-dev.ps1 -Install` runs `JerisLinkHost.exe --check-service-path` on the copied executable before `New-Service`, refusing any path that anyone other than `SYSTEM`, `Administrators`, or `TrustedInstaller` may change (deleting the copy/folder and registering no service), and registers the `JerisLinkHost` Application event source. The service repeats the same checks at start: invalid/non-serving host options (service-specific exit code `1`), unsafe path changed after install (exit code `2`), not running as `LocalSystem` (exit code `3`), or service setup failure (exit code `4`), writing the reason to the Windows **Application** event log (provider `JerisLinkHost`, Event ID `1`).
   - Password required: there is no passwordless mode (`--dev-no-password` and `--allow` are removed and exit `64`). By default the host binds only a Tailscale IPv4 address (`100.64.0.0/10`), never `0.0.0.0`.
   - Per-session user context (`SessionContext`): file operations run under a restricted impersonation token of the user logged on to the console session (admin groups deny-only, Medium integrity), re-checked against the session's active logon ID on every use.
-- **NOT in H7a (do not test as features; observe and record only in Section 4):**
-  - **H7b (not present):** secure desktop capture and input (UAC prompts, lock screen, and sign-in screen are **not** shown or controllable remotely), secure-desktop toggle in settings, secure-desktop audit logging, pausing clipboard on secure desktop, `HOST_INFO` secure-desktop indicator (`cap 0x10`), and auto-lock on disconnect.
+- **NOT in H7a (secure desktops are H7b/H7c; in H7a the desktop gate blocks them — verified as PASS/FAIL in Steps 3.4, 4.6, and 4.7):**
+  - **H7b (not present):** secure desktop capture and input (UAC prompts, lock screen, and sign-in screen must **not** be shown or controllable remotely in H7a), secure-desktop toggle in settings, secure-desktop audit logging, pausing clipboard on secure desktop, `HOST_INFO` secure-desktop indicator (`cap 0x10`), and auto-lock on disconnect.
   - **H7c (not present):** `Ctrl+Alt+Del` (`SendSAS`) menu, remote Lock menu, and new wire capabilities.
 
 ## Placeholders Used in This Runbook
@@ -33,10 +34,20 @@ Replace placeholders with values for your disposable test environment:
 
 ## Assumptions
 
-- **CI artifact contents:** On head `3c25613`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip (no separate script download). `JerisLinkHostAuthTest.exe` is still not included in the zip.
+- **CI artifact contents:** On head `a8c4d55`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip (no separate script download). `JerisLinkHostAuthTest.exe` is still not included in the zip.
 - **Interactive desktop for password setup:** Because `JerisLinkHostAuthTest.exe --ci-host-password` is CI-only and not in the artifact zip, this runbook assumes you have an interactive desktop (such as a VM console or RDP GUI, even with no physical screen) to run `JerisLinkHost.exe --connection-settings` in Step 3.2.
 - **Console session control:** Steps 3.4, 3.5, 4.6, and 4.7 assume you can interact with the Windows console session (for example via a VM console) to sign out, switch users, dismiss UAC, and unlock the screen.
-- **Unverified SYSTEM-agent desktop features:** Section 4 items (capture, input, clipboard, audio, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent) have not been hand-tested yet and are therefore marked **Observe and Record** rather than strict PASS/FAIL.
+- **Section 4 grading:** Steps `4.1–4.5` (capture, input, clipboard, audio, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent) have not been hand-tested yet and are marked **Observe and Record**. Steps `4.6` (UAC) and `4.7` (lock screen), together with sign-in screen gating in Step `3.4`, are strict **PASS / FAIL** checks verifying the normal-desktop gate.
+
+## Automation vs. Human-Required Steps
+
+A shell-only automated tester (bot) cannot complete steps that require interactive GUI operations on `<test-host>` or a live viewer on a second machine.
+
+| Steps | Runner | Why / What Is Needed |
+| --- | --- | --- |
+| `1.1–1.3`, `2.1–2.2`, `3.1`, `3.6`, `3.7` (`3.7a–3.7c`), `5.1`, `6.1–6.2` | **Bot-runnable** | Elevated PowerShell on `<test-host>` only (no interactive GUI or second machine required). |
+| `3.2–3.5` | **Human required** | Needs `<test-host>`'s console GUI (VM console) and `<test-admin>` / `<test-user>` accounts: `--connection-settings` GUI to set the password (`3.2`, which `3.3` depends on) and console sign-out / sign-in / user switch (`3.4–3.5`). |
+| `4.1–4.7` (all of Section 4) | **Human required** | Needs `<test-host>`'s console GUI (VM console), `<test-admin>` account, and a second Windows/macOS `<viewer-machine>` running the JerisLink viewer on the same tailnet (`4.1–4.5` interactive desktop checks; `4.6–4.7` UAC and lock-screen desktop-gate checks). |
 
 ---
 
@@ -89,8 +100,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '100.*'
 
 ### Step 1.2 — Download and Unpack the Build and Dev Script
 
-1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`3c25613` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
-   - On head `3c25613`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
+1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`a8c4d55` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
+   - On head `a8c4d55`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
 
 Unpack and unblock both files in elevated PowerShell, and allow running the dev script in this PowerShell window only (`-Scope Process` does not change persistent machine policy):
 
@@ -159,8 +170,10 @@ Then check status with the script:
 
 **What to look for:**
 - `-Install` prints:
+  - `service path ok: C:\Program Files\JerisLinkHostDev\JerisLinkHost.exe`
   - `installed JerisLinkHost: "C:\Program Files\JerisLinkHostDev\JerisLinkHost.exe" --service --log "C:\Program Files\JerisLinkHostDev\host.log"`
   - `started JerisLinkHost; logs: C:\Program Files\JerisLinkHostDev\service.log, C:\Program Files\JerisLinkHostDev\host.log`
+  - *(It also registers the Application event source `HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\JerisLinkHost`.)*
 - `-Status` shows:
   - `Name : JerisLinkHost`
   - `State : Running`
@@ -222,6 +235,7 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log')
     - `user=S-1-5-18` is `LocalSystem`.
     - `session=<S>` equals `console=<S>` and is **not** `0`.
     - `winsta=WinSta0 desktop=Default`.
+  - `agent.desktop_gate on`
 
 **PASS / FAIL:**
 - **PASS:** Service runs as `NT AUTHORITY\SYSTEM` in Session `0`; `$dir` has `(OI)(CI)` grants and `JerisLinkHost.exe` has inherited `(I)` grants for `SYSTEM`/`Administrators` (`F`) and `Users` (`RX`) only; `service.log` shows `agent.started` in the console session (`session > 0`, `logon=user`); `host.log` shows `agent.identity user=S-1-5-18 session=<S> console=<S> winsta=WinSta0 desktop=Default` with matching `<S>`.
@@ -277,7 +291,9 @@ Get-NetUDPEndpoint -LocalPort 38412 -ErrorAction SilentlyContinue
 
 ---
 
-### Step 3.2 — With a Password: Agent Starts, Stays Running, and Listens
+### Step 3.2 — With a Password: Agent Starts, Stays Running, and Listens [Human Required]
+
+> **Human required:** Needs `<test-host>`'s interactive GUI (VM console) to set the password in `--connection-settings`.
 
 1. Set a test password using the connection settings window:
 
@@ -348,6 +364,7 @@ Get-Content -LiteralPath $hostLog -Tail 20
 - TCP `38400` (`Listen`) and UDP `38412` are owned by the **agent's PID** (never the service's PID!), bound to `<tailnet-ip>` (or `127.0.0.1` if you set `ListenMode=loopback`), **never** `0.0.0.0`.
 - `host.log` shows (for this agent launch):
   - `agent.identity user=S-1-5-18 session=<S> console=<S> winsta=WinSta0 desktop=Default`
+  - `agent.desktop_gate on`
   - `files.user_context token=session`
   - `files.ledger_key=machine` (or `files.ledger_key=machine made=first`)
   - `sendto.pipe=on err=0`
@@ -359,7 +376,9 @@ Get-Content -LiteralPath $hostLog -Tail 20
 
 ---
 
-### Step 3.3 — Killing the Agent: Restarted with Backoff (`1 s -> 2 s -> 4 s`) and 60 s Reset
+### Step 3.3 — Killing the Agent: Restarted with Backoff (`1 s -> 2 s -> 4 s`) and 60 s Reset [Human Required]
+
+> **Human required:** Depends on the password configured interactively in Step 3.2 (once the password is set, the PowerShell script below runs unattended).
 
 Kill the running agent **three times in quick succession** (each before it has run 60 s) to verify exponential crash backoff (`1000`, `2000`, `4000` ms), then let the new agent run **> 60 seconds** and kill it once more to verify the backoff resets to `1000` ms:
 
@@ -437,7 +456,9 @@ Get-NetTCPConnection -LocalPort 38400 -State Listen -ErrorAction SilentlyContinu
 
 ---
 
-### Step 3.4 — Sign-Out to the Sign-In Screen (`logon=none`): No-User Agent Behaviour
+### Step 3.4 — Sign-Out to the Sign-In Screen (`logon=none`): No-User Agent Behaviour [Human Required]
+
+> **Human required:** Needs `<test-host>`'s console GUI (VM console) to sign out `<test-admin>` to the sign-in screen (and a viewer on `<viewer-machine>` if also verifying the sign-in screen desktop gate).
 
 First, record a log marker (line counts) and the current agent PID/session before signing out:
 
@@ -481,18 +502,21 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
   - `agent.started pid=<SignInAgentPid> session=<SignInSession> logon=none`
 - In `host.log` (for `<SignInAgentPid>` while at the sign-in screen):
   - `agent.identity user=S-1-5-18 session=<SignInSession> console=<SignInSession> winsta=WinSta0 desktop=Default`
+  - `agent.desktop_gate on`
   - `files.user_context token=none failed=no_user err=1008`
   - `files.ledger_key=run why=user_context`
   - `sendto.pipe=off reason=no_user`
-  - `listening control=tcp:<bind-ip>:38400 ...` (the agent still listens because a password is set; file transfers fail closed because `token=none`, Send to pipe is not created, and H7a cannot display the sign-in screen itself — that is H7b)
+  - `listening control=tcp:<bind-ip>:38400 ...` (the agent still listens because a password is set; file transfers fail closed because `token=none`, Send to pipe is not created, and the desktop gate pauses capture and drops viewer input on the `Winlogon` sign-in desktop — secure-desktop support is H7b/H7c). If a viewer connects while `<test-host>` is at the sign-in screen, `host.log` logs `desktop.gate input_desktop=Winlogon capture=paused input=dropped` and the viewer must **not** show the sign-in screen or click/type into it.
 
 **PASS / FAIL:**
-- **PASS:** On sign-out, the service logs `service.session_change ... logon=user->none`, ends the old agent (`agent.ended pid=<BeforeAgentPid> why=session_change gone`), and starts a new agent with `logon=none`; `host.log` logs `files.user_context token=none failed=no_user err=1008` and `sendto.pipe=off reason=no_user`, and the agent listens without crashing.
-- **FAIL:** Old agent is not ended (`still_running` or survives), no `logon=none` agent starts, `host.log` reports a user context or enables `sendto.pipe=on` at the sign-in screen, or the agent crashes.
+- **PASS:** On sign-out, the service logs `service.session_change ... logon=user->none`, ends the old agent (`agent.ended pid=<BeforeAgentPid> why=session_change gone`), and starts a new agent with `logon=none`; `host.log` logs `agent.desktop_gate on`, `files.user_context token=none failed=no_user err=1008`, and `sendto.pipe=off reason=no_user`; the agent listens without crashing; if a viewer connects at the sign-in screen, it cannot see or interact with the sign-in screen (`desktop.gate input_desktop=Winlogon capture=paused input=dropped`).
+- **FAIL:** Old agent is not ended (`still_running` or survives), no `logon=none` agent starts, `host.log` reports a user context or enables `sendto.pipe=on` at the sign-in screen, the agent crashes, or a viewer shows or can click/type into the sign-in screen.
 
 ---
 
-### Step 3.5 — Sign-In and User Switch at the Console (`<test-user>` <-> `<test-admin>`)
+### Step 3.5 — Sign-In and User Switch at the Console (`<test-user>` <-> `<test-admin>`) [Human Required]
+
+> **Human required:** Needs `<test-host>`'s console GUI (VM console) and both `<test-user>` and `<test-admin>` accounts to sign in and switch users at the console.
 
 1. From the sign-in screen (at the end of Step 3.4), sign in at the console as **`<test-user>`** (standard user account). Wait ~10 seconds on `<test-user>`'s desktop.
 2. Perform a **user switch** at the console (without signing `<test-user>` out): **Start -> Account -> `<test-admin>`** (or press `Ctrl+Alt+Del` -> **Switch user**) and sign in as **`<test-admin>`**.
@@ -592,7 +616,7 @@ Get-Content -LiteralPath $svcLog -Tail 10
 
 ---
 
-### Step 3.7 — Refused Host Options (`1`), Unsafe Install Folder (`2`), and Direct CLI Refusals (`64`)
+### Step 3.7 — Refused Host Options (`1`), Unsafe Install Folder (Refused at Install), and Direct CLI Refusals (`64`)
 
 > **Important:** Before running Step 3.7b, copy `service.log` and `host.log` from `%ProgramFiles%\JerisLinkHostDev` to your evidence folder (`C:\h7a-evidence\step3\`) because Step 3.7b runs `-Uninstall`, which deletes both logs!
 
@@ -653,8 +677,10 @@ foreach ($case in @(
     } | Format-List
 }
 
-# Read the reasons from the Application Event Log
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisLinkHost' } -MaxEvents 4 |
+# Read the reasons from the Application Event Log BEFORE any -Uninstall
+# (-Uninstall removes the JerisLinkHost event source; no -ErrorAction SilentlyContinue,
+#  so a missing event throws "No events were found").
+Get-WinEvent -LogName Application -MaxEvents 4 -FilterXPath "*[System[Provider[@Name='JerisLinkHost']]]" |
     Select-Object TimeCreated, Id, LevelDisplayName, @{n='EventText';e={($_.Properties | ForEach-Object Value) -join ' '}} |
     Format-List
 ```
@@ -665,78 +691,73 @@ Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisL
   - `ExitCode : 1066` (`ERROR_SERVICE_SPECIFIC_ERROR`)
   - `ServiceSpecificExitCode : 1`
   - `ServiceLogExists : False` (`service.log` is **not** created)
-- Application Event Log (`ProviderName = JerisLinkHost`, `Id = 1`, `Level = Error`):
+- Application Event Log (`ProviderName = JerisLinkHost`, `Id = 1`, `Level = Error`, read before any `-Uninstall`):
   - For `--bind 0.0.0.0`: `EventText` contains `JerisLinkHost service: not started: --bind must be a tailnet IPv4 on this PC (100.64.0.0/10), got 0.0.0.0`
   - For `--probe`: `EventText` contains `JerisLinkHost service: not started: --probe does not go with --service`
-  - *(Note: running `& $script -Status` while the service is stopped now also prints these last-hour `System` (`Service Control Manager`) and `Application` (`JerisLinkHost`) events directly.)*
+  - *(Note: `-Install` registers the `JerisLinkHost` event source and `-Uninstall` removes it, so always read events before `-Uninstall`; `$_.Properties` still returns the text afterward. Running `& $script -Status` while the service is stopped also prints these last-hour `System` (`Service Control Manager`) and `Application` (`JerisLinkHost`) events directly.)*
 
-#### Step 3.7c — Unsafe Install Folder (Writable by `Users`) -> Service Exit Code `2` (Win32 `1066`), Nothing Written There
+#### Step 3.7c — Unsafe Install Folder (Writable by `Users`) -> Refused at Install (No Service Registered)
+
+Do **not** register or start a service as `SYSTEM` from a Users-writable folder. On `a8c4d55`, `host-service-dev.ps1 -Install` runs `JerisLinkHost.exe --check-service-path` on the copy before `New-Service` and refuses the install outright:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $script = 'C:\h7a-test\host-service-dev.ps1'
 $srcExe = 'C:\h7a-test\JerisLinkHost.exe'
-$badDir = 'C:\h7a-unsafe'
+$badRoot = 'C:\h7a-unsafe'
+$badDir = Join-Path $badRoot 'JerisLinkHostDev'
 
+# Clean up the stopped service left by Step 3.7b before testing install-time refusal
 & $script -Uninstall | Out-Null
-Remove-Item -LiteralPath $badDir -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $badDir | Out-Null
-Copy-Item -LiteralPath $srcExe -Destination $badDir -Force
+Remove-Item -LiteralPath $badRoot -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $badRoot | Out-Null
 
-# Grant Built-in Users (S-1-5-32-545) Modify access to make the folder unsafe
-icacls.exe $badDir /grant '*S-1-5-32-545:(OI)(CI)M' /T /Q | Out-Null
+# /inheritance:r removes the Authenticated Users (S-1-5-11) Modify ACE inherited from C:\
+# so Users (S-1-5-32-545) is the first unsafe ACE reported.
+icacls.exe $badRoot /setowner '*S-1-5-32-544' /Q | Out-Null
+icacls.exe $badRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
 
-# Register service directly pointing at the unsafe folder
-New-Service -Name JerisLinkHost -BinaryPathName ('"' + (Join-Path $badDir 'JerisLinkHost.exe') + '" --service') -StartupType Manual | Out-Null
-
+$refused = ''
 try {
-    Start-Service -Name JerisLinkHost -ErrorAction Stop
+    & $script -Install -Exe $srcExe -Folder $badDir -NoStart
 } catch {
-    Write-Host "[unsafe-folder] Start-Service threw (expected): $($_.Exception.Message)"
+    $refused = $_.Exception.Message
 }
-Start-Sleep -Seconds 2
 
-$s = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
-$extraFiles = @(Get-ChildItem -LiteralPath $badDir -Force | Where-Object { $_.Name -ne 'JerisLinkHost.exe' })
 [pscustomobject]@{
-    State                   = $s.State
-    ExitCode                = $s.ExitCode
-    ServiceSpecificExitCode = $s.ServiceSpecificExitCode
-    ExtraFilesWritten       = $extraFiles.Count
+    RefusalMessage   = $refused
+    ServiceExists    = [bool](Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue)
+    ProcessExists    = [bool](Get-Process -Name JerisLinkHost -ErrorAction SilentlyContinue)
+    InstallDirExists = (Test-Path -LiteralPath $badDir)
 } | Format-List
 
-# Read the reason from the Application Event Log
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisLinkHost' } -MaxEvents 2 |
-    Select-Object TimeCreated, Id, LevelDisplayName, @{n='EventText';e={($_.Properties | ForEach-Object Value) -join ' '}} |
-    Format-List
-
-# Remove the unsafe test registration and folder
-& $script -Uninstall | Out-Null
-Remove-Item -LiteralPath $badDir -Recurse -Force
+# Remove the temporary unsafe parent folder
+Remove-Item -LiteralPath $badRoot -Recurse -Force
 ```
 
 **What to look for:**
-- `State : Stopped`
-- `ExitCode : 1066`
-- `ServiceSpecificExitCode : 2`
-- `ExtraFilesWritten : 0` (neither `service.log` nor `host.log` is written into `C:\h7a-unsafe`).
-- Application Event Log (`ProviderName = JerisLinkHost`, `Id = 1`, `Level = Error`):
-  - `EventText` contains `JerisLinkHost service: not started:`, `grant S-1-5-32-545`, and `Install it where only SYSTEM and Administrators may write (Program Files).` *(Event messages are now converted from UTF-8, so non-ASCII folder paths also render cleanly, and `& $script -Status` shows the last hour's `System`/`Application` events while the service is stopped.)*
+- `RefusalMessage` matches: `refused to install the JerisLinkHost service: service path unsafe: C:\h7a-unsafe: grant S-1-5-32-545` (followed by the access mask, `. Install it where only SYSTEM and Administrators may write (Program Files). (exit 2)`).
+- `ServiceExists : False` (`Get-Service JerisLinkHost` finds nothing).
+- `ProcessExists : False` (no `JerisLinkHost` process is running).
+- `InstallDirExists : False` (`C:\h7a-unsafe\JerisLinkHostDev` does not exist — the script deleted the copy and the empty folder it created).
+- **No Application Event Log entry is expected for Step 3.7c** (no service was registered or started as `SYSTEM`). The start-time refusal (`ServiceSpecificExitCode = 2` plus an Application Event Log entry, for a path made unsafe after installation) is covered by CI only.
 
-*(Reference: other service-specific exit codes are `3` = not running as LocalSystem and `4` = service setup failed; you do not need to trigger `3` or `4` manually.)*
+*(Reference: other service-specific exit codes are `2` = unsafe path at start, `3` = not running as LocalSystem, and `4` = service setup failed; you do not need to trigger `2`, `3`, or `4` manually.)*
 
 **PASS / FAIL (for Step 3.7 as a whole):**
 - **PASS:**
   - 3.7a: all 4 direct CLI calls exit `64`.
-  - 3.7b: both refused-option starts stop with `ExitCode = 1066`, `ServiceSpecificExitCode = 1`, `ServiceLogExists = False`, and write the refusal reason to the Application Event Log (`JerisLinkHost`, Event ID `1`).
-  - 3.7c: unsafe-folder start stops with `ExitCode = 1066`, `ServiceSpecificExitCode = 2`, `ExtraFilesWritten = 0`, and writes the ACL refusal reason (`grant S-1-5-32-545`) to the Application Event Log.
-- **FAIL:** Service stays `Running`, returns a different exit code, writes any file into the folder on refusal, or logs no Application Event Log entry.
+  - 3.7b: both refused-option starts stop with `ExitCode = 1066`, `ServiceSpecificExitCode = 1`, `ServiceLogExists = False`, and write the refusal reason to the Application Event Log (`JerisLinkHost`, Event ID `1`, verified before `-Uninstall`).
+  - 3.7c: `-Install` into `C:\h7a-unsafe\JerisLinkHostDev` throws a message matching `refused to install the JerisLinkHost service: service path unsafe: C:\h7a-unsafe: grant S-1-5-32-545`, `Get-Service JerisLinkHost` finds nothing, no `JerisLinkHost` process exists, and `C:\h7a-unsafe\JerisLinkHostDev` does not exist (no event expected).
+- **FAIL:** Service stays `Running` or returns a different exit code in 3.7b, logs no Application Event Log entry in 3.7b, writes any file into the folder on refusal, or in 3.7c registers a service, starts a process, leaves `C:\h7a-unsafe\JerisLinkHostDev`, or does not match the expected `grant S-1-5-32-545` refusal message.
 
 ---
 
-## 4. Interactive Viewer Checks in a Real Console Session (Observe and Record)
+## 4. Interactive Viewer Checks in a Real Console Session [Human Required]
 
-> **Important — Observe and Record (not strict PASS/FAIL):** CI runners have no interactive user at the console, so clipboard, WASAPI loopback audio, `SendInput`, DDA capture, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent have **not** been hand-tested yet. Treat Steps 4.1–4.7 as **Observe and Record**: note exactly what works, what fails, any error dialogs, and the matching `host.log` lines. (If the service or agent crashes unexpectedly during normal desktop use, record that clearly.)
+> **Human required (all of Section 4):** Needs `<test-host>`'s console GUI (VM console), the `<test-admin>` account, and a second Windows/macOS `<viewer-machine>` running the JerisLink viewer on the same tailnet.
+>
+> **Grading:** Steps `4.1–4.5` are **Observe and Record** (CI runners have no interactive user at the console, so clipboard, WASAPI loopback audio, `SendInput`, DDA capture, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent have not been hand-tested yet; record what works, what fails, any dialogs, and matching `host.log` lines). Steps `4.6` (UAC) and `4.7` (lock screen) are strict **PASS / FAIL** checks verifying the H7a normal-desktop gate.
 
 ### Preparation for Section 4
 
@@ -761,7 +782,7 @@ Get-NetTCPConnection -LocalPort 38400 -State Listen -ErrorAction SilentlyContinu
 
 ---
 
-### Step 4.1 — Picture (Video Capture from SYSTEM Agent) [Observe and Record]
+### Step 4.1 — Picture (Video Capture from SYSTEM Agent) [Human Required · Observe and Record]
 
 1. Observe the remote desktop shown in the viewer while moving a window on `<test-host>`.
 2. On `<test-host>`, inspect the capture and stats lines:
@@ -778,7 +799,7 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 ---
 
-### Step 4.2 — Input (Keyboard, Mouse, Cursor Shape, Task Manager) [Observe and Record]
+### Step 4.2 — Input (Keyboard, Mouse, Cursor Shape, Task Manager) [Human Required · Observe and Record]
 
 1. From `<viewer-machine>`:
    - Move the pointer across `<test-host>` and hover over text fields and window borders (check whether the cursor shape changes between arrow, I-beam, resize arrows).
@@ -797,7 +818,7 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 ---
 
-### Step 4.3 — Clipboard (UTF-8 Text, Both Directions) [Observe and Record]
+### Step 4.3 — Clipboard (UTF-8 Text, Both Directions) [Human Required · Observe and Record]
 
 1. **Viewer -> Host:** Copy plain text (e.g. `h7a-viewer-to-host`) on `<viewer-machine>`, focus Notepad on `<test-host>`, press `Ctrl+V`.
 2. **Host -> Viewer:** Type and copy different plain text (e.g. `h7a-host-to-viewer`) in Notepad on `<test-host>`, paste into an editor on `<viewer-machine>`.
@@ -814,7 +835,7 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 ---
 
-### Step 4.4 — Audio (WASAPI Loopback from SYSTEM Agent) [Observe and Record]
+### Step 4.4 — Audio (WASAPI Loopback from SYSTEM Agent) [Human Required · Observe and Record]
 
 1. Play a short system sound on `<test-host>` (in a PowerShell window on `<test-host>`):
 
@@ -837,7 +858,7 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 ---
 
-### Step 4.5 — File Transfer and Explorer `Send to` [Observe and Record]
+### Step 4.5 — File Transfer and Explorer `Send to` [Human Required · Observe and Record]
 
 Test all four file paths while `<test-admin>` (non-built-in local admin) is at the console:
 
@@ -867,7 +888,7 @@ Test all four file paths while `<test-admin>` (non-built-in local admin) is at t
      Write-Host "send-to exit: $LASTEXITCODE"
      Remove-Item Env:JERISLINK_SENDTO_QUIET -ErrorAction SilentlyContinue
      ```
-     *(On `3c25613`, the agent's protected pipe DACL grants access to both `SYSTEM` (`S-1-5-18`) and the console user's SID with owner `Administrators`, so non-elevated `<test-admin>` is expected to open the pipe and exit `0` when a viewer is connected — not `29` (`NotTrusted`). Exit codes `21`–`29` indicate refusal/failure, e.g. `21` = NotConnected, `29` = NotTrusted; record any non-zero exit as a finding.)*
+     *(On `a8c4d55`, the agent's protected pipe DACL grants `SYSTEM` (`S-1-5-18`) full access and grants the console user's SID client-only rights (`0x00120183`, not `GENERIC_ALL`) with owner `Administrators`, so non-elevated `<test-admin>` is still expected to open the pipe and exit `0` when a viewer is connected — not `29` (`NotTrusted`). Exit codes `21`–`29` indicate refusal/failure, e.g. `21` = NotConnected, `29` = NotTrusted; record any non-zero exit as a finding.)*
 5. Inspect file and Send to log lines in `host.log` (elevated PowerShell):
 
 ```powershell
@@ -883,49 +904,63 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 ---
 
-### Step 4.6 — UAC Prompt (Secure Desktop — Not Supported in H7a) [Observe and Record]
+### Step 4.6 — UAC Prompt (Desktop Gate — Blocked in H7a) [Human Required · PASS / FAIL]
 
-> **Expected in H7a:** Secure desktop capture and input are **H7b** (not in this build). The UAC prompt is **expected NOT to appear** in the viewer and cannot be clicked remotely.
+> **Expected in H7a (PASS / FAIL):** Secure desktop support belongs to **H7b/H7c** (not in this build). In H7a, the agent's desktop gate pauses capture and drops input while the input desktop is not `Default`. Showing the UAC prompt in the viewer, or letting viewer clicks/keystrokes reach UAC, is **FAIL**.
 
 1. While connected from `<viewer-machine>`, trigger a UAC prompt from `<test-admin>`'s non-elevated desktop (e.g., right-click **Command Prompt** -> **Run as administrator**, or run `Start-Process cmd -Verb RunAs` in a non-elevated PowerShell).
-2. Observe `<viewer-machine>` for ~5–10 seconds while the UAC prompt is open on `<test-host>` (try moving the mouse or clicking; do not expect a response).
+2. Observe `<viewer-machine>` for ~5–10 seconds while the UAC prompt is open on `<test-host>`, and try moving the mouse, clicking, and pressing keys in the viewer.
 3. On `<test-host>`'s **local / VM console**, dismiss the UAC prompt (click **No**).
-4. Observe whether the viewer picture and input recover automatically once back on the normal desktop.
+4. Confirm that viewer picture and input recover automatically once back on the normal desktop (`Default`).
 5. Check `host.log`:
 
 ```powershell
 Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
-    Select-String 'capture\.|gdi\.|input' | Select-Object -Last 20
+    Select-String 'desktop\.gate|capture\.|gdi\.|input' | Select-Object -Last 20
 ```
 
-**Record:**
-- What the viewer displayed during UAC (frozen frame, black screen, or other) and whether input reached UAC (expected: not shown, no input).
-- Relevant `capture.lost` / `capture.open FAIL` / `gdi.bitblt` lines from `host.log`.
-- Whether video and input recovered automatically after dismissing UAC locally, and roughly how many seconds recovery took.
+**What to look for:**
+- While UAC is open: viewer stays on the last normal-desktop picture (**frozen**; UAC prompt is **not** shown) and viewer mouse/keyboard input does **nothing**.
+- In `host.log`:
+  - `desktop.gate input_desktop=Winlogon capture=paused input=dropped`
+  - After dismissing UAC locally: `desktop.gate input_desktop=Default capture=on input=on`
+- After returning to `Default`: remote picture and input resume automatically.
+
+**PASS / FAIL:**
+- **PASS:** Viewer stays frozen on the last normal-desktop frame during UAC (never shows the UAC prompt), viewer input does nothing on UAC, `host.log` logs `desktop.gate input_desktop=Winlogon capture=paused input=dropped` followed by `desktop.gate input_desktop=Default capture=on input=on`, and picture and input recover automatically after dismissing UAC locally.
+- **FAIL:** Viewer shows the UAC prompt, viewer clicks or typing interact with the UAC prompt, `desktop.gate` lines are missing, or picture/input fails to recover after returning to `Default`.
 
 ---
 
-### Step 4.7 — Lock Screen (Secure Desktop — Not Supported in H7a) [Observe and Record]
+### Step 4.7 — Lock Screen (Desktop Gate — Blocked in H7a) [Human Required · PASS / FAIL]
 
-> **Expected in H7a:** Lock screen capture and input are **H7b** (not in this build). Also, `Win+L` sent from the viewer is ignored by Windows `SendInput` (known limitation).
+> **Expected in H7a (PASS / FAIL):** Secure desktop support belongs to **H7b/H7c** (not in this build). While locked, the agent's desktop gate pauses capture and drops viewer input. Showing the lock screen in the viewer, or letting viewer clicks/keystrokes reach it, is **FAIL**. Also, `Win+L` sent from the viewer is ignored by Windows `SendInput` (known limitation).
 
 1. While connected from `<viewer-machine>`, lock `<test-host>` locally on the VM console (press `Win+L`, or run `rundll32.exe user32.dll,LockWorkStation` in `<test-admin>`'s session).
-2. Observe `<viewer-machine>` for ~5–10 seconds while `<test-host>` is locked.
+2. Observe `<viewer-machine>` for ~5–10 seconds while `<test-host>` is locked, and try moving the mouse, clicking, and typing from the viewer.
 3. Unlock `<test-host>` locally on the VM console as `<test-admin>`.
-4. Observe whether the viewer picture and input recover cleanly, and check both logs:
+4. Confirm that viewer picture and input recover cleanly, and check both logs:
 
 ```powershell
 $dir = Join-Path $env:ProgramFiles 'JerisLinkHostDev'
 Write-Host '=== service.log (last 10 lines) ==='
 Get-Content -LiteralPath (Join-Path $dir 'service.log') -Tail 10
-Write-Host '=== host.log (last 20 lines) ==='
+Write-Host '=== host.log (desktop.gate + last 20 lines) ==='
+Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-String 'desktop\.gate' | Select-Object -Last 10
 Get-Content -LiteralPath (Join-Path $dir 'host.log') -Tail 20
 ```
 
-**Record:**
-- What the viewer displayed while locked (expected: not shown / frozen / black).
-- Whether `service.log` recorded `service.session_event type=lock` and `type=unlock` **without** ending/restarting the agent (same session and logon user).
-- Whether video and input recovered automatically after unlocking locally.
+**What to look for:**
+- While locked: viewer keeps the last normal-desktop picture (**frozen**; lock screen is **not** shown) and viewer input does **nothing**.
+- In `host.log`:
+  - `desktop.gate input_desktop=Winlogon capture=paused input=dropped`
+  - After unlocking locally: `desktop.gate input_desktop=Default capture=on input=on`
+- In `service.log`: `service.session_event type=lock` and `type=unlock` **without** ending/restarting the agent (same session and logon user).
+- After unlocking locally: picture and input recover automatically.
+
+**PASS / FAIL:**
+- **PASS:** Viewer stays frozen on the last normal-desktop frame while locked (never shows the lock screen), viewer input does nothing on the lock screen, `host.log` logs `desktop.gate input_desktop=Winlogon capture=paused input=dropped` followed by `desktop.gate input_desktop=Default capture=on input=on`, `service.log` logs `lock`/`unlock` without restarting the agent, and picture and input recover automatically after unlocking locally.
+- **FAIL:** Viewer shows the lock screen, viewer clicks or typing reach the lock screen, `desktop.gate` lines are missing, the agent crashes or restarts on lock/unlock, or picture/input fails to recover after unlocking.
 
 ---
 
@@ -955,8 +990,9 @@ Get-CimInstance Win32_OperatingSystem |
     Select-Object Caption, Version, BuildNumber, OSArchitecture |
     Format-List | Out-File -FilePath (Join-Path $evDir 'os-info.txt') -Encoding utf8
 
-# 3. Application Event Log entries for JerisLinkHost (refusal tests in Step 3.7)
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'JerisLinkHost' } -MaxEvents 20 -ErrorAction SilentlyContinue |
+# 3. Application Event Log entries for JerisLinkHost (refusal tests in Step 3.7b;
+#    run before Step 6.1 -Uninstall removes the event source; no SilentlyContinue)
+Get-WinEvent -LogName Application -MaxEvents 20 -FilterXPath "*[System[Provider[@Name='JerisLinkHost']]]" |
     Select-Object TimeCreated, Id, LevelDisplayName, @{n='EventText';e={($_.Properties | ForEach-Object Value) -join ' '}} |
     Format-List | Out-File -FilePath (Join-Path $evDir 'eventlog-application.txt') -Encoding utf8
 
@@ -967,10 +1003,10 @@ Get-ChildItem -LiteralPath $evDir -Recurse | Select-Object FullName, Length
 
 **Evidence checklist per section:**
 - **Step 1:** `JerisLinkHost.exe` SHA-256 hash, `os-info.txt`, `query-user.txt`.
-- **Step 2:** `sc-qc.txt`, `sc-queryex.txt`, `icacls.txt`, `step3\service.log` (`service.start`, `agent.started`), `step3\host.log` (`agent.identity`).
-- **Step 3:** `step3\service.log` (`agent.exit code=78 ... next_ms=30000`, crash backoff `1000`/`2000`/`4000`/reset `1000`, `service.session_change`, `agent.ended why=session_change gone`, `agent.ended why=service_stop gone`, `service.stopped`), `step3\host.log` (`auth.no_password`, `files.user_context token=session` vs `token=none failed=no_user err=1008`, `sendto.pipe=on` vs `off reason=no_user`, `listening`), and `eventlog-application.txt` (Step 3.7b exit `1` and Step 3.7c exit `2`).
-- **Step 4:** `service-final.log`, `host-final.log`, viewer observations, file owner outputs, and `--send-to` exit code.
-- **Step 6:** Console confirmation of uninstall and registry removal.
+- **Step 2:** `sc-qc.txt`, `sc-queryex.txt`, `icacls.txt`, `step3\service.log` (`service.start`, `agent.started`), `step3\host.log` (`agent.identity`, `agent.desktop_gate on`).
+- **Step 3:** `step3\service.log` (`agent.exit code=78 ... next_ms=30000`, crash backoff `1000`/`2000`/`4000`/reset `1000`, `service.session_change`, `agent.ended why=session_change gone`, `agent.ended why=service_stop gone`, `service.stopped`), `step3\host.log` (`auth.no_password`, `files.user_context token=session` vs `token=none failed=no_user err=1008`, `sendto.pipe=on` vs `off reason=no_user`, `listening`), `eventlog-application.txt` (Step 3.7b exit `1`), and Step 3.7c console output (install refusal message + no service/process/folder left; no event expected).
+- **Step 4:** `service-final.log`, `host-final.log` (including `desktop.gate` lines for Steps 4.6 and 4.7), viewer observations, file owner outputs, and `--send-to` exit code.
+- **Step 6:** Console confirmation of uninstall (including `removed the JerisLinkHost event source`) and registry removal.
 
 ### Results Table Template
 
@@ -980,7 +1016,7 @@ Copy and fill out this table when reporting test results:
 ## H7a Hand-Test Results
 
 - **Date:** YYYY-MM-DD
-- **PR / Commit SHA:** PR #102 (`3c25613`)
+- **PR / Commit SHA:** PR #102 (`a8c4d55`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
@@ -988,23 +1024,25 @@ Copy and fill out this table when reporting test results:
 
 ### Automated-Equivalents & Core Service Checks (PASS / FAIL)
 
-| Step | Check | Result (`PASS`/`FAIL`) | Key Evidence (PIDs, exit codes, log excerpts) |
-| --- | --- | --- | --- |
-| 1.1 | Prerequisites & clean state | | |
-| 1.2 | Build artifact & dev script unpacked | | |
-| 2.1 | `host-service-dev.ps1 -Install` & `-Status` | | |
-| 2.2 | Service (`LocalSystem`, Session 0), ACL, `agent.identity` | | |
-| 3.1 | No password -> exit `78`, 30 s retry, nothing listens | | |
-| 3.2 | With password -> SYSTEM agent in console session listens | | |
-| 3.3 | Kill agent -> backoff `1/2/4 s`, reset to `1 s` after `60 s` | | |
-| 3.4 | Sign-out -> sign-in screen (`logon=none`, `token=none`, `sendto.pipe=off`) | | |
-| 3.5 | Sign-in (`<test-user>`) & user switch (`<test-admin>`) -> agent replaced | | |
-| 3.6 | `Stop-Service` -> agent ends immediately, nothing listens | | |
-| 3.7a | Direct CLI refusals (`--service`, `--agent`) -> exit `64` | | |
-| 3.7b | Refused host options (`--bind 0.0.0.0`, `--probe`) -> exit `1` (`1066`), Event Log, no `service.log` | | |
-| 3.7c | Unsafe install folder -> exit `2` (`1066`), Event Log, nothing written there | | |
+| Step | Runner | Check | Result (`PASS`/`FAIL`) | Key Evidence (PIDs, exit codes, log excerpts) |
+| --- | --- | --- | --- | --- |
+| 1.1 | Bot | Prerequisites & clean state | | |
+| 1.2 | Bot | Build artifact & dev script unpacked | | |
+| 2.1 | Bot | `host-service-dev.ps1 -Install` (`service path ok:`) & `-Status` | | |
+| 2.2 | Bot | Service (`LocalSystem`, Session 0), ACL, `agent.identity`, `agent.desktop_gate on` | | |
+| 3.1 | Bot | No password -> exit `78`, 30 s retry, nothing listens | | |
+| 3.2 | Human | With password -> SYSTEM agent in console session listens | | |
+| 3.3 | Human | Kill agent -> backoff `1/2/4 s`, reset to `1 s` after `60 s` | | |
+| 3.4 | Human | Sign-out -> sign-in screen (`logon=none`, `token=none`, `sendto.pipe=off`, desktop gate) | | |
+| 3.5 | Human | Sign-in (`<test-user>`) & user switch (`<test-admin>`) -> agent replaced | | |
+| 3.6 | Bot | `Stop-Service` -> agent ends immediately, nothing listens | | |
+| 3.7a | Bot | Direct CLI refusals (`--service`, `--agent`) -> exit `64` | | |
+| 3.7b | Bot | Refused host options (`--bind 0.0.0.0`, `--probe`) -> exit `1` (`1066`), Event Log, no `service.log` | | |
+| 3.7c | Bot | Unsafe install folder -> refused at install (no service, no process, no folder left) | | |
+| 4.6 | Human | UAC prompt -> viewer frozen, input dropped, `desktop.gate` Winlogon/Default, auto-recovery | | |
+| 4.7 | Human | Lock screen -> viewer frozen, input dropped, `desktop.gate` Winlogon/Default, auto-recovery | | |
 
-### Interactive Viewer Checks (Observe and Record)
+### Interactive Viewer Checks (Human Required · Observe and Record)
 
 | Step | Item | Observed Behaviour | Log Excerpts / Notes |
 | --- | --- | --- | --- |
@@ -1013,14 +1051,12 @@ Copy and fill out this table when reporting test results:
 | 4.3 | Clipboard (text both directions) | | |
 | 4.4 | Audio (WASAPI loopback) | | |
 | 4.5 | File transfer (`Ctrl+V`, send/reveal, `Ctrl+C`, Explorer `Send to`) | | |
-| 4.6 | UAC prompt (expected in H7a: not shown; recovery after local dismiss) | | |
-| 4.7 | Lock screen (expected in H7a: not shown; recovery after local unlock) | | |
 
-### Cleanup (PASS / FAIL)
+### Cleanup (Bot-Runnable · PASS / FAIL)
 
 | Step | Check | Result (`PASS`/`FAIL`) | Notes |
 | --- | --- | --- | --- |
-| 6.1 | Service uninstalled & dev folder removed | | |
+| 6.1 | Service uninstalled, event source removed & dev folder removed | | |
 | 6.2 | Test password & registry config removed | | |
 ```
 
@@ -1043,12 +1079,12 @@ Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkHostDev')
 ```
 
 **What to look for:**
-- `-Uninstall` stops the service, waits for the service process itself to exit (up to 30 s; throws if it outlives the wait), deletes the `JerisLinkHost` service, resets inherited ACLs on `JerisLinkHost.exe`, `host.log`, and `service.log` before removing them, and deletes `%ProgramFiles%\JerisLinkHostDev`. It succeeds cleanly even if the service was still `Running` when invoked.
+- `-Uninstall` stops the service, waits for the service process itself to exit (up to 30 s; throws if it outlives the wait), deletes the `JerisLinkHost` service, prints `removed the JerisLinkHost event source` (removing `HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\JerisLinkHost`), resets inherited ACLs on `JerisLinkHost.exe`, `host.log`, and `service.log` before removing them, and deletes `%ProgramFiles%\JerisLinkHostDev`. It succeeds cleanly even if the service was still `Running` when invoked.
 - `Get-Service` and `Get-Process` return nothing.
 - `Test-Path` returns `False`.
 
 **PASS / FAIL:**
-- **PASS:** `-Uninstall` exits `0` without file-lock or ACL errors, service is deleted, no `JerisLinkHost` process runs, and `%ProgramFiles%\JerisLinkHostDev` is removed.
+- **PASS:** `-Uninstall` exits `0` without file-lock or ACL errors and prints `removed the JerisLinkHost event source`, service is deleted, no `JerisLinkHost` process runs, and `%ProgramFiles%\JerisLinkHostDev` is removed.
 - **FAIL:** `-Uninstall` throws (e.g., process still running after 30 s or delete failure), service still exists (close `services.msc` if open and retry), process still runs, or `%ProgramFiles%\JerisLinkHostDev` still contains service files.
 
 ---
