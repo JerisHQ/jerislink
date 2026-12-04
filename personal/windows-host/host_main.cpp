@@ -2827,6 +2827,9 @@ void videoLoop(State& st) {
                     pipe.reset();
                 }
                 enc.close();
+                // Review of #100 r2: capture kept to one output for this
+                // stream; the next starts again on the first output.
+                cap.newStream();
                 reopen = jlh::ReopenBackoff{};  // the next session opens capture at once
                 reopenAt = Clock::now();
             }

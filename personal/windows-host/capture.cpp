@@ -185,6 +185,30 @@ struct DxgiOutputs {
     }
 };
 
+// Where a GDI device's desktop sits and how big it is, as
+// EnumDisplaySettingsEx has it now (review of #100 r2): GDI on an output
+// other than the primary screen has no SM_CXSCREEN to watch, so acquire()
+// compares this with what it was at open. A rotation swaps the width and
+// height. False when the device has no current mode (gone).
+struct GdiOutputMode {
+    int x = 0, y = 0, w = 0, h = 0, orientation = 0;
+    bool operator==(const GdiOutputMode& o) const {
+        return x == o.x && y == o.y && w == o.w && h == o.h && orientation == o.orientation;
+    }
+};
+
+bool gdiOutputMode(const std::string& device, GdiOutputMode& out) {
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsExA(device.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) return false;
+    out.x = int(dm.dmPosition.x);
+    out.y = int(dm.dmPosition.y);
+    out.w = int(dm.dmPelsWidth);
+    out.h = int(dm.dmPelsHeight);
+    out.orientation = (dm.dmFields & DM_DISPLAYORIENTATION) ? int(dm.dmDisplayOrientation) : 0;
+    return true;
+}
+
 }  // namespace
 
 bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError) {
@@ -214,9 +238,13 @@ struct ScreenCapture::Impl {
     DdaGeometry geo;
     std::vector<uint8_t> turned;
     bool turnedValid = false;
-    // GDI: the primary screen
+    // GDI: the primary screen, or (review of #100 r2) the output DDA had,
+    // at its place on the virtual desktop; gdiDevice names that output
+    // ("" on the primary screen) and gdiMode is its mode at open.
     int w = 0, h = 0;
     int left = 0, top = 0;
+    std::string gdiDevice;
+    GdiOutputMode gdiMode;
     // GDI
     HDC screenDc = nullptr, memDc = nullptr;
     HBITMAP bitmap = nullptr;
@@ -240,6 +268,8 @@ DesktopRect ScreenCapture::desktopRect() const {
     return DesktopRect{impl_->left, impl_->top, impl_->w, impl_->h};
 }
 
+void ScreenCapture::newStream() { ddaOutput_.newStream(); }
+
 void ScreenCapture::close() {
     if (!impl_) return;
     if (impl_->mapped) impl_->ctx->Unmap(impl_->staging, 0);
@@ -261,14 +291,17 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     close();
     impl_ = new Impl;
     std::string ddaError;
+    // 2026-11-29: every adapter's outputs, then the one --capture-output
+    // names (the first when it names none, as before); once one was found,
+    // only that one, on the same monitor (OutputChoice). Read in Auto even
+    // when DDA is not tried (review of #100 r2): GDI then finds the output
+    // DDA had in them.
+    DxgiOutputs outs;
+    std::string outsError, displayConfigError;
+    if (mode != CaptureMode::Gdi) outsError = outs.enumerate(displayConfigError);
     if (mode == CaptureMode::Auto && !ddaUnusable_.empty()) ddaError = "dda.disabled " + ddaUnusable_;
     else if (mode != CaptureMode::Gdi) {
-        // 2026-11-29: every adapter's outputs, then the one --capture-output
-        // names (the first when it names none, as before); once one was
-        // found, only that one, on the same monitor (OutputChoice).
-        DxgiOutputs outs;
-        std::string displayConfigError;
-        ddaError = outs.enumerate(displayConfigError);
+        ddaError = outsError;
         int pick = -1;
         if (ddaError.empty() && (pick = ddaOutput_.pick(outs.entries)) < 0) {
             ddaError = ddaOutput_.missing(outs.entries);
@@ -323,6 +356,7 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
                                 DesktopRect{e.left, e.top, e.width, e.height});
                 impl_->description = head + " rotation=" + std::to_string(rotationDegrees(rot)) + tail;
                 impl_->backend = CaptureMode::Dda;
+                ddaOutput_.opened(e);  // review of #100 r2: the stream keeps to this output
                 ddaRecovery_.ddaOpened();
                 return true;
             }
@@ -334,21 +368,51 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             close();
             return false;
         }
-        // Review of #100: DDA worked before (a rotation's mode change still
-        // settling, say): the caller opens again, DDA first, rather than GDI
-        // on the primary screen, which nothing would leave.
-        if (ddaRecovery_.retryDda()) {
+    }
+    // Auto: what instead of DDA (autoFallback()). Review of #100: DDA worked
+    // before (a rotation's mode change still settling, say), so the caller
+    // opens again, DDA first. Review of #100 r2: then GDI on the output DDA
+    // had, or no capture while that output is not there, never another
+    // monitor; the primary screen only when DDA opened on none in this
+    // stream. --capture gdi: the primary screen, as before.
+    int gdiOutput = -1;
+    if (mode == CaptureMode::Auto) {
+        const AutoFallback fb = autoFallback(ddaRecovery_, ddaUnusable_.empty(), ddaOutput_, outs.entries);
+        switch (fb.kind) {
+        case AutoFallback::Kind::RetryDda:
             error = ddaError + " dda.retry=" + std::to_string(ddaRecovery_.failures()) + "/" +
                     std::to_string(DdaRecovery::kRetries);
             close();
             return false;
+        case AutoFallback::Kind::NoOutput:
+            error = ddaError + "; gdi.no_output pinned=" + ddaOutput_.pinText();
+            if (!outsError.empty() && outsError != ddaError) error += " " + outsError;
+            close();
+            return false;
+        case AutoFallback::Kind::GdiOutput: gdiOutput = fb.index; break;
+        case AutoFallback::Kind::GdiPrimary: break;
         }
     }
-    // GDI fallback: the primary screen.
-    impl_->left = 0;
-    impl_->top = 0;
-    impl_->w = GetSystemMetrics(SM_CXSCREEN);
-    impl_->h = GetSystemMetrics(SM_CYSCREEN);
+    if (gdiOutput >= 0) {
+        // The output's desktop, as the user sees it: GDI needs no turn.
+        const OutputEntry& e = outs.entries[size_t(gdiOutput)];
+        impl_->left = e.left;
+        impl_->top = e.top;
+        impl_->w = e.width;
+        impl_->h = e.height;
+        impl_->gdiDevice = e.device;
+        if (!gdiOutputMode(e.device, impl_->gdiMode)) {
+            error = ddaError + "; gdi.output_mode failed output=" + e.device;
+            close();
+            return false;
+        }
+    } else {
+        // The primary screen.
+        impl_->left = 0;
+        impl_->top = 0;
+        impl_->w = GetSystemMetrics(SM_CXSCREEN);
+        impl_->h = GetSystemMetrics(SM_CYSCREEN);
+    }
     impl_->screenDc = GetDC(nullptr);
     impl_->memDc = impl_->screenDc ? CreateCompatibleDC(impl_->screenDc) : nullptr;
     BITMAPINFO bi{};
@@ -372,7 +436,13 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
         close();
         return false;
     }
-    impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + "gdi primary" +
+    const std::string where =
+        impl_->gdiDevice.empty()
+            ? std::string("gdi primary")
+            : "gdi output=\"" + impl_->gdiDevice + "\" index=" + std::to_string(gdiOutput) + " rect=" +
+                  std::to_string(impl_->left) + "," + std::to_string(impl_->top) + " " + std::to_string(impl_->w) +
+                  "x" + std::to_string(impl_->h) + " pinned=" + ddaOutput_.pinText();
+    impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + where +
                          (gdiCaptureBlt_ ? " captureblt=on" : " captureblt=off");
     impl_->backend = CaptureMode::Gdi;
     if (mode == CaptureMode::Auto && ddaUnusable_.empty()) {
@@ -395,12 +465,26 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
             error = "gdi.dda_probe";
             return -1;
         }
-        if (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h) {
-            error = "gdi.size_changed";
-            return -1;
+        if (m.gdiDevice.empty()) {
+            if (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h) {
+                error = "gdi.size_changed";
+                return -1;
+            }
+        } else {
+            // Review of #100 r2: the output DDA had, moved, resized, turned
+            // or gone: the caller opens again (DDA first, the same output).
+            GdiOutputMode now;
+            if (!gdiOutputMode(m.gdiDevice, now)) {
+                error = "gdi.output_lost output=" + m.gdiDevice;
+                return -1;
+            }
+            if (!(now == m.gdiMode)) {
+                error = "gdi.output_changed output=" + m.gdiDevice;
+                return -1;
+            }
         }
         const uint64_t before = qpcTicks();
-        if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, 0, 0, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
+        if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, m.left, m.top, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
             error = "gdi.bitblt failed err=" + std::to_string(GetLastError());
             return -1;
         }

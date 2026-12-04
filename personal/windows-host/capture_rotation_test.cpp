@@ -29,11 +29,17 @@
 //    with) and the host's normToDesktop back to that desktop pixel;
 //  - Auto capture after a rotation (review of #100, item 4): a first DDA
 //    reopen that fails is retried on DDA, not swapped for GDI for good;
+//  - the output a stream keeps to (review of #100 r2, point 1), with the
+//    real OutputChoice and autoFallback(): on two monitors whose DXGI order
+//    swaps with a rotation the reopen takes the same monitor; while it is
+//    not listed capture waits, never another monitor; when DDA's retries run
+//    out GDI captures that monitor, at its place, not the primary screen;
+//    the pin is per stream (newStream()), --capture-output's for good;
 //  - a timing line: one turn of a 1920 x 1200 portrait panel and others.
 // Exit 0 when every check passes.
 
 #include "capture_rotation.hpp"
-#include "capture_output.hpp"  // ReopenBackoff, DdaRecovery
+#include "capture_output.hpp"  // ReopenBackoff, DdaRecovery, OutputChoice, autoFallback
 #include "color_convert.hpp"   // bgraToNv12: what the host encodes
 #include "host_protocol.hpp"   // DesktopRect, normToDesktop
 #include "../windows-client/cpu_frame.hpp"    // the viewer's CPU picture
@@ -607,31 +613,67 @@ static void testSameConnection() {
 }
 
 // What ScreenCapture::open(CaptureMode::Auto) chooses, with the real
-// DdaRecovery (capture.cpp makes the same three calls): DDA when
-// DuplicateOutput works; else, once DDA has worked, a failed open that the
-// caller retries, then GDI with a DDA probe now and then. acquire() on that
-// GDI fails once the probe is due.
+// OutputChoice, DdaRecovery and autoFallback() called as capture.cpp calls
+// them: OutputChoice::pick() on the outputs as DXGI lists them; when
+// DuplicateOutput works on that output, opened() and ddaOpened(); else
+// autoFallback(): a failed open that the caller retries, GDI on the output
+// the stream had (that output's place on the desktop), GDI on the primary
+// screen, or a failed open while that output is not there (review of #100
+// r2). acquire() on GDI fails once the DDA probe is due. Only what Windows
+// does is faked: the outputs DXGI lists, and whether DuplicateOutput works.
 struct FakeAutoCapture {
+    OutputChoice choice;
     DdaRecovery recovery;
+    std::vector<OutputEntry> outs = {
+        OutputEntry{"Fake adapter", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0x5a5a, {}}};
     std::string backend = "none";
+    std::string device;   // the output open; "primary": GDI on the primary screen
+    DesktopRect rect{};   // desktopRect()
     int duplicateFailures = 0;  // DuplicateOutput fails this many more times
     std::chrono::steady_clock::time_point now{};
-    int ddaOpens = 0, gdiOpens = 0, failedOpens = 0;
+    int ddaOpens = 0, gdiOpens = 0, failedOpens = 0, primaryOpens = 0;
+
+    static DesktopRect rectOf(const OutputEntry& e) { return DesktopRect{e.left, e.top, e.width, e.height}; }
 
     bool open(std::string& error) {
-        if (duplicateFailures == 0) {
-            backend = "dda";
-            recovery.ddaOpened();
-            ++ddaOpens;
-            return true;
+        const int pick = choice.pick(outs);
+        if (pick >= 0) {
+            if (duplicateFailures == 0) {
+                const OutputEntry& e = outs[size_t(pick)];
+                backend = "dda";
+                device = e.device;
+                rect = rectOf(e);
+                choice.opened(e);
+                recovery.ddaOpened();
+                ++ddaOpens;
+                return true;
+            }
+            --duplicateFailures;
         }
-        --duplicateFailures;
-        const std::string ddaError = "dda.duplicate E_ACCESSDENIED";
-        if (recovery.retryDda()) {
+        const std::string ddaError = pick < 0 ? choice.missing(outs) : "dda.duplicate E_ACCESSDENIED";
+        backend = "none";
+        device.clear();
+        rect = DesktopRect{};
+        const AutoFallback fb = autoFallback(recovery, true, choice, outs);
+        switch (fb.kind) {
+        case AutoFallback::Kind::RetryDda:
             error = ddaError + " dda.retry=" + std::to_string(recovery.failures());
-            backend = "none";
             ++failedOpens;
             return false;
+        case AutoFallback::Kind::NoOutput:
+            error = ddaError + "; gdi.no_output pinned=" + choice.pinText();
+            ++failedOpens;
+            return false;
+        case AutoFallback::Kind::GdiOutput:
+            device = outs[size_t(fb.index)].device;
+            rect = rectOf(outs[size_t(fb.index)]);
+            break;
+        case AutoFallback::Kind::GdiPrimary:
+            device = "primary";
+            for (const OutputEntry& e : outs)
+                if (e.left == 0 && e.top == 0) rect = DesktopRect{0, 0, e.width, e.height};
+            ++primaryOpens;
+            break;
         }
         backend = "gdi";
         recovery.gdiOpened(now);
@@ -647,6 +689,27 @@ struct FakeAutoCapture {
         return 1;
     }
 };
+
+static bool sameRect(const DesktopRect& a, const DesktopRect& b) {
+    return a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height;
+}
+
+// Two monitors on one adapter for the tests of review of #100 r2. A is the
+// one the stream starts on: DXGI lists it first, but it is not the primary
+// screen (B, at 0,0), so GDI on the primary screen is another monitor.
+namespace twoMonitors {
+const uint64_t kLuid = 0x5a5a;
+const std::string kGuid = "#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+const DisplayTarget mA{kLuid, 4352, "\\\\?\\DISPLAY#DEL41A2#5&1a2b&0&UID4352" + kGuid};
+const DisplayTarget mB{kLuid, 4353, "\\\\?\\DISPLAY#GSM5B7F#5&1a2b&0&UID4353" + kGuid};
+const DisplayTarget mOther{kLuid, 4352, "\\\\?\\DISPLAY#AUS27A1#5&1a2b&0&UID4352" + kGuid};  // A's connector
+const std::string kA = "\\\\.\\DISPLAY2", kB = "\\\\.\\DISPLAY1";
+// A landscape and portrait (a rotation swaps its desktop size; DXGI's
+// DesktopCoordinates are as the user sees it), B the primary screen.
+inline OutputEntry a(int w = 1920, int h = 1200) { return OutputEntry{"GPU", kA, true, 1920, 0, w, h, kLuid, {mA}}; }
+inline OutputEntry aPortrait() { return a(1200, 1920); }
+inline OutputEntry b() { return OutputEntry{"GPU", kB, true, 0, 0, 1920, 1080, kLuid, {mB}}; }
+}  // namespace twoMonitors
 
 // Review of #100, item 4: after a rotation the first DDA reopen fails for
 // a moment; Auto must open DDA again, not move to GDI on the primary screen
@@ -759,6 +822,184 @@ static void testDdaRetry() {
     }
 }
 
+// Review of #100 r2, point 1: a rotation on a dual-monitor desktop that
+// reorders DXGI's outputs. The stream started on A, listed first; after the
+// rotation DXGI lists B first (the old code opened B: matchOutput() with no
+// --capture-output takes index 0) and A, now portrait, second. The reopen
+// must take A again, in its new size, and the pointer rectangle with it.
+static void testOutputReorder() {
+    using namespace twoMonitors;
+    using namespace std::chrono;
+    FakeAutoCapture cap;
+    ReopenBackoff reopen;
+    std::string err;
+    cap.outs = {a(), b()};
+    CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+    CHECK(cap.choice.pinned() && cap.choice.pinText().find(kA + " luid=0x5a5a target=0x5a5a:4352") == 0);
+    CHECK(sameRect(cap.rect, DesktopRect{1920, 0, 1920, 1200}));
+    reopen.succeeded();
+
+    // Rotated: ACCESS_LOST, and DXGI lists the outputs the other way round.
+    cap.outs = {b(), aPortrait()};
+    CHECK(matchOutput(cap.outs, OutputSpec{}) == 0);  // what every reopen took before: B
+    cap.now += reopen.failed("dda.acquire hr=0x887a0026 (access_lost)");
+    CHECK(cap.open(err) && cap.backend == "dda");
+    CHECK(cap.device == kA && cap.device != kB);
+    CHECK(sameRect(cap.rect, DesktopRect{1920, 0, 1200, 1920}));
+    CHECK(cap.choice.pick(cap.outs) == 1);
+    reopen.succeeded();
+
+    // And back, the order swapped again: still A, landscape again.
+    cap.outs = {a(), b()};
+    cap.now += reopen.failed("dda.acquire hr=0x887a0026 (access_lost)");
+    CHECK(cap.open(err) && cap.device == kA && sameRect(cap.rect, DesktopRect{1920, 0, 1920, 1200}));
+    CHECK(cap.ddaOpens == 3 && cap.gdiOpens == 0 && cap.failedOpens == 0);
+
+    // Another output named \\.\DISPLAY2 on another adapter is not A.
+    OutputEntry otherAdapter = aPortrait();
+    otherAdapter.adapterLuid = 0x7777;
+    otherAdapter.targets = {DisplayTarget{0x7777, 4352, mA.monitor}};
+    CHECK(cap.choice.pick({b(), otherAdapter}) == -1);
+    // Nor A's source put on another monitor (same LUID, device and connector).
+    OutputEntry otherMonitor = a();
+    otherMonitor.targets = {mOther};
+    CHECK(cap.choice.pick({b(), otherMonitor}) == -1);
+    CHECK(cap.choice.missing({b(), otherMonitor}).find("dda.no_output want=first pinned=" + kA) == 0);
+}
+
+// Review of #100 r2, point 1: A is not listed for a while after the
+// rotation (removed, or listed late). Capture waits for it: DDA retries,
+// then failed opens (gdi.no_output), never B by DDA and never GDI on the
+// primary screen (B); once A is back the stream goes on with A.
+static void testOutputMissing() {
+    using namespace twoMonitors;
+    using namespace std::chrono;
+    FakeAutoCapture cap;
+    ReopenBackoff reopen;
+    std::string err = "dda.acquire hr=0x887a0026 (access_lost)";
+    cap.outs = {a(), b()};
+    CHECK(cap.open(err) && cap.device == kA);
+    reopen.succeeded();
+    cap.outs = {b()};
+    int failed = 0;
+    for (int i = 0; i < 40; ++i) {  // 40 reopens: over 30 s of 1 s waits
+        cap.now += reopen.failed(err);
+        CHECK(!cap.open(err));
+        CHECK(cap.backend == "none" && cap.device.empty());
+        ++failed;
+        if (i < DdaRecovery::kRetries) {
+            CHECK(err.find("dda.no_output want=first pinned=" + kA) == 0);
+            CHECK(err.find("dda.retry=" + std::to_string(i + 1)) != std::string::npos);
+        } else {
+            CHECK(err.find("gdi.no_output pinned=" + kA) != std::string::npos);
+        }
+    }
+    CHECK(failed == 40 && cap.ddaOpens == 1 && cap.gdiOpens == 0 && cap.primaryOpens == 0);
+    // A is back, portrait and listed last: the stream goes on with it.
+    cap.outs = {b(), aPortrait()};
+    cap.now += reopen.failed(err);
+    CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+    CHECK(sameRect(cap.rect, DesktopRect{1920, 0, 1200, 1920}));
+    CHECK(cap.recovery.failures() == 0);
+}
+
+// Review of #100 r2, point 1: DDA retries run out after the rotation (A is
+// listed, DuplicateOutput keeps failing). GDI then captures A, at A's place
+// and size, not the primary screen B; the DDA probe brings DDA back on A.
+static void testRetryExhaustionSameOutput() {
+    using namespace twoMonitors;
+    using namespace std::chrono;
+    FakeAutoCapture cap;
+    ReopenBackoff reopen;
+    std::string err;
+    cap.outs = {a(), b()};
+    CHECK(cap.open(err) && cap.device == kA);
+    reopen.succeeded();
+    cap.outs = {b(), aPortrait()};
+    cap.duplicateFailures = DdaRecovery::kRetries + 1;  // the retries, then the open that goes to GDI
+    err = "dda.acquire hr=0x887a0026 (access_lost)";
+    for (int i = 0; i < DdaRecovery::kRetries; ++i) {
+        cap.now += reopen.failed(err);
+        CHECK(!cap.open(err) && err.find("dda.duplicate") == 0);
+    }
+    cap.now += reopen.failed(err);
+    CHECK(cap.open(err) && cap.backend == "gdi");  // the old code: GDI on the primary screen
+    CHECK(cap.device == kA && cap.primaryOpens == 0);
+    CHECK(sameRect(cap.rect, DesktopRect{1920, 0, 1200, 1920}));
+    reopen.succeeded();
+    // A turned again while on GDI (capture.cpp: gdi.output_changed): GDI
+    // reopens on A, still not on B.
+    cap.outs = {a(), b()};
+    cap.duplicateFailures = 1;
+    cap.now += reopen.failed("gdi.output_changed output=" + kA);
+    CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA);
+    CHECK(sameRect(cap.rect, DesktopRect{1920, 0, 1920, 1200}));
+    reopen.succeeded();
+    // Gone while on GDI: no capture until it is back, then GDI on it again
+    // (DuplicateOutput still failing), then the probe brings DDA back.
+    cap.outs = {b()};
+    cap.now += reopen.failed("gdi.output_lost output=" + kA);
+    CHECK(!cap.open(err) && err.find("gdi.no_output pinned=" + kA) != std::string::npos);
+    cap.outs = {b(), a()};
+    cap.duplicateFailures = 1;
+    cap.now += reopen.failed(err);
+    CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA);
+    reopen.succeeded();
+    cap.now += cap.recovery.probeWait();
+    CHECK(cap.acquire(err) == -1 && err == "gdi.dda_probe");
+    cap.now += reopen.failed(err);
+    CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+    CHECK(cap.primaryOpens == 0);
+}
+
+// Review of #100 r2: what the pin is made of without --capture-output, and
+// how long it lasts.
+static void testOutputPinScope() {
+    using namespace twoMonitors;
+    // A VM's display: no monitor device path. Pinned by LUID and device
+    // name (the default must still stream there), so a reorder finds it
+    // and another output does not stand in for it.
+    {
+        OutputChoice c;
+        const OutputEntry v{"Microsoft Hyper-V Video", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0x1111,
+                            {DisplayTarget{0x1111, 1, ""}}};
+        const OutputEntry w{"Microsoft Hyper-V Video", "\\\\.\\DISPLAY2", true, 1920, 0, 1280, 1024, 0x1111, {}};
+        CHECK(c.pick({v, w}) == 0 && !c.pinned());
+        c.opened(v);
+        CHECK(c.pinned() && c.pinText() == "\\\\.\\DISPLAY1 luid=0x1111 target=any");
+        CHECK(c.pick({w, v}) == 1);
+        OutputEntry vNoTargets = v;
+        vNoTargets.targets.clear();  // the monitors could not be read this time
+        CHECK(c.pick({w, vNoTargets}) == 1);
+        CHECK(c.pick({w}) == -1);
+        CHECK(c.missing({w}).find("dda.no_output want=first pinned=\\\\.\\DISPLAY1 luid=0x1111 target=any have=") == 0);
+    }
+    // newStream(): the next stream starts on the first output as it is then.
+    {
+        FakeAutoCapture cap;
+        std::string err;
+        cap.outs = {a(), b()};
+        CHECK(cap.open(err) && cap.device == kA);
+        cap.outs = {b(), a()};
+        CHECK(cap.open(err) && cap.device == kA);  // same stream: A
+        cap.choice.newStream();
+        CHECK(!cap.choice.pinned());
+        CHECK(cap.open(err) && cap.device == kB);  // a new stream: the first output
+        CHECK(cap.choice.pinText().find(kB) == 0);
+    }
+    // --capture-output keeps its pin across streams, as before.
+    {
+        OutputChoice c;
+        OutputSpec spec;
+        CHECK(parseOutputSpec("1", spec));
+        c.set(spec);
+        CHECK(c.pick({b(), a()}) == 1 && c.pinned());
+        c.opened(b());  // only the default pins here
+        c.newStream();
+        CHECK(c.pinned() && c.pick({a(), b()}) == 0);
+    }
+}
+
 // DdaGeometry on its own: the first frame may differ from the mode (the
 // staging copy is remade), a later one may not.
 static void testGeometry() {
@@ -822,15 +1063,26 @@ static void bench() {
     }
 }
 
+// One line per test with its checks, for the CI log.
+static void run(const char* testName, void (*test)()) {
+    const int checks = gChecks, failures = gFailures;
+    test();
+    std::printf("%s %s: %d checks\n", gFailures == failures ? "PASS" : "FAIL", testName, gChecks - checks);
+}
+
 int main() {
-    testRotationFromDxgi();
-    testCorners();
-    testPixels();
-    testPointer();
-    testGeometry();
-    testMidSession();
-    testSameConnection();
-    testDdaRetry();
+    run("testRotationFromDxgi", testRotationFromDxgi);
+    run("testCorners", testCorners);
+    run("testPixels", testPixels);
+    run("testPointer", testPointer);
+    run("testGeometry", testGeometry);
+    run("testMidSession", testMidSession);
+    run("testSameConnection", testSameConnection);
+    run("testDdaRetry", testDdaRetry);
+    run("testOutputReorder", testOutputReorder);
+    run("testOutputMissing", testOutputMissing);
+    run("testRetryExhaustionSameOutput", testRetryExhaustionSameOutput);
+    run("testOutputPinScope", testOutputPinScope);
     bench();
     std::printf("%s: %d checks, %d failed\n", gFailures ? "FAIL" : "OK", gChecks, gFailures);
     return gFailures ? 1 : 0;

@@ -4,10 +4,13 @@
 // adapter that has one, or (2026-11-29, --capture-output with --capture dda)
 // the one named by index or device name; on a rotated output (#99) each
 // frame is turned to the desktop as the user sees it, the rotation read on
-// every open, never set by hand (capture_rotation.hpp). GDI BitBlt of the
-// primary screen
-// as the fallback (and with --capture gdi), for a desktop where duplication
-// is not available. Both hand back BGRA in CPU memory: H1 converts and
+// every open, never set by hand (capture_rotation.hpp). A stream keeps to
+// the output DDA opened first (review of #100 r2, OutputChoice): a reopen
+// after a rotation takes that output wherever DXGI lists it now, or waits
+// for it, never another one. GDI BitBlt as the fallback: of the primary
+// screen (and with --capture gdi) for a desktop where duplication is not
+// available, and of the output DDA had when DDA stops opening on it later
+// (autoFallback()). Both hand back BGRA in CPU memory: H1 converts and
 // encodes in software. Open, grab and close on one thread: ReleaseDC must be
 // called from the thread that called GetDC, and the D3D11 device is not
 // shared (the host's capture pipeline runs both on a thread of its own).
@@ -60,8 +63,14 @@ public:
     // the outputs there are; Auto then uses GDI, so the host lets
     // --capture-output go only with --capture dda. The first open that finds
     // a named output pins it: later opens take only that output
-    // (OutputChoice), until the next setDdaOutput().
+    // (OutputChoice), until the next setDdaOutput(). Without
+    // --capture-output the output DDA opens is pinned the same way until
+    // newStream().
     void setDdaOutput(const OutputSpec& spec) { ddaOutput_.set(spec); }
+    // A new stream (review of #100 r2; the host calls it when a stream goes
+    // idle, with capture closed): without --capture-output the next open
+    // takes the first output again, not the one the last stream had.
+    void newStream();
     // DDA (2026-11-29, review of #86): acquire() and repeat() wait for the
     // readback of a frame by polling, and give up (return 0) once *stop is
     // stopped. Null (the default): they poll until it is done. The capture
@@ -71,7 +80,8 @@ public:
     std::string describe() const; // adapter / output / DDA rotation, for the log
     // Where the captured monitor sits on the virtual desktop, in pixels (H2
     // places the pointer with it). Width and height follow the frames (on a
-    // rotated output: the turned frames, as the desktop is).
+    // rotated output: the turned frames, as the desktop is). GDI on the
+    // output DDA had: that output's place, not the primary screen's.
     DesktopRect desktopRect() const;
 
     // 1: a new frame; 0: nothing changed within timeoutMs (or stopped, see
@@ -79,7 +89,9 @@ public:
     // desktop switch; a rotation or another mode change is one of them, and
     // DDA's frame changing size after the first is lost the same way). GDI
     // that Auto opened after DDA had worked also returns -1 (gdi.dda_probe)
-    // when DDA is due to be tried again (DdaRecovery).
+    // when DDA is due to be tried again (DdaRecovery), and on the output DDA
+    // had once that output moves, changes mode or goes (gdi.output_changed,
+    // gdi.output_lost).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,

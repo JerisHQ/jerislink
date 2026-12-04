@@ -7,8 +7,9 @@
 // (Parsec VDD, a second adapter's output \\.\DISPLAY2) is composed at about
 // 57, and duplication read it at 55 fps, 1.8 ms a frame. --capture-output
 // names the output to duplicate, and capture keeps to that output, and to
-// the monitor it was shown on, after that (OutputChoice). Portable:
-// host_test.cpp checks it on any platform.
+// the monitor it was shown on, after that (OutputChoice); without it, to
+// the output DDA first opened in the stream (review of #100 r2). Portable:
+// host_test.cpp and capture_rotation_test.cpp check it on any platform.
 #pragma once
 
 #include <algorithm>
@@ -209,12 +210,14 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
     return s;
 }
 
-// --capture-output across reopens (2026-11-29, review of #86). The output
-// it names is looked up by index or name once, on the first open that finds
-// it, and pinned: from then on capture opens only that output, known by its
-// GDI device name on an adapter with the same LUID, wherever DXGI lists it
-// now, and fails with dda.no_output while it is not there (the caller waits
-// and tries again). Before, every reopen looked the index up again: with
+// The output capture keeps to across reopens.
+//
+// --capture-output (2026-11-29, review of #86): the output it names is
+// looked up by index or name once, on the first open that finds it, and
+// pinned: from then on capture opens only that output, known by its GDI
+// device name on an adapter with the same LUID, wherever DXGI lists it now,
+// and fails with dda.no_output while it is not there (the caller waits and
+// tries again). Before, every reopen looked the index up again: with
 // --capture-output 1, once \\.\DISPLAY2 was removed the next output
 // (\\.\DISPLAY3) took index 1 and was streamed instead, and the pointer
 // followed it.
@@ -228,44 +231,73 @@ inline std::string describeOutputs(const std::vector<OutputEntry>& outs) {
 // of #86 r3 and r4), and opened again only while it is shown on exactly
 // that one; on none, on another, on more than one (cloned), or on a target
 // that does not say which monitor is on it, the open fails with
-// dda.no_output and the caller waits and tries again. The pin lasts until
-// set() (the host sets it once, so until the host exits). Without
-// --capture-output nothing is pinned and nothing is checked: every open
-// takes the first output, as before. One thread at a time.
+// dda.no_output and the caller waits and tries again. That pin lasts until
+// set() (the host sets it once, so until the host exits).
+//
+// Without --capture-output (review of #100 r2): the first open takes the
+// first output, as before, and the output DDA opened is pinned (opened())
+// for the rest of the stream. Before, every reopen took whatever output DXGI
+// listed first: after a rotation, which loses the duplication, DXGI can
+// list the outputs in another order, or the rotated one late, and the
+// stream went on with another monitor. Now a reopen takes only the pinned
+// output, wherever it is listed, and fails with dda.no_output while it is
+// not there; Auto's GDI fallback captures that output too (autoFallback()),
+// never the primary screen in its place. The pin is the adapter LUID and
+// the GDI device name, and the monitor as above when the output was shown
+// on exactly one that its target identifies; when it was not (a VM's
+// display with no monitor device path, a cloned output, the monitors not
+// read), the LUID and device name only: the default must still stream
+// there, where --capture-output would refuse. HMONITOR is not part of it:
+// it is a handle Windows may give out again after a display change, not a
+// name for the monitor. newStream() forgets this pin, so the next viewer's
+// stream starts again on the first output as it is then. One thread at a
+// time.
 class OutputChoice {
 public:
     void set(const OutputSpec& spec) {
         spec_ = spec;
-        pinned_ = false;
-        device_.clear();
-        luid_ = 0;
-        target_ = DisplayTarget{};
+        unpin();
     }
     const OutputSpec& spec() const { return spec_; }
     bool pinned() const { return pinned_; }
 
-    // The position in `outs` to open, or -1. Pins the output the spec
-    // names the first time it is there on one monitor that is known.
+    // A new stream (review of #100 r2): without --capture-output, the next
+    // open takes the first output again. A named output stays pinned.
+    void newStream() {
+        if (spec_.kind == OutputSpec::Kind::First) unpin();
+    }
+
+    // The position in `outs` to open, or -1. Pins the output a
+    // --capture-output spec names the first time it is there on one monitor
+    // that is known. Once pinned: find().
     int pick(const std::vector<OutputEntry>& outs) {
-        if (!pinned_) {
-            const int i = matchOutput(outs, spec_);
-            if (i < 0 || spec_.kind == OutputSpec::Kind::First) return i;
-            const OutputEntry& e = outs[size_t(i)];
-            // Which monitor is not clear: the next open looks again.
-            if (e.targets.size() != 1 || !identifiesMonitor(e.targets[0])) return -1;
-            pinned_ = true;
-            device_ = upperAscii(e.device);
-            luid_ = e.adapterLuid;
-            target_ = e.targets[0];
-            return i;
-        }
+        if (pinned_) return find(outs);
+        const int i = matchOutput(outs, spec_);
+        if (i < 0 || spec_.kind == OutputSpec::Kind::First) return i;  // First: pinned by opened()
+        const OutputEntry& e = outs[size_t(i)];
+        // Which monitor is not clear: the next open looks again.
+        if (e.targets.size() != 1 || !identifiesMonitor(e.targets[0])) return -1;
+        pin(e, true);
+        return i;
+    }
+
+    // DDA opened `e` (review of #100 r2): without --capture-output, the
+    // stream keeps to it from now on.
+    void opened(const OutputEntry& e) {
+        if (pinned_ || spec_.kind != OutputSpec::Kind::First) return;
+        pin(e, e.targets.size() == 1 && identifiesMonitor(e.targets[0]));
+    }
+
+    // Where the pinned output is in `outs` now, or -1: not pinned, or not
+    // there as it was pinned.
+    int find(const std::vector<OutputEntry>& outs) const {
+        if (!pinned_) return -1;
         for (size_t i = 0; i < outs.size(); ++i) {
             const OutputEntry& e = outs[i];
+            if (e.adapterLuid != luid_ || upperAscii(e.device) != device_) continue;
             // sameTarget() is false for a target that does not say which
             // monitor is on it, as well as for another monitor.
-            if (e.adapterLuid == luid_ && upperAscii(e.device) == device_ && e.targets.size() == 1 &&
-                sameTarget(e.targets[0], target_))
-                return int(i);
+            if (!monitorPinned_ || (e.targets.size() == 1 && sameTarget(e.targets[0], target_))) return int(i);
         }
         return -1;
     }
@@ -274,9 +306,10 @@ public:
     // when the output the spec names is there but on N monitors, not one,
     // and targets=1 target_identity=none when on one whose target does not
     // say which monitor it is. After it, have= shows each target as it is
-    // now (target_identity=none on such a target).
+    // now (target_identity=none on such a target). First: "dda.no_output"
+    // when there is no output at all, with pinned= once one was opened.
     std::string missing(const std::vector<OutputEntry>& outs) const {
-        if (spec_.kind == OutputSpec::Kind::First) return "dda.no_output";
+        if (spec_.kind == OutputSpec::Kind::First && !pinned_) return "dda.no_output";
         std::string s = "dda.no_output want=" + outputSpecText(spec_);
         if (pinned_) s += " pinned=" + pinText();
         else if (const int i = matchOutput(outs, spec_); i >= 0) {
@@ -288,16 +321,34 @@ public:
     }
 
     // \\.\DISPLAY2 luid=0x1a2b target=0x1a2b:4357 monitor="\\?\DISPLAY#..."
-    // edid=none, or "" while nothing is pinned.
+    // edid=none; target=any when the monitor is not part of the pin (First,
+    // see above); "" while nothing is pinned.
     std::string pinText() const {
-        return pinned_ ? device_ + " luid=" + luidText(luid_) + " target=" + targetText(target_) : std::string();
+        if (!pinned_) return std::string();
+        return device_ + " luid=" + luidText(luid_) + " target=" + (monitorPinned_ ? targetText(target_) : "any");
     }
 
 private:
+    void pin(const OutputEntry& e, bool withMonitor) {
+        pinned_ = true;
+        device_ = upperAscii(e.device);
+        luid_ = e.adapterLuid;
+        monitorPinned_ = withMonitor;
+        target_ = withMonitor ? e.targets[0] : DisplayTarget{};
+    }
+    void unpin() {
+        pinned_ = false;
+        device_.clear();
+        luid_ = 0;
+        monitorPinned_ = false;
+        target_ = DisplayTarget{};
+    }
+
     OutputSpec spec_;
     bool pinned_ = false;
     std::string device_;  // upper case
     uint64_t luid_ = 0;
+    bool monitorPinned_ = false;  // target_ is part of the pin (always with --capture-output)
     DisplayTarget target_;
 };
 
@@ -365,11 +416,13 @@ private:
 // Auto capture once DDA has opened (review of #100): what a later DDA open
 // that fails does. Right after a mode change (a rotation among them)
 // DuplicateOutput can fail for a moment (E_ACCESSDENIED, DXGI_ERROR_UNSUPPORTED,
-// the output not listed yet), and GDI sees only the primary screen, which
-// may be another monitor than the one DDA had. So the open fails instead
-// (retryDda(): the caller opens again after its ReopenBackoff wait, DDA
-// first), kRetries times in a row (100 + 200 + 400 + 800 + 1000 ms of
-// waits); only then does Auto open GDI. On that GDI a DDA probe is due
+// the output not listed yet), and GDI, the slower capture, would then stay
+// until a probe (before review of #100 r2 it also took the primary screen,
+// which may be another monitor than the one DDA had). So the open fails
+// instead (retryDda(): the caller opens again after its ReopenBackoff wait,
+// DDA first), kRetries times in a row (100 + 200 + 400 + 800 + 1000 ms of
+// waits); only then does Auto open GDI, on the output DDA had
+// (autoFallback()). On that GDI a DDA probe is due
 // kFirstProbe after the GDI open, twice as long after each later one (at
 // most kMaxProbe): acquire() then reports an error, so the caller opens
 // again and DDA is tried first. DDA opening ends all of it. Before DDA
@@ -417,5 +470,28 @@ private:
     std::chrono::milliseconds probeWait_{0};
     std::optional<std::chrono::steady_clock::time_point> probeAt_;
 };
+
+// What Auto opens when DDA did not open (review of #100 r2): the open
+// fails so the caller tries DDA again (DdaRecovery::retryDda(); not when
+// DDA is unusable), or GDI. GDI captures the output the stream had when one
+// is pinned (OutputChoice), at its place on the desktop, and the primary
+// screen only when none is: DDA never opened (a VM, a session with no
+// duplication), or it opened on none in this stream yet. When the pinned
+// output is not there the open fails too (gdi.no_output): the caller waits
+// and tries again, DDA first, and capture never moves to another monitor.
+struct AutoFallback {
+    enum class Kind { RetryDda, GdiPrimary, GdiOutput, NoOutput };
+    Kind kind = Kind::GdiPrimary;
+    int index = -1;  // GdiOutput: the position in outs
+};
+
+inline AutoFallback autoFallback(DdaRecovery& recovery, bool ddaUsable, const OutputChoice& choice,
+                                 const std::vector<OutputEntry>& outs) {
+    if (ddaUsable && recovery.retryDda()) return {AutoFallback::Kind::RetryDda, -1};
+    if (!choice.pinned()) return {AutoFallback::Kind::GdiPrimary, -1};
+    const int i = choice.find(outs);
+    if (i < 0) return {AutoFallback::Kind::NoOutput, -1};
+    return {AutoFallback::Kind::GdiOutput, i};
+}
 
 }  // namespace jlh
