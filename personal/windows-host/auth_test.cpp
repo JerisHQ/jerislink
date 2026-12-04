@@ -1682,6 +1682,516 @@ static void testHandshakePlaces(const Vector& v) {
     if (gFailures) h.dump();
 }
 
+// Pre-auth fuzz of the handshake decoder and first frame: fixed-seed
+// pure decoder / header-classification sweeps plus mutated first frames
+// sent over loopback through HostRig.
+static void testPreAuthFuzz(const Vector& v) {
+    constexpr uint32_t kSeed = 0x4A4C0001u;
+    std::mt19937 rng(kSeed);
+    const int64_t tStart = monoMs();
+
+    auto randByte = [&]() -> uint8_t { return uint8_t(rng() & 0xFFu); };
+    auto randBytes = [&](size_t n) -> Bytes {
+        Bytes b(n);
+        for (size_t i = 0; i < n; ++i) b[i] = randByte();
+        return b;
+    };
+    auto mrc1Header = [](uint8_t type, uint16_t len) -> Bytes {
+        return Bytes{'M', 'R', 'C', '1', 1, type, uint8_t(len >> 8), uint8_t(len & 0xFFu)};
+    };
+
+    // Mirrors AuthConn::authenticate()'s 8-byte first-header classification.
+    enum class HeaderKind { Legacy, BadHeader, BadResponse, ResponseBody };
+    auto classifyHeader = [](const uint8_t hdr[8]) -> HeaderKind {
+        const uint8_t type = hdr[5];
+        const size_t len = size_t(uint16_t(hdr[6]) << 8 | hdr[7]);
+        const bool isMrc1 = hdr[0] == 'M' && hdr[1] == 'R' && hdr[2] == 'C' && hdr[3] == '1' && hdr[4] == 1;
+        if (isMrc1 && type != kMsgResponse && isLegacyFirstHeader(type, len)) return HeaderKind::Legacy;
+        if (!isMrc1 || type != kMsgResponse) return HeaderKind::BadHeader;
+        if (len != kResponseBytes && len != kResumeResponseBytes) return HeaderKind::BadResponse;
+        return HeaderKind::ResponseBody;
+    };
+
+    // ---- Layer 1: pure decoder and first-header classification ----
+
+    CHECK(!decodeResponse(nullptr, 0));
+    bool decodeAllOk = true;
+    for (size_t len = 0; len <= 300; ++len) {
+        for (int trial = 0; trial < 8; ++trial) {
+            const Bytes buf = randBytes(len);
+            const auto dec = decodeResponse(buf.data(), buf.size());
+            if (len != kResponseBytes && len != kResumeResponseBytes) {
+                if (dec.has_value()) decodeAllOk = false;
+            } else {
+                if (!dec.has_value()) {
+                    decodeAllOk = false;
+                } else {
+                    const bool expectResume = (len == kResumeResponseBytes);
+                    bool macIsZero = true;
+                    for (size_t j = 0; j < kMacBytes; ++j)
+                        if (buf[kNonceBytes + j] != 0) macIsZero = false;
+                    if (dec->hasResume != expectResume ||
+                        std::memcmp(dec->clientNonce.data(), buf.data(), kNonceBytes) != 0 ||
+                        std::memcmp(dec->mac.data(), buf.data() + kNonceBytes, kMacBytes) != 0 ||
+                        dec->zeroMac() != macIsZero) {
+                        decodeAllOk = false;
+                    }
+                    if (expectResume && std::memcmp(dec->resume.data(), buf.data() + kResponseBytes, kSessionIdBytes) != 0) {
+                        decodeAllOk = false;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(decodeAllOk);
+
+    // Explicit zero-MAC and single-bit non-zero-MAC boundaries for 64 and 72 bytes.
+    for (size_t len : {kResponseBytes, kResumeResponseBytes}) {
+        Bytes buf = randBytes(len);
+        std::memset(buf.data() + kNonceBytes, 0, kMacBytes);
+        const auto z = decodeResponse(buf.data(), buf.size());
+        CHECK(z && z->zeroMac() && z->hasResume == (len == kResumeResponseBytes));
+        buf[kNonceBytes + (rng() % kMacBytes)] = uint8_t(1u << (rng() % 8));
+        const auto nz = decodeResponse(buf.data(), buf.size());
+        CHECK(nz && !nz->zeroMac());
+    }
+
+    // Legacy first-header predicate: stability and exact match across all types and random lengths.
+    auto expectedLegacy = [](uint8_t type, size_t len) -> bool {
+        switch (type) {
+        case 0x01: return len == 4;
+        case 0x10: return len == 3;
+        case 0x20: case 0x22: case 0x23: case 0x24: return len == 4;
+        case 0x21: return len == 2;
+        case 0x25: return len == 3;
+        case 0x30: return len == 0;
+        case 0x40: return len == 6;
+        case 0x50: return len == 3;
+        case 0x60: return len == 0;
+        default: return false;
+        }
+    };
+    bool legacyOk = true;
+    for (int t = 0; t < 256; ++t) {
+        const uint8_t type = uint8_t(t);
+        for (size_t len = 0; len <= 16; ++len) {
+            const bool a = isLegacyFirstHeader(type, len);
+            const bool b = isLegacyFirstHeader(type, len);
+            if (a != b || a != expectedLegacy(type, len)) legacyOk = false;
+        }
+        if (isLegacyFirstHeader(type, kResponseBytes) || isLegacyFirstHeader(type, kResumeResponseBytes) ||
+            isLegacyFirstHeader(type, 0xFFFFu)) {
+            legacyOk = false;
+        }
+    }
+    for (int i = 0; i < 2000; ++i) {
+        const uint8_t type = randByte();
+        const size_t len = (i % 5 == 0) ? size_t(rng() % 16) : size_t(rng());
+        const bool a = isLegacyFirstHeader(type, len);
+        const bool b = isLegacyFirstHeader(type, len);
+        if (a != b || a != expectedLegacy(type, len)) legacyOk = false;
+        if (type == kMsgResponse && a) legacyOk = false;
+    }
+    CHECK(legacyOk);
+
+    // 8-byte header classification stability on random and MRC1-prefixed headers.
+    bool classifyOk = true;
+    for (int i = 0; i < 1000; ++i) {
+        uint8_t hdr[8];
+        if (i % 2 == 0) {
+            for (int j = 0; j < 8; ++j) hdr[j] = randByte();
+        } else {
+            hdr[0] = 'M'; hdr[1] = 'R'; hdr[2] = 'C'; hdr[3] = '1'; hdr[4] = 1;
+            hdr[5] = (i % 4 == 1) ? kMsgResponse : randByte();
+            hdr[6] = randByte();
+            hdr[7] = randByte();
+        }
+        const HeaderKind k1 = classifyHeader(hdr);
+        const HeaderKind k2 = classifyHeader(hdr);
+        if (k1 != k2) classifyOk = false;
+        const size_t len = size_t(uint16_t(hdr[6]) << 8 | hdr[7]);
+        const bool isMrc1 = hdr[0] == 'M' && hdr[1] == 'R' && hdr[2] == 'C' && hdr[3] == '1' && hdr[4] == 1;
+        const bool wantBody = isMrc1 && hdr[5] == kMsgResponse && (len == kResponseBytes || len == kResumeResponseBytes);
+        if ((k1 == HeaderKind::ResponseBody) != wantBody) classifyOk = false;
+    }
+    CHECK(classifyOk);
+
+    // ---- Layer 2: mutated first frames over loopback through HostRig ----
+
+    struct SocketHarness {
+        const Vector& vec;
+        std::unique_ptr<HostRig> rig;
+        int expectedServed = 0;
+        int totalCases = 0;
+
+        explicit SocketHarness(const Vector& vecIn) : vec(vecIn) { reset(); }
+        void reset() {
+            rig = std::make_unique<HostRig>(vec);
+            rig->env.authTimeoutMs = 1500;
+            rig->env.noticeLingerMs = 200;
+            expectedServed = 0;
+        }
+        // Keep each rig below the 5-failure lockout threshold so every case
+        // hits the intended parser / MAC branch rather than guard lockout.
+        void prepare() {
+            if (rig->guard.failures("127.0.0.1") >= AuthGuard::kFailuresPerStage - 1 || expectedServed >= 16) reset();
+        }
+    };
+
+    SocketHarness sh(v);
+
+    auto runCase = [&](const Bytes& wire, const char* expectedFailReason, bool expectOldViewer, bool expectProbe,
+                       bool oneByteAtATime = false, bool pauseBetweenBytes = false) {
+        sh.prepare();
+        HostRig& h = *sh.rig;
+        const uint64_t failBefore = h.counters.failures.load();
+        const uint64_t oldBefore = h.counters.oldViewers.load();
+        const uint64_t probeBefore = h.counters.probes.load();
+        const std::string failPrefix = expectedFailReason
+                                           ? std::string("auth.fail peer=127.0.0.1 chan=unknown reason=") + expectedFailReason
+                                           : std::string();
+        const int failLinesBefore = failPrefix.empty() ? 0 : h.count(failPrefix);
+
+        h.serveNext();
+        uint8_t replyType = 0;
+        Bytes replyPayload;
+        bool gotReply = false;
+        {
+            Viewer vw;
+            const bool ready = vw.open(h.port) && vw.readChallenge();
+            CHECK(ready);
+            if (ready) {
+                if (oneByteAtATime) {
+                    int nodelay = 1;
+                    setsockopt(vw.s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+                    for (size_t i = 0; i < wire.size(); ++i) {
+                        const long sent = rawSend(vw.s, &wire[i], 1);
+                        if (sent <= 0) break;
+                        if (pauseBetweenBytes) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        else std::this_thread::yield();
+                    }
+                } else if (!wire.empty()) {
+                    (void)sendAllBlocking(vw.s, wire);
+                }
+                shutdownWrite(vw.s);
+                if (readFrame(vw.s, replyType, replyPayload) == 1) gotReply = true;
+                uint8_t drain[256];
+                while (rawRecv(vw.s, drain, sizeof(drain)) > 0) {
+                }
+            }
+        }
+        ++sh.expectedServed;
+        ++sh.totalCases;
+        for (int y = 0; y < 100 && h.served.load() < sh.expectedServed; ++y) std::this_thread::yield();
+        h.waitServed(sh.expectedServed);
+
+        CHECK(h.served.load() == sh.expectedServed);
+        CHECK(!h.saw("auth.ok"));
+        CHECK(!h.broker.current());
+        CHECK(!h.saw("auth.locked") && !h.saw("auth.global_locked") && !h.saw("auth.blocked"));
+        if (gotReply && replyType == kMsgResult && !replyPayload.empty()) {
+            CHECK(replyPayload[0] != uint8_t(Status::Ok));
+        }
+
+        if (expectedFailReason) {
+            CHECK(h.counters.failures.load() == failBefore + 1);
+            CHECK(h.count(failPrefix) == failLinesBefore + 1);
+            CHECK(gotReply && replyType == kMsgResult && replyPayload.size() == 2 &&
+                  replyPayload[0] == uint8_t(Status::Fail));
+        } else if (expectOldViewer) {
+            CHECK(h.counters.oldViewers.load() == oldBefore + 1);
+            CHECK(h.counters.failures.load() == failBefore);
+            CHECK(gotReply && replyType == kMsgResult && replyPayload == Bytes{uint8_t(Status::AuthRequired)});
+        } else if (expectProbe) {
+            CHECK(h.counters.probes.load() == probeBefore + 1);
+            CHECK(h.counters.failures.load() == failBefore);
+            CHECK(gotReply && replyType == kMsgResult && replyPayload.size() == 2 &&
+                  replyPayload[0] == uint8_t(Status::Fail));
+        } else {
+            CHECK(h.counters.failures.load() == failBefore);
+            CHECK(h.counters.oldViewers.load() == oldBefore);
+            CHECK(h.counters.probes.load() == probeBefore);
+        }
+        if (gFailures) h.dump();
+    };
+
+    auto classifyAndRun = [&](const Bytes& wire, bool oneByteAtATime = false, bool pauseBetweenBytes = false) {
+        if (wire.size() < 8) {
+            runCase(wire, nullptr, false, false, oneByteAtATime, pauseBetweenBytes);
+            return;
+        }
+        const HeaderKind kind = classifyHeader(wire.data());
+        if (kind == HeaderKind::Legacy) {
+            runCase(wire, nullptr, true, false, oneByteAtATime, pauseBetweenBytes);
+        } else if (kind == HeaderKind::BadHeader) {
+            runCase(wire, "bad_header", false, false, oneByteAtATime, pauseBetweenBytes);
+        } else if (kind == HeaderKind::BadResponse) {
+            runCase(wire, "bad_response", false, false, oneByteAtATime, pauseBetweenBytes);
+        } else {
+            const size_t bodyLen = size_t(uint16_t(wire[6]) << 8 | wire[7]);
+            if (wire.size() < 8 + bodyLen) {
+                runCase(wire, nullptr, false, false, oneByteAtATime, pauseBetweenBytes);
+            } else {
+                const auto dec = decodeResponse(wire.data() + 8, bodyLen);
+                if (dec && dec->zeroMac()) {
+                    runCase(wire, nullptr, false, true, oneByteAtATime, pauseBetweenBytes);
+                } else {
+                    runCase(wire, "wrong_password", false, false, oneByteAtATime, pauseBetweenBytes);
+                }
+            }
+        }
+    };
+
+    // 2A. Random bytes of random length 0..300 (explicit short edges plus uniform random).
+    for (size_t edgeLen : {size_t(0), size_t(1), size_t(4), size_t(7), size_t(8), size_t(72), size_t(80)}) {
+        classifyAndRun(randBytes(edgeLen));
+    }
+    for (int i = 0; i < 33; ++i) {
+        const size_t len = size_t(rng() % 301);
+        classifyAndRun(randBytes(len));
+    }
+
+    // 2B. Valid MRC1 header with wrong type (non-legacy -> bad_header, legacy -> old_viewer),
+    // plus wrong magic/version -> bad_header.
+    const std::pair<uint8_t, uint16_t> wrongTypes[] = {
+        {0x00, 0}, {0x02, 4}, {kMsgResult, 2}, {kMsgChallenge, 69},
+        {0x01, 64},  // PING type with non-legacy length -> bad_header
+        {0x30, 1},   // CLIPBOARD_HELLO type with non-legacy length -> bad_header
+        {0x77, 16}, {0xFF, 64},
+    };
+    for (const auto& wt : wrongTypes) {
+        Bytes wire = mrc1Header(wt.first, wt.second);
+        const Bytes body = randBytes(std::min<size_t>(wt.second, 64));
+        wire.insert(wire.end(), body.begin(), body.end());
+        runCase(wire, "bad_header", false, false);
+    }
+    // Random non-response types with random lengths.
+    for (int i = 0; i < 6; ++i) {
+        uint8_t type = randByte();
+        if (type == kMsgResponse) type = 0x7E;
+        const uint16_t len = uint16_t(rng() % 80);
+        Bytes wire = mrc1Header(type, len);
+        const Bytes body = randBytes(len);
+        wire.insert(wire.end(), body.begin(), body.end());
+        classifyAndRun(wire);
+    }
+    // Legacy first headers (old 0.3.x viewer) -> AUTH_REQUIRED, not counted.
+    runCase(frame(0x01, Bytes{1, 2, 3, 4}), nullptr, true, false);
+    runCase(frame(0x30, {}), nullptr, true, false);
+    // Bad magic / bad version -> bad_header.
+    runCase(Bytes{'M', 'R', 'C', '1', 2, kMsgResponse, 0, 64}, "bad_header", false, false);
+    runCase(Bytes{'M', 'R', 'C', '2', 1, kMsgResponse, 0, 64}, "bad_header", false, false);
+    runCase(Bytes{'G', 'E', 'T', ' ', '/', ' ', 'H', 'T'}, "bad_header", false, false);
+
+    // 2C. Right type (kMsgResponse) with invalid lengths 0, 1, 63, 65, 71, 73, 65535
+    // (each tested both without a body and with a body).
+    const uint16_t badLengths[] = {0, 1, 63, 65, 71, 73, 65535};
+    for (uint16_t badLen : badLengths) {
+        const Bytes hdrOnly = mrc1Header(kMsgResponse, badLen);
+        runCase(hdrOnly, "bad_response", false, false);
+
+        Bytes withBody = hdrOnly;
+        const size_t bodySize = badLen == 0 ? 16 : std::min<size_t>(badLen, 256);
+        const Bytes body = randBytes(bodySize);
+        withBody.insert(withBody.end(), body.begin(), body.end());
+        runCase(withBody, "bad_response", false, false);
+    }
+
+    // 2D. 64-byte and 72-byte random bodies (wrong MAC), plus truncated bodies.
+    for (int i = 0; i < 12; ++i) {
+        Bytes body = randBytes(kResponseBytes);
+        body[kNonceBytes] |= 1;  // ensure non-zero MAC (not a transition probe)
+        runCase(frame(kMsgResponse, body), "wrong_password", false, false);
+    }
+    for (int i = 0; i < 4; ++i) {
+        Bytes body = randBytes(kResumeResponseBytes);
+        body[kNonceBytes] |= 1;
+        runCase(frame(kMsgResponse, body), "wrong_password", false, false);
+    }
+    {
+        Bytes trunc64 = mrc1Header(kMsgResponse, kResponseBytes);
+        const Bytes part = randBytes(63);
+        trunc64.insert(trunc64.end(), part.begin(), part.end());
+        runCase(trunc64, nullptr, false, false);
+
+        Bytes trunc72 = mrc1Header(kMsgResponse, kResumeResponseBytes);
+        const Bytes part72 = randBytes(71);
+        trunc72.insert(trunc72.end(), part72.begin(), part72.end());
+        runCase(trunc72, nullptr, false, false);
+    }
+
+    // 2E. Correct response built from a real Viewer challenge with one bit flipped
+    // (covering header magic/version, type, length including 64<->72, and body).
+    auto runBitFlipCase = [&](bool withResume, size_t byteIdx, uint8_t bitIdx) {
+        sh.prepare();
+        HostRig& h = *sh.rig;
+        const uint64_t failBefore = h.counters.failures.load();
+        const uint64_t probeBefore = h.counters.probes.load();
+        const int badHeaderBefore = h.count("auth.fail peer=127.0.0.1 chan=unknown reason=bad_header");
+        const int badResponseBefore = h.count("auth.fail peer=127.0.0.1 chan=unknown reason=bad_response");
+        const int wrongPwBefore = h.count("auth.fail peer=127.0.0.1 chan=unknown reason=wrong_password");
+
+        h.serveNext();
+        uint8_t replyType = 0;
+        Bytes replyPayload;
+        bool gotReply = false;
+        const char* expectedReason = nullptr;
+        int failLinesBefore = 0;
+        bool expectProbe = false;
+        {
+            Viewer vw;
+            const bool ready = vw.open(h.port) && vw.readChallenge();
+            CHECK(ready);
+            if (ready) {
+                Nonce cn{};
+                for (size_t i = 0; i < cn.size(); ++i) cn[i] = randByte();
+                SessionId res{};
+                if (withResume) std::memcpy(res.data(), kAutoMarker, kSessionIdBytes);
+                Mac m{};
+                CHECK(macClient(portableHmac, v.key, vw.hn, cn, Channel::Control, vw.hostId,
+                                withResume ? &res : nullptr, m));
+                Bytes body(cn.begin(), cn.end());
+                body.insert(body.end(), m.begin(), m.end());
+                if (withResume) body.insert(body.end(), res.begin(), res.end());
+
+                // Confirm the unmutated response would authenticate against this challenge.
+                const auto validDec = decodeResponse(body.data(), body.size());
+                CHECK(validDec && matchChannel(portableHmac, v.key, vw.hn, *validDec, vw.hostId) == Channel::Control);
+
+                Bytes wire = frame(kMsgResponse, body);
+                CHECK(byteIdx < wire.size());
+                wire[byteIdx] ^= uint8_t(1u << (bitIdx & 7u));
+
+                const HeaderKind kind = classifyHeader(wire.data());
+                if (kind == HeaderKind::BadHeader) {
+                    expectedReason = "bad_header";
+                    failLinesBefore = badHeaderBefore;
+                } else if (kind == HeaderKind::BadResponse) {
+                    expectedReason = "bad_response";
+                    failLinesBefore = badResponseBefore;
+                } else if (kind == HeaderKind::ResponseBody) {
+                    const size_t bodyLen = size_t(uint16_t(wire[6]) << 8 | wire[7]);
+                    if (wire.size() >= 8 + bodyLen) {
+                        const auto dec = decodeResponse(wire.data() + 8, bodyLen);
+                        if (dec && dec->zeroMac()) {
+                            expectProbe = true;
+                        } else {
+                            expectedReason = "wrong_password";
+                            failLinesBefore = wrongPwBefore;
+                        }
+                    }
+                }
+
+                (void)sendAllBlocking(vw.s, wire);
+                shutdownWrite(vw.s);
+                if (readFrame(vw.s, replyType, replyPayload) == 1) gotReply = true;
+                uint8_t drain[256];
+                while (rawRecv(vw.s, drain, sizeof(drain)) > 0) {
+                }
+            }
+        }
+        ++sh.expectedServed;
+        ++sh.totalCases;
+        for (int y = 0; y < 100 && h.served.load() < sh.expectedServed; ++y) std::this_thread::yield();
+        h.waitServed(sh.expectedServed);
+
+        CHECK(h.served.load() == sh.expectedServed);
+        CHECK(!h.saw("auth.ok"));
+        CHECK(!h.broker.current());
+        CHECK(!h.saw("auth.locked") && !h.saw("auth.global_locked") && !h.saw("auth.blocked"));
+        if (gotReply && replyType == kMsgResult && !replyPayload.empty()) {
+            CHECK(replyPayload[0] != uint8_t(Status::Ok));
+        }
+        if (expectedReason) {
+            const std::string failPrefix =
+                std::string("auth.fail peer=127.0.0.1 chan=unknown reason=") + expectedReason;
+            CHECK(h.counters.failures.load() == failBefore + 1);
+            CHECK(h.count(failPrefix) == failLinesBefore + 1);
+            CHECK(gotReply && replyType == kMsgResult && replyPayload.size() == 2 &&
+                  replyPayload[0] == uint8_t(Status::Fail));
+        } else if (expectProbe) {
+            CHECK(h.counters.probes.load() == probeBefore + 1);
+            CHECK(h.counters.failures.load() == failBefore);
+        } else {
+            CHECK(h.counters.failures.load() == failBefore);
+        }
+        if (gFailures) h.dump();
+    };
+
+    // Header magic/version (bytes 0..4), type (byte 5), length (bytes 6..7 including 64<->72 flip).
+    for (size_t b = 0; b < 5; ++b) runBitFlipCase(false, b, uint8_t(rng() % 8));
+    for (uint8_t bit = 0; bit < 4; ++bit) runBitFlipCase(false, 5, bit);
+    runBitFlipCase(false, 6, 0);   // 64 -> 320 (bad_response)
+    runBitFlipCase(false, 7, 0);   // 64 -> 65 (bad_response)
+    runBitFlipCase(false, 7, 3);   // 64 -> 72 (truncated body -> closed)
+    runBitFlipCase(true, 7, 3);    // 72 -> 64 (drops resume trailer -> wrong_password)
+    // Random single-bit flips across body (nonce, MAC, and resume trailer).
+    for (int i = 0; i < 12; ++i) {
+        const size_t byteIdx = 8 + size_t(rng() % kResponseBytes);
+        runBitFlipCase(false, byteIdx, uint8_t(rng() % 8));
+    }
+    for (int i = 0; i < 4; ++i) {
+        const size_t byteIdx = 8 + size_t(rng() % kResumeResponseBytes);
+        runBitFlipCase(true, byteIdx, uint8_t(rng() % 8));
+    }
+
+    // 2F. Header (and frame) sent one byte at a time.
+    runCase(Bytes{'B', 'A', 'D', '1', 1, kMsgResponse, 0, 64}, "bad_header", false, false, true, true);
+    runCase(mrc1Header(kMsgResponse, 65), "bad_response", false, false, true, true);
+    {
+        Bytes wrongTypeWire = mrc1Header(0x77, 4);
+        wrongTypeWire.insert(wrongTypeWire.end(), {1, 2, 3, 4});
+        runCase(wrongTypeWire, "bad_header", false, false, true, false);
+
+        Bytes randBody = randBytes(kResponseBytes);
+        randBody[kNonceBytes] |= 1;
+        runCase(frame(kMsgResponse, randBody), "wrong_password", false, false, true, false);
+
+        runCase(Bytes{'M', 'R', 'C', '1', 1}, nullptr, false, false, true, false);
+        runCase(frame(0x01, Bytes{0, 0, 0, 7}), nullptr, true, false, true, false);
+    }
+
+    // 2G. Accept-loop check: mutated pre-auth frames through runAcceptLoop release all slots.
+    {
+        HostRig h(v);
+        h.env.authTimeoutMs = 1500;
+        h.env.noticeLingerMs = 200;
+        h.runAcceptLoop();
+        Bytes wrongMac = randBytes(kResponseBytes);
+        wrongMac[kNonceBytes] |= 1;
+        const Bytes acceptCases[] = {
+            Bytes{'X', 'Y', 'Z', '1', 1, kMsgResponse, 0, 64},
+            mrc1Header(kMsgResponse, 63),
+            frame(kMsgResponse, wrongMac),
+            Bytes{'M', 'R', 'C'},
+        };
+        for (const auto& w : acceptCases) {
+            Viewer vw;
+            const bool ready = vw.open(h.port) && vw.readChallenge();
+            CHECK(ready);
+            if (ready) {
+                (void)sendAllBlocking(vw.s, w);
+                shutdownWrite(vw.s);
+                uint8_t drain[256];
+                while (rawRecv(vw.s, drain, sizeof(drain)) > 0) {
+                }
+            }
+        }
+        h.waitServed(4);
+        CHECK(h.served.load() == 4);
+        CHECK(!h.saw("auth.ok") && !h.broker.current());
+        CHECK(h.count("auth.fail peer=127.0.0.1 chan=unknown reason=bad_header") == 1);
+        CHECK(h.count("auth.fail peer=127.0.0.1 chan=unknown reason=bad_response") == 1);
+        CHECK(h.count("auth.fail peer=127.0.0.1 chan=unknown reason=wrong_password") == 1);
+        CHECK(h.slots.inUse() == 0 && h.slots.handshakes() == 0);
+        sh.totalCases += 4;
+        if (gFailures) h.dump();
+    }
+
+    const int64_t tookMs = monoMs() - tStart;
+    std::printf("pre-auth fuzz (seed=0x%08x): %d socket cases in %lld ms\n", kSeed, sh.totalCases, (long long)tookMs);
+}
+
 static SessionBroker::Admitted takeOver(SessionBroker& b, uint8_t n) {
     return b.admit("100.64.0." + std::to_string(n), Channel::Control, keyOf(n), sidOf(n), std::nullopt, false,
                    b.policyGeneration(), {});
@@ -2686,6 +3196,7 @@ int main(int argc, char** argv) {
     testAuthOverLoopback(vs.front());
     testAcceptScreen(vs.front());
     testHandshakePlaces(vs.front());
+    testPreAuthFuzz(vs.front());
     testFrameSendCut();
     testSendGate();
     testSendBufferFull();
