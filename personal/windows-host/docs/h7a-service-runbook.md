@@ -37,7 +37,7 @@ Replace placeholders with values for your disposable test environment:
 - **CI artifact contents:** On head `a8c4d55`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip (no separate script download). `JerisLinkHostAuthTest.exe` is still not included in the zip.
 - **Interactive desktop for password setup:** Because `JerisLinkHostAuthTest.exe --ci-host-password` is CI-only and not in the artifact zip, this runbook assumes you have an interactive desktop (such as a VM console or RDP GUI, even with no physical screen) to run `JerisLinkHost.exe --connection-settings` in Step 3.2.
 - **Console session control:** Steps 3.4, 3.5, 4.6, and 4.7 assume you can interact with the Windows console session (for example via a VM console) to sign out, switch users, dismiss UAC, and unlock the screen.
-- **Section 4 grading:** Steps `4.1–4.5` (capture, input, clipboard, audio, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent) have not been hand-tested yet and are marked **Observe and Record**. Steps `4.6` (UAC) and `4.7` (lock screen), together with sign-in screen gating in Step `3.4`, are strict **PASS / FAIL** checks verifying the normal-desktop gate.
+- **Section 4 grading:** Steps `4.1–4.5` (capture, input, clipboard, audio, file transfer, Explorer reveal, and `Send to` from the `SYSTEM` agent) have not been hand-tested yet and are marked **Observe and Record**. Steps `4.6` (UAC) and `4.7` (lock screen), together with sign-in screen gating in Step `3.4` (`PASS` / `FAIL` / `Not verified` if no live viewer is connected), are strict gate checks verifying the normal-desktop gate.
 
 ## Automation vs. Human-Required Steps
 
@@ -98,32 +98,110 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '100.*'
 
 ---
 
-### Step 1.2 — Download and Unpack the Build and Dev Script
+### Step 1.2 — Download and Unpack the Build and Dev Script into a Protected Staging Folder
 
-1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`a8c4d55` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to `C:\h7a-test\jerislink-windows-host-h5-unsigned.zip`.
+1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`a8c4d55` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to your normal Downloads folder (e.g., `$env:USERPROFILE\Downloads\jerislink-windows-host-h5-unsigned.zip`).
    - On head `a8c4d55`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
+   - **Do not unpack directly under `C:\`** (folders created under `C:\` inherit `Authenticated Users` Modify, allowing a standard user to tamper with scripts or binaries run elevated). Stage inside a fresh folder under `%ProgramFiles%` (`$env:ProgramFiles\JerisLinkHostStage`) where only `SYSTEM`, `Administrators`, and `TrustedInstaller` can write, and verify the ACL before unpacking.
 
-Unpack and unblock both files in elevated PowerShell, and allow running the dev script in this PowerShell window only (`-Scope Process` does not change persistent machine policy):
+In elevated PowerShell, (a) create `$env:ProgramFiles\JerisLinkHostStage` fresh, (b) prove standard users have no write access before unpacking, and (c) copy the zip in, unpack, re-check the ACL on the staging folder and both extracted files, unblock them, and record the SHA-256 of `JerisLinkHost.exe` (`-Scope Process` allows running the dev script in this PowerShell window only and does not change persistent machine policy):
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-$WorkDir = 'C:\h7a-test'
-New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-Expand-Archive -LiteralPath (Join-Path $WorkDir 'jerislink-windows-host-h5-unsigned.zip') -DestinationPath $WorkDir -Force
-Unblock-File -LiteralPath (Join-Path $WorkDir 'JerisLinkHost.exe') -ErrorAction SilentlyContinue
-Unblock-File -LiteralPath (Join-Path $WorkDir 'host-service-dev.ps1') -ErrorAction SilentlyContinue
+$ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-host-h5-unsigned.zip'
+$StageDir    = Join-Path $env:ProgramFiles 'JerisLinkHostStage'
+$TestUser    = '<test-user>'   # replace with your standard user account name from Step 1.1
+$TestUserSid = (Get-LocalUser -Name $TestUser -ErrorAction Stop).SID.Value
 
-Get-ChildItem -LiteralPath $WorkDir | Select-Object Name, Length
-Get-FileHash -LiteralPath (Join-Path $WorkDir 'JerisLinkHost.exe') -Algorithm SHA256
+function Assert-SafeStagePath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $allowedOwners = @(
+        'S-1-5-18',                                                      # SYSTEM
+        'S-1-5-32-544',                                                  # Administrators
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+    )
+    $nonAdminSids = @(
+        'S-1-5-32-545', # Users
+        'S-1-5-11',     # Authenticated Users
+        'S-1-1-0',      # Everyone
+        'S-1-5-4',      # INTERACTIVE
+        $TestUserSid    # <test-user>
+    )
+    # WriteData(0x2) | AppendData(0x4) | WriteEA(0x10) | DeleteChild(0x40) | WriteAttr(0x100) |
+    # Delete(0x10000) | ChangePermissions(0x40000) | TakeOwnership(0x80000) |
+    # GENERIC_ALL(0x10000000) | GENERIC_WRITE(0x40000000) (also matches Write, Modify, FullControl)
+    $writeMask = 0x500D0156
+
+    $acl = Get-Acl -LiteralPath $Path
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    Write-Host "ACL check: $Path (Owner=$($acl.Owner) [$ownerSid])"
+
+    $unsafe = $null
+    if ($ownerSid -notin $allowedOwners) {
+        $unsafe = "owner=$($acl.Owner) [$ownerSid]"
+    }
+
+    foreach ($ace in $acl.Access) {
+        $sid = if ($ace.IdentityReference -is [System.Security.Principal.SecurityIdentifier]) {
+            $ace.IdentityReference.Value
+        } else {
+            $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        $aceLine = "$($ace.AccessControlType) $($ace.IdentityReference) [$sid] $($ace.FileSystemRights) (Inherited=$($ace.IsInherited))"
+        Write-Host "  ACE: $aceLine"
+
+        if (-not $unsafe -and
+            $ace.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+            ($sid -in $nonAdminSids) -and
+            (([int]$ace.FileSystemRights -band $writeMask) -ne 0)) {
+            $unsafe = $aceLine
+        }
+    }
+
+    if ($unsafe) {
+        Write-Host "staging UNSAFE: $unsafe"
+        throw "staging UNSAFE ($Path): $unsafe"
+    }
+    Write-Host "staging ok: $Path"
+}
+
+# (a) Create a fresh protected staging folder under %ProgramFiles%
+if (Test-Path -LiteralPath $StageDir) {
+    Remove-Item -LiteralPath $StageDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $StageDir | Out-Null
+
+# (b) Verify standard users have no write access BEFORE copying or unpacking
+Assert-SafeStagePath -Path $StageDir
+
+# (c) Copy (do not Move, so %ProgramFiles% ACL is inherited), unpack, and verify extracted files
+$StageZip    = Join-Path $StageDir 'jerislink-windows-host-h5-unsigned.zip'
+$StageExe    = Join-Path $StageDir 'JerisLinkHost.exe'
+$StageScript = Join-Path $StageDir 'host-service-dev.ps1'
+
+Copy-Item -LiteralPath $ZipDownload -Destination $StageZip -Force
+Expand-Archive -LiteralPath $StageZip -DestinationPath $StageDir -Force
+
+Assert-SafeStagePath -Path $StageDir
+Assert-SafeStagePath -Path $StageExe
+Assert-SafeStagePath -Path $StageScript
+
+Unblock-File -LiteralPath $StageExe -ErrorAction SilentlyContinue
+Unblock-File -LiteralPath $StageScript -ErrorAction SilentlyContinue
+
+Get-ChildItem -LiteralPath $StageDir | Select-Object Name, Length
+Get-FileHash -LiteralPath $StageExe -Algorithm SHA256
 ```
 
 **What to look for:**
-- Both `JerisLinkHost.exe` and `host-service-dev.ps1` exist in `C:\h7a-test\` with non-zero sizes.
+- `Assert-SafeStagePath` prints each ACE and outputs `staging ok:` (with **no** `staging UNSAFE:` line and no thrown error) for `C:\Program Files\JerisLinkHostStage` before unpacking, and again for `C:\Program Files\JerisLinkHostStage`, `C:\Program Files\JerisLinkHostStage\JerisLinkHost.exe`, and `C:\Program Files\JerisLinkHostStage\host-service-dev.ps1` after unpacking.
+- Both `JerisLinkHost.exe` and `host-service-dev.ps1` exist in `C:\Program Files\JerisLinkHostStage\` with non-zero sizes.
 - Record the SHA-256 hash of `JerisLinkHost.exe` for Section 5.
 
 **PASS / FAIL:**
-- **PASS:** Both `C:\h7a-test\JerisLinkHost.exe` and `C:\h7a-test\host-service-dev.ps1` exist and are unblocked.
-- **FAIL:** Either file is missing or cannot be unpacked.
+- **PASS:** `Assert-SafeStagePath` reports `staging ok` on the staging folder before unpack and on the staging folder, `JerisLinkHost.exe`, and `host-service-dev.ps1` after unpack; both files exist in `C:\Program Files\JerisLinkHostStage\` and are unblocked.
+- **FAIL:** Any `staging UNSAFE:` line or thrown error, or either file is missing or cannot be unpacked.
 
 ---
 
@@ -159,13 +237,13 @@ Run the dev install script from your elevated PowerShell (in-process via `&`, so
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-& C:\h7a-test\host-service-dev.ps1 -Install -Exe C:\h7a-test\JerisLinkHost.exe
+& "$env:ProgramFiles\JerisLinkHostStage\host-service-dev.ps1" -Install -Exe "$env:ProgramFiles\JerisLinkHostStage\JerisLinkHost.exe"
 ```
 
 Then check status with the script:
 
 ```powershell
-& C:\h7a-test\host-service-dev.ps1 -Status
+& "$env:ProgramFiles\JerisLinkHostStage\host-service-dev.ps1" -Status
 ```
 
 **What to look for:**
@@ -458,7 +536,7 @@ Get-NetTCPConnection -LocalPort 38400 -State Listen -ErrorAction SilentlyContinu
 
 ### Step 3.4 — Sign-Out to the Sign-In Screen (`logon=none`): No-User Agent Behaviour [Human Required]
 
-> **Human required:** Needs `<test-host>`'s console GUI (VM console) to sign out `<test-admin>` to the sign-in screen (and a viewer on `<viewer-machine>` if also verifying the sign-in screen desktop gate).
+> **Human required:** Needs `<test-host>`'s console GUI (VM console) to sign out `<test-admin>` to the sign-in screen, **and** `<viewer-machine>` (a second machine running the JerisLink viewer) with a live, authenticated connection to `<test-host>` while the console shows the sign-in screen. If there is no second machine or no live viewer connection during this step, record **`Not verified`** (and state why) — **never mark `PASS` on host logs alone**.
 
 First, record a log marker (line counts) and the current agent PID/session before signing out:
 
@@ -477,7 +555,11 @@ $agent = Get-CimInstance Win32_Process -Filter "Name='JerisLinkHost.exe'" | Wher
 
 Now sign out `<test-admin>` at the console (**Start -> Account -> Sign out**, or run `logoff` in the console session).
 
-- Leave `<test-host>` sitting at the Windows **sign-in screen** (nobody signed in at the console) for **15 seconds**.
+- Leave `<test-host>` sitting at the Windows **sign-in screen** (nobody signed in at the console) for **15 seconds** (or longer while completing the viewer check below).
+- **Viewer-side sign-in screen check (required for `PASS`):** From `<viewer-machine>`, establish (or reconnect, since the previous agent exited on sign-out) a **live, authenticated connection** to `<test-host>` (`<tailnet-ip>:38400` with `<test-password>`) while `<test-host>` stays on the Windows sign-in screen. Confirm from the viewer side that:
+  1. The sign-in screen is **NOT shown** (viewer stays frozen on the last normal-desktop frame and never displays the sign-in UI).
+  2. The sign-in screen is **NOT controllable** (mouse moves, clicks, and typing from `<viewer-machine>` change nothing on `<test-host>`'s sign-in screen).
+  *(If you do not have `<viewer-machine>` or cannot hold a live, authenticated connection while `<test-host>` is at the sign-in screen, skip this bullet and record **`Not verified`** with the reason in Section 5 — do **not** mark `PASS`.)*
 - *(Optional, if you also have an out-of-band admin shell such as OpenSSH/WinRM into `<test-host>` while nobody is at the console):* check that the old agent PID is gone, one new agent is running as `NT AUTHORITY\SYSTEM` in the sign-in console session, and no `JerisLinkHost.SendTo.*` named pipe exists:
   ```powershell
   [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*JerisLinkHost.SendTo*' }
@@ -506,11 +588,18 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
   - `files.user_context token=none failed=no_user err=1008`
   - `files.ledger_key=run why=user_context`
   - `sendto.pipe=off reason=no_user`
-  - `listening control=tcp:<bind-ip>:38400 ...` (the agent still listens because a password is set; file transfers fail closed because `token=none`, Send to pipe is not created, and the desktop gate pauses capture and drops viewer input on the `Winlogon` sign-in desktop — secure-desktop support is H7b/H7c). If a viewer connects while `<test-host>` is at the sign-in screen, `host.log` logs `desktop.gate input_desktop=Winlogon capture=paused input=dropped` and the viewer must **not** show the sign-in screen or click/type into it.
+  - `listening control=tcp:<bind-ip>:38400 ...` (the agent still listens because a password is set; file transfers fail closed because `token=none`, Send to pipe is not created, and the desktop gate pauses capture and drops viewer input on the `Winlogon` sign-in desktop — secure-desktop support is H7b/H7c).
+  - With `<viewer-machine>` connected and authenticated at the sign-in screen: `desktop.gate input_desktop=Winlogon capture=paused input=dropped`.
+- On `<viewer-machine>` during the live connection at the sign-in screen:
+  - Sign-in screen is **NOT shown** (viewer stays frozen on the last normal-desktop frame).
+  - Sign-in screen is **NOT controllable** (mouse clicks and typing from the viewer change nothing on the sign-in screen).
 
-**PASS / FAIL:**
-- **PASS:** On sign-out, the service logs `service.session_change ... logon=user->none`, ends the old agent (`agent.ended pid=<BeforeAgentPid> why=session_change gone`), and starts a new agent with `logon=none`; `host.log` logs `agent.desktop_gate on`, `files.user_context token=none failed=no_user err=1008`, and `sendto.pipe=off reason=no_user`; the agent listens without crashing; if a viewer connects at the sign-in screen, it cannot see or interact with the sign-in screen (`desktop.gate input_desktop=Winlogon capture=paused input=dropped`).
-- **FAIL:** Old agent is not ended (`still_running` or survives), no `logon=none` agent starts, `host.log` reports a user context or enables `sendto.pipe=on` at the sign-in screen, the agent crashes, or a viewer shows or can click/type into the sign-in screen.
+**PASS / FAIL / Not verified:**
+- **PASS:** Only when `<viewer-machine>` had a live, authenticated connection to `<test-host>` while the console showed the sign-in screen, **and**:
+  - On sign-out, `service.log` records `service.session_change ... logon=user->none`, `agent.ended pid=<BeforeAgentPid> why=session_change gone`, and `agent.started ... logon=none`; `host.log` records `agent.desktop_gate on`, `files.user_context token=none failed=no_user err=1008`, `sendto.pipe=off reason=no_user`, and `desktop.gate input_desktop=Winlogon capture=paused input=dropped`; and the agent listens without crashing.
+  - On `<viewer-machine>`, the tester directly observed both that the sign-in screen was **not shown** (viewer stayed frozen on the last normal-desktop frame) and **not controllable** (mouse clicks and typing changed nothing on the sign-in screen).
+- **FAIL:** Old agent is not ended (`still_running` or survives), no `logon=none` agent starts, `host.log` reports a user context or enables `sendto.pipe=on` at the sign-in screen, the agent crashes, or the viewer shows or can click/type into the sign-in screen (or `desktop.gate input_desktop=Winlogon capture=paused input=dropped` is missing during a live connection).
+- **Not verified:** No second `<viewer-machine>` or no live, authenticated viewer connection was active while `<test-host>` was at the sign-in screen. Record the reason in Section 5 — **never mark `PASS` on host logs alone**.
 
 ---
 
@@ -651,8 +740,8 @@ Test both a host-refused bind address (`--bind 0.0.0.0`) and a non-serving mode 
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-$script = 'C:\h7a-test\host-service-dev.ps1'
-$srcExe = 'C:\h7a-test\JerisLinkHost.exe'
+$script = Join-Path $env:ProgramFiles 'JerisLinkHostStage\host-service-dev.ps1'
+$srcExe = Join-Path $env:ProgramFiles 'JerisLinkHostStage\JerisLinkHost.exe'
 $svcLog = Join-Path $env:ProgramFiles 'JerisLinkHostDev\service.log'
 
 foreach ($case in @(
@@ -702,8 +791,8 @@ Do **not** register or start a service as `SYSTEM` from a Users-writable folder.
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-$script = 'C:\h7a-test\host-service-dev.ps1'
-$srcExe = 'C:\h7a-test\JerisLinkHost.exe'
+$script = Join-Path $env:ProgramFiles 'JerisLinkHostStage\host-service-dev.ps1'
+$srcExe = Join-Path $env:ProgramFiles 'JerisLinkHostStage\JerisLinkHost.exe'
 $badRoot = 'C:\h7a-unsafe'
 $badDir = Join-Path $badRoot 'JerisLinkHostDev'
 
@@ -771,9 +860,9 @@ Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost' -Name 'ListenMode
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-& C:\h7a-test\host-service-dev.ps1 -Install -Exe C:\h7a-test\JerisLinkHost.exe
+& "$env:ProgramFiles\JerisLinkHostStage\host-service-dev.ps1" -Install -Exe "$env:ProgramFiles\JerisLinkHostStage\JerisLinkHost.exe"
 Start-Sleep -Seconds 3
-& C:\h7a-test\host-service-dev.ps1 -Status
+& "$env:ProgramFiles\JerisLinkHostStage\host-service-dev.ps1" -Status
 Get-NetTCPConnection -LocalPort 38400 -State Listen -ErrorAction SilentlyContinue |
     Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize
 ```
@@ -1008,11 +1097,11 @@ Get-ChildItem -LiteralPath $evDir -Recurse | Select-Object FullName, Length
 *(Before posting logs to a public issue or PR, redact any machine names, usernames, or IP addresses you do not want public. The host never logs passwords, clipboard text, or file names.)*
 
 **Evidence checklist per section:**
-- **Step 1:** `JerisLinkHost.exe` SHA-256 hash, `os-info.txt`, `query-user.txt`.
+- **Step 1:** `JerisLinkHost.exe` SHA-256 hash, `staging ok` ACL check output, `os-info.txt`, `query-user.txt`.
 - **Step 2:** `sc-qc.txt`, `sc-queryex.txt`, `icacls.txt`, `step3\service.log` (`service.start`, `agent.started`), `step3\host.log` (`agent.identity`, `agent.desktop_gate on`).
-- **Step 3:** `step3\service.log` (`agent.exit code=78 ... next_ms=30000`, crash backoff `1000`/`2000`/`4000`/reset `1000`, `service.session_change`, `agent.ended why=session_change gone`, `agent.ended why=service_stop gone`, `service.stopped`), `step3\host.log` (`auth.no_password`, `files.user_context token=session` vs `token=none failed=no_user err=1008`, `sendto.pipe=on` vs `off reason=no_user`, `listening`), `eventlog-application.txt` (Step 3.7b exit `1`), and Step 3.7c console output (install refusal message + no service/process/folder left; no event expected).
+- **Step 3:** `step3\service.log` (`agent.exit code=78 ... next_ms=30000`, crash backoff `1000`/`2000`/`4000`/reset `1000`, `service.session_change`, `agent.ended why=session_change gone`, `agent.ended why=service_stop gone`, `service.stopped`), `step3\host.log` (`auth.no_password`, `files.user_context token=session` vs `token=none failed=no_user err=1008`, `sendto.pipe=on` vs `off reason=no_user`, `listening`, and `desktop.gate input_desktop=Winlogon capture=paused input=dropped` for Step 3.4 when a live viewer connects), Step 3.4 viewer observations (or reason for `Not verified`), `eventlog-application.txt` (Step 3.7b exit `1`), and Step 3.7c console output (install refusal message + no service/process/folder left; no event expected).
 - **Step 4:** `service-final.log`, `host-final.log` (including `desktop.gate` lines for Steps 4.6 and 4.7), viewer observations, file owner outputs, and `--send-to` exit code.
-- **Step 6:** Console confirmation of uninstall (including `removed the JerisLinkHost event source`) and registry removal.
+- **Step 6:** Console confirmation of uninstall (including `removed the JerisLinkHost event source`), registry removal, and staging folder removal.
 
 ### Results Table Template
 
@@ -1028,18 +1117,18 @@ Copy and fill out this table when reporting test results:
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `<viewer-version-or-sha>` on `<viewer-machine>`
 
-### Automated-Equivalents & Core Service Checks (PASS / FAIL)
+### Automated-Equivalents & Core Service Checks (PASS / FAIL / Not verified)
 
-| Step | Runner | Check | Result (`PASS`/`FAIL`) | Key Evidence (PIDs, exit codes, log excerpts) |
+| Step | Runner | Check | Result (`PASS`/`FAIL`/`Not verified`) | Key Evidence (PIDs, exit codes, log excerpts) |
 | --- | --- | --- | --- | --- |
 | 1.1 | Bot | Prerequisites & clean state | | |
-| 1.2 | Bot | Build artifact & dev script unpacked | | |
+| 1.2 | Bot | Protected staging folder ACL (`staging ok`), build artifact & dev script unpacked | | |
 | 2.1 | Bot | `host-service-dev.ps1 -Install` (`service path ok:`) & `-Status` | | |
 | 2.2 | Bot | Service (`LocalSystem`, Session 0), ACL, `agent.identity`, `agent.desktop_gate on` | | |
 | 3.1 | Bot | No password -> exit `78`, 30 s retry, nothing listens | | |
 | 3.2 | Human | With password -> SYSTEM agent in console session listens | | |
 | 3.3 | Human | Kill agent -> backoff `1/2/4 s`, reset to `1 s` after `60 s` | | |
-| 3.4 | Human | Sign-out -> sign-in screen (`logon=none`, `token=none`, `sendto.pipe=off`, desktop gate) | | |
+| 3.4 | Human | Sign-out -> sign-in screen (`logon=none`, `token=none`, `sendto.pipe=off`, live viewer desktop gate; `Not verified` if no live viewer) | | |
 | 3.5 | Human | Sign-in (`<test-user>`) & user switch (`<test-admin>`) -> agent replaced | | |
 | 3.6 | Bot | `Stop-Service` -> agent ends immediately, nothing listens | | |
 | 3.7a | Bot | Direct CLI refusals (`--service`, `--agent`) -> exit `64` | | |
@@ -1063,7 +1152,7 @@ Copy and fill out this table when reporting test results:
 | Step | Check | Result (`PASS`/`FAIL`) | Notes |
 | --- | --- | --- | --- |
 | 6.1 | Service uninstalled, event source removed & dev folder removed | | |
-| 6.2 | Test password & registry config removed | | |
+| 6.2 | Test password, registry config & staging folder removed | | |
 ```
 
 ---
@@ -1076,7 +1165,7 @@ Run in elevated PowerShell:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-& C:\h7a-test\host-service-dev.ps1 -Uninstall
+& "$env:ProgramFiles\JerisLinkHostStage\host-service-dev.ps1" -Uninstall
 
 # Verify service, processes, and install folder are gone
 Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue
@@ -1095,9 +1184,9 @@ Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkHostDev')
 
 ---
 
-### Step 6.2 — Remove the Test Password and Leftover Test Artifacts
+### Step 6.2 — Remove the Test Password, Staging Folder, and Leftover Test Artifacts
 
-Because `--connection-settings` has no "clear password" button and `host-service-dev.ps1 -Uninstall` intentionally leaves registry settings intact, delete the host's registry key in elevated PowerShell:
+Because `--connection-settings` has no "clear password" button and `host-service-dev.ps1 -Uninstall` intentionally leaves registry settings intact, delete the host's registry key and the protected staging folder created in Step 1.2 in elevated PowerShell:
 
 ```powershell
 # Remove the host password and settings (same key that --ci-host-password clear deletes)
@@ -1109,18 +1198,23 @@ Remove-Item -Path 'HKLM:\SOFTWARE\JerisLinkHost' -Recurse -Force -ErrorAction Si
 # Optional: remove the Explorer Send to shortcut if you ran --install-send-to in Step 4.5
 Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\Windows\SendTo\JerisLink.lnk') -Force -ErrorAction SilentlyContinue
 
-# Optional: remove unpacked test files once you have copied C:\h7a-evidence elsewhere
-# Remove-Item -LiteralPath 'C:\h7a-test' -Recurse -Force -ErrorAction SilentlyContinue
+# Remove the protected staging folder created in Step 1.2 (C:\h7a-evidence is separate)
+$StageDir = Join-Path $env:ProgramFiles 'JerisLinkHostStage'
+Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
 
-# Verify password/settings key is gone
-Test-Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost'
+# Verify password/settings key and staging folder are gone
+[pscustomobject]@{
+    RegistryKeyExists = (Test-Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost')
+    StageDirExists    = (Test-Path -LiteralPath $StageDir)
+} | Format-List
 ```
 
 *(Note: if you built `JerisLinkHostAuthTest.exe` from source for CI-style testing, `$env:CI='true'; .\JerisLinkHostAuthTest.exe --ci-host-password clear` deletes the exact same `HKLM\SOFTWARE\Jeris\JerisLinkHost` key.)*
 
 **What to look for:**
-- `Test-Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost'` returns **`False`**.
+- `RegistryKeyExists : False` (`HKLM:\SOFTWARE\Jeris\JerisLinkHost` is gone).
+- `StageDirExists : False` (`%ProgramFiles%\JerisLinkHostStage` is gone).
 
 **PASS / FAIL:**
-- **PASS:** `HKLM:\SOFTWARE\Jeris\JerisLinkHost` no longer exists (test password and listen settings completely removed).
-- **FAIL:** `Test-Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost'` still returns `True`.
+- **PASS:** Both `HKLM:\SOFTWARE\Jeris\JerisLinkHost` and `%ProgramFiles%\JerisLinkHostStage` no longer exist (test password, listen settings, and staging folder completely removed).
+- **FAIL:** Either `RegistryKeyExists` or `StageDirExists` still returns `True`.
