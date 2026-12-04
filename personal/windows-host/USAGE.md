@@ -1,0 +1,237 @@
+# JerisLink Windows host — usage guide
+
+> Status: experimental development build (phases H1–H6). Unsigned, not included in GitHub Releases yet, and not security audited. Use only on machines and a Tailscale tailnet you control.
+
+`JerisLinkHost.exe` streams a Windows PC's screen, sound, input, clipboard, and files to a JerisLink viewer over your [Tailscale](https://tailscale.com) tailnet. Like the macOS host, it adds no transport encryption of its own and listens only on a tailnet IPv4 address (`100.64.0.0/10`) unless explicitly configured for `loopback` testing.
+
+For low-level protocol notes, log field definitions, and test suite details, see [README.md](README.md).
+
+## Build from source
+
+Requirements: Windows 10/11 x64, Visual Studio 2022 (C++ desktop workload), and CMake 3.20+. From a Developer Command Prompt for VS 2022:
+
+```bat
+cd personal\windows-host
+cmake -S . -B build -A x64
+cmake --build build --config Release --target JerisLinkHost
+```
+
+The output binary is `build\Release\JerisLinkHost.exe`. The commands below assume your working directory is `personal\windows-host` (if you `cd build\Release` or copy the executable elsewhere, omit the `build\Release\` prefix).
+
+## Starting the host
+
+### 1. Set a connection password (required)
+
+The Windows host has no passwordless mode: if no password is set, it refuses to listen and exits with code `78`.
+
+Open the connection settings window:
+
+```bat
+build\Release\JerisLinkHost.exe --connection-settings
+```
+
+If started without administrator rights, `--connection-settings` prompts UAC once and relaunches itself elevated (if UAC is declined, it exits `77`). In the window:
+
+- **密碼 (Password):** Enter the password twice and save. It must be at least 10 NFC-normalized Unicode code points long (unlike the macOS host, which counts extended grapheme clusters after NFC normalization; ASCII passwords are checked identically, while non-ASCII combining sequences can count differently) and contain an uppercase ASCII letter (`A–Z`), a lowercase ASCII letter (`a–z`), and a symbol (not an ASCII letter, digit, or Unicode whitespace). There is no "clear password" button. Only the PBKDF2-SHA256 derived key (600,000 iterations) is stored, protected with machine-scope DPAPI under `HKLM\SOFTWARE\Jeris\JerisLinkHost\Secret\Key` (ACL restricted to `SYSTEM` and `Administrators`).
+- **白名單 (Whitelist, optional):** Tailscale IPv4 addresses (`100.64.0.0/10`) allowed to attempt authentication, separated by new lines, commas, spaces, or tabs. Leave empty to allow any address that can reach the listener to try the password.
+- **黑名單 (Blacklist):** Manually add or remove blocked IPv4 addresses. Repeated wrong passwords also add addresses automatically (5th/10th/15th failure locks the IP for 5/10/15 minutes; 20th failure persists a blacklist entry; 20 failures from any IPs within 60 seconds pause all challenges for 5 minutes).
+- **主題 (Theme):** Switches the settings window between `green` (default) and `blue`.
+
+Changes saved in the settings window are picked up automatically by a running host (via `RegNotifyChangeKeyValue` plus a 1-second poll). Changing the password or whitelist voids all active connections immediately; blacklisting an IP disconnects it immediately.
+
+### 2. Run the host (elevated)
+
+Run `JerisLinkHost.exe` from an **Administrator** command prompt (exits `77` if not elevated):
+
+```bat
+build\Release\JerisLinkHost.exe
+```
+
+Listen address selection order (in `tailnet` mode; when `--bind` is omitted and registry `ListenMode` is `loopback`, `127.0.0.1` is bound directly and `BindIP` is ignored):
+
+1. `--bind <ipv4>` on the command line (forces `tailnet` mode and overrides registry `ListenMode` and `BindIP`; must be in `100.64.0.0/10`, otherwise exits `64`).
+2. Registry `BindIP` under `HKLM\SOFTWARE\Jeris\JerisLinkHost` (used only when `ListenMode` is `tailnet`; must be in `100.64.0.0/10`, otherwise exits `78`).
+3. This PC's lowest active Tailscale IPv4 address (`100.64.0.0/10`).
+
+The host never binds `0.0.0.0` or non-tailnet interfaces. In `tailnet` mode, any explicit `--bind` address (which forces `tailnet` mode) or registry `BindIP` address must be an active IPv4 address on this PC: if that specific address is not up, the host logs `net.waiting` once and retries every 2 seconds indefinitely without falling back to another active tailnet IPv4 (the same wait applies when no address is specified and no tailnet IPv4 is up). This bind-address wait runs before the streaming loop, so `--seconds` does not time it out. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start when `--bind` is not passed) binds `127.0.0.1` directly for local testing without checking `BindIP`.
+
+### 3. Connect from the viewer
+
+On the viewer PC, enter this Windows host's Tailscale IPv4 address and the connection password.
+
+| Viewer build | Mouse moves | Cursor shape | Sound | File paste (`Ctrl+V`) | NACK & ABR |
+| --- | --- | --- | --- | --- | --- |
+| Matching dev build of `Jerislink.exe` (#90+) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | Yes (`Ctrl+V`) | Yes (fresh RTT ≥ 1 ms, pings with `--nack off`) |
+| Dev build of `Jerislink.exe` (H2–H5, pre-#90) | Yes (UDP via `POINTER_SYNC`) | Yes | Yes | H5+ only | Yes (pre-#90 RTT caveats below) |
+| 0.4.x / Microsoft Store 0.4.1 with default options | No (UDP moves dropped; host logs `mrm1.legacy_off`) | No | Yes | No | Yes (pre-#90 RTT caveats below) |
+| 0.4.x with `--source-ip <host-ip> --mouse-move-transport tcp` | Yes (TCP) | No | No (no MRM1 socket) | No | No (no MRM1 socket) |
+
+> Note: Pair the Windows host with a matching dev build of the viewer (H5+ for Windows-host `Ctrl+V` file paste; #90+ for reliable ABR RTT reporting on sub-0.5 ms links, stale-echo handling, and ABR-without-NACK pings). Viewer CLI options, defaults, exit codes, and ports did not change in #90. If using an older 0.4.x viewer, always pass `--mouse-move-transport tcp`.
+
+### 4. Optional local diagnostics (no elevation or password required)
+
+```bat
+build\Release\JerisLinkHost.exe --probe
+build\Release\JerisLinkHost.exe --video-bench 5
+build\Release\JerisLinkHost.exe --audio-probe 5
+```
+
+- `--probe` lists DXGI outputs, captures one frame, encodes 10 H.264 frames, and exits.
+- `--video-bench N` times the serial and threaded video pipelines locally for `N` seconds each without network I/O.
+- `--audio-probe N` loops WASAPI capture through Opus and MRA1 v2 over `127.0.0.1` into the viewer's jitter buffer/decoder for `N` seconds.
+
+## Command-line reference
+
+### Streaming and general options
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--bind` | `<tailnet-ipv4>` | In `tailnet` mode: registry `BindIP`, else lowest `100.64.0.0/10` IPv4; in `loopback` mode: `127.0.0.1` (`BindIP` ignored) | Explicit local Tailscale IPv4 address to listen on (forces `tailnet` mode, overriding registry `ListenMode` and `BindIP`). Must be in `100.64.0.0/10` (exit `64` otherwise) and active on this PC; if not up yet, the host waits every 2 seconds without falling back to another tailnet address. |
+| `--fps` | `1`–`240` | `30` | Target capture/encode frame rate and GOP length (in frames). |
+| `--bitrate` | `4`–`100` | `25` | Initial H.264 target bitrate and ABR ceiling in Mbit/s. A viewer's `VIDEO_CONFIG` can override it (`4`–`100`; `0` = `25` Mbit/s). When audio is enabled, the video encoder receives the active bitrate minus the 170 kbit/s Opus reserve (never below half). |
+| `--max-size` | `<W>x<H>` (`W >= 16`, `H >= 16`) | `1920x1080` | Maximum encoded width and height (even dimensions, aspect ratio preserved; larger sources are point-sampled down on the CPU). |
+| `--capture` | `auto` \| `dda` \| `gdi` | `auto` | Screen capture backend: `auto` tries DXGI Desktop Duplication and falls back to GDI; `dda` requires DXGI Desktop Duplication; `gdi` forces GDI BitBlt. |
+| `--capture-output` | `0`–`63` \| `\\.\DISPLAYn` \| `DISPLAYn` | First DXGI output | Output to capture with Desktop Duplication (case-insensitive for device names). Allowed **only** with `--capture dda` (exit `64` otherwise). |
+| `--gdi-captureblt` | `on` \| `off` | `on` | For GDI capture only: `on` uses `SRCCOPY \| CAPTUREBLT` (includes layered windows); `off` uses plain `SRCCOPY`. Also accepted by `--probe` and `--video-bench`. |
+| `--no-audio` | *(flag)* | Audio enabled (`on_request`) | Disables WASAPI loopback audio; omits audio flag `0x80` from `VIDEO_CONFIG` ACK, removes the 170 kbit/s Opus bitrate reserve, and ignores MRM1 `0x45` requests. Cannot be combined with `--audio-probe`. |
+| `--nack` | `on` \| `off` | `on` | Enables/disables MRM1 `0x41` NACK packet retransmission (`VIDEO_CONFIG` ACK flag `0x20`). Invalid values exit `64`. |
+| `--abr` | `on` \| `off` | `on` | Enables/disables ABR bitrate adaptation from MRM1 `0x42` receiver reports (`VIDEO_CONFIG` ACK flag `0x40`). Invalid values exit `64`. |
+| `--test-drop-pct` | `> 0` to `50` (percent) | `0` (off) | **Test only:** drops each outgoing MR02 video packet (originals and resends) with the given probability right before sending (no queueing/delay; audio, MRM1, and control untouched; logs `test.link ... TEST ONLY`). Values outside `(0, 50]` exit `64`. |
+| `--test-link-mbps` | `1`–`1000` (Mbit/s) | `0` (off) | **Test only:** drops outgoing MR02 video packets (originals and resends) exceeding an `M` Mbit/s token-bucket policer (`100 ms` burst, minimum `64 KiB`) right before sending (no queueing/delay; audio, MRM1, and control untouched; logs `test.link ... TEST ONLY`). Parsed with `atoi`; exits `64` if the value is missing or if the parsed integer is outside `1..1000` (trailing characters are ignored, e.g. `1000.9` is accepted as `1000`). |
+| `--log` | `<path>` | Registry `LogPath`, else stdout only | Appends timestamped log lines to `<path>` in addition to stdout. |
+| `--seconds` | `<N>` | `0` (run until stopped) | Stops the streaming host automatically once `N` seconds have elapsed since process start (`N > 0`). Checked only inside the streaming loop after the listen address is up and bound; it does not time out the bind-address wait. |
+| `--snapshot` | `<file.bmp>` | *(disabled)* | Saves a captured BGRA frame as a 32-bit BMP (immediately during `--probe`, or after 10 seconds of active streaming in host mode). |
+
+### Standalone modes (mutually exclusive)
+
+Only one of `--connection-settings`, `--probe`, `--video-bench`, or `--audio-probe` may be specified per run (combining them exits `64`). The Explorer `Send to` commands are also standalone and must be passed as the first argument (`argv[1]`).
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--connection-settings` | *(flag)* | Off | Opens the connection settings window (re-launches elevated via UAC if needed). |
+| `--probe` | *(flag)* | Off | Lists DXGI outputs (`probe.outputs` unless `--capture gdi`), captures one frame, encodes 10 frames, and exits. Needs no elevation or password. |
+| `--video-bench` | `1`–`120` (seconds) | `0` (off) | Benchmarks the serial and threaded capture/convert/encode/pacing loops locally for `N` seconds each (no network). Needs no elevation or password. |
+| `--audio-probe` | `1`–`600` (seconds) | `0` (off) | Tests WASAPI loopback -> Opus -> MRA1 v2 over `127.0.0.1` -> viewer jitter buffer/decoder for `N` seconds. Needs no elevation or password. Cannot be combined with `--no-audio`. |
+| `--audio-probe-keepalive-fault` | `<FROM>-<TO>` (`0 <= FROM < TO <= N`) | Disabled (`-1`) | Test-only switch for `--audio-probe N`: simulates a broken silent keepalive stream from second `FROM` to `TO` and verifies gap-fill continuity and recovery. |
+| `--install-send-to` | *(flag, `argv[1]`)* | — | Creates `JerisLink.lnk` in the current user's Explorer `Send to` folder pointing to this executable with `--send-to`. Run once as the normal user (not elevated). |
+| `--send-to` | `<file1> [file2 ...]` (`argv[1]`) | — | Sends up to 1,000 plain files to the running host over its per-user, per-session named pipe so the host pushes them to the connected viewer. Not elevated. Set `JERISLINK_SENDTO_QUIET=1` to suppress error dialogs. |
+| `--send-to-too-many` | *(flag, `argv[1]`)* | — | Internal overflow handler used when too many items are passed to `Send to`; displays the "too many items" dialog and exits. |
+
+Removed H1 flags: `--dev-no-password` and `--allow` were removed in H3 and always exit with code `64`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (normal stop, probe/bench/install passed, or `--connection-settings` launched elevated child). |
+| `1` | Initialization failure (COM / Media Foundation), `--audio-probe` failed validation, or `--install-send-to` failed. |
+| `2` | Failed to bind network sockets (host mode), or capture open/acquire failed (`--probe` / `--video-bench`). |
+| `3` | Encoder failed (`--probe` / `--video-bench`), or `--audio-probe` could not initialize audio/sockets/Opus. |
+| `4` | `--video-bench` produced no frame within 10 seconds. |
+| `21`–`29` | `--send-to` / `--send-to-too-many` did not start a push (`20 + Reply` code, e.g. not connected, busy, too many items, bad request, not trusted, failed). |
+| `64` | Invalid, missing, removed, or conflicting command-line arguments. |
+| `77` | Not elevated (host mode requires Administrator; `--connection-settings` UAC prompt refused). |
+| `78` | No connection password set, or invalid `ListenMode` / `BindIP` registry configuration. |
+
+## Choosing a capture mode
+
+- **`--capture auto` (default):** Opens DXGI Desktop Duplication (DDA) on the first DXGI output. If DDA cannot open (for example, unsupported graphics driver, rotated display, staging texture failure, or unsupported pixel format), it falls back to GDI BitBlt on the primary screen.
+- **`--capture dda`:** Requires DXGI Desktop Duplication and never falls back to GDI. DDA waits in `AcquireNextFrame` for desktop changes (up to one frame interval, capped at 100 ms) on a dedicated capture thread, using a non-blocking `Map(..., D3D11_MAP_FLAG_DO_NOT_WAIT)` poll so stopping or reopening does not hang.
+  - **Selecting a specific monitor or virtual display (`--capture-output`):**
+    1. Run `build\Release\JerisLinkHost.exe --probe` to see the available DXGI outputs in the `probe.outputs` log line (showing index `0..N`, device name `\\.\DISPLAYn`, adapter description, geometry, adapter LUID, and active monitor targets).
+    2. Start the host with `--capture dda --capture-output <index>` (e.g. `1`) or `--capture dda --capture-output \\.\DISPLAY2` (or `DISPLAY2`).
+    3. **Output pinning:** On the first open that finds the output displayed on exactly one identified monitor (a non-empty monitor device path from `QueryDisplayConfig`, plus EDID manufacturer/product IDs when valid), the host pins that output by adapter LUID, GDI device name, and monitor target identity until exit. If the output disappears, becomes cloned (`targets >= 2`), moves to another monitor, or lacks a monitor device path (`target_identity=none`), the host refuses to capture a different monitor and retries until the pinned output returns. Restart the host if you intentionally move to a different monitor or adapter.
+    4. **Virtual displays (e.g. Parsec VDD):** The host neither creates nor manages virtual displays; plug one in beforehand. `--capture-output` will only accept it if Windows reports a monitor device path for its target.
+- **`--capture gdi`:** Captures the primary screen via `BitBlt` on a dedicated capture thread, paced to `--fps`, handing only the newest frame to the encode thread (`capture_dropped` counts overwritten grabs). Use `--gdi-captureblt off` to omit `CAPTUREBLT` (skips layered/transparent windows, which can be faster on some drivers) if needed; use `--video-bench N` to compare `on` vs `off`.
+
+If capture is lost (display mode change, desktop switch, output disconnected), the host reopens with exponential backoff: `100 ms` -> `200 ms` -> `400 ms` -> `800 ms` -> `1000 ms`, resetting to `100 ms` once a frame succeeds.
+
+## Network quality (NACK and ABR)
+
+Both features use the same wire protocol as the macOS host (no new message types, caps, or fields) and are enabled by default (`--nack on`, `--abr on`):
+
+- **NACK packet retransmission (`--nack on|off`):**
+  - Advertised via `VIDEO_CONFIG` ACK flag `0x20`. Each frame's MR02 packets are cached per session for up to 250 ms, 32 frames, and 4 MiB.
+  - Incoming `MRM1 0x41` NACKs (up to 32 packet ranges; `(0, 0xFFFF)` requests the whole frame) are resent byte for byte with MR02 flag `0x04` (newly session-tagged) through the shared pacer (total bitrate rounded up to whole Mbit/s, multiplied by `4`, and clamped to `40`–`400 Mbit/s`), capped at a 20% per-100 ms sliding-window repair budget accounted when repairs are queued (on NACK arrival).
+  - The pending repair queue holds at most 2,048 packets and 2 MiB, and repairs that wait longer than 250 ms are dropped at dequeue. Cache misses, over-budget NACKs, and full-queue NACKs trigger a keyframe (IDR) instead.
+  - Blacklisted or pending-journal viewers receive no repairs: the guard is checked on NACK arrival and re-checked after pacing right before send, dropping any waiting repairs for that session (`nack.resend_refused`).
+- **ABR bitrate adaptation (`--abr on|off`):**
+  - Advertised via `VIDEO_CONFIG` ACK flag `0x40`. Driven by viewer `MRM1 0x42` receiver reports every 250 ms (`AbrHost` over `jl::AbrController`), with ceiling from `VIDEO_CONFIG` (or `--bitrate`) and floor `min(6 Mbit/s, ceiling)`. A new session, takeover, or ceiling change resets ABR to the ceiling.
+  - Heavy loss (`> 10%` after NACK) or two consecutive NACK-budget misses halve the bitrate; moderate loss (`> 2%` after NACK), raw loss (`> 5%`), sustained rising delay, or two consecutive reports with a send-queue peak of at least `3` (`send_queue` in `jl::AbrController`; the Windows host currently reports `queueMax = 0` because frames send inline) step down by 20%. Stepping up (+5% of the ceiling, at most once per second) requires 3 seconds of accumulated qualifying clear reports.
+  - Bitrate changes apply live to the open Media Foundation H.264 encoder (`CODECAPI_AVEncCommonMeanBitRate`, no IDR); if the encoder refuses the live change, the host reopens the encoder at the new rate and requests an IDR on the next frame. The video encoder receives the ABR bitrate minus 170 kbit/s for Opus audio (never below half; no reserve with `--no-audio`), while pacing and the NACK repair budget follow the total bitrate.
+- **Slow-host (< 35 fps) RTT trend and viewer pairing (#90):**
+  - Because the viewer's delay-slope estimator measures against its own `--fps` (default `60`, counting gaps up to `1.75×` = `29.2 ms`), hosts running below 35 fps (including the default `--fps 30`, `33.3 ms` gaps) use `RttTrend` over the viewer's echoed `rtt_ms` whenever the viewer's own slope is unmeasured. `RttTrend` first requires **at least 3 seconds of fresh RTT history** (within its 4-second window) before classifying RTT as `flat` (range ≤ 2 ms, which counts as clear), `rising` (`> 2 ms` over window min, which blocks climbing and steps down on steep rise), or `falling` (treated as unknown); `rtt_ms == 0`, no host ping echo in the last `2.5 s`, or `< 3 s` of history also report `unknown` (neither climbs nor steps down). Once reports qualify as clear, `AbrController` **separately** requires 3 seconds of accumulated clear reports before stepping up. At `35` fps or higher, the macOS host's rule applies unchanged.
+  - A #90+ Windows viewer reports at least `1 ms` for fresh ping echoes (so sub-0.5 ms links no longer read as `0`/unknown), reports `0` once the newest echo is older than `2.5 s` (preventing blind climbs on stale RTT), and sends 1-second `MRM1 0x43` keep-alive pings whenever ABR reports are enabled—even if the host runs with `--nack off`. Viewer CLI options, defaults, exit codes, and ports are unchanged (viewer logs add `rtt_report_ms` and `rtt_report_stale` to `stats.5s`, and `rtt_report_stale` to the session summary).
+- **Local loss/policer testing (`--test-drop-pct`, `--test-link-mbps`):** Off by default. Drops outgoing MR02 video packets right before sending so NACK repairs and ABR transitions can be observed in `stats.net`, `mrm1.nack`, `abr.change`, and `encoder.rate`. Restart the host without these flags for normal use.
+
+## Sound and A/V sync
+
+- **Capture and encoding:** Captures the Windows default output device using WASAPI shared-mode loopback, converts to 48 kHz stereo PCM, encodes as Opus (128 kbit/s VBR, 10 ms / 480-frame packets), and sends session-tagged MRA1 v2 UDP packets to the viewer's requested audio port.
+- **On-demand streaming:** Unless `--no-audio` is set, the host advertises audio support (`0x80`) in the `VIDEO_CONFIG` ACK. Audio streams only while the active viewer refreshes MRM1 `0x45` (with Opus flag `0x02`) at least every 10 seconds, and stops immediately on viewer stop or session takeover.
+- **Continuous stream across silence and device changes:**
+  - A zero-amplitude silent render stream keeps the loopback mix clock active while nothing is playing. If Windows refuses or drops that keepalive stream, the host retries every 1 second and synthesizes gap-fill silence after 30 ms of stall (20 ms behind live) so the viewer receives a steady 10 ms packet stream without buffering restarts (gaps/overlaps beyond 200 ms trigger a clean stream restart).
+  - Switching the default output device (Sound settings, plugging/unplugging a headset) reopens loopback automatically with the MRA1 restart flag.
+  - If no output device exists, the host sends timed silence and checks for a new device (immediately on Windows notification, or every 2 seconds).
+  - The host never changes Windows system volume, mutes devices, or opens devices in exclusive mode.
+- **A/V sync (MR02 capture timestamps):** When a viewer opts in via `VIDEO_CONFIG` caps `0x10`, the host stamps newly captured video frames with flag `0x08` and an 8-byte big-endian QPC microsecond timestamp on the same clock as MRA1 audio (`LastPresentTime` for DDA; BitBlt midpoint for GDI). Stamped packets are capped at 1,200 bytes on the wire including the 8-byte session tag. Static screen refreshes are sent unstamped. On the viewer, `av_sync` compares median video vs audio arrival skew every 2 seconds and delays audio only (0–150 ms, ±15 ms deadband) so input latency stays unaffected. Pass `--av-sync off` to `Jerislink.exe` to measure and log skew without adjusting delay.
+
+## Clipboard and file transfer
+
+The host handles the viewer's clipboard channel (`0x30`) and file channel (`0x50`) on the existing protocol with no new wire types. Logs record connection and session metadata (peer IP address, session open/close/refused states, close reasons, capabilities, transfer IDs, byte sizes, item/message counts, and status/error codes), never clipboard text or file names.
+
+- **Text clipboard (both directions):** UTF-8 plain text up to 60 KiB (`CLIPBOARD_TEXT` `0x31`), with no line-ending conversion. Text already on the clipboard at connect time is not pushed, and text received from the viewer is not echoed back.
+- **Viewer -> Host paste (`Ctrl+V`):**
+  - With a matching H5+ dev viewer connected to a Windows host, copying files on the viewer PC and pressing plain `Ctrl+V` inside the viewer uploads the files (`kPaste`), stages them under `%LOCALAPPDATA%\JerisLinkHost\incoming\t<id>-<tick>\files`, places them on the Windows host clipboard as `CF_HDROP` (copy), and forwards `Ctrl+V` if ready within 3 seconds (otherwise the viewer chip prompts you to press `Ctrl+V` again).
+  - Modified chords (`Ctrl+Shift+V`, `Ctrl+Alt+V`, `Ctrl+Win+V`), `Win+V`, `Shift+Insert`, and right-click Paste are never held by the viewer.
+  - The latest paste folder is kept until the next paste; stale staging folders recorded in the host's signed ledger older than 24 hours are swept on the next staging run.
+- **Viewer -> Host send (drag-and-drop or viewer Send to):**
+  - Files stage in `Downloads\JerisLink\.jlstaging` (hidden) and move into `Downloads\JerisLink`, renaming clashes as `name (2).ext`.
+  - After landing, the host asks the desktop Explorer (`ShellWindows`) to open the folder (and `REVEAL` reopens it) only if the desktop shell process runs as the host's user in the same session and is **not elevated**. On accounts where Explorer runs elevated (such as the built-in Administrator), opening/reveal is skipped (`reason=shell_elevated`) and files remain in `Downloads\JerisLink`.
+- **Host -> Viewer copy (Explorer `Ctrl+C`):**
+  - Copying files in Explorer announces metadata (`OFFER` + `ENTRY`); file bytes are read only when the viewer pastes, verified per file with SHA-256 and checked to ensure volume, file ID, and size still match. Symlinks and junctions are skipped.
+- **Host -> Viewer `Send to` (Explorer):**
+  1. Run `build\Release\JerisLinkHost.exe --install-send-to` once as the normal user (not elevated). This adds `JerisLink` to Explorer's `Send to` menu (`%APPDATA%\Microsoft\Windows\SendTo\JerisLink.lnk`).
+  2. Select up to 1,000 plain files in Explorer (folders and links are refused), right-click -> **Send to > JerisLink** (on Windows 11: **Show more options** first).
+  3. Explorer runs `JerisLinkHost.exe --send-to <files>` (unelevated), which contacts the running host over `\\.\pipe\JerisLinkHost.SendTo.<user SID>.<session>` and pushes the files to the newest live viewer supporting `push_service`.
+- **File security boundary:** Every host file action runs under an unelevated impersonation token (`SelfContext`: admin groups deny-only, Medium integrity, only `SeChangeNotifyPrivilege`). Paths are walked relative to open handles with `FILE_OPEN_REPARSE_POINT` (refusing junctions, symlinks, mount points, and OneDrive placeholder reparse points), checked against the viewer's path-safety rules (no `..`, no `:`, no reserved device names), never overwrite existing files, and the host attempts to write Mark of the Web (`Zone.Identifier`, `ZoneId=3`); if writing the zone stream fails, the host logs `file.motw=failed` (once per transfer) and still lands the file.
+
+## Ports and registry
+
+### Network ports (same as macOS host)
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| `38400` | TCP (bind address) | MRC1 control, authentication (`AUTH`), ping, `VIDEO_CONFIG`, `HOST_INFO`, input, clipboard (`0x30`), file transfer (`0x50`) |
+| `38412` | UDP (bind address) | MRM1 keyframe requests (`0x40`), NACK (`0x41`), ABR receiver reports (`0x42`), ping (`0x43`), pointer moves (`0x24`), audio requests (`0x45`); cursor shape (`0x31`) and pong (`0x44`) back (all session-tagged) |
+| `38402` | UDP (to session viewer) | MR02 H.264 video packets (session-tagged) |
+| Viewer's port (from MRM1 `0x45`) | UDP (to session viewer) | MRA1 v2 Opus audio packets (session-tagged) |
+
+### Registry keys (`HKLM\SOFTWARE\Jeris\JerisLinkHost`, 64-bit view)
+
+Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey is readable/writable only by Administrators and SYSTEM).
+
+| Value | Type | Meaning |
+| --- | --- | --- |
+| `ListenMode` | `REG_SZ` | `tailnet` (default) or `loopback` (local tests only; no UI field) |
+| `BindIP` | `REG_SZ` | Explicit tailnet IPv4 to bind in `tailnet` mode (must be active on this PC); absent/empty uses the lowest tailnet IPv4; ignored when `ListenMode` is `loopback` |
+| `AllowedIPs` | `REG_MULTI_SZ` | Whitelist of tailnet IPv4 addresses; empty allows any address to try the password |
+| `BlockedIPs` | `REG_MULTI_SZ` | Blacklist (`ip<TAB>unix_seconds<TAB>reason`) |
+| `PasswordSet` | `REG_DWORD` | `1` once a password is set (`Secret\Key` is authoritative) |
+| `Theme` | `REG_SZ` | `green` (default) or `blue` for `--connection-settings` |
+| `LogPath` | `REG_SZ` | Default log file path when `--log` is omitted |
+| `Secret\Key` | `REG_BINARY` | DPAPI-protected password key, salt, iteration count, and host ID |
+
+## Known limitations
+
+- **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`).
+- **ABR and RTT-trend limits (H6):** ABR adjusts bitrate only (it does not lower frame rate or enforce an IDR size cap). Below 35 fps (including default `--fps 30`), when the viewer's own delay slope is unmeasured, `RttTrend` relies on 1/8-smoothed ping RTT: congestion step-down reacts slower than at 60 fps, climbing back waits first for the smoothed RTT to settle and build at least 3 s of flat history (range ≤ 2 ms within `RttTrend`'s 4 s window; tens of seconds after a queue drains) and then separately for 3 s of accumulated qualifying clear reports in `AbrController` before stepping up, and paths whose smoothed RTT jitters by more than 2 ms over 4 s do not climb back. On real lossy, narrow, or DERP-relayed networks, H6 and viewer #90 have not yet been field-tested end to end (verified by unit tests, simulated-link loopbacks, and synthetic-loss host runs).
+- **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
+- **No secure desktop or Windows service yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. The host currently runs manually elevated in the logged-in user's session rather than as a Windows service.
+- **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`), so which branch automated runs cover depends on the runner account's elevation type, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
+- **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer or service package exists yet.
+- **Capture and input edge cases:**
+  - Rotated displays are not supported by DDA (`auto` falls back to GDI; `--capture dda` fails).
+  - AltGr characters on European keyboard layouts are not supported (Right Alt arrives as Alt).
+  - The host does not send `NOTICE paste_busy` when a user presses `Ctrl+V` in Explorer while a file transfer is active.
+  - `JerisLinkHost.exe --send-to` is a console executable, so invoking Explorer's `Send to > JerisLink` may briefly flash a console window.
+  - Older 0.4.x viewers must be started with `--mouse-move-transport tcp` to move the pointer, which disables their MRM1 socket (no cursor shape updates, no audio, and no NACK/ABR).
