@@ -92,6 +92,10 @@ jobs:
         run: cmake --build build --config Release --target JerislinkNalSummaryTest
       - name: H.264 NAL summary test (slice first_mb / type, Annex B split, log budget)
         run: build\Release\JerislinkNalSummaryTest.exe
+      - name: Build CPU presenter frame test
+        run: cmake --build build --config Release --target JerislinkCpuFrameTest
+      - name: CPU presenter frame test (follows the decoder output type after a stream change, display area with its offset and pan/scan only when enabled, SPS crop, padded stride, bounds check, colour grid 24/24)
+        run: build\Release\JerislinkCpuFrameTest.exe
       - name: Build keymap golden test
         run: cmake --build build --config Release --target JerislinkKeymapTest
       - name: Keymap golden test (Mac and Windows presets, Ctrl+A/C/V/X/Z/S/F, Ctrl+Y redo, Win+C / Win+Space, Alt+Tab, viewer hotkeys, focus-loss release, live preset switch, held-back chord does not cross the host ACK)
