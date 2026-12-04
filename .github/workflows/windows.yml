@@ -21,6 +21,9 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build (unsigned)
         run: cmake --build build --config Release --target Jerislink
+      - name: Check Jerislink.exe does not need the VC++ runtime DLLs (static CRT, #95)
+        shell: pwsh
+        run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/Jerislink.exe
       - uses: actions/upload-artifact@v4
         with:
           name: jerislink-windows-unsigned

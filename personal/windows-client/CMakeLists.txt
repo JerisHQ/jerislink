@@ -1,10 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 project(Jerislink LANGUAGES C CXX RC)
 
-# The Microsoft Store (MSIX) build links the C runtime statically, so the package
-# needs no VCLibs framework dependency. The normal and Inno Setup builds keep the
-# default dynamic runtime (/MD).
-option(JERISLINK_STATIC_CRT "Link the MSVC runtime statically (/MT); used by the MSIX build" OFF)
+# Every Windows build (zip, Inno Setup installer, MSIX) links the C runtime
+# statically (/MT), so the exe and JerisLinkSendTo.dll start on a PC without
+# the Visual C++ Redistributable and the MSIX needs no VCLibs framework
+# dependency (#95). CI checks the imports with dumpbin
+# (.github/scripts/check-no-dynamic-crt.ps1). -DJERISLINK_STATIC_CRT=OFF gives
+# the dynamic runtime (/MD) for local experiments only.
+option(JERISLINK_STATIC_CRT "Link the MSVC runtime statically (/MT)" ON)
 if(JERISLINK_STATIC_CRT)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
