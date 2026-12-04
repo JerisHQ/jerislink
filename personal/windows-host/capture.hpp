@@ -34,6 +34,12 @@ struct CapturedFrame {
     // LastPresentTime; GDI: the middle of the BitBlt. 0 when unknown, and
     // from repeat(): those pixels are an old picture again.
     uint64_t captureUs = 0;
+    // Set by the caller before acquire() or repeat() (review of #100): on a
+    // rotated DDA output the frame is turned straight into this buffer
+    // (resized to fit; bgra then points into it, rows width * 4 bytes), the
+    // only copy the caller then needs. Null: capture's own buffer, valid
+    // until the next acquire(). Unused unrotated and on GDI.
+    std::vector<uint8_t>* turnInto = nullptr;
 };
 
 class ScreenCapture {

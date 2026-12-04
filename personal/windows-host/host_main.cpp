@@ -2444,6 +2444,9 @@ private:
             const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
+            // A rotated DDA frame is turned straight into the grab (review of
+            // #100): one pass over the picture, not a turn and then a copy.
+            f.turnInto = &work.bgra;
             int r = cap.acquire(waitMs, f, err);
             // DDA, nothing changed since the last frame, and none put under
             // this epoch (a new session on a still desktop): that frame is
@@ -2458,8 +2461,9 @@ private:
             }
             if (r == 1) {
                 const size_t row = size_t(f.width) * 4;
-                work.bgra.resize(row * size_t(f.height));  // a no-op once the three buffers have grown
-                if (f.stride == row) {
+                if (f.bgra == work.bgra.data()) {
+                    // Turned into the grab already (f.turnInto).
+                } else if (work.bgra.resize(row * size_t(f.height)); f.stride == row) {  // resize: a no-op once the three buffers have grown
                     std::memcpy(work.bgra.data(), f.bgra, row * size_t(f.height));
                 } else {
                     for (int y = 0; y < f.height; ++y)

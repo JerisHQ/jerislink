@@ -809,8 +809,16 @@ static void bench() {
         for (int i = 0; i < n; ++i) rotateBgra(c.r, src.data(), c.srcW, c.srcH, pitch, dst.data(), size_t(w) * 4);
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / n;
-        std::printf("bench.rotate rotation=%s source=%dx%d picture=%dx%d ms_per_frame=%.2f\n", name(c.r), c.srcW,
-                    c.srcH, w, h, ms);
+        // The copy of the turned picture into the capture thread's grab
+        // that CapturedFrame::turnInto saves (review of #100).
+        std::vector<uint8_t> grab(dst.size());
+        std::memcpy(grab.data(), dst.data(), dst.size());  // warm
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) std::memcpy(grab.data(), dst.data(), dst.size());
+        const double copyMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / n;
+        std::printf("bench.rotate rotation=%s source=%dx%d picture=%dx%d ms_per_frame=%.2f saved_copy_ms=%.2f\n",
+                    name(c.r), c.srcW, c.srcH, w, h, ms, copyMs);
     }
 }
 

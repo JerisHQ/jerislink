@@ -209,7 +209,8 @@ struct ScreenCapture::Impl {
     size_t mappedPitch = 0;
     // #99: the output's rotation, the scan-out size and the turned picture
     // (capture_rotation.hpp). On a rotated output repeat() turns the mapped
-    // copy into `turned` once per frame.
+    // copy into the caller's CapturedFrame::turnInto, or else into `turned`
+    // once per frame.
     DdaGeometry geo;
     std::vector<uint8_t> turned;
     bool turnedValid = false;
@@ -501,16 +502,25 @@ int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
         out.bgra = m.mappedBits;
         out.stride = m.mappedPitch;
     } else {
-        // #99: turned once per frame, on the CPU, straight from the mapped
-        // copy; a repeat of the same frame reuses it.
+        // #99: turned on the CPU, straight from the mapped copy. Into the
+        // caller's buffer when it gave one (review of #100: the capture
+        // thread's grab, so the turned picture is not copied again), else
+        // once per frame into `turned`, which a repeat of the frame reuses.
         const size_t row = size_t(m.geo.width()) * 4;
-        if (!m.turnedValid) {
-            m.turned.resize(row * size_t(m.geo.height()));
-            rotateBgra(rot, m.mappedBits, m.geo.sourceWidth(), m.geo.sourceHeight(), m.mappedPitch, m.turned.data(),
-                       row);
-            m.turnedValid = true;
+        if (out.turnInto) {
+            out.turnInto->resize(row * size_t(m.geo.height()));
+            rotateBgra(rot, m.mappedBits, m.geo.sourceWidth(), m.geo.sourceHeight(), m.mappedPitch,
+                       out.turnInto->data(), row);
+            out.bgra = out.turnInto->data();
+        } else {
+            if (!m.turnedValid) {
+                m.turned.resize(row * size_t(m.geo.height()));
+                rotateBgra(rot, m.mappedBits, m.geo.sourceWidth(), m.geo.sourceHeight(), m.mappedPitch,
+                           m.turned.data(), row);
+                m.turnedValid = true;
+            }
+            out.bgra = m.turned.data();
         }
-        out.bgra = m.turned.data();
         out.stride = row;
     }
     out.width = m.geo.width();
