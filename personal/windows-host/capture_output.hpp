@@ -161,14 +161,18 @@ struct DisplayPath {
     DisplayTarget target;
 };
 
-// Gives each output the targets of the active paths whose source it is, by
-// GDI device name (one name, one source, on the whole system), case-blind.
+// The targets of the active paths whose source is GDI device `device` (one
+// name, one source, on the whole system), case-blind.
+inline std::vector<DisplayTarget> targetsOf(const std::string& device, const std::vector<DisplayPath>& paths) {
+    std::vector<DisplayTarget> t;
+    for (const DisplayPath& p : paths)
+        if (!device.empty() && upperAscii(p.source) == upperAscii(device)) t.push_back(p.target);
+    return t;
+}
+
+// Gives each output the targets of the active paths whose source it is.
 inline void attachTargets(std::vector<OutputEntry>& outs, const std::vector<DisplayPath>& paths) {
-    for (OutputEntry& o : outs) {
-        o.targets.clear();
-        for (const DisplayPath& p : paths)
-            if (!o.device.empty() && upperAscii(p.source) == upperAscii(o.device)) o.targets.push_back(p.target);
-    }
+    for (OutputEntry& o : outs) o.targets = targetsOf(o.device, paths);
 }
 
 // The position in `outs` of the output `spec` names, or -1. First: the
@@ -352,6 +356,32 @@ private:
     DisplayTarget target_;
 };
 
+// What the stream does when the viewer session it serves changes (review
+// of #100 r3, point 2). A session it did not serve before (newSession) is
+// the first one, one after the stream went idle, or a takeover: another
+// viewer's session while it was streaming. Each is a new stream for
+// capture's output choice too: without --capture-output capture closes,
+// OutputChoice::newStream() forgets the output the last viewer's stream
+// had, and the next open takes the first output as it is then
+// (restartCapture). Before, only a stream that went idle did that, so a
+// takeover went on with the last viewer's pin, and while that output was
+// gone the new viewer waited for it for good (dda.no_output). With
+// --capture-output the named output stays pinned and capture stays open.
+struct SessionPlan {
+    bool newSession = false;
+    bool takeover = false;        // newSession while streaming to another session
+    bool restartCapture = false;  // close capture and newStream() before the next open
+};
+
+inline SessionPlan planSession(bool streaming, uint64_t servedGeneration, uint64_t generation,
+                               const OutputSpec& spec) {
+    SessionPlan p;
+    p.newSession = !streaming || generation != servedGeneration;
+    p.takeover = p.newSession && streaming;
+    p.restartCapture = p.newSession && spec.kind == OutputSpec::Kind::First;
+    return p;
+}
+
 // The DXGI and Win32 results capture meets, by name, for the log; nullptr
 // for any other.
 inline const char* dxgiErrorName(uint32_t hr) {
@@ -492,6 +522,102 @@ inline AutoFallback autoFallback(DdaRecovery& recovery, bool ddaUsable, const Ou
     const int i = choice.find(outs);
     if (i < 0) return {AutoFallback::Kind::NoOutput, -1};
     return {AutoFallback::Kind::GdiOutput, i};
+}
+
+
+// A GDI device as Windows has it now (review of #100 r3): where its desktop
+// sits, how big it is and its orientation (EnumDisplaySettingsEx; a
+// rotation swaps the width and height), and the monitors its source is on
+// (QueryDisplayConfig, by GDI device name as attachTargets() gives an
+// output its targets). capture.cpp reads it; the checks below decide.
+struct GdiOutputState {
+    bool present = false;  // the device has a current mode
+    int left = 0, top = 0, width = 0, height = 0, orientation = 0;
+    std::vector<DisplayTarget> targets = {};
+    std::string targetsError;  // the display paths could not be read (targets is empty)
+};
+
+// Two reads of a target that say the same: every field alike, the device
+// path case-blind. Unlike sameTarget() also true for two targets that name
+// no monitor: it says nothing changed, not which monitor is there.
+inline bool equalTarget(const DisplayTarget& a, const DisplayTarget& b) {
+    return a.adapterLuid == b.adapterLuid && a.id == b.id && upperAscii(a.monitor) == upperAscii(b.monitor) &&
+           a.edidIds == b.edidIds && a.edidManufacturer == b.edidManufacturer && a.edidProduct == b.edidProduct;
+}
+
+// The same targets, in any order.
+inline bool equalTargets(const std::vector<DisplayTarget>& a, const std::vector<DisplayTarget>& b) {
+    if (a.size() != b.size()) return false;
+    std::vector<bool> used(b.size(), false);
+    for (const DisplayTarget& t : a) {
+        size_t i = 0;
+        while (i < b.size() && (used[i] || !equalTarget(t, b[i]))) ++i;
+        if (i == b.size()) return false;
+        used[i] = true;
+    }
+    return true;
+}
+
+inline std::string rectText(int left, int top, int width, int height) {
+    return std::to_string(left) + "," + std::to_string(top) + " " + std::to_string(width) + "x" +
+           std::to_string(height);
+}
+
+// For the log: "target=... target=..." as describeOutputs() has them, or
+// "target=none", or why they could not be read.
+inline std::string targetsText(const std::vector<DisplayTarget>& t, const std::string& error) {
+    if (!error.empty()) return "targets_unread";
+    if (t.empty()) return "target=none";
+    std::string s;
+    for (const DisplayTarget& x : t) s += (s.empty() ? "target=" : " target=") + targetText(x);
+    return s;
+}
+
+// GDI on the pinned output (review of #100 r3, point 1): autoFallback()
+// gave GdiOutput, and `e` is that output as DXGI listed it, the entry
+// OutputChoice::find() matched to the pin (adapter, device name and, when
+// pinned with it, its monitor). `now` is the same device read again for
+// GDI, after that list. GDI captures `now`'s rectangle, and only when it is
+// `e`'s: the device has a mode, at the same place and size, on the same
+// monitors (or both reads failed to say which: the pin then holds no
+// monitor either). Before, the BitBlt took DXGI's rectangle while the frame
+// check compared with a mode read later, so a move between the two reads
+// went unseen and capture kept the old rectangle for good; and a device of
+// the same name put on another monitor in the same mode passed. "" when
+// they agree; else why not, and the open fails (the caller waits, lists the
+// outputs again and finds the pin again, DDA first).
+inline std::string gdiOpenCheck(const OutputEntry& e, const std::string& displayConfigError,
+                                const GdiOutputState& now) {
+    const std::string out = " output=" + e.device;
+    if (!now.present) return "gdi.output_lost" + out;
+    if (now.left != e.left || now.top != e.top || now.width != e.width || now.height != e.height)
+        return "gdi.output_moved" + out + " dxgi=" + rectText(e.left, e.top, e.width, e.height) +
+               " gdi=" + rectText(now.left, now.top, now.width, now.height);
+    if (displayConfigError.empty() != now.targetsError.empty() || !equalTargets(e.targets, now.targets))
+        return "gdi.output_monitor" + out + " dxgi=" + targetsText(e.targets, displayConfigError) +
+               " gdi=" + targetsText(now.targets, now.targetsError);
+    return {};
+}
+
+// Each GDI frame on that output: `base` is the state gdiOpenCheck() passed
+// (the rectangle the BitBlt reads), `now` the device read again after the
+// BitBlt. "" when nothing changed; else why the frame is dropped
+// (acquire() returns -1 and the caller opens again, which checks it all
+// before the next frame): gone, moved, resized or turned, or its source
+// on other monitors (a same-name device on another monitor, mode and all).
+inline std::string gdiFrameCheck(const std::string& device, const GdiOutputState& base, const GdiOutputState& now) {
+    const std::string out = " output=" + device;
+    if (!now.present) return "gdi.output_lost" + out;
+    if (now.left != base.left || now.top != base.top || now.width != base.width || now.height != base.height ||
+        now.orientation != base.orientation)
+        return "gdi.output_changed" + out + " from=" + rectText(base.left, base.top, base.width, base.height) +
+               " orientation=" + std::to_string(base.orientation) +
+               " to=" + rectText(now.left, now.top, now.width, now.height) +
+               " orientation=" + std::to_string(now.orientation);
+    if (base.targetsError.empty() != now.targetsError.empty() || !equalTargets(base.targets, now.targets))
+        return "gdi.output_monitor" + out + " from=" + targetsText(base.targets, base.targetsError) +
+               " to=" + targetsText(now.targets, now.targetsError);
+    return {};
 }
 
 }  // namespace jlh

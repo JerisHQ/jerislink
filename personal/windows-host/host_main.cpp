@@ -2048,6 +2048,20 @@ int runProbe(const Options& o) {
             logf("probe.outputs %s", jlh::describeOutputs(outs).c_str());
         else logf("probe.outputs FAIL %s", err.c_str());
         if (!displayConfigErr.empty()) logf("probe.outputs targets FAIL %s", displayConfigErr.c_str());
+        // Review of #100 r3: each output as GDI on it would read it again,
+        // checked against DXGI's entry (gdiOpenCheck(): place, size and
+        // monitors). On a desktop that does not change every one is ok;
+        // CI requires that, so the two reads are known to agree on Windows.
+        for (size_t i = 0; i < outs.size(); ++i) {
+            jlh::GdiOutputState g;
+            double readUs = 0;
+            const std::string why = jlh::checkGdiOutput(outs[i], displayConfigErr, g, readUs);
+            if (why.empty())
+                logf("probe.gdi_check %zu=%s ok gdi=%s orientation=%d %s read_us=%.0f", i, outs[i].device.c_str(),
+                     jlh::rectText(g.left, g.top, g.width, g.height).c_str(), g.orientation,
+                     jlh::targetsText(g.targets, g.targetsError).c_str(), readUs);
+            else logf("probe.gdi_check %zu=%s FAIL %s read_us=%.0f", i, outs[i].device.c_str(), why.c_str(), readUs);
+        }
     }
     if (!cap.open(o.capture, err)) {
         logf("probe.capture FAIL %s", err.c_str());
@@ -2836,7 +2850,8 @@ void videoLoop(State& st) {
             Sleep(100);
             continue;
         }
-        if (!streaming || sv.s->generation != streamGen) {
+        const jlh::SessionPlan plan = jlh::planSession(streaming, streamGen, sv.s->generation, o.captureOutput);
+        if (plan.newSession) {
             // A new session (a new AUTH, a takeover): the viewer gets a
             // fresh IDR before anything else (the Mac newSessionHandler).
             if (!streaming) {
@@ -2845,6 +2860,23 @@ void videoLoop(State& st) {
             }
             streaming = true;
             needKey = true;
+            if (plan.restartCapture) {
+                // Review of #100 r3: a takeover is a new stream for capture
+                // too, as a session after idle is. Capture closes (the
+                // thread owns `cap` until stop()), forgets the output the
+                // last viewer's stream kept to, and opens at once on the
+                // first output as it is now; --capture-output keeps its pin
+                // and its capture.
+                if (pipe) {
+                    pipe->stop();
+                    pipe.reset();
+                }
+                cap.newStream();
+                reopen = jlh::ReopenBackoff{};
+                reopenAt = Clock::now();
+                if (plan.takeover)
+                    logf("capture.new_stream reason=takeover gen=%llu", (unsigned long long)sv.s->generation);
+            }
             if (pipe) {
                 // The new viewer's first IDR is encoded from a grab begun
                 // after this point, never from one begun before (still

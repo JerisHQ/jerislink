@@ -185,28 +185,26 @@ struct DxgiOutputs {
     }
 };
 
-// Where a GDI device's desktop sits and how big it is, as
-// EnumDisplaySettingsEx has it now (review of #100 r2): GDI on an output
-// other than the primary screen has no SM_CXSCREEN to watch, so acquire()
-// compares this with what it was at open. A rotation swaps the width and
-// height. False when the device has no current mode (gone).
-struct GdiOutputMode {
-    int x = 0, y = 0, w = 0, h = 0, orientation = 0;
-    bool operator==(const GdiOutputMode& o) const {
-        return x == o.x && y == o.y && w == o.w && h == o.h && orientation == o.orientation;
-    }
-};
-
-bool gdiOutputMode(const std::string& device, GdiOutputMode& out) {
+// The GDI device `device` as Windows has it now (review of #100 r3): its
+// mode (EnumDisplaySettingsEx; present is false when it has none: gone),
+// then the monitors its source is on, from the same display paths
+// DxgiOutputs::enumerate() gives the outputs (attachTargets()), so the two
+// compare like with like (gdiOpenCheck(), gdiFrameCheck()).
+GdiOutputState readGdiOutput(const std::string& device) {
+    GdiOutputState s;
     DEVMODEA dm{};
     dm.dmSize = sizeof(dm);
-    if (!EnumDisplaySettingsExA(device.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) return false;
-    out.x = int(dm.dmPosition.x);
-    out.y = int(dm.dmPosition.y);
-    out.w = int(dm.dmPelsWidth);
-    out.h = int(dm.dmPelsHeight);
-    out.orientation = (dm.dmFields & DM_DISPLAYORIENTATION) ? int(dm.dmDisplayOrientation) : 0;
-    return true;
+    if (!EnumDisplaySettingsExA(device.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) return s;
+    s.present = true;
+    s.left = int(dm.dmPosition.x);
+    s.top = int(dm.dmPosition.y);
+    s.width = int(dm.dmPelsWidth);
+    s.height = int(dm.dmPelsHeight);
+    s.orientation = (dm.dmFields & DM_DISPLAYORIENTATION) ? int(dm.dmDisplayOrientation) : 0;
+    std::vector<DisplayPath> paths;
+    s.targetsError = queryDisplayPaths(paths);
+    s.targets = targetsOf(device, paths);
+    return s;
 }
 
 }  // namespace
@@ -216,6 +214,15 @@ bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::str
     error = d.enumerate(displayConfigError);
     out = d.entries;
     return error.empty();
+}
+
+std::string checkGdiOutput(const OutputEntry& e, const std::string& displayConfigError, GdiOutputState& state,
+                           double& readUs) {
+    const uint64_t before = qpcTicks();
+    state = readGdiOutput(e.device);
+    const uint64_t freq = qpcFrequency();
+    readUs = freq ? double(qpcTicks() - before) * 1e6 / double(freq) : 0.0;
+    return gdiOpenCheck(e, displayConfigError, state);
 }
 
 struct ScreenCapture::Impl {
@@ -240,11 +247,12 @@ struct ScreenCapture::Impl {
     bool turnedValid = false;
     // GDI: the primary screen, or (review of #100 r2) the output DDA had,
     // at its place on the virtual desktop; gdiDevice names that output
-    // ("" on the primary screen) and gdiMode is its mode at open.
+    // ("" on the primary screen) and gdiState is that output as open()
+    // checked it (review of #100 r3): w, h, left and top are its rectangle.
     int w = 0, h = 0;
     int left = 0, top = 0;
     std::string gdiDevice;
-    GdiOutputMode gdiMode;
+    GdiOutputState gdiState;
     // GDI
     HDC screenDc = nullptr, memDc = nullptr;
     HBITMAP bitmap = nullptr;
@@ -395,17 +403,24 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     }
     if (gdiOutput >= 0) {
         // The output's desktop, as the user sees it: GDI needs no turn.
+        // Review of #100 r3: read again for GDI, and captured only as it is
+        // the entry find() matched to the pin (same place, size and
+        // monitors); the rectangle comes from that checked read. Anything
+        // else moved between the two reads: the caller opens again.
         const OutputEntry& e = outs.entries[size_t(gdiOutput)];
-        impl_->left = e.left;
-        impl_->top = e.top;
-        impl_->w = e.width;
-        impl_->h = e.height;
-        impl_->gdiDevice = e.device;
-        if (!gdiOutputMode(e.device, impl_->gdiMode)) {
-            error = ddaError + "; gdi.output_mode failed output=" + e.device;
+        GdiOutputState now = readGdiOutput(e.device);
+        const std::string why = gdiOpenCheck(e, displayConfigError, now);
+        if (!why.empty()) {
+            error = ddaError + "; " + why;
             close();
             return false;
         }
+        impl_->left = now.left;
+        impl_->top = now.top;
+        impl_->w = now.width;
+        impl_->h = now.height;
+        impl_->gdiDevice = e.device;
+        impl_->gdiState = std::move(now);
     } else {
         // The primary screen.
         impl_->left = 0;
@@ -465,23 +480,10 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
             error = "gdi.dda_probe";
             return -1;
         }
-        if (m.gdiDevice.empty()) {
-            if (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h) {
-                error = "gdi.size_changed";
-                return -1;
-            }
-        } else {
-            // Review of #100 r2: the output DDA had, moved, resized, turned
-            // or gone: the caller opens again (DDA first, the same output).
-            GdiOutputMode now;
-            if (!gdiOutputMode(m.gdiDevice, now)) {
-                error = "gdi.output_lost output=" + m.gdiDevice;
-                return -1;
-            }
-            if (!(now == m.gdiMode)) {
-                error = "gdi.output_changed output=" + m.gdiDevice;
-                return -1;
-            }
+        if (m.gdiDevice.empty() &&
+            (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h)) {
+            error = "gdi.size_changed";
+            return -1;
         }
         const uint64_t before = qpcTicks();
         if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, m.left, m.top, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
@@ -490,6 +492,18 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         }
         GdiFlush();
         const uint64_t after = qpcTicks();
+        if (!m.gdiDevice.empty()) {
+            // Review of #100 r2 and r3: the output DDA had, read again
+            // after the copy. Moved, resized, turned, gone or on other
+            // monitors since open() checked it: this frame may hold another
+            // part of the desktop, so it is dropped and the caller opens
+            // again (DDA first, the pinned output, checked again).
+            const std::string why = gdiFrameCheck(m.gdiDevice, m.gdiState, readGdiOutput(m.gdiDevice));
+            if (!why.empty()) {
+                error = why;
+                return -1;
+            }
+        }
         out.bgra = static_cast<const uint8_t*>(m.bits);
         out.width = m.w;
         out.height = m.h;

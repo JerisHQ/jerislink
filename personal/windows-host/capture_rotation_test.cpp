@@ -35,6 +35,16 @@
 //    not listed capture waits, never another monitor; when DDA's retries run
 //    out GDI captures that monitor, at its place, not the primary screen;
 //    the pin is per stream (newStream()), --capture-output's for good;
+//  - GDI on that output (review of #100 r3, point 1): the rectangle comes
+//    from GDI's own read of the output, taken only when it is the place,
+//    size and monitors of the entry the pin matched (gdiOpenCheck()); a
+//    move, a turn or a same-name device on another monitor between the two
+//    reads fails the open, and one after it drops the frame
+//    (gdiFrameCheck()), so the reopen checks again before the next frame;
+//  - a takeover (point 2): a new session on a stream that is still
+//    running starts the default output pin again (planSession()), so the
+//    new viewer is not left waiting for the old viewer's monitor; the pin
+//    of --capture-output stays;
 //  - a timing line: one turn of a 1920 x 1200 portrait panel and others.
 // Exit 0 when every check passes.
 
@@ -45,10 +55,12 @@
 #include "../windows-client/cpu_frame.hpp"    // the viewer's CPU picture
 #include "../windows-client/picture_fit.hpp"  // where the viewer draws it and points on it
 
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -619,23 +631,63 @@ static void testSameConnection() {
 // autoFallback(): a failed open that the caller retries, GDI on the output
 // the stream had (that output's place on the desktop), GDI on the primary
 // screen, or a failed open while that output is not there (review of #100
-// r2). acquire() on GDI fails once the DDA probe is due. Only what Windows
-// does is faked: the outputs DXGI lists, and whether DuplicateOutput works.
+// r2). acquire() on GDI fails once the DDA probe is due. GDI on the output
+// (review of #100 r3) reads that device again after the list and opens only
+// as gdiOpenCheck() allows, at the rectangle of that read; each GDI frame
+// reads it again after the copy and is dropped as gdiFrameCheck() says.
+// Only what Windows does is faked: the outputs DXGI lists (`outs`, the
+// desktop as it is: GDI reads it too), whether the monitors could be read,
+// whether DuplicateOutput works, and a change to the desktop between
+// DXGI's list and GDI's read (betweenReads).
 struct FakeAutoCapture {
     OutputChoice choice;
     DdaRecovery recovery;
     std::vector<OutputEntry> outs = {
         OutputEntry{"Fake adapter", "\\\\.\\DISPLAY1", true, 0, 0, 1920, 1080, 0x5a5a, {}}};
+    std::string displayConfigError;  // the monitors could not be read
     std::string backend = "none";
     std::string device;   // the output open; "primary": GDI on the primary screen
-    DesktopRect rect{};   // desktopRect()
+    DesktopRect rect{};   // desktopRect(), and where the GDI copy reads
+    GdiOutputState gdiState;  // GDI on an output: as open() checked it
     int duplicateFailures = 0;  // DuplicateOutput fails this many more times
+    std::function<void()> betweenReads;  // once: the desktop changes after DXGI's list, before GDI's read
     std::chrono::steady_clock::time_point now{};
     int ddaOpens = 0, gdiOpens = 0, failedOpens = 0, primaryOpens = 0;
+    // GDI on an output: frames handed out (and the rectangle each was copied
+    // from) and frames dropped because the output changed under the copy.
+    std::vector<DesktopRect> gdiFrames;
+    int droppedFrames = 0;
 
     static DesktopRect rectOf(const OutputEntry& e) { return DesktopRect{e.left, e.top, e.width, e.height}; }
 
+    // What capture.cpp's readGdiOutput() reads for `dev` now: its mode
+    // (portrait: orientation 1, as DMDO_90) and its monitors, from `outs`.
+    GdiOutputState gdiRead(const std::string& dev) const {
+        GdiOutputState g;
+        for (const OutputEntry& e : outs) {
+            if (upperAscii(e.device) != upperAscii(dev)) continue;
+            g.present = true;
+            g.left = e.left;
+            g.top = e.top;
+            g.width = e.width;
+            g.height = e.height;
+            g.orientation = e.height > e.width ? 1 : 0;
+            if (displayConfigError.empty()) g.targets = e.targets;
+            g.targetsError = displayConfigError;
+        }
+        return g;
+    }
+    // DXGI's list: the targets only when the monitors could be read.
+    std::vector<OutputEntry> listed() const {
+        std::vector<OutputEntry> l = outs;
+        if (!displayConfigError.empty())
+            for (OutputEntry& e : l) e.targets.clear();
+        return l;
+    }
+
     bool open(std::string& error) {
+        const std::vector<OutputEntry> outs = listed();  // what DXGI lists now
+        const std::string listError = displayConfigError;  // and whether its monitors were read
         const int pick = choice.pick(outs);
         if (pick >= 0) {
             if (duplicateFailures == 0) {
@@ -664,10 +716,25 @@ struct FakeAutoCapture {
             error = ddaError + "; gdi.no_output pinned=" + choice.pinText();
             ++failedOpens;
             return false;
-        case AutoFallback::Kind::GdiOutput:
-            device = outs[size_t(fb.index)].device;
-            rect = rectOf(outs[size_t(fb.index)]);
+        case AutoFallback::Kind::GdiOutput: {
+            const OutputEntry& e = outs[size_t(fb.index)];
+            if (betweenReads) {
+                auto change = std::move(betweenReads);
+                betweenReads = nullptr;
+                change();
+            }
+            GdiOutputState g = gdiRead(e.device);
+            const std::string why = gdiOpenCheck(e, listError, g);
+            if (!why.empty()) {
+                error = ddaError + "; " + why;
+                ++failedOpens;
+                return false;
+            }
+            device = e.device;
+            rect = DesktopRect{g.left, g.top, g.width, g.height};
+            gdiState = std::move(g);
             break;
+        }
         case AutoFallback::Kind::GdiPrimary:
             device = "primary";
             for (const OutputEntry& e : outs)
@@ -685,6 +752,16 @@ struct FakeAutoCapture {
         if (backend == "gdi" && recovery.probeDue(now)) {
             error = "gdi.dda_probe";
             return -1;
+        }
+        if (backend == "gdi" && device != "primary") {
+            // The copy reads `rect`; then the output is read again.
+            const std::string why = gdiFrameCheck(device, gdiState, gdiRead(device));
+            if (!why.empty()) {
+                error = why;
+                ++droppedFrames;
+                return -1;
+            }
+            gdiFrames.push_back(rect);
         }
         return 1;
     }
@@ -1000,6 +1077,393 @@ static void testOutputPinScope() {
     }
 }
 
+// Review of #100 r3, point 1: GDI on the pinned output. The stream is on A
+// by DDA, then DuplicateOutput keeps failing past the retries, so the next
+// open is GDI on A (autoFallback()'s GdiOutput). toGdiOpen() leaves `cap`
+// just before that open.
+static void toGdiOpen(FakeAutoCapture& cap, ReopenBackoff& reopen) {
+    using namespace twoMonitors;
+    std::string err;
+    cap.outs = {a(), b()};
+    CHECK(cap.open(err) && cap.backend == "dda" && cap.device == kA);
+    reopen.succeeded();
+    cap.duplicateFailures = DdaRecovery::kRetries + 1;
+    err = "dda.acquire hr=0x887a0026 (access_lost)";
+    for (int i = 0; i < DdaRecovery::kRetries; ++i) {
+        cap.now += reopen.failed(err);
+        CHECK(!cap.open(err) && err.find("dda.retry=") != std::string::npos);
+    }
+    cap.now += reopen.failed(err);
+}
+
+// The desktop changes between DXGI's list and GDI's read of it. Before,
+// the BitBlt took DXGI's rectangle and the frame check compared with the
+// mode read after the change, so it passed every frame while the copy kept
+// reading where A had been; and a device of the same name on another
+// monitor in the same mode passed too. Now the open fails, and the next one
+// lists the outputs again and finds the pin again.
+static void testGdiOutputBetweenReads() {
+    using namespace twoMonitors;
+    const auto npos = std::string::npos;
+    // A moves to the left of B between the two reads, its mode the same.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        OutputEntry moved = a();
+        moved.left = -1920;
+        cap.betweenReads = [&] { cap.outs = {b(), moved}; };
+        CHECK(!cap.open(err));
+        CHECK(err.find("gdi.output_moved output=" + kA + " dxgi=1920,0 1920x1200 gdi=-1920,0 1920x1200") != npos);
+        CHECK(cap.backend == "none" && cap.gdiOpens == 0 && cap.gdiFrames.empty());
+        // The next open lists A at its new place: GDI there (DuplicateOutput
+        // still failing), its rectangle the one GDI read, and frames from it.
+        cap.duplicateFailures = 1;
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA);
+        CHECK(sameRect(cap.rect, DesktopRect{-1920, 0, 1920, 1200}));
+        CHECK(sameRect(cap.rect, DesktopRect{cap.gdiState.left, cap.gdiState.top, cap.gdiState.width,
+                                             cap.gdiState.height}));
+        CHECK(cap.acquire(err) == 1 && cap.gdiFrames.size() == 1);
+        CHECK(!cap.gdiFrames.empty() && sameRect(cap.gdiFrames.back(), DesktopRect{-1920, 0, 1920, 1200}));
+        CHECK(cap.primaryOpens == 0);
+    }
+    // A turned between the two reads: the size GDI reads is not DXGI's.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        cap.betweenReads = [&] { cap.outs = {aPortrait(), b()}; };
+        CHECK(!cap.open(err));
+        CHECK(err.find("gdi.output_moved output=" + kA + " dxgi=1920,0 1920x1200 gdi=1920,0 1200x1920") != npos);
+        cap.duplicateFailures = 1;
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "gdi" && sameRect(cap.rect, DesktopRect{1920, 0, 1200, 1920}));
+        CHECK(cap.gdiState.orientation == 1);
+    }
+    // A's device, \\.\DISPLAY2, is put on another monitor between the two
+    // reads, at the same place in the same mode: not A.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        OutputEntry swapped = a();
+        swapped.targets = {mOther};
+        cap.betweenReads = [&] { cap.outs = {swapped, b()}; };
+        CHECK(!cap.open(err));
+        CHECK(err.find("gdi.output_monitor output=" + kA + " dxgi=target=" + targetText(mA) +
+                       " gdi=target=" + targetText(mOther)) != npos);
+        CHECK(cap.gdiOpens == 0 && cap.gdiFrames.empty());
+        // The next open lists \\.\DISPLAY2 on the other monitor: not the
+        // pin, so no capture at all (gdi.no_output), never that monitor.
+        for (int i = 0; i < 5; ++i) {
+            cap.now += reopen.failed(err);
+            CHECK(!cap.open(err) && err.find("gdi.no_output pinned=" + kA) != npos);
+        }
+        CHECK(cap.gdiOpens == 0 && cap.gdiFrames.empty() && cap.primaryOpens == 0);
+        // A's monitor back on it: capture goes on with A.
+        cap.outs = {a(), b()};
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.device == kA);
+    }
+    // Monitors read for the list but not for GDI's read (or the other way
+    // round): which monitor is not known, so no open.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        cap.betweenReads = [&] { cap.displayConfigError = "display_config.query err=31"; };
+        CHECK(!cap.open(err));
+        CHECK(err.find("gdi.output_monitor output=" + kA + " dxgi=target=" + targetText(mA) + " gdi=targets_unread") !=
+              npos);
+    }
+}
+
+// The output changes while GDI captures it: read again after each copy, and
+// that frame is dropped (it may hold another part of the desktop); the
+// reopen checks it all again before the next frame.
+static void testGdiOutputMidStream() {
+    using namespace twoMonitors;
+    const auto npos = std::string::npos;
+    // Moved.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        CHECK(cap.open(err) && cap.backend == "gdi" && sameRect(cap.rect, DesktopRect{1920, 0, 1920, 1200}));
+        reopen.succeeded();
+        CHECK(cap.acquire(err) == 1 && cap.acquire(err) == 1 && cap.gdiFrames.size() == 2);
+        OutputEntry moved = a();
+        moved.left = -1920;
+        moved.top = 120;
+        cap.outs = {b(), moved};
+        CHECK(cap.acquire(err) == -1);
+        CHECK(err == "gdi.output_changed output=" + kA + " from=1920,0 1920x1200 orientation=0 to=-1920,120 "
+                     "1920x1200 orientation=0");
+        CHECK(cap.gdiFrames.size() == 2 && cap.droppedFrames == 1);  // the copy from the old place is not handed out
+        cap.duplicateFailures = 1;
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "gdi" && sameRect(cap.rect, DesktopRect{-1920, 120, 1920, 1200}));
+        CHECK(cap.acquire(err) == 1 && !cap.gdiFrames.empty() &&
+              sameRect(cap.gdiFrames.back(), DesktopRect{-1920, 120, 1920, 1200}));
+    }
+    // \\.\DISPLAY2 on another monitor, same place and mode.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        CHECK(cap.open(err) && cap.backend == "gdi");
+        CHECK(cap.acquire(err) == 1);
+        OutputEntry swapped = a();
+        swapped.targets = {mOther};
+        cap.outs = {swapped, b()};
+        CHECK(cap.acquire(err) == -1);
+        CHECK(err == "gdi.output_monitor output=" + kA + " from=target=" + targetText(mA) +
+                     " to=target=" + targetText(mOther));
+        CHECK(cap.gdiFrames.size() == 1 && cap.droppedFrames == 1);
+        cap.now += reopen.failed(err);
+        CHECK(!cap.open(err) && err.find("gdi.no_output pinned=" + kA) != npos);
+        CHECK(cap.gdiFrames.size() == 1 && cap.primaryOpens == 0);
+    }
+    // Cloned onto a second monitor: the source's monitors changed.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        CHECK(cap.open(err) && cap.backend == "gdi");
+        OutputEntry cloned = a();
+        cloned.targets = {mA, mB};
+        cap.outs = {cloned};
+        CHECK(cap.acquire(err) == -1 && err.find("gdi.output_monitor output=" + kA) == 0);
+    }
+    // Gone, and the monitors no longer read.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        toGdiOpen(cap, reopen);
+        CHECK(cap.open(err) && cap.backend == "gdi");
+        cap.displayConfigError = "display_config.query err=31";
+        CHECK(cap.acquire(err) == -1 && err == "gdi.output_monitor output=" + kA + " from=target=" + targetText(mA) +
+                                                   " to=targets_unread");
+        cap.displayConfigError.clear();
+        cap.outs = {b()};
+        CHECK(cap.acquire(err) == -1 && err == "gdi.output_lost output=" + kA);
+        CHECK(cap.droppedFrames == 2 && cap.gdiFrames.empty());
+    }
+    // Nothing changed: frames, and the monitors not read at open nor later
+    // is no change (the pin then holds no monitor either).
+    {
+        FakeAutoCapture cap;
+        std::string err;
+        cap.displayConfigError = "display_config.query err=31";
+        cap.outs = {a(), b()};
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.choice.pinText().find("target=any") != npos);
+        cap.duplicateFailures = DdaRecovery::kRetries + 1;
+        for (int i = 0; i < DdaRecovery::kRetries; ++i) CHECK(!cap.open(err));
+        CHECK(cap.open(err) && cap.backend == "gdi" && cap.device == kA);
+        for (int i = 0; i < 10; ++i) CHECK(cap.acquire(err) == 1);
+        CHECK(cap.gdiFrames.size() == 10 && cap.droppedFrames == 0);
+    }
+}
+
+// gdiOpenCheck(), gdiFrameCheck() and equalTargets() on their own.
+static void testGdiOutputChecks() {
+    using namespace twoMonitors;
+    GdiOutputState g{true, 1920, 0, 1920, 1200, 0, {mA}, ""};
+    CHECK(gdiOpenCheck(a(), "", g).empty());
+    CHECK(gdiFrameCheck(kA, g, g).empty());
+    GdiOutputState gone;
+    CHECK(gdiOpenCheck(a(), "", gone) == "gdi.output_lost output=" + kA);
+    CHECK(gdiFrameCheck(kA, g, gone) == "gdi.output_lost output=" + kA);
+    // Each part of the rectangle.
+    for (int i = 0; i < 4; ++i) {
+        GdiOutputState m = g;
+        (i == 0 ? m.left : i == 1 ? m.top : i == 2 ? m.width : m.height) += 1;
+        CHECK(gdiOpenCheck(a(), "", m).find("gdi.output_moved output=" + kA) == 0);
+        CHECK(gdiFrameCheck(kA, g, m).find("gdi.output_changed output=" + kA) == 0);
+    }
+    // Turned in place (a square output keeps its rectangle): the frame
+    // check sees the orientation.
+    GdiOutputState turned = g;
+    turned.orientation = 2;  // DMDO_180
+    CHECK(gdiFrameCheck(kA, g, turned) == "gdi.output_changed output=" + kA +
+                                              " from=1920,0 1920x1200 orientation=0 to=1920,0 1920x1200 orientation=2");
+    // Targets: the device path case-blind, any order; EDID ids, target id
+    // and adapter compared; a target naming no monitor equal to itself
+    // (nothing changed), not to another.
+    DisplayTarget lower = mA;
+    for (char& c : lower.monitor) c = char(std::tolower(static_cast<unsigned char>(c)));
+    CHECK(equalTarget(mA, lower));
+    DisplayTarget edid = mA;
+    edid.edidIds = true;
+    edid.edidManufacturer = 0x6836;
+    CHECK(!equalTarget(mA, edid));
+    DisplayTarget otherId = mA;
+    otherId.id = 4359;
+    CHECK(!equalTarget(mA, otherId));
+    DisplayTarget otherLuid = mA;
+    otherLuid.adapterLuid = 0x7777;
+    CHECK(!equalTarget(mA, otherLuid));
+    const DisplayTarget vm{0x1111, 1, ""}, vm2{0x1111, 2, ""};
+    CHECK(equalTarget(vm, vm) && !sameTarget(vm, vm) && !equalTarget(vm, vm2));
+    CHECK(equalTargets({mA, mB}, {mB, mA}) && equalTargets({}, {}));
+    CHECK(!equalTargets({mA, mB}, {mA, mA}) && !equalTargets({mA}, {mA, mA}) && !equalTargets({mA}, {}));
+    // Each target on one side is matched once: a monitor listed twice does not stand for another.
+    CHECK(!equalTargets({mA, mA}, {mA, mB}) && !equalTargets({mB, mB}, {mA, mB}));
+    // Unread on one side only.
+    GdiOutputState unread = g;
+    unread.targets.clear();
+    unread.targetsError = "display_config.query err=31";
+    CHECK(gdiOpenCheck(a(), "", unread).find("gdi.output_monitor") == 0);
+    OutputEntry noTargets = a();
+    noTargets.targets.clear();
+    CHECK(gdiOpenCheck(noTargets, "display_config.query err=31", g).find("gdi.output_monitor") == 0);
+    CHECK(gdiOpenCheck(noTargets, "display_config.query err=31", unread).empty());
+    CHECK(gdiFrameCheck(kA, g, unread).find("gdi.output_monitor") == 0);
+    CHECK(gdiFrameCheck(kA, unread, unread).empty());
+}
+
+// Review of #100 r3, point 2: a takeover, another viewer's session while
+// the stream runs. Driven as host_main.cpp's stream loop drives capture:
+// planSession() on each pass with the session that holds the stream; on
+// restartCapture capture closes and newStream(); a failed open waits its
+// ReopenBackoff; a lost capture closes and opens again; going idle closes
+// capture and newStream(). The real OutputChoice and autoFallback() decide
+// in FakeAutoCapture.
+struct FakeStreamLoop {
+    FakeAutoCapture cap;
+    OutputSpec spec;  // --capture-output; First: none
+    bool streaming = false, open = false;
+    uint64_t gen = 0;
+    ReopenBackoff reopen;
+    int restarts = 0, frames = 0;
+    std::string err;
+
+    explicit FakeStreamLoop(const OutputSpec& s = OutputSpec{}) : spec(s) { cap.choice.set(s); }
+    // One pass while session g holds the stream: true when a frame came.
+    bool pass(uint64_t g) {
+        const SessionPlan p = planSession(streaming, gen, g, spec);
+        if (p.newSession) {
+            streaming = true;
+            if (p.restartCapture) {
+                open = false;
+                cap.choice.newStream();
+                reopen = ReopenBackoff{};
+                ++restarts;
+            }
+            gen = g;
+        }
+        if (!open) {
+            if (!cap.open(err)) {
+                cap.now += reopen.failed(err);
+                return false;
+            }
+            open = true;
+        }
+        if (cap.acquire(err) != 1) {
+            open = false;
+            cap.now += reopen.failed(err);
+            return false;
+        }
+        reopen.succeeded();
+        ++frames;
+        return true;
+    }
+    void lost() { open = false; }  // ACCESS_LOST: the next pass opens again
+    void idle() {
+        if (!streaming) return;
+        streaming = false;
+        open = false;
+        cap.choice.newStream();
+        reopen = ReopenBackoff{};
+    }
+};
+
+static void testTakeoverPin() {
+    using namespace twoMonitors;
+    const auto npos = std::string::npos;
+    OutputSpec named;
+    CHECK(parseOutputSpec(kA, named));
+    // planSession() on its own.
+    {
+        const OutputSpec first;
+        SessionPlan p = planSession(false, 0, 1, first);
+        CHECK(p.newSession && !p.takeover && p.restartCapture);  // the first session
+        p = planSession(true, 1, 1, first);
+        CHECK(!p.newSession && !p.takeover && !p.restartCapture);  // the same session
+        p = planSession(true, 1, 2, first);
+        CHECK(p.newSession && p.takeover && p.restartCapture);  // a takeover
+        p = planSession(false, 1, 2, first);
+        CHECK(p.newSession && !p.takeover && p.restartCapture);  // after idle
+        p = planSession(true, 1, 2, named);
+        CHECK(p.newSession && p.takeover && !p.restartCapture);  // --capture-output: kept
+        p = planSession(false, 0, 1, named);
+        CHECK(p.newSession && !p.takeover && !p.restartCapture);
+    }
+    // Viewer 1's stream keeps to A; A goes; viewer 1 waits for it (the
+    // stream's pin, review of #100 r2). Viewer 2 takes over: capture starts
+    // again on the first output as it is now, B, at once. Before, the
+    // takeover went on with viewer 1's pin and waited for A for good.
+    {
+        FakeStreamLoop loop;
+        loop.cap.outs = {a(), b()};
+        CHECK(loop.pass(1) && loop.cap.device == kA && loop.cap.choice.pinned());
+        CHECK(loop.pass(1) && loop.restarts == 1);
+        loop.cap.outs = {b()};
+        loop.lost();
+        for (int i = 0; i < 20; ++i) CHECK(!loop.pass(1));
+        CHECK(loop.err.find("gdi.no_output pinned=" + kA) != npos);
+        CHECK(loop.cap.choice.pinText().find(kA) == 0 && loop.restarts == 1);
+        CHECK(loop.pass(2));  // the takeover
+        CHECK(loop.cap.backend == "dda" && loop.cap.device == kB && loop.restarts == 2);
+        CHECK(loop.cap.choice.pinText().find(kB) == 0);
+        for (int i = 0; i < 5; ++i) CHECK(loop.pass(2) && loop.cap.device == kB);
+        CHECK(loop.restarts == 2);  // the same session: no more restarts
+        // A comes back: viewer 2's stream keeps to B.
+        loop.cap.outs = {a(), b()};
+        loop.lost();
+        CHECK(loop.pass(2) && loop.cap.device == kB);
+    }
+    // A takeover while capture runs fine: the new viewer's stream starts on
+    // the first output as DXGI lists it now, not on the output the last
+    // viewer's stream had because it was first then.
+    {
+        FakeStreamLoop loop;
+        loop.cap.outs = {a(), b()};
+        CHECK(loop.pass(7) && loop.cap.device == kA);
+        loop.cap.outs = {b(), a()};
+        loop.lost();
+        CHECK(loop.pass(7) && loop.cap.device == kA);  // viewer 1: still A
+        CHECK(loop.pass(8) && loop.cap.device == kB && loop.restarts == 2);  // viewer 2: the first output now
+        loop.idle();  // and after idle, as before
+        loop.cap.outs = {a(), b()};
+        CHECK(loop.pass(9) && loop.cap.device == kA && loop.restarts == 3);
+    }
+    // --capture-output: the takeover keeps the named output's pin, so the
+    // new viewer waits for that output, never B in its place.
+    {
+        FakeStreamLoop loop(named);
+        loop.cap.outs = {b(), a()};
+        CHECK(loop.pass(1) && loop.cap.device == kA && loop.cap.choice.pinned());
+        loop.cap.outs = {b()};
+        loop.lost();
+        CHECK(!loop.pass(1));
+        for (int i = 0; i < 20; ++i) CHECK(!loop.pass(2) && loop.cap.device.empty());
+        CHECK(loop.restarts == 0 && loop.cap.choice.pinText().find(kA) == 0);
+        CHECK(loop.err.find("dda.no_output want=" + kA + " pinned=" + kA) == 0);
+        loop.cap.outs = {b(), a()};
+        CHECK(loop.pass(2) && loop.cap.device == kA);
+    }
+}
+
 // DdaGeometry on its own: the first frame may differ from the mode (the
 // staging copy is remade), a later one may not.
 static void testGeometry() {
@@ -1083,6 +1547,10 @@ int main() {
     run("testOutputMissing", testOutputMissing);
     run("testRetryExhaustionSameOutput", testRetryExhaustionSameOutput);
     run("testOutputPinScope", testOutputPinScope);
+    run("testGdiOutputBetweenReads", testGdiOutputBetweenReads);
+    run("testGdiOutputMidStream", testGdiOutputMidStream);
+    run("testGdiOutputChecks", testGdiOutputChecks);
+    run("testTakeoverPin", testTakeoverPin);
     bench();
     std::printf("%s: %d checks, %d failed\n", gFailures ? "FAIL" : "OK", gChecks, gFailures);
     return gFailures ? 1 : 0;

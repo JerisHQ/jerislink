@@ -67,9 +67,11 @@ public:
     // --capture-output the output DDA opens is pinned the same way until
     // newStream().
     void setDdaOutput(const OutputSpec& spec) { ddaOutput_.set(spec); }
-    // A new stream (review of #100 r2; the host calls it when a stream goes
-    // idle, with capture closed): without --capture-output the next open
-    // takes the first output again, not the one the last stream had.
+    // A new stream (review of #100 r2; the host calls it, with capture
+    // closed, when a stream goes idle and, review of #100 r3, when a new
+    // session starts, a takeover among them: planSession()): without
+    // --capture-output the next open takes the first output again, not the
+    // one the last stream had.
     void newStream();
     // DDA (2026-11-29, review of #86): acquire() and repeat() wait for the
     // readback of a frame by polling, and give up (return 0) once *stop is
@@ -90,8 +92,9 @@ public:
     // DDA's frame changing size after the first is lost the same way). GDI
     // that Auto opened after DDA had worked also returns -1 (gdi.dda_probe)
     // when DDA is due to be tried again (DdaRecovery), and on the output DDA
-    // had once that output moves, changes mode or goes (gdi.output_changed,
-    // gdi.output_lost).
+    // had once that output moves, changes mode, goes or is on other monitors
+    // (gdi.output_changed, gdi.output_lost, gdi.output_monitor; review of
+    // #100 r3: read after the copy, and that frame is dropped).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,
@@ -121,5 +124,13 @@ private:
 // False with `error` when DXGI does not start; `displayConfigError` when
 // the monitors could not be read (the outputs then have none).
 bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError);
+
+// Review of #100 r3 (--probe): output `e`, one listDxgiOutputs() gave with
+// its displayConfigError, read again as GDI on it reads it: "" when GDI
+// would capture it there (gdiOpenCheck()), else why not. `state` gets
+// what was read and readUs how long the read took (GDI does it once a
+// frame).
+std::string checkGdiOutput(const OutputEntry& e, const std::string& displayConfigError, GdiOutputState& state,
+                           double& readUs);
 
 }  // namespace jlh
