@@ -50,6 +50,8 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build viewer (Release x64, unsigned)
         run: cmake --build build --config Release --target Jerislink
+      - name: Check Jerislink.exe does not need the VC++ runtime DLLs (static CRT, #95)
+        run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/Jerislink.exe
       - name: Install Inno Setup 6.7.1
         run: choco install innosetup --version 6.7.1 -y --no-progress
       - name: Compile installer (unsigned)

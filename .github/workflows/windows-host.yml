@@ -25,6 +25,9 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
         run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest
+      - name: Check JerisLinkHost.exe does not need the VC++ runtime DLLs (static CRT, #95)
+        shell: pwsh
+        run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
       - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin to one monitor (display-config target, known by its device path, EDID ids compared too; none pinned on a target with no device path, EDID ids or not) across removal / reorder / re-plug / another monitor on the same source, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
