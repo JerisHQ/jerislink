@@ -24,12 +24,14 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
-        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest
+        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest
       - name: Check JerisLinkHost.exe does not need the VC++ runtime DLLs (static CRT, #95)
         shell: pwsh
         run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
       - name: Host unit test (MR02 through the viewer's receiver, pacer, MRC1 probe / ping / video config and its audio flag, HOST_INFO through the viewer's decoder, input decode / keymap / pointer mapping, MRM1 and the 0x45 audio request, Annex B, BT.709 colour, MRA1 v2 and Opus through the viewer's jitter buffer, the capture pipeline's one-frame hand-off, DDA output choice and its pin to one monitor (display-config target, known by its device path, EDID ids compared too; none pinned on a target with no device path, EDID ids or not) across removal / reorder / re-plug / another monitor on the same source, DXGI error names / reopen backoff / still-desktop repeat, the capture thread's stop ending its pacing and readback waits, MF software encoder loopback)
         run: build\Release\JerisLinkHostTest.exe
+      - name: Host rotation test (#99; DDA on a rotated output, read from DXGI and never set by hand; the turned picture in all four orientations on odd sizes and padded rows, a viewer pointer on it lands on the same desktop pixel, a rotation mid-session is ACCESS_LOST, a reopen that reads the new rotation, the swapped size and desktop followed in the same session; a failed first DDA reopen retried on DDA before GDI, and GDI probing DDA back; the viewer on the same connection resizing to the turned picture with the pointer on the same desktop pixel; one monitor per stream (a dual-monitor reorder reopens the same monitor, a missing one is waited for, and GDI after the DDA retries captures that monitor, not the primary screen); GDI on that monitor captures the place, size and monitors it rereads only when they are those DXGI listed, and drops a frame once they change; a takeover starts the default output pin again while a --capture-output pin stays; a timing line per orientation)
+        run: build\Release\JerisLinkHostRotationTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
       - name: Host file test (H5; uploads, the Explorer copy announce and Send to pushes against an in-memory disk, then the real disk under %TEMP% with the clipboard and Explorer injected; junctions refused or skipped, never followed; no write over an existing name; name (2).ext on a clash; a swapped file not served; Mark of the Web on landed files; BCrypt SHA-256)
@@ -85,7 +87,7 @@ jobs:
           }
           Write-Host 'OK: no password, no listening; --dev-no-password, --allow, non-tailnet --bind, conflicting probe options and a --capture-output without --capture dda or malformed are refused'
           exit 0
-      - name: DDA output that is not there (--probe --capture dda --capture-output names a missing output; exit 2 at once with dda.no_output and the outputs DXGI has, no screen needed)
+      - name: DDA output that is not there (--probe --capture dda --capture-output names a missing output; exit 2 at once with dda.no_output and the outputs DXGI has, no screen needed) and GDI's own read of each output agrees with DXGI on place, size and monitors (probe.gdi_check ok for every output listed and none FAIL, from the r3 review of PR 100)
         shell: pwsh
         timeout-minutes: 2
         run: |
@@ -97,6 +99,12 @@ jobs:
             if ($code -ne 2) { throw "probe --capture-output $($c[0]) exit $code, want 2 (capture failed)" }
             if (-not ($out | Where-Object { $_ -match 'probe\.outputs ' })) { throw "no probe.outputs line" }
             if (-not ($out | Where-Object { $_.Contains("probe.capture FAIL dda.no_output $($c[1])") })) { throw "no dda.no_output $($c[1]) line" }
+            $list = $out | Where-Object { $_ -match 'probe\.outputs \d+=' } | Select-Object -First 1
+            if (-not $list) { throw "no probe.outputs line that lists an output" }
+            $n = [regex]::Matches($list, '(?:probe\.outputs |; )\d+=\\\\\.\\').Count
+            $ok = @($out | Where-Object { $_ -match 'probe\.gdi_check \d+=\S+ ok gdi=' }).Count
+            $bad = @($out | Where-Object { $_ -match 'probe\.gdi_check \d+=\S+ FAIL ' }).Count
+            if ($n -lt 1 -or $ok -ne $n -or $bad -ne 0) { throw "GDI read against DXGI: $n outputs listed, $ok probe.gdi_check ok, $bad FAIL" }
           }
           exit 0
       - name: Audio probe (WASAPI loopback, or generated silence with no output device, through Opus and MRA1 v2 over loopback UDP into the viewer's parser and jitter buffer; needs no password and listens on 127.0.0.1 only)

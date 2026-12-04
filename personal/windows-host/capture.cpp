@@ -1,5 +1,6 @@
 #include "capture.hpp"
 
+#include "capture_rotation.hpp"
 #include "frame_slot.hpp"
 
 #include <windows.h>
@@ -184,6 +185,28 @@ struct DxgiOutputs {
     }
 };
 
+// The GDI device `device` as Windows has it now (review of #100 r3): its
+// mode (EnumDisplaySettingsEx; present is false when it has none: gone),
+// then the monitors its source is on, from the same display paths
+// DxgiOutputs::enumerate() gives the outputs (attachTargets()), so the two
+// compare like with like (gdiOpenCheck(), gdiFrameCheck()).
+GdiOutputState readGdiOutput(const std::string& device) {
+    GdiOutputState s;
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsExA(device.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) return s;
+    s.present = true;
+    s.left = int(dm.dmPosition.x);
+    s.top = int(dm.dmPosition.y);
+    s.width = int(dm.dmPelsWidth);
+    s.height = int(dm.dmPelsHeight);
+    s.orientation = (dm.dmFields & DM_DISPLAYORIENTATION) ? int(dm.dmDisplayOrientation) : 0;
+    std::vector<DisplayPath> paths;
+    s.targetsError = queryDisplayPaths(paths);
+    s.targets = targetsOf(device, paths);
+    return s;
+}
+
 }  // namespace
 
 bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::string& displayConfigError) {
@@ -191,6 +214,15 @@ bool listDxgiOutputs(std::vector<OutputEntry>& out, std::string& error, std::str
     error = d.enumerate(displayConfigError);
     out = d.entries;
     return error.empty();
+}
+
+std::string checkGdiOutput(const OutputEntry& e, const std::string& displayConfigError, GdiOutputState& state,
+                           double& readUs) {
+    const uint64_t before = qpcTicks();
+    state = readGdiOutput(e.device);
+    const uint64_t freq = qpcFrequency();
+    readUs = freq ? double(qpcTicks() - before) * 1e6 / double(freq) : 0.0;
+    return gdiOpenCheck(e, displayConfigError, state);
 }
 
 struct ScreenCapture::Impl {
@@ -206,8 +238,21 @@ struct ScreenCapture::Impl {
     bool staged = false;  // staging holds the frame acquire() last returned 1 for (repeat())
     const uint8_t* mappedBits = nullptr;
     size_t mappedPitch = 0;
+    // #99: the output's rotation, the scan-out size and the turned picture
+    // (capture_rotation.hpp). On a rotated output repeat() turns the mapped
+    // copy into the caller's CapturedFrame::turnInto, or else into `turned`
+    // once per frame.
+    DdaGeometry geo;
+    std::vector<uint8_t> turned;
+    bool turnedValid = false;
+    // GDI: the primary screen, or (review of #100 r2) the output DDA had,
+    // at its place on the virtual desktop; gdiDevice names that output
+    // ("" on the primary screen) and gdiState is that output as open()
+    // checked it (review of #100 r3): w, h, left and top are its rectangle.
     int w = 0, h = 0;
-    int left = 0, top = 0;  // DesktopCoordinates of the output (GDI: the primary screen, 0,0)
+    int left = 0, top = 0;
+    std::string gdiDevice;
+    GdiOutputState gdiState;
     // GDI
     HDC screenDc = nullptr, memDc = nullptr;
     HBITMAP bitmap = nullptr;
@@ -227,8 +272,11 @@ std::string ScreenCapture::describe() const { return impl_ ? impl_->description 
 
 DesktopRect ScreenCapture::desktopRect() const {
     if (!impl_ || impl_->backend == CaptureMode::Auto) return DesktopRect{};
+    if (impl_->backend == CaptureMode::Dda) return impl_->geo.desktopRect();
     return DesktopRect{impl_->left, impl_->top, impl_->w, impl_->h};
 }
+
+void ScreenCapture::newStream() { ddaOutput_.newStream(); }
 
 void ScreenCapture::close() {
     if (!impl_) return;
@@ -251,14 +299,17 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     close();
     impl_ = new Impl;
     std::string ddaError;
+    // 2026-11-29: every adapter's outputs, then the one --capture-output
+    // names (the first when it names none, as before); once one was found,
+    // only that one, on the same monitor (OutputChoice). Read in Auto even
+    // when DDA is not tried (review of #100 r2): GDI then finds the output
+    // DDA had in them.
+    DxgiOutputs outs;
+    std::string outsError, displayConfigError;
+    if (mode != CaptureMode::Gdi) outsError = outs.enumerate(displayConfigError);
     if (mode == CaptureMode::Auto && !ddaUnusable_.empty()) ddaError = "dda.disabled " + ddaUnusable_;
     else if (mode != CaptureMode::Gdi) {
-        // 2026-11-29: every adapter's outputs, then the one --capture-output
-        // names (the first when it names none, as before); once one was
-        // found, only that one, on the same monitor (OutputChoice).
-        DxgiOutputs outs;
-        std::string displayConfigError;
-        ddaError = outs.enumerate(displayConfigError);
+        ddaError = outsError;
         int pick = -1;
         if (ddaError.empty() && (pick = ddaOutput_.pick(outs.entries)) < 0) {
             ddaError = ddaOutput_.missing(outs.entries);
@@ -268,13 +319,12 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             const OutputEntry& e = outs.entries[size_t(pick)];
             IDXGIAdapter1* adapter = outs.adapters[size_t(pick)];
             IDXGIOutput* output = outs.outputs[size_t(pick)];
-            impl_->description = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
-                                 std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
-                                 " luid=" + luidText(e.adapterLuid);
-            for (const DisplayTarget& tg : e.targets) impl_->description += " target=" + targetText(tg);
-            if (ddaOutput_.pinned()) impl_->description += " pinned";
-            impl_->left = e.left;
-            impl_->top = e.top;
+            const std::string head = "adapter=\"" + e.adapter + "\" output=\"" + e.device + "\" index=" +
+                                     std::to_string(pick) + " outputs=" + std::to_string(outs.entries.size()) +
+                                     " luid=" + luidText(e.adapterLuid);
+            std::string tail;
+            for (const DisplayTarget& tg : e.targets) tail += " target=" + targetText(tg);
+            if (ddaOutput_.pinned()) tail += " pinned";
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
             HRESULT h = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                           levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &impl_->device, nullptr,
@@ -286,11 +336,20 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             release(out1);
             DXGI_OUTDUPL_DESC dd{};
             if (impl_->dup) impl_->dup->GetDesc(&dd);
-            // DDA hands back the unrotated scan-out image. H1 does not rotate
-            // it: a rotated screen goes to GDI (Auto) or fails (Dda).
-            if (impl_->dup && dd.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
-                dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
-                ddaError = "dda.rotated rotation=" + std::to_string(int(dd.Rotation));
+            // #99: DDA hands back the unrotated scan-out image. Its rotation
+            // is read here, on every open (so again after a rotation
+            // mid-session lost the duplication), never set by hand, and
+            // repeat() turns each frame to the desktop.
+            static_assert(DXGI_MODE_ROTATION_UNSPECIFIED == 0 && DXGI_MODE_ROTATION_IDENTITY == 1 &&
+                              DXGI_MODE_ROTATION_ROTATE90 == 2 && DXGI_MODE_ROTATION_ROTATE180 == 3 &&
+                              DXGI_MODE_ROTATION_ROTATE270 == 4,
+                          "rotationFromDxgi() takes DXGI_MODE_ROTATION values");
+            DXGI_OUTPUT_DESC od{};
+            output->GetDesc(&od);
+            Rotation rot = Rotation::R0;
+            if (impl_->dup && !rotationFromDxgi(int(dd.Rotation), int(od.Rotation), rot)) {
+                ddaError = "dda.rotation_unknown rotation=" + std::to_string(int(dd.Rotation)) +
+                           " output_rotation=" + std::to_string(int(od.Rotation));
                 release(impl_->dup);
             }
             // Staging is made here so a device that cannot make one sends Auto
@@ -301,9 +360,12 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
                 release(impl_->dup);
             }
             if (impl_->dup) {
-                impl_->w = int(dd.ModeDesc.Width);
-                impl_->h = int(dd.ModeDesc.Height);
+                impl_->geo.open(rot, int(dd.ModeDesc.Width), int(dd.ModeDesc.Height),
+                                DesktopRect{e.left, e.top, e.width, e.height});
+                impl_->description = head + " rotation=" + std::to_string(rotationDegrees(rot)) + tail;
                 impl_->backend = CaptureMode::Dda;
+                ddaOutput_.opened(e);  // review of #100 r2: the stream keeps to this output
+                ddaRecovery_.ddaOpened();
                 return true;
             }
         }
@@ -315,11 +377,58 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
             return false;
         }
     }
-    // GDI fallback: the primary screen.
-    impl_->left = 0;
-    impl_->top = 0;
-    impl_->w = GetSystemMetrics(SM_CXSCREEN);
-    impl_->h = GetSystemMetrics(SM_CYSCREEN);
+    // Auto: what instead of DDA (autoFallback()). Review of #100: DDA worked
+    // before (a rotation's mode change still settling, say), so the caller
+    // opens again, DDA first. Review of #100 r2: then GDI on the output DDA
+    // had, or no capture while that output is not there, never another
+    // monitor; the primary screen only when DDA opened on none in this
+    // stream. --capture gdi: the primary screen, as before.
+    int gdiOutput = -1;
+    if (mode == CaptureMode::Auto) {
+        const AutoFallback fb = autoFallback(ddaRecovery_, ddaUnusable_.empty(), ddaOutput_, outs.entries);
+        switch (fb.kind) {
+        case AutoFallback::Kind::RetryDda:
+            error = ddaError + " dda.retry=" + std::to_string(ddaRecovery_.failures()) + "/" +
+                    std::to_string(DdaRecovery::kRetries);
+            close();
+            return false;
+        case AutoFallback::Kind::NoOutput:
+            error = ddaError + "; " + gdiNoOutput(ddaOutput_);  // review of #100 r5: or gdi.output_unverified
+            if (!outsError.empty() && outsError != ddaError) error += " " + outsError;
+            close();
+            return false;
+        case AutoFallback::Kind::GdiOutput: gdiOutput = fb.index; break;
+        case AutoFallback::Kind::GdiPrimary: break;
+        }
+    }
+    if (gdiOutput >= 0) {
+        // The output's desktop, as the user sees it: GDI needs no turn.
+        // Review of #100 r3: read again for GDI, and captured only as it is
+        // the entry find() matched to the pin (same place, size and
+        // monitors, and r4: both reads say which monitors); the rectangle
+        // comes from that checked read. Anything else (moved between the
+        // two reads, monitors not said): the caller opens again.
+        const OutputEntry& e = outs.entries[size_t(gdiOutput)];
+        GdiOutputState now = readGdiOutput(e.device);
+        const std::string why = gdiOpenCheck(e, displayConfigError, now);
+        if (!why.empty()) {
+            error = ddaError + "; " + why;
+            close();
+            return false;
+        }
+        impl_->left = now.left;
+        impl_->top = now.top;
+        impl_->w = now.width;
+        impl_->h = now.height;
+        impl_->gdiDevice = e.device;
+        impl_->gdiState = std::move(now);
+    } else {
+        // The primary screen.
+        impl_->left = 0;
+        impl_->top = 0;
+        impl_->w = GetSystemMetrics(SM_CXSCREEN);
+        impl_->h = GetSystemMetrics(SM_CYSCREEN);
+    }
     impl_->screenDc = GetDC(nullptr);
     impl_->memDc = impl_->screenDc ? CreateCompatibleDC(impl_->screenDc) : nullptr;
     BITMAPINFO bi{};
@@ -343,9 +452,20 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
         close();
         return false;
     }
-    impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + "gdi primary" +
+    const std::string where =
+        impl_->gdiDevice.empty()
+            ? std::string("gdi primary")
+            : "gdi output=\"" + impl_->gdiDevice + "\" index=" + std::to_string(gdiOutput) + " rect=" +
+                  std::to_string(impl_->left) + "," + std::to_string(impl_->top) + " " + std::to_string(impl_->w) +
+                  "x" + std::to_string(impl_->h) + " pinned=" + ddaOutput_.pinText();
+    impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + where +
                          (gdiCaptureBlt_ ? " captureblt=on" : " captureblt=off");
     impl_->backend = CaptureMode::Gdi;
+    if (mode == CaptureMode::Auto && ddaUnusable_.empty()) {
+        ddaRecovery_.gdiOpened(std::chrono::steady_clock::now());
+        if (ddaRecovery_.probeWait().count() > 0)
+            impl_->description += " dda_probe_in_ms=" + std::to_string(ddaRecovery_.probeWait().count());
+    }
     return true;
 }
 
@@ -355,17 +475,37 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     if (m.backend == CaptureMode::Gdi) {
         // GDI has no change signal: every call is a new frame; the caller paces.
         (void)timeoutMs;
-        if (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h) {
+        // Auto fell back here after DDA had worked: now and then the caller
+        // opens again so DDA is tried first (review of #100).
+        if (ddaRecovery_.probeDue(std::chrono::steady_clock::now())) {
+            error = "gdi.dda_probe";
+            return -1;
+        }
+        if (m.gdiDevice.empty() &&
+            (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h)) {
             error = "gdi.size_changed";
             return -1;
         }
         const uint64_t before = qpcTicks();
-        if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, 0, 0, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
+        if (!BitBlt(m.memDc, 0, 0, m.w, m.h, m.screenDc, m.left, m.top, SRCCOPY | (gdiCaptureBlt_ ? CAPTUREBLT : 0))) {
             error = "gdi.bitblt failed err=" + std::to_string(GetLastError());
             return -1;
         }
         GdiFlush();
         const uint64_t after = qpcTicks();
+        if (!m.gdiDevice.empty()) {
+            // Review of #100 r2 and r3: the output DDA had, read again
+            // after the copy. Moved, resized, turned, gone or on other
+            // monitors since open() checked it, or (r4) its monitors not
+            // said: this frame may hold another part of the desktop, so it
+            // is dropped and the caller opens again (DDA first, the pinned
+            // output, checked again).
+            const std::string why = gdiFrameCheck(m.gdiDevice, m.gdiState, readGdiOutput(m.gdiDevice));
+            if (!why.empty()) {
+                error = why;
+                return -1;
+            }
+        }
         out.bgra = static_cast<const uint8_t*>(m.bits);
         out.width = m.w;
         out.height = m.h;
@@ -395,6 +535,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     // the frame DDA actually returned, not from the mode description.
     D3D11_TEXTURE2D_DESC td{};
     tex->GetDesc(&td);
+    const int srcW = m.geo.sourceWidth(), srcH = m.geo.sourceHeight();
     // These two would fail the same way after a reopen: mark DDA unusable
     // so Auto moves to GDI instead of reopening DDA forever.
     if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
@@ -402,7 +543,9 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         release(tex);
         return -1;
     }
-    if (int(td.Width) != m.w || int(td.Height) != m.h) {
+    switch (m.geo.frame(int(td.Width), int(td.Height))) {
+    case DdaGeometry::Frame::Same: break;
+    case DdaGeometry::Frame::Resized:  // the first frame of this open
         m.staged = false;
         release(m.staging);
         h = makeStaging(m.device, td.Width, td.Height, &m.staging);
@@ -411,13 +554,21 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
             release(tex);
             return -1;
         }
-        m.w = int(td.Width);
-        m.h = int(td.Height);
+        break;
+    case DdaGeometry::Frame::ModeChanged:
+        // #99: a mode change (a rotation among them) that came without
+        // ACCESS_LOST. Lost like one: the next open reads the rotation and
+        // the sizes again.
+        error = "dda.mode_changed from=" + std::to_string(srcW) + "x" + std::to_string(srcH) +
+                " to=" + std::to_string(td.Width) + "x" + std::to_string(td.Height);
+        release(tex);
+        return -1;
     }
     m.ctx->CopyResource(m.staging, tex);
     m.ctx->Flush();  // submit the copy now: repeat() polls for it instead of waiting in Map
     release(tex);
     m.staged = true;
+    m.turnedValid = false;
     // LastPresentTime is a QueryPerformanceCounter value: when this
     // picture was put on the screen.
     const uint64_t presentUs = qpcTicksToUs(uint64_t(fi.LastPresentTime.QuadPart), qpcFrequency());
@@ -446,10 +597,34 @@ int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
         m.mappedBits = static_cast<const uint8_t*>(map.pData);
         m.mappedPitch = map.RowPitch;
     }
-    out.bgra = m.mappedBits;
-    out.width = m.w;
-    out.height = m.h;
-    out.stride = m.mappedPitch;
+    const Rotation rot = m.geo.rotation();
+    if (rot == Rotation::R0) {
+        out.bgra = m.mappedBits;
+        out.stride = m.mappedPitch;
+    } else {
+        // #99: turned on the CPU, straight from the mapped copy. Into the
+        // caller's buffer when it gave one (review of #100: the capture
+        // thread's grab, so the turned picture is not copied again), else
+        // once per frame into `turned`, which a repeat of the frame reuses.
+        const size_t row = size_t(m.geo.width()) * 4;
+        if (out.turnInto) {
+            out.turnInto->resize(row * size_t(m.geo.height()));
+            rotateBgra(rot, m.mappedBits, m.geo.sourceWidth(), m.geo.sourceHeight(), m.mappedPitch,
+                       out.turnInto->data(), row);
+            out.bgra = out.turnInto->data();
+        } else {
+            if (!m.turnedValid) {
+                m.turned.resize(row * size_t(m.geo.height()));
+                rotateBgra(rot, m.mappedBits, m.geo.sourceWidth(), m.geo.sourceHeight(), m.mappedPitch,
+                           m.turned.data(), row);
+                m.turnedValid = true;
+            }
+            out.bgra = m.turned.data();
+        }
+        out.stride = row;
+    }
+    out.width = m.geo.width();
+    out.height = m.geo.height();
     out.captureUs = 0;  // an old picture again; acquire() sets it for a new one
     return 1;
 }
