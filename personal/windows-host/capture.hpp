@@ -71,7 +71,9 @@ public:
     // 1: a new frame; 0: nothing changed within timeoutMs (or stopped, see
     // setStop()); -1: error (call open() again, e.g. after ACCESS_LOST or a
     // desktop switch; a rotation or another mode change is one of them, and
-    // DDA's frame changing size after the first is lost the same way).
+    // DDA's frame changing size after the first is lost the same way). GDI
+    // that Auto opened after DDA had worked also returns -1 (gdi.dda_probe)
+    // when DDA is due to be tried again (DdaRecovery).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,
@@ -88,6 +90,9 @@ private:
     // texture, pixel format). Reopening would hit it again, so Auto then
     // uses GDI for the rest of the process.
     std::string ddaUnusable_;
+    // Auto, once DDA has opened: a failed DDA open is retried before GDI,
+    // and GDI tries DDA again now and then (review of #100).
+    DdaRecovery ddaRecovery_;
     bool gdiCaptureBlt_ = true;
     OutputChoice ddaOutput_;
     const StopFlag* stop_ = nullptr;

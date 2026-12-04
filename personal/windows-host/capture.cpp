@@ -322,6 +322,7 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
                                 DesktopRect{e.left, e.top, e.width, e.height});
                 impl_->description = head + " rotation=" + std::to_string(rotationDegrees(rot)) + tail;
                 impl_->backend = CaptureMode::Dda;
+                ddaRecovery_.ddaOpened();
                 return true;
             }
         }
@@ -329,6 +330,15 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
         release(impl_->device);
         if (mode == CaptureMode::Dda) {
             error = ddaError;
+            close();
+            return false;
+        }
+        // Review of #100: DDA worked before (a rotation's mode change still
+        // settling, say): the caller opens again, DDA first, rather than GDI
+        // on the primary screen, which nothing would leave.
+        if (ddaRecovery_.retryDda()) {
+            error = ddaError + " dda.retry=" + std::to_string(ddaRecovery_.failures()) + "/" +
+                    std::to_string(DdaRecovery::kRetries);
             close();
             return false;
         }
@@ -364,6 +374,11 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     impl_->description = (ddaError.empty() ? std::string() : "dda_unavailable=\"" + ddaError + "\" ") + "gdi primary" +
                          (gdiCaptureBlt_ ? " captureblt=on" : " captureblt=off");
     impl_->backend = CaptureMode::Gdi;
+    if (mode == CaptureMode::Auto && ddaUnusable_.empty()) {
+        ddaRecovery_.gdiOpened(std::chrono::steady_clock::now());
+        if (ddaRecovery_.probeWait().count() > 0)
+            impl_->description += " dda_probe_in_ms=" + std::to_string(ddaRecovery_.probeWait().count());
+    }
     return true;
 }
 
@@ -373,6 +388,12 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     if (m.backend == CaptureMode::Gdi) {
         // GDI has no change signal: every call is a new frame; the caller paces.
         (void)timeoutMs;
+        // Auto fell back here after DDA had worked: now and then the caller
+        // opens again so DDA is tried first (review of #100).
+        if (ddaRecovery_.probeDue(std::chrono::steady_clock::now())) {
+            error = "gdi.dda_probe";
+            return -1;
+        }
         if (GetSystemMetrics(SM_CXSCREEN) != m.w || GetSystemMetrics(SM_CYSCREEN) != m.h) {
             error = "gdi.size_changed";
             return -1;

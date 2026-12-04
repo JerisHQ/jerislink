@@ -16,16 +16,28 @@
 //  - a rotation mid-session: frames, then DXGI_ERROR_ACCESS_LOST, the reopen
 //    wait (ReopenBackoff), a reopen that reads the new rotation, the
 //    swapped size and the new desktop rectangle (StreamFollow: one encoder
-//    reopen, the pointer mapping moved), in the same viewer session, through
-//    0 -> 90 -> 180 -> 270 -> 0; a mode change that comes without
-//    ACCESS_LOST (a frame of another size) loses capture instead of
-//    stretching the old one;
+//    reopen, the pointer mapping moved), through 0 -> 90 -> 180 -> 270 -> 0;
+//    a mode change that comes without ACCESS_LOST (a frame of another size)
+//    loses capture instead of stretching the old one;
+//  - the viewer on the same connection (review of #100, item 5): one set of
+//    viewer objects, made once, through landscape -> portrait -> portrait
+//    the other way -> landscape: the host's pictures go through NV12 to the
+//    viewer's CPU picture (cpu_frame.hpp, as viewer.cpp's decoder and
+//    CpuPresenter call it), which takes each new size and shows the turned
+//    desktop the right way up; a click on a desktop pixel drawn in the
+//    window maps through picture_fit.hpp (what the viewer draws and points
+//    with) and the host's normToDesktop back to that desktop pixel;
+//  - Auto capture after a rotation (review of #100, item 4): a first DDA
+//    reopen that fails is retried on DDA, not swapped for GDI for good;
 //  - a timing line: one turn of a 1920 x 1200 portrait panel and others.
 // Exit 0 when every check passes.
 
 #include "capture_rotation.hpp"
-#include "capture_output.hpp"  // ReopenBackoff
+#include "capture_output.hpp"  // ReopenBackoff, DdaRecovery
+#include "color_convert.hpp"   // bgraToNv12: what the host encodes
 #include "host_protocol.hpp"   // DesktopRect, normToDesktop
+#include "../windows-client/cpu_frame.hpp"    // the viewer's CPU picture
+#include "../windows-client/picture_fit.hpp"  // where the viewer draws it and points on it
 
 #include <chrono>
 #include <cstdint>
@@ -114,6 +126,8 @@ static void store(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
 // (left, top), and its scan-out as DDA hands it back (padded rows, as a
 // mapped staging texture has).
 struct FakeDisplay {
+    // The desktop's pixels; desktopPixel() when null.
+    uint32_t (*paint)(int x, int y, int w, int h) = nullptr;
     int dxgi = kIdentity;
     int left = 0, top = 0, deskW = 0, deskH = 0;
     int scanW = 0, scanH = 0;
@@ -131,7 +145,8 @@ struct FakeDisplay {
             for (int x = 0; x < deskW; ++x) {
                 scanOutOf(dxgi, deskW, deskH, x, y, sx, sy, scanW, scanH);
                 const bool marker = x == markerX && y == markerY;
-                store(scan.data() + pitch * size_t(sy) + size_t(sx) * 4, marker ? 0xFFFF00FFu : desktopPixel(x, y));
+                const uint32_t v = marker ? 0xFFFF00FFu : paint ? paint(x, y, deskW, deskH) : desktopPixel(x, y);
+                store(scan.data() + pitch * size_t(sy) + size_t(sx) * 4, v);
             }
     }
     DesktopRect desktopCoordinates() const { return DesktopRect{left, top, deskW, deskH}; }
@@ -320,15 +335,15 @@ static void testPointer() {
 
 // A rotation mid-session, as the session loop runs it: frames, ACCESS_LOST,
 // the wait before the reopen, a reopen that reads the rotation again, the
-// new size and desktop rectangle followed, the same session all along.
+// new size and desktop rectangle followed. (The viewer's side of the same
+// connection: testSameConnection.)
 static void testMidSession() {
     FakeDisplay d;
     FakeCapture cap;
     ReopenBackoff reopen;
     StreamFollow follow;
     std::string err;
-    const int sessionId = 7;  // the viewer's session: nothing here may end it
-    int session = sessionId, encoderOpens = 0, desktopMoves = 0, keyframesOwed = 0;
+    int encoderOpens = 0, desktopMoves = 0, keyframesOwed = 0;
     int lastW = 0, lastH = 0;
     DesktopRect lastDesktop{};
 
@@ -385,7 +400,6 @@ static void testMidSession() {
         expectOpens = encoderOpens;
         CHECK(step() == 1);
         CHECK(encoderOpens == expectOpens);  // the size is followed once, not per frame
-        CHECK(session == sessionId);
     }
     // 0 -> 90 -> 180 -> 270 -> 0: the size changes at every turn (landscape,
     // portrait, landscape, portrait, landscape), so five encoder opens.
@@ -425,11 +439,324 @@ static void testMidSession() {
     CHECK(lastW == 100 && lastH == 160 && cap.geo.rotation() == Rotation::R90);
     CHECK(lastDesktop.width == 100 && lastDesktop.height == 160);
     CHECK(encoderOpens == 6);
-    CHECK(session == sessionId);
 
     // A value DXGI does not define: the open fails, nothing is guessed.
     d.dxgi = 9;
     CHECK(!cap.open(d, err) && err == "dda.rotation_unknown");
+}
+
+// A smooth desktop (blue across, green down) that survives NV12's 2 x 2
+// chroma; which way up the viewer shows it is plain at the corners.
+static uint32_t gradientPixel(int x, int y, int w, int h) {
+    const uint32_t b = uint32_t(w > 1 ? x * 255 / (w - 1) : 0);
+    const uint32_t g = uint32_t(h > 1 ? y * 255 / (h - 1) : 0);
+    return 0xFF000000u | (96u << 16) | (g << 8) | b;
+}
+
+static bool near(uint32_t a, uint32_t b, int tolerance) {
+    for (int shift = 0; shift < 24; shift += 8) {
+        const int ca = int((a >> shift) & 0xFF), cb = int((b >> shift) & 0xFF);
+        if (ca - cb > tolerance || cb - ca > tolerance) return false;
+    }
+    return true;
+}
+
+// The viewer's side of one connection, made once and fed every frame, as
+// viewer.cpp runs its CPU path: an MF H.264 decoder hands back NV12 on a
+// surface rounded up to 16 pixels with the picture in its minimum display
+// aperture, a new stream size first as MF_E_TRANSFORM_STREAM_CHANGE; the
+// decoder's applyLayout() gives CpuPresenter::setLayout() the
+// cpuNv12Layout() of that output type (frame_ is a jl::Nv12ToBgra);
+// reportActiveSize(pictureWidth(), pictureHeight()) hands the main thread
+// gRemoteWidth/Height once per change, which the pointer maps with; the
+// window keeps its size. The codec and the network are not here: the host's
+// NV12 is put on the decoder surface as is.
+struct ViewerSide {
+    jl::Nv12ToBgra picture;               // CpuPresenter::frame_
+    uint32_t decodedW = 0, decodedH = 0;  // the stream size of the decoder's output type
+    uint32_t remoteW = 0, remoteH = 0;    // gRemoteWidth/Height
+    int clientW = 1600, clientH = 900;
+    int streamChanges = 0, sizeReports = 0;
+
+    bool decode(const std::vector<uint8_t>& nv12, int w, int h) {
+        const uint32_t surfW = (uint32_t(w) + 15) & ~15u, surfH = (uint32_t(h) + 15) & ~15u;
+        if (uint32_t(w) != decodedW || uint32_t(h) != decodedH) {
+            decodedW = uint32_t(w), decodedH = uint32_t(h);
+            ++streamChanges;
+            jl::Nv12Area area;
+            area.present = true;
+            area.w = w, area.h = h;
+            picture.setLayout(jl::cpuNv12Layout(surfW, surfH, surfW, area, uint32_t(w), uint32_t(h)));
+        }
+        std::vector<uint8_t> surface(size_t(surfW) * surfH * 3 / 2, 0x10);
+        for (int y = 0; y < h; ++y)
+            std::memcpy(surface.data() + size_t(surfW) * size_t(y), nv12.data() + size_t(w) * size_t(y), size_t(w));
+        for (int y = 0; y < h / 2; ++y)
+            std::memcpy(surface.data() + size_t(surfW) * surfH + size_t(surfW) * size_t(y),
+                        nv12.data() + size_t(w) * size_t(h) + size_t(w) * size_t(y), size_t(w));
+        if (!picture.convert(surface.data(), surface.size())) return false;
+        if (picture.width() != remoteW || picture.height() != remoteH) {
+            remoteW = picture.width(), remoteH = picture.height();
+            ++sizeReports;
+        }
+        return true;
+    }
+
+    uint32_t pixel(int x, int y) const { return load(picture.bgra().data() + (size_t(y) * picture.width() + size_t(x)) * 4); }
+
+    // The window point in the middle of where picture pixel (x, y) is drawn
+    // (StretchDIBits into fitPicture()'s rectangle).
+    void windowPointOf(int x, int y, int& wx, int& wy) const {
+        const int pw = int(picture.width()), ph = int(picture.height());
+        const jl::FitRect r = jl::fitPicture(clientW, clientH, pw, ph);
+        wx = r.x + int((2 * int64_t(x) + 1) * r.w / (2 * int64_t(pw)));
+        wy = r.y + int((2 * int64_t(y) + 1) * r.h / (2 * int64_t(ph)));
+    }
+};
+
+// Review of #100, item 5: the host turns its display mid-session and the
+// viewer, on the same connection (its objects made once, before the first
+// frame, never again), shows the new size the right way up and its clicks
+// land where they should. Landscape 1920 x 1200 scaled down to 192 x 120,
+// on a second monitor at (1920, -300).
+static void testSameConnection() {
+    FakeDisplay d;
+    d.paint = gradientPixel;
+    FakeCapture cap;
+    ReopenBackoff reopen;
+    StreamFollow follow;
+    DesktopRect hostDesktop{};  // InputInjector::setDesktop
+    ViewerSide viewer;          // the one connection
+    int encoderOpens = 0;
+    std::string err;
+
+    // One frame end to end: the host grabs, follows the size and the
+    // desktop, encodes; the viewer decodes and shows it.
+    auto frame = [&]() -> bool {
+        const uint8_t* pic = nullptr;
+        int w = 0, h = 0;
+        size_t stride = 0;
+        if (cap.acquire(d, pic, w, h, stride) != 1) return false;
+        reopen.succeeded();
+        const StreamFollow::Change c = follow.take(w, h, cap.geo.desktopRect());
+        if (c.desktop) hostDesktop = cap.geo.desktopRect();
+        if (c.size) ++encoderOpens;
+        std::vector<uint8_t> nv12(size_t(w) * size_t(h) * 3 / 2);
+        bgraToNv12(pic, w, h, stride, nv12.data(), w, h);
+        return viewer.decode(nv12, w, h);
+    };
+
+    // What the viewer shows and where its clicks land, for desktop deskW x deskH.
+    auto checkViewer = [&](int deskW, int deskH, const char* what) {
+        CHECK(viewer.picture.width() == uint32_t(deskW) && viewer.picture.height() == uint32_t(deskH));
+        CHECK(viewer.remoteW == uint32_t(deskW) && viewer.remoteH == uint32_t(deskH));
+        CHECK(viewer.picture.hasPicture());
+        const int pts[][2] = {{0, 0}, {deskW - 1, 0}, {0, deskH - 1}, {deskW - 1, deskH - 1}, {deskW / 2, deskH / 3},
+                              {17, deskH - 9}};
+        int wrongPixels = 0, wrongClicks = 0;
+        for (const auto& p : pts) {
+            // The desktop the right way up: the viewer's pixel is the desktop's.
+            if (viewer.picture.width() == uint32_t(deskW) && viewer.picture.height() == uint32_t(deskH) &&
+                !near(viewer.pixel(p[0], p[1]), gradientPixel(p[0], p[1], deskW, deskH), 12))
+                ++wrongPixels;
+            // A click on that pixel in the window lands on that desktop pixel.
+            int wx = 0, wy = 0, hx = 0, hy = 0;
+            viewer.windowPointOf(p[0], p[1], wx, wy);
+            uint16_t qx = 0, qy = 0;
+            if (!jl::pointerToPicture(viewer.clientW, viewer.clientH, viewer.remoteW, viewer.remoteH, wx, wy, qx, qy)) {
+                ++wrongClicks;
+                continue;
+            }
+            normToDesktop(qx, qy, hostDesktop, hx, hy);
+            if (hx != d.left + p[0] || hy != d.top + p[1]) {
+                std::printf("  %s: click on picture %d,%d (window %d,%d) lands on %d,%d, want %d,%d\n", what, p[0], p[1],
+                            wx, wy, hx, hy, d.left + p[0], d.top + p[1]);
+                ++wrongClicks;
+            }
+        }
+        if (wrongPixels) std::printf("  %s: %d sampled pixels not the desktop's\n", what, wrongPixels);
+        CHECK(wrongPixels == 0);
+        CHECK(wrongClicks == 0);
+    };
+
+    d.show(kIdentity, 1920, -300, 192, 120);
+    CHECK(cap.open(d, err));
+    CHECK(frame() && frame());
+    checkViewer(192, 120, "landscape");
+    CHECK(viewer.streamChanges == 1 && viewer.sizeReports == 1 && encoderOpens == 1);
+
+    const struct {
+        int dxgi, w, h;
+        const char* what;
+        bool newSize;
+    } turns[] = {{kRotate90, 120, 192, "portrait (90)", true},
+                 {kRotate270, 120, 192, "portrait (270)", false},  // the same size, the picture turned over
+                 {kIdentity, 192, 120, "landscape again", true}};
+    int changes = 1;
+    for (const auto& t : turns) {
+        d.show(t.dxgi, 1920, -300, t.w, t.h);
+        cap.lost = true;  // DXGI_ERROR_ACCESS_LOST
+        CHECK(!frame());
+        reopen.failed("dda.acquire DXGI_ERROR_ACCESS_LOST");
+        CHECK(cap.open(d, err));
+        CHECK(frame() && frame());
+        if (t.newSize) ++changes;
+        CHECK(viewer.streamChanges == changes && viewer.sizeReports == changes && encoderOpens == changes);
+        checkViewer(t.w, t.h, t.what);
+    }
+}
+
+// What ScreenCapture::open(CaptureMode::Auto) chooses, with the real
+// DdaRecovery (capture.cpp makes the same three calls): DDA when
+// DuplicateOutput works; else, once DDA has worked, a failed open that the
+// caller retries, then GDI with a DDA probe now and then. acquire() on that
+// GDI fails once the probe is due.
+struct FakeAutoCapture {
+    DdaRecovery recovery;
+    std::string backend = "none";
+    int duplicateFailures = 0;  // DuplicateOutput fails this many more times
+    std::chrono::steady_clock::time_point now{};
+    int ddaOpens = 0, gdiOpens = 0, failedOpens = 0;
+
+    bool open(std::string& error) {
+        if (duplicateFailures == 0) {
+            backend = "dda";
+            recovery.ddaOpened();
+            ++ddaOpens;
+            return true;
+        }
+        --duplicateFailures;
+        const std::string ddaError = "dda.duplicate E_ACCESSDENIED";
+        if (recovery.retryDda()) {
+            error = ddaError + " dda.retry=" + std::to_string(recovery.failures());
+            backend = "none";
+            ++failedOpens;
+            return false;
+        }
+        backend = "gdi";
+        recovery.gdiOpened(now);
+        ++gdiOpens;
+        return true;
+    }
+    // 1: a frame; -1: lost (the caller opens again).
+    int acquire(std::string& error) {
+        if (backend == "gdi" && recovery.probeDue(now)) {
+            error = "gdi.dda_probe";
+            return -1;
+        }
+        return 1;
+    }
+};
+
+// Review of #100, item 4: after a rotation the first DDA reopen fails for
+// a moment; Auto must open DDA again, not move to GDI on the primary screen
+// for good. Driven the way the session loop drives capture: a lost grab,
+// the ReopenBackoff wait, an open that may fail, the wait, the next open.
+static void testDdaRetry() {
+    using namespace std::chrono;
+    // Before DDA ever opened (a VM, a session with no duplication): GDI at
+    // once and no probes, as before.
+    {
+        FakeAutoCapture cap;
+        cap.duplicateFailures = 1000;
+        std::string err;
+        CHECK(cap.open(err) && cap.backend == "gdi" && cap.failedOpens == 0);
+        cap.now += hours(1);
+        CHECK(cap.acquire(err) == 1);
+        CHECK(!cap.recovery.worked() && cap.recovery.probeWait().count() == 0);
+    }
+
+    // The first reopen after the rotation fails, the second works: DDA again,
+    // GDI never opened.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        CHECK(cap.open(err) && cap.backend == "dda");
+        CHECK(cap.acquire(err) == 1);
+        reopen.succeeded();
+        // Rotation: ACCESS_LOST; DuplicateOutput fails once right after.
+        cap.duplicateFailures = 1;
+        auto wait = reopen.failed("dda.acquire DXGI_ERROR_ACCESS_LOST");
+        cap.now += wait;
+        CHECK(!cap.open(err));  // the old code opened GDI here
+        CHECK(err.find("dda.retry=1") != std::string::npos);
+        CHECK(cap.backend == "none" && cap.gdiOpens == 0);
+        wait = reopen.failed(err);
+        CHECK(wait == milliseconds(200));
+        cap.now += wait;
+        CHECK(cap.open(err) && cap.backend == "dda");  // the second reopen: DDA, the original output
+        CHECK(cap.acquire(err) == 1);
+        reopen.succeeded();
+        CHECK(cap.ddaOpens == 2 && cap.failedOpens == 1 && cap.gdiOpens == 0);
+        CHECK(cap.recovery.failures() == 0);
+        // The next rotation gets the whole retry budget again.
+        cap.duplicateFailures = DdaRecovery::kRetries;
+        for (int i = 0; i < DdaRecovery::kRetries; ++i) CHECK(!cap.open(err));
+        CHECK(cap.open(err) && cap.backend == "dda" && cap.gdiOpens == 0);
+    }
+
+    // DDA stays away longer than the retries: GDI, then DDA probes at 2, 4,
+    // 8... s; once DuplicateOutput works again a probe brings DDA back.
+    {
+        FakeAutoCapture cap;
+        ReopenBackoff reopen;
+        std::string err;
+        CHECK(cap.open(err) && cap.backend == "dda");
+        const auto lostAt = cap.now;
+        cap.duplicateFailures = DdaRecovery::kRetries + 3;  // the retries, then GDI, then two failed probes
+        int opens = 0;
+        bool open = false;
+        while (!open && opens < 100) {
+            cap.now += reopen.failed(err.empty() ? "dda.acquire DXGI_ERROR_ACCESS_LOST" : err);
+            open = cap.open(err);
+            ++opens;
+        }
+        CHECK(open && cap.backend == "gdi" && cap.failedOpens == DdaRecovery::kRetries);
+        CHECK(cap.now - lostAt == milliseconds(100 + 200 + 400 + 800 + 1000 + 1000));  // ~3.5 s of frozen picture at most
+        CHECK(cap.recovery.probeWait() == DdaRecovery::kFirstProbe);
+        reopen.succeeded();
+        // GDI frames until the probe is due.
+        int frames = 0;
+        while (cap.acquire(err) == 1 && frames < 1000) {
+            ++frames;
+            cap.now += milliseconds(16);
+        }
+        CHECK(err == "gdi.dda_probe");
+        CHECK(frames == (2000 + 15) / 16);  // a frame every 16 ms from the GDI open until 2 s later
+        // Probe 1: DuplicateOutput still fails: GDI again at once (no more
+        // retries), the next probe twice as late.
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "gdi");
+        CHECK(cap.recovery.probeWait() == milliseconds(4000));
+        reopen.succeeded();
+        cap.now += milliseconds(3999);
+        CHECK(cap.acquire(err) == 1);
+        cap.now += milliseconds(1);
+        CHECK(cap.acquire(err) == -1);
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "gdi");  // probe 2 fails too
+        CHECK(cap.recovery.probeWait() == milliseconds(8000));
+        reopen.succeeded();
+        cap.now += milliseconds(8000);
+        CHECK(cap.acquire(err) == -1);
+        cap.now += reopen.failed(err);
+        CHECK(cap.open(err) && cap.backend == "dda");  // probe 3: DDA is back
+        CHECK(cap.recovery.failures() == 0 && cap.recovery.probeWait().count() == 0);
+        cap.now += hours(1);
+        CHECK(cap.acquire(err) == 1);  // and no probe on DDA
+        CHECK(cap.gdiOpens == 3 && cap.ddaOpens == 2);
+    }
+
+    // The probe wait stops doubling at kMaxProbe.
+    {
+        DdaRecovery r;
+        r.ddaOpened();
+        const auto t = std::chrono::steady_clock::time_point{};
+        for (int i = 0; i < 10; ++i) r.gdiOpened(t);
+        CHECK(r.probeWait() == DdaRecovery::kMaxProbe);
+        CHECK(!r.probeDue(t + DdaRecovery::kMaxProbe - milliseconds(1)) && r.probeDue(t + DdaRecovery::kMaxProbe));
+    }
 }
 
 // DdaGeometry on its own: the first frame may differ from the mode (the
@@ -494,6 +821,8 @@ int main() {
     testPointer();
     testGeometry();
     testMidSession();
+    testSameConnection();
+    testDdaRetry();
     bench();
     std::printf("%s: %d checks, %d failed\n", gFailures ? "FAIL" : "OK", gChecks, gFailures);
     return gFailures ? 1 : 0;

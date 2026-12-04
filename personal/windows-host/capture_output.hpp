@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -359,6 +360,62 @@ private:
     uint64_t failures_ = 0;
     std::string logged_;
     bool logNow_ = false;
+};
+
+// Auto capture once DDA has opened (review of #100): what a later DDA open
+// that fails does. Right after a mode change (a rotation among them)
+// DuplicateOutput can fail for a moment (E_ACCESSDENIED, DXGI_ERROR_UNSUPPORTED,
+// the output not listed yet), and GDI sees only the primary screen, which
+// may be another monitor than the one DDA had. So the open fails instead
+// (retryDda(): the caller opens again after its ReopenBackoff wait, DDA
+// first), kRetries times in a row (100 + 200 + 400 + 800 + 1000 ms of
+// waits); only then does Auto open GDI. On that GDI a DDA probe is due
+// kFirstProbe after the GDI open, twice as long after each later one (at
+// most kMaxProbe): acquire() then reports an error, so the caller opens
+// again and DDA is tried first. DDA opening ends all of it. Before DDA
+// ever opened (a VM or a session with no duplication) Auto opens GDI at
+// once and stays on it, as before; so does a lasting DDA failure
+// (ScreenCapture's ddaUnusable_), which never reaches this. One thread.
+class DdaRecovery {
+public:
+    static constexpr int kRetries = 5;
+    static constexpr std::chrono::milliseconds kFirstProbe{2000}, kMaxProbe{32000};
+
+    // DDA opened.
+    void ddaOpened() {
+        worked_ = true;
+        failures_ = 0;
+        probeWait_ = std::chrono::milliseconds{0};
+        probeAt_.reset();
+    }
+
+    // A DDA open in Auto mode failed: true when open() fails (DDA is tried
+    // again on the next open), false when it opens GDI.
+    bool retryDda() {
+        if (!worked_ || failures_ >= kRetries) return false;
+        ++failures_;
+        return true;
+    }
+
+    // Auto opened GDI at time now. Once DDA has worked, the next probe is due.
+    void gdiOpened(std::chrono::steady_clock::time_point now) {
+        if (!worked_) return;
+        probeWait_ = probeWait_.count() == 0 ? kFirstProbe : std::min(probeWait_ * 2, kMaxProbe);
+        probeAt_ = now + probeWait_;
+    }
+
+    // On GDI: true once DDA is to be tried again.
+    bool probeDue(std::chrono::steady_clock::time_point now) const { return probeAt_ && now >= *probeAt_; }
+
+    bool worked() const { return worked_; }
+    int failures() const { return failures_; }  // failed DDA opens retried since DDA last opened
+    std::chrono::milliseconds probeWait() const { return probeWait_; }  // 0: no probe
+
+private:
+    bool worked_ = false;
+    int failures_ = 0;
+    std::chrono::milliseconds probeWait_{0};
+    std::optional<std::chrono::steady_clock::time_point> probeAt_;
 };
 
 }  // namespace jlh
