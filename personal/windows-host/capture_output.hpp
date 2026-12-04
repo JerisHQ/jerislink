@@ -573,17 +573,29 @@ inline std::string targetsText(const std::vector<DisplayTarget>& t, const std::s
     return s;
 }
 
+// Whether a read says which monitors the device's source is on (review of
+// #100 r4): the display paths were read and at least one active path has
+// that device as its source. Without that, GDI cannot tell the pinned
+// output from a device of the same name on another monitor at the same
+// place and size, so it gives no frame from it.
+inline bool gdiTargetsKnown(const std::vector<DisplayTarget>& targets, const std::string& error) {
+    return error.empty() && !targets.empty();
+}
+
 // GDI on the pinned output (review of #100 r3, point 1): autoFallback()
 // gave GdiOutput, and `e` is that output as DXGI listed it, the entry
 // OutputChoice::find() matched to the pin (adapter, device name and, when
 // pinned with it, its monitor). `now` is the same device read again for
 // GDI, after that list. GDI captures `now`'s rectangle, and only when it is
 // `e`'s: the device has a mode, at the same place and size, on the same
-// monitors (or both reads failed to say which: the pin then holds no
-// monitor either). Before, the BitBlt took DXGI's rectangle while the frame
-// check compared with a mode read later, so a move between the two reads
-// went unseen and capture kept the old rectangle for good; and a device of
-// the same name put on another monitor in the same mode passed. "" when
+// monitors, and both reads said which monitors (gdiTargetsKnown()). Review
+// of #100 r4: a read that could not say (the display paths not read, or no
+// path from the device) fails the open with gdi.output_unverified; before,
+// two such reads passed as the same monitors. Before r3, the BitBlt took
+// DXGI's rectangle while the frame check compared with a mode read later,
+// so a move between the two reads went unseen and capture kept the old
+// rectangle for good; and a device of the same name put on another monitor
+// in the same mode passed. "" when
 // they agree; else why not, and the open fails (the caller waits, lists the
 // outputs again and finds the pin again, DDA first).
 inline std::string gdiOpenCheck(const OutputEntry& e, const std::string& displayConfigError,
@@ -593,7 +605,10 @@ inline std::string gdiOpenCheck(const OutputEntry& e, const std::string& display
     if (now.left != e.left || now.top != e.top || now.width != e.width || now.height != e.height)
         return "gdi.output_moved" + out + " dxgi=" + rectText(e.left, e.top, e.width, e.height) +
                " gdi=" + rectText(now.left, now.top, now.width, now.height);
-    if (displayConfigError.empty() != now.targetsError.empty() || !equalTargets(e.targets, now.targets))
+    if (!gdiTargetsKnown(e.targets, displayConfigError) || !gdiTargetsKnown(now.targets, now.targetsError))
+        return "gdi.output_unverified" + out + " dxgi=" + targetsText(e.targets, displayConfigError) +
+               " gdi=" + targetsText(now.targets, now.targetsError);
+    if (!equalTargets(e.targets, now.targets))
         return "gdi.output_monitor" + out + " dxgi=" + targetsText(e.targets, displayConfigError) +
                " gdi=" + targetsText(now.targets, now.targetsError);
     return {};
@@ -603,8 +618,11 @@ inline std::string gdiOpenCheck(const OutputEntry& e, const std::string& display
 // (the rectangle the BitBlt reads), `now` the device read again after the
 // BitBlt. "" when nothing changed; else why the frame is dropped
 // (acquire() returns -1 and the caller opens again, which checks it all
-// before the next frame): gone, moved, resized or turned, or its source
-// on other monitors (a same-name device on another monitor, mode and all).
+// before the next frame): gone, moved, resized or turned, its source on
+// other monitors (a same-name device on another monitor, mode and all), or
+// (review of #100 r4) the read does not say which monitors
+// (gdiTargetsKnown(); gdi.output_unverified): the reopen then fails the same
+// way until a read says, and says the same monitors.
 inline std::string gdiFrameCheck(const std::string& device, const GdiOutputState& base, const GdiOutputState& now) {
     const std::string out = " output=" + device;
     if (!now.present) return "gdi.output_lost" + out;
@@ -614,7 +632,10 @@ inline std::string gdiFrameCheck(const std::string& device, const GdiOutputState
                " orientation=" + std::to_string(base.orientation) +
                " to=" + rectText(now.left, now.top, now.width, now.height) +
                " orientation=" + std::to_string(now.orientation);
-    if (base.targetsError.empty() != now.targetsError.empty() || !equalTargets(base.targets, now.targets))
+    if (!gdiTargetsKnown(base.targets, base.targetsError) || !gdiTargetsKnown(now.targets, now.targetsError))
+        return "gdi.output_unverified" + out + " from=" + targetsText(base.targets, base.targetsError) +
+               " to=" + targetsText(now.targets, now.targetsError);
+    if (!equalTargets(base.targets, now.targets))
         return "gdi.output_monitor" + out + " from=" + targetsText(base.targets, base.targetsError) +
                " to=" + targetsText(now.targets, now.targetsError);
     return {};

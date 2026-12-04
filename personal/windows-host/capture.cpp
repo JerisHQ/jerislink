@@ -405,8 +405,9 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
         // The output's desktop, as the user sees it: GDI needs no turn.
         // Review of #100 r3: read again for GDI, and captured only as it is
         // the entry find() matched to the pin (same place, size and
-        // monitors); the rectangle comes from that checked read. Anything
-        // else moved between the two reads: the caller opens again.
+        // monitors, and r4: both reads say which monitors); the rectangle
+        // comes from that checked read. Anything else (moved between the
+        // two reads, monitors not said): the caller opens again.
         const OutputEntry& e = outs.entries[size_t(gdiOutput)];
         GdiOutputState now = readGdiOutput(e.device);
         const std::string why = gdiOpenCheck(e, displayConfigError, now);
@@ -495,9 +496,10 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
         if (!m.gdiDevice.empty()) {
             // Review of #100 r2 and r3: the output DDA had, read again
             // after the copy. Moved, resized, turned, gone or on other
-            // monitors since open() checked it: this frame may hold another
-            // part of the desktop, so it is dropped and the caller opens
-            // again (DDA first, the pinned output, checked again).
+            // monitors since open() checked it, or (r4) its monitors not
+            // said: this frame may hold another part of the desktop, so it
+            // is dropped and the caller opens again (DDA first, the pinned
+            // output, checked again).
             const std::string why = gdiFrameCheck(m.gdiDevice, m.gdiState, readGdiOutput(m.gdiDevice));
             if (!why.empty()) {
                 error = why;

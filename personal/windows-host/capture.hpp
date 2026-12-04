@@ -94,7 +94,9 @@ public:
     // when DDA is due to be tried again (DdaRecovery), and on the output DDA
     // had once that output moves, changes mode, goes or is on other monitors
     // (gdi.output_changed, gdi.output_lost, gdi.output_monitor; review of
-    // #100 r3: read after the copy, and that frame is dropped).
+    // #100 r3: read after the copy, and that frame is dropped), and while
+    // Windows does not say which monitors it is on (gdi.output_unverified;
+    // review of #100 r4: the reopen fails the same way until it does).
     int acquire(int timeoutMs, CapturedFrame& out, std::string& error);
 
     // DDA (2026-11-29): the frame acquire() last returned 1 for, again,
