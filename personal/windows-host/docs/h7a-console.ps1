@@ -123,7 +123,10 @@
                                 armed_autologon_left=1 and exit code 1; then keep this script's
                                 folder (the task runs it). Otherwise armed_autologon_left=0. An
                                 automatic sign-in or AutoLogonCount it did not arm is left as it is
-                                (autologon_not_from_this_helper=1)
+                                (autologon_not_from_this_helper=1). Either folder is removed (or
+                                anything in it) only when this helper made it and nobody else may
+                                change it; anything else of that name (a link, a file, another
+                                folder) is left as it is: root_left=1 or files_left=1 with error=
 
   <test-host> only:
     password-set [-Exe e]       open JerisLinkHost.exe --connection-settings (elevated, in the
@@ -137,7 +140,8 @@
                                 prompt on the secure desktop. Approval would write
                                 uac-marker.txt (it must never appear)
     uac-dismiss                 end the UAC prompt (stops consent.exe) and report the result
-    lock                        lock the console session (LockWorkStation)
+    lock                        lock the console session (LockWorkStation): h7a.lock called=<0|1>
+                                at=<local time just before the call, yyyy-MM-ddTHH:mm:ss.fff>
     tone -Seconds n             a quiet test tone on the default output
     gate                        the running agent (pid, session, start) and what it wrote to host.log,
                                 counted from its own agent.identity line (the last one, in its
@@ -486,15 +490,19 @@ function Clear-ManagedDir([string]$Dir, [switch]$KeepFiles) {
     }
 }
 
-# Removes a folder of this helper in %ProgramData% (cleanup): a link or a file of that name is
-# removed itself, never what a link points to; a folder only when Get-ManagedDirProblem passes,
-# emptied by Clear-ManagedDir. '' when it is gone, else why it was left.
-function Remove-ManagedDir([string]$Path) {
+# Removes a folder of this helper in %ProgramData% (cleanup), only when Get-ManagedDirProblem
+# passes (a folder this helper made, that nobody else may change), emptied by Clear-ManagedDir.
+# Anything else of that name (a link, a file, a folder someone else made or may change) is left
+# as it is, and nothing in it is read or removed. '' when it is gone, else why it was left.
+# -CheckOnly: only the checks, nothing removed ('' when it is not there, or would be removed).
+function Remove-ManagedDir([string]$Path, [switch]$CheckOnly) {
     $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $i) { return '' }
-    if ((Test-Link $i) -or -not $i.PSIsContainer) { Remove-Tree $Path; return '' }
-    $bad = Get-ManagedDirProblem $Path
+    if (Test-Link $i) { return "$Path is a link (reparse point)" }
+    if (-not $i.PSIsContainer) { return "$Path is a file" }
+    $bad = try { Get-ManagedDirProblem $Path } catch { "$Path could not be checked: $($_.Exception.Message)" }
     if ($bad) { return $bad }
+    if ($CheckOnly) { return '' }
     try {
         Clear-ManagedDir $Path
         [IO.Directory]::Delete($Path, $false)
@@ -1315,7 +1323,12 @@ function Invoke-Inner($d) {
             $f.Close()
             Say "h7a.uac requester_front=$([int]$front) result=$how marker=$([int][IO.File]::Exists($marker))"
         }
-        'lock' { Say "h7a.lock called=$([int][H7aUi]::LockWorkStation())" }
+        'lock' {
+            # at=: the time just before the call (local time, as the agent's log has it). The lock
+            # cannot begin before it, so Step 4.7 checks every frame handed out after it.
+            $calledAt = (Get-Date).ToString("yyyy-MM-dd'T'HH:mm:ss.fff", [Globalization.CultureInfo]::InvariantCulture)
+            Say "h7a.lock called=$([int][H7aUi]::LockWorkStation()) at=$calledAt"
+        }
         'signout' {
             # EWX_LOGOFF (0) | EWX_FORCEIFHUNG (0x10): sign out this process's own user. It returns
             # at once; the sign-out goes on after this result is written.
@@ -2000,17 +2013,28 @@ switch ($Action) {
         if (Test-Path -LiteralPath $v) {
             foreach ($p in Get-ViewerProcs $v) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Say "h7a.cleanup stopped_viewer=$($p.ProcessId)" }
         }
-        Remove-Run 'viewer'
-        if (Test-Path -LiteralPath $SavedAddr) { try { Restore-ViewerAddress 'h7a.cleanup' } catch { Say "h7a.cleanup error='$($_.Exception.Message)' address_not_restored" } }
+        # The helper's own folder is in %ProgramData% too, where every user may make folders:
+        # nothing in it is removed unless it passes Get-ManagedDirProblem (made by this helper,
+        # nobody else may change it). A link, a file or another folder of that name is left as it
+        # is, and so is everything in it.
+        $rootBad = if (Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue) { Remove-ManagedDir $Root -CheckOnly } else { '' }
+        if ($rootBad) { Say "h7a.cleanup root_left=1 error='$rootBad' (nothing in it was removed: record it, then delete it by hand)" }
+        else {
+            Remove-Run 'viewer'
+            if (Test-Path -LiteralPath $SavedAddr) { try { Restore-ViewerAddress 'h7a.cleanup' } catch { Say "h7a.cleanup error='$($_.Exception.Message)' address_not_restored" } }
+        }
         # Not the automatic sign-in task: it is removed above, and only once that is cleared.
         foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -ne $AutoOffTask })) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
         # (Join-Path $Root 'files'): make-file's folder in earlier versions of this helper.
-        foreach ($d in $RunsDir, (Join-Path $Root 'files'), $SecretFile) { Remove-Tree $d }
-        # make-file's folder is in %ProgramData%, where every user may make folders: removed only
-        # when this helper made it and nobody else may change it (a link of that name: the link).
+        if (-not $rootBad) { foreach ($d in $RunsDir, (Join-Path $Root 'files'), $SecretFile) { Remove-Tree $d } }
+        # make-file's folder: removed only when this helper made it and nobody else may change it;
+        # anything else of that name (a link, a file, another folder) is left as it is.
         $filesBad = Remove-ManagedDir $FilesDir
         if ($filesBad) { Say "h7a.cleanup files_left=1 error='$filesBad' (left as it is: record it, then delete it by hand)" }
-        if ($All) { Remove-Tree $Root }
+        if ($All -and -not $rootBad) {
+            # Checked above; Remove-Tree never follows a link inside it.
+            Remove-Tree $Root
+        }
         Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) runs=$([int](Test-Path -LiteralPath $RunsDir)) root=$([int](Test-Path -LiteralPath $Root)) files=$([int](Test-Path -LiteralPath $FilesDir))"
         Say "h7a.cleanup autologon $(Get-AutologonState)"
         # Not cleared while its task or marker is left (Undo-Autologon keeps both until it reads back
