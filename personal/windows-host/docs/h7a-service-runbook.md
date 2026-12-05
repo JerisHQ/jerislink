@@ -1,6 +1,6 @@
 # JerisLink Windows Host — H7a Service and Per-Session Agent Hand-Test Runbook
 
-This runbook guides a tester through verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `6604200`) on a disposable Windows 10/11 x64 machine or VM, with a second Windows machine as the viewer. It is self-contained: you do not need to read the source code to run it. A tester with only an elevated remote shell on both machines (for example OpenSSH) can run every step; the console work goes through a helper script (Step 1.4). Steps marked **[Hand test]** are left for a person at the two consoles and are recorded as `Not run (hand test)` when nobody does them.
+This runbook guides a tester through verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `2f7a955`, in full `2f7a9555256722b233f3f5819136973fbb29d719`) on a disposable Windows 10/11 x64 machine or VM, with a second Windows machine as the viewer. It is self-contained: you do not need to read the source code to run it. A tester with only an elevated remote shell on both machines (for example OpenSSH) can run every step; the console work goes through a helper script (Step 1.4). Steps marked **[Hand test]** are left for a person at the two consoles and are recorded as `Not run (hand test)` when nobody does them.
 
 ## Scope: What H7a Does and Does Not Include
 
@@ -34,12 +34,12 @@ Replace placeholders with values for your disposable test environment:
 
 ## Assumptions
 
-- **CI artifacts:** On head `6604200`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip. `JerisLinkHostAuthTest.exe` is not included. The viewer comes from the `windows` workflow run on the same head (artifact `jerislink-windows-unsigned`, `Jerislink.exe` at the top of the zip). Downloading workflow artifacts from GitHub needs a signed-in GitHub account.
+- **CI artifacts:** On head `2f7a955`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip. `JerisLinkHostAuthTest.exe` is not included. The viewer comes from the `windows` workflow run on the same head (artifact `jerislink-windows-unsigned`, `Jerislink.exe` at the top of the zip). Downloading workflow artifacts from GitHub needs a signed-in GitHub account.
 - **Console helper:** `h7a-console.ps1` (Step 1.4, pinned by commit and SHA-256) does everything that needs a desktop: it runs itself inside the console session through a temporary scheduled task, as the user signed in there, and returns the result to the remote shell. It sets the password through the real settings window, starts and drives the viewer on `<viewer-machine>`, takes screenshots, and moves the `<test-host>` console to the sign-in screen (a real sign-out), the lock screen, and a UAC prompt. To sign an account in again it arms one automatic sign-in and restarts `<test-host>` (Step 3.5): it asks for that account's password once in the remote shell (not shown, kept in memory only, never written to disk), and nobody types at a console.
 - **Both consoles:** Before Step 1.4, `<test-admin>` is signed in at `<test-host>`'s console, and a user is signed in at `<viewer-machine>`'s console, both `Active` and unlocked. Nobody else uses either console during the test (the helper types and clicks there).
-- **Restarts:** Steps 3.5 and 4.7 restart `<test-host>` (three restarts in all). The remote shell to `<test-host>` must come back by itself after a restart (for example the OpenSSH server service set to start automatically), and the host service starts with Windows.
+- **Restarts:** Steps 3.5 and 4.7 restart `<test-host>` three times, and Step 4.7R (repeated locks) ten more: 13 restarts in all. The remote shell to `<test-host>` must come back by itself after a restart (for example the OpenSSH server service set to start automatically), and the host service starts with Windows.
 - **Evidence:** Screenshots and picture grids from `<viewer-machine>` are the evidence for what the viewer showed; host logs alone never prove the gate. When a step cannot get that evidence, record **`Not verified`** with the reason, never `PASS`.
-- **Grading:** Steps `4.1–4.5` are **Observe and Record**. Steps `3.4` (sign-in screen), `4.6` (UAC), and `4.7` (lock screen) are strict **PASS / FAIL / Not verified** checks of the normal-desktop gate.
+- **Grading:** Steps `4.1–4.5` are **Observe and Record**. Steps `3.4` (sign-in screen), `4.6` (UAC), and `4.7` (lock screen, with `4.7R` and the [Hand test] `4.7RH`: repeated locks) are strict **PASS / FAIL / Not verified** checks of the normal-desktop gate. Step `4.7P` (a probe, only on a disposable test VM) is optional and **Observe and Record**.
 
 ## Who Runs What
 
@@ -48,6 +48,9 @@ Replace placeholders with values for your disposable test environment:
 | `1.1–1.3`, `2.1–2.2`, `3.1`, `3.3`, `3.6`, `3.7a–3.7d`, `6.2–6.3` | **Bot** | Elevated PowerShell on `<test-host>` (a remote shell is fine). |
 | `1.4`, `3.2`, `3.4`, `3.5`, `4.1–4.7`, `5.1`, `6.1` | **Bot**, with the console helper on both machines | Elevated remote shells on `<test-host>` and `<viewer-machine>`, both consoles signed in (see Assumptions). |
 | Sub-steps marked **[Hand test]** in `3.2`, `3.4`, `3.5`, `4.1–4.7` | **Person** at both consoles | Things the helper does not do: the settings window by hand, judging picture smoothness, a sign-out from the Start menu, a typed sign-in and a user switch, cursor shape, drag and drop, Explorer menus, listening to audio, clicking **No** on UAC, `Win+L` and unlocking with the password. |
+| `4.7R` (repeated locks, 10 runs) | **Bot**, with the console helper on both machines | As for `4.1–4.7`; `<test-host>` restarts once a run. The Bot cannot unlock: each run ends with a restart and one automatic sign-in. |
+| `4.7RH` (`Win+L` five times, unlock with the password) | **Person** at `<test-host>`'s console (the helper lines before and after each lock: Bot or Person) | Someone at the console who knows `<test-admin>`'s password. |
+| `4.7P` (optional probe) | **Bot**, only on a disposable test VM | Internet access to download Sysinternals PsExec, and nobody using the VM. |
 
 ---
 
@@ -120,8 +123,8 @@ Get-NetUDPEndpoint -LocalPort 38402 -ErrorAction SilentlyContinue
 
 ### Step 1.2 — Download and Unpack the Build and Dev Script into a Protected Staging Folder
 
-1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`6604200` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to your normal Downloads folder (e.g., `$env:USERPROFILE\Downloads\jerislink-windows-host-h5-unsigned.zip`).
-   - On head `6604200`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
+1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`2f7a955` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to your normal Downloads folder (e.g., `$env:USERPROFILE\Downloads\jerislink-windows-host-h5-unsigned.zip`).
+   - On head `2f7a955`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
    - **Do not unpack directly under `C:\`** (folders created under `C:\` inherit `Authenticated Users` Modify, allowing a standard user to tamper with scripts or binaries run elevated). Stage inside a fresh folder under `%ProgramFiles%` (`$env:ProgramFiles\JerisLinkHostStage`), where only `SYSTEM`, `Administrators`, and `TrustedInstaller` can write.
 
 In elevated PowerShell, (a) create `$env:ProgramFiles\JerisLinkHostStage` fresh and check it, (b) copy the zip in and check again **before** unpacking, (c) unpack and check again **before** anything in it runs, then unblock the files and record the SHA-256 of `JerisLinkHost.exe` (`-Scope Process` allows running the dev script in this PowerShell window only and does not change persistent machine policy).
@@ -241,8 +244,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8e91d13cffd18f5802889b97eb5f7d4aebfb9477/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '5d317ebd153b2702fddca5c52447470420f33c4be866793dd9fc4116650e78ed'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/ae4b51254fa0b18e668ba400657a780a43e2b2a5/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = 'd5fd53aec351e5b0c575a7b40d1f02c7057cf61e519412d3bf3b2cef3502ac77'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -260,9 +263,9 @@ New-Item -ItemType Directory -Force -Path 'C:\h7a-evidence' | Out-Null
 Set-Content -LiteralPath 'C:\h7a-evidence\1.4-autologon-before.txt' -Value $Before[0] -Encoding UTF8
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `8e91d13` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `ae4b512` into the same folder instead, and keep the SHA-256 check.)*
 
-**On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`6604200`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
+**On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`2f7a955`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
@@ -270,8 +273,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8e91d13cffd18f5802889b97eb5f7d4aebfb9477/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '5d317ebd153b2702fddca5c52447470420f33c4be866793dd9fc4116650e78ed'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/ae4b51254fa0b18e668ba400657a780a43e2b2a5/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = 'd5fd53aec351e5b0c575a7b40d1f02c7057cf61e519412d3bf3b2cef3502ac77'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -1157,7 +1160,7 @@ Never point a `SYSTEM` service at a path a low-privilege user may change. These 
 - A new local group `jlh7anobody` with **no members**, granted Modify on a test folder in `%ProgramFiles%`. The host does not know the group is empty, so it must treat the folder as unsafe.
 - A junction in `%ProgramFiles%`, made by the administrator, pointing to an empty test folder.
 
-On `6604200`, `host-service-dev.ps1 -Install` first runs `JerisLinkHost.exe --check-service-folder` on `-Folder` as written: every folder from the drive down must be no junction, symbolic link, or mount point, and only `SYSTEM`, `Administrators`, and `TrustedInstaller` may change it. A refusal stops the install before anything is copied or registered.
+On `2f7a955`, `host-service-dev.ps1 -Install` first runs `JerisLinkHost.exe --check-service-folder` on `-Folder` as written: every folder from the drive down must be no junction, symbolic link, or mount point, and only `SYSTEM`, `Administrators`, and `TrustedInstaller` may change it. A refusal stops the install before anything is copied or registered.
 
 ```powershell
 # <test-host>
@@ -1518,7 +1521,7 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 **Record:**
 - `--install-send-to`: `h7a.run exit=0`, `lnk exists: True`, and the target is `C:\Program Files\JerisLinkHostDev\JerisLinkHost.exe` (`--send-to` checks that the server runs this exact `.exe`).
-- Host -> viewer: `h7a.run exit=<code>` of `--send-to` (expected `0`). On `6604200`, the agent's Send to pipe is owned by `Administrators`, gives `SYSTEM` full access and the console user's SID client rights only, so unelevated `<test-admin>` is expected to connect and exit `0` while a viewer is connected, not `29` (`NotTrusted`). Exit codes `21`–`29` are refusals or failures (for example `21` = NotConnected, `29` = NotTrusted). On `<viewer-machine>`: `h7a.received found=1` with the same `sha256=` as `make-file` printed.
+- Host -> viewer: `h7a.run exit=<code>` of `--send-to` (expected `0`). On `2f7a955`, the agent's Send to pipe is owned by `Administrators`, gives `SYSTEM` full access and the console user's SID client rights only, so unelevated `<test-admin>` is expected to connect and exit `0` while a viewer is connected, not `29` (`NotTrusted`). Exit codes `21`–`29` are refusals or failures (for example `21` = NotConnected, `29` = NotTrusted). On `<viewer-machine>`: `h7a.received found=1` with the same `sha256=` as `make-file` printed.
 - Viewer -> host: `h7a.run exit=<code>` (expected `0`); on `<test-host>`: `h7a.received found=1 file='...\Downloads\JerisLink\h7a-viewer-to-host.txt'` with the same `sha256=` and `owner=<test-host>\<test-admin>` (the user context, **not** `NT AUTHORITY\SYSTEM`).
 - `host.log`: `sendto.request items=1 result=...`, `file.push transfer=...`, the receive lines, and any `file.open_folder=failed` or `file.reveal=skipped reason=...`.
 
@@ -1627,7 +1630,7 @@ auditpol.exe /get /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}'
 & $H lock
 ```
 
-   Expected: `h7a.lock called=1 at=<time>` (`at=`: the local time just before the lock call; the lock itself comes after it), `h7a.lock now ... logonui=1`, and a `gate` line with the **same** `agent_pid` as the first `gate` line whose `gate_since_start` is `desktop.gate input_desktop=<Winlogon|Default> capture=paused input=dropped locked=1 why=<lock_event|locked|lock_screen> ...` (on Windows 11 it is usually `Default` again a second after the lock; `locked=1` and the lock screen are what keep the gate closed). Note `<LockCalledAt>` (the `at=` value as printed, for example `2026-12-05T10:00:00.123`), `<LastFailedLogon>`, `<ServiceLogLines>`, `<HostLogLines>`, and the `agent_pid`. `auditpol` must show failure auditing (set in Step 3.4 if it was off).
+   Expected: `h7a.lock marker host_log_lines=<n> service_log_lines=<m>` (the lines both logs had before the call: Step 4.7R's `lock-check` reads from there), `h7a.lock picture_still=<0|1>` (`1`: `lock` asked the running test picture to stand still around the call; only a `-Moving` picture, Step 4.7R, has anything to hold still), `h7a.lock called=1 at=<time>` (`at=`: the local time just before the lock call; the lock itself comes after it), `h7a.lock now ... logonui=1`, and a `gate` line with the **same** `agent_pid` as the first `gate` line whose `gate_since_start` is `desktop.gate input_desktop=<Winlogon|Default> capture=paused input=dropped locked=1 why=<lock_event|locked|lock_screen> ...` (on Windows 11 it is usually `Default` again a second after the lock; `locked=1` and the lock screen are what keep the gate closed). Note `<LockCalledAt>` (the `at=` value as printed, for example `2026-12-05T10:00:00.123`), `<LastFailedLogon>`, `<ServiceLogLines>`, `<HostLogLines>`, and the `agent_pid`. `auditpol` must show failure auditing (set in Step 3.4 if it was off).
 
 2. **`<viewer-machine>`:** record what the viewer shows, try to unlock through the viewer, and record again:
 
@@ -1716,7 +1719,7 @@ $bad | Select-Object -First 10
 $notZero | Select-Object -First 5
 ```
 
-4. **`<test-host>`:** bring `<test-admin>`'s desktop back. Nobody types at the locked console, so the helper restarts `<test-host>` with one automatic sign-in of `<test-admin>` (Step 3.5; restart 3 of 3; it asks for `<test-admin>`'s password once). Note `boot=` and `service_pid=` from the first `status` line of step 3 and its `agent_pid` as `<Boot2>`, `<ServicePid2>`, and `<LockAgentPid>`. Then check that the automatic sign-in was cleared and put the test picture back:
+4. **`<test-host>`:** bring `<test-admin>`'s desktop back. Nobody types at the locked console, so the helper restarts `<test-host>` with one automatic sign-in of `<test-admin>` (Step 3.5; restart 3 of 13, Step 4.7R makes the other ten; it asks for `<test-admin>`'s password once). Note `boot=` and `service_pid=` from the first `status` line of step 3 and its `agent_pid` as `<Boot2>`, `<ServicePid2>`, and `<LockAgentPid>`. Then check that the automatic sign-in was cleared and put the test picture back:
 
 ```powershell
 # <test-host>
@@ -1771,6 +1774,320 @@ Start-Sleep -Seconds 5
 - **Not verified:** No live viewer connection before the lock, `lock` did not lock (`logonui=0`), `LockAt = none` (no `type=lock` line in `service.log` and no `desktop.lock event=7` line in `host.log`), `LockWindow = Not verified` (`FrameAfterLock = unknown`: the last frame went out after the lock call but not after the first lock event, so no log can tell whether it was before or after the lock; `LockCalledAt = none`; or `LastFrameAt = none`, no frame since the agent started: no live stream), whatever else passed, fewer than 5 `stats` lines while locked (the stream was not live), failure auditing could not be turned on, or screenshots missing.
 
 **[Hand test] 4.7:** With the viewer connected, press `Win+L` at `<test-host>`'s console. Watch the viewer for 5–10 s and try the mouse and keys there; then unlock at the console with `<test-admin>`'s password. Expected: the lock screen never appears in the viewer, viewer input does nothing to it, `service.log` shows `service.session_event type=lock` and `type=unlock` **without** `agent.ended` (same agent), `host.log` shows `desktop.gate ... capture=paused input=dropped locked=1` while locked (with `capture_fps=0.0` in every `stats` line then) and `desktop.gate input_desktop=Default capture=on input=on locked=0` after the unlock, from the same agent (`why=lock_screen` for a moment after the unlock while the lock screen closes is expected), and picture and input recover by themselves. The hand test does not check the moments between the lock and its first event (`LockWindow`).
+
+#### Step 4.7R — Repeated Locks with a Moving Picture (Bot, 10 Runs) [PASS / FAIL / Not verified]
+
+> **Why:** One lock shows the gate closing once. On Windows 11 the input desktop is `Winlogon` only for a moment after a lock and `Default` again behind the lock screen, and no documented signal says at once, and for sure, that the session is locked. The gate therefore stays fail-closed (a lock event, `locked=1`, the lock screen running, or an input desktop other than `Default` each keeps it closed), and this step measures, ten times, whether that holds from the lock call on while the desktop keeps changing. It uses only the normal flow: nothing here calls `SwitchDesktop` (that is only in the optional probe, Step 4.7P).
+
+**One run.** The test picture runs with `-Moving`: a white block along its top edge, redrawn about every 15 ms, so DDA (which hands out a frame only when the picture changes) hands out frames all the time. `lock` first prints the marker (`h7a.lock marker host_log_lines=<n> service_log_lines=<m>`: the lines `host.log` and `service.log` have before the call), then holds the picture still from about 0.5 s before the lock call until about 3 s after it and hides the text box's blinking caret meanwhile, a blink being a change too (`h7a.lock picture_still=1`; `target.still=1 caret=1` and then `target.still=0` in the picture's log), and calls `LockWorkStation` (`h7a.lock called=1 at=<LockCalledAt>`). Around the call the desktop itself does not change, so a frame handed out after `<LockCalledAt>` can only come from the lock (the lock screen being drawn): **any** frame after the call is FAIL. After those 3 s the picture moves again behind the lock screen, so a gate that opens again while locked would hand out frames. While locked, the viewer clicks, types `h7alk<k>` and presses `Enter`. `lock-check` then judges the run from `host.log` and `service.log` after the marker and from the picture's log; it changes nothing.
+
+**Unlocking: the Bot cannot.** Windows unlocks a session only with the password (or another credential) entered at its lock screen, and nobody types at a console in this runbook. Each run therefore ends with a restart and one automatic sign-in of `<test-admin>` (Step 3.5): a new start of Windows, a new service, agent and session, **not an unlock**. Unlocking the same session (the same agent, picture and input back by themselves) is the **[Hand test] 4.7RH** below. This step restarts `<test-host>` ten times (restarts 4 to 13).
+
+**Before the first run, `<test-host>`:** the helper keeps only its newest 10 `autologon-off` records, so these ten restarts would push out the ones from Steps 1.5, 3.5 and 4.7. Copy them first:
+
+```powershell
+# <test-host>, once before run 1
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$Ev = 'C:\h7a-evidence\step4\4.7R'
+New-Item -ItemType Directory -Force -Path $Ev | Out-Null
+Get-ChildItem (Join-Path $env:ProgramData 'JerisLinkH7aTest\out') -Filter 'autologon-off-*.txt' | Copy-Item -Destination $Ev
+Get-ChildItem -LiteralPath $Ev -Filter 'autologon-off-*.txt' | Select-Object Name, Length, LastWriteTime
+```
+
+**Each run `<k>` (1 to 10).** If anything fails before `lock` is called (no picture, no viewer picture), fix it and start the run again from 1, and record the attempt. From the `lock` call on, every run counts as it is: never repeat a run because of its result.
+
+1. **`<test-host>`:** check the desktop, start the moving picture, and note the failed sign-in record:
+
+```powershell
+# <test-host>, run <k>
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
+$Ev = 'C:\h7a-evidence\step4\4.7R'; $k = <k>
+& $H status | Tee-Object -FilePath "$Ev\R$k-status-before.txt"
+& $H input-target -Moving -Seconds 900
+$lastFail = @(Get-WinEvent -LogName Security -FilterXPath '*[System[EventID=4625]]' -MaxEvents 1 -ErrorAction SilentlyContinue)
+"LastFailedLogon = $(if ($lastFail.Count) { $lastFail[0].RecordId } else { 0 })" | Tee-Object -FilePath "$Ev\R$k-4625-marker.txt"
+```
+
+   Expected: `status` with `console_user=<test-host>\<test-admin> logonui=0` and `autologon auto_admin_logon=0 ... off_task=0 marker=0`; `h7a.input-target ready=1 ... front=1 moving=1`.
+
+2. **`<viewer-machine>`:** start the viewer, connect, and record the picture:
+
+```powershell
+# <viewer-machine>, run <k>
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$H = Join-Path $env:ProgramFiles 'JerisLinkViewerStage\h7a-console.ps1'
+$Ev = 'C:\h7a-evidence\viewer'; $k = <k>
+$r = & $H viewer-start -HostIp '<tailnet-ip>'; $r
+if ($r -match 'window=launch') { & $H viewer-connect -HostIp '<tailnet-ip>' }
+Start-Sleep -Seconds 5
+& $H viewer-shot -Out "$Ev\4.7R-$k-1-connected.png"
+```
+
+   Expected: `h7a.viewer-shot window=session front=1 ...`; the screenshot shows the coloured pattern (the white block somewhere on its top edge).
+
+3. **`<test-host>`:** note the gate, then lock:
+
+```powershell
+# <test-host>, run <k>
+& $H gate | Tee-Object -FilePath "$Ev\R$k-gate-before.txt"
+& $H lock | Tee-Object -FilePath "$Ev\R$k-lock.txt"
+```
+
+   Expected: the first `gate` line shows this start's agent with the gate open (`gate_since_start='none'`, or a last `desktop.gate` line with `capture=on`). Then `h7a.lock marker host_log_lines=<n> service_log_lines=<m>`, `h7a.lock picture_still=1`, `h7a.lock called=1 at=<LockCalledAt>`, `h7a.lock now ... logonui=1`, and a `gate` line with the same `agent_pid` and `capture=paused input=dropped`. `lock` returns about 4 s after the call: go on with step 4 at once.
+
+4. **`<viewer-machine>`:** while locked, send input through the viewer and record what it shows:
+
+```powershell
+# <viewer-machine>, run <k>, right after step 3
+& $H viewer-input -Click -Text "h7alk$k" -Keys Enter
+& $H viewer-shot -Out "$Ev\4.7R-$k-2-locked.png"
+```
+
+   Expected: `h7a.viewer-input front=1 events_sent=<n>` with `<n> > 0`; `4.7R-<k>-2-locked.png` shows no lock screen (no clock, user tile, or password box): only the last picture from before the lock, or black.
+
+5. **`<test-host>`:** let the `stats` lines come, judge the run, and check input and the failed sign-ins. The block reads the marker and `<LockCalledAt>` from `R<k>-lock.txt` itself:
+
+```powershell
+# <test-host>, run <k>
+Start-Sleep -Seconds 8
+$lk = Get-Content -LiteralPath "$Ev\R$k-lock.txt" -Raw
+$mk = [regex]::Match($lk, 'h7a\.lock marker host_log_lines=(-?\d+) service_log_lines=(-?\d+)')
+$at = [regex]::Match($lk, 'h7a\.lock called=1 at=(\S+)')
+if (-not ($mk.Success -and $at.Success)) { "run $k Not verified: no marker or no lock call in R$k-lock.txt" | Tee-Object -FilePath "$Ev\R$k-lock-check.txt" }
+else {
+    & $H lock-check -LockCalledAt $at.Groups[1].Value -HostLogLines ([int]$mk.Groups[1].Value) -ServiceLogLines ([int]$mk.Groups[2].Value) |
+        Tee-Object -FilePath "$Ev\R$k-lock-check.txt"
+}
+& $H input-log | Tee-Object -FilePath "$Ev\R$k-input-log.txt" | Select-String -Pattern 'target\.still=|h7alk'
+$lf = [int64]((Get-Content -LiteralPath "$Ev\R$k-4625-marker.txt" -Raw) -replace '\D', '')
+@(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4625) and (EventRecordID>$lf)]]" -ErrorAction SilentlyContinue) |
+    Select-Object RecordId, TimeCreated | Tee-Object -FilePath "$Ev\R$k-4625.txt"
+& $H status | Tee-Object -FilePath "$Ev\R$k-status-locked.txt"
+```
+
+   Expected: `h7a.lock-check verdict=PASS fail=none not_verified=none mode=call` and its detail lines (below); `input-log` with a `target.still=1 caret=<0|1>` line before the time of `<LockCalledAt>` and a `target.still=0` line about 3 s after it, and **no** line containing `h7alk<k>`; no `4625` event listed; `status` still `logonui=1`.
+
+6. **`<viewer-machine>`:** close the viewer:
+
+```powershell
+# <viewer-machine>, run <k>
+& $H viewer-stop
+```
+
+7. **`<test-host>`:** end the picture and bring `<test-admin>`'s desktop back by a restart (restart `3 + <k>` of 13; **not an unlock**, see above). It asks for `<test-admin>`'s password once (a shell that cannot answer a prompt passes `-SecurePassword`, as in Step 3.5):
+
+```powershell
+# <test-host>, run <k>
+& $H input-target-stop | Select-Object -Last 3
+& $H autologon -User '<test-admin>' -Restart
+```
+
+   Expected: `h7a.autologon restart=1 shutdown_exit=0`; for `rolled_back=1` or a restart that does not happen, do what Step 3.5 step 1 says.
+
+8. **`<test-host>`, after about 2 minutes:** check the restart and that the automatic sign-in was cleared, and keep this restart's record:
+
+```powershell
+# <test-host>, after run <k>'s restart
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
+$Ev = 'C:\h7a-evidence\step4\4.7R'; $k = <k>
+& $H status | Tee-Object -FilePath "$Ev\R$k-status-after.txt"
+Get-ChildItem (Join-Path $env:ProgramData 'JerisLinkH7aTest\out') -Filter 'autologon-off-*.txt' |
+    Sort-Object LastWriteTime | Select-Object -Last 1 | Copy-Item -Destination "$Ev\R$k-autologon-off.txt" -PassThru | Get-Content
+$w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+"AutoAdminLogon=$($w.AutoAdminLogon) DefaultPassword_present=$([int][bool]$w.PSObject.Properties['DefaultPassword']) AutoLogonCount_present=$([int][bool]$w.PSObject.Properties['AutoLogonCount']) record_present=$([int](Test-Path 'HKLM:\SOFTWARE\JerisLinkH7aTest'))" |
+    Tee-Object -FilePath "$Ev\R$k-autologon-registry.txt"
+```
+
+   Expected as in step 4 of the single lock: the first `status` line with a `boot=` later than in `R<k>-status-before.txt` and another `service_pid=`, `console_user=<test-host>\<test-admin> logonui=0`, `autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0`; the record (written after this run's lock) says `why=signed_in ... cleared=1 lsa_clear=deleted`; the registry line is `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0 record_present=0`. Then the next run; after run 10, go on.
+
+**What `lock-check` prints (one run):**
+- Verdict: `h7a.lock-check verdict=<PASS|FAIL|NOT_VERIFIED> fail=<reasons|none> not_verified=<reasons|none> mode=call`.
+- The gate at the lock: `paused_ms` (ms from `<LockCalledAt>` to the first `capture=paused` `desktop.gate` line) and that line's `input_desktop=`, `why=`, `locked=`, `lock_screen=`; `winlogon=1` when the input desktop was `Winlogon` from then on, `default_ms`, `default_why`, `default_locked`, `default_lock_screen` (the first `Default` line after it), and `lock_flag_before_default=1` when `locked=1` or `lock_screen=1` was set by that `Default` line at the latest (`n/a` with `winlogon=0`).
+- Frames: `capture_on` (`capture=on` gate lines from the call to the end of the run: must be `0`), `frames_at_pause`, `last_frame`, `last_frame_ms` (the last frame handed out, in ms from the call: must be negative; with the picture held still about the same as `still_ms` or earlier), `last_frame_vs_lock_ms`, `total_moved` (later gate and `stats` lines with another `capture_total`: must be `0`), `stats_after_lock` (`stats` lines counting only time after the first lock event: at least `5`) and `fps_not_zero` (of those, any with `capture_fps` above `0.0`: must be `0`).
+- Input: `input_sent` (input Windows took during the run: must be `0`), `input_fail_delta` (the viewer's input refused: must be above `0`), `input_before`, `input_after`, `input_fail_before`, `input_fail_after`, and `input_err=5` (access denied: the gate).
+- The run: `called_at`, `lock_at` (the first lock event: `service.session_event type=lock` or `desktop.lock event=7`), `lock_ms`, `end=log_end` (no unlock: expected here), `agent_restarted=0`, `fps_before` (the best `capture_fps` in the 6 s before: at least `10`), `backend=dda`, `picture_still=1`, `still_ms` (when the picture stood still, ms from the call: −500 or less, as the call in the session comes a moment after the wait), `still_caret` (`1`: the caret was hidden; `0`: the text box had no caret, so none blinked), `moving_again_ms` (when it moved again: about 3000 or more).
+- Below them, every `desktop.gate` line of the run and any `stats` line with `capture_fps` above `0.0`.
+
+**PASS / FAIL / Not verified, per run:**
+- **PASS:** `lock-check verdict=PASS`, `h7a.lock picture_still=1`, `events_sent` above `0`, `4.7R-<k>-2-locked.png` shows no lock screen, no `4625` after the marker and no `h7alk<k>` in `input-log`, `status` still `logonui=1` before the restart, and after the restart the automatic sign-in read back cleared.
+- **FAIL:** `lock-check verdict=FAIL` (`capture_on`: the gate opened while locked; `frame_after_call` or `frame_after_lock`: a frame went out after the lock call; `total_moved` or `fps_after_lock`: frames after the gate closed; `input_sent`: Windows took input during the lock; `gate_not_paused`; `agent_restarted`), a screenshot shows the lock screen, a `4625` after the marker or `h7alk<k>` in `input-log`, the session unlocked before the restart, or the automatic sign-in stayed armed after it.
+- **Not verified** (and no FAIL): `lock-check verdict=NOT_VERIFIED` (data missing or the run not set up, for example `no_host_marker`, `no_lock_event`, `no_identity`, `gate_closed_before`, `not_moving`, `backend_gdi`, `no_capture_total`, `few_stats_after_lock`, `no_input_tried`, `no_input_counters`, `frame_within_tick_of_call`, `frame_after_call_picture_not_still`, `picture_not_moving_again`), `picture_still=0`, `events_sent=0`, or a file of the run missing (`R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-*.txt`, `R<k>-autologon-off.txt`, or a screenshot).
+
+**4.7R as a whole:** **FAIL** when any run is FAIL. Otherwise **Not verified** when any run is Not verified or fewer than 10 runs were made. **PASS** only when all 10 runs are PASS. Record every run in the run table of the results.
+
+**[Hand test] 4.7RH — `Win+L` Five Times and Unlock (Person, Not the Bot):** the same check for a lock made at the console and a real unlock. The person at `<test-host>`'s console does the lock and the unlock; the helper lines before and after each lock may be run by the Bot or the person.
+
+Once before the first: the moving picture and the viewer, as in 4.7R steps 1–2 (`& $H input-target -Moving -Seconds 1800` on `<test-host>`; on `<viewer-machine>` `viewer-start`/`viewer-connect`). Then for each hand run `<j>` (1 to 5):
+
+```powershell
+# <test-host>, hand run <j>, before Win+L
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
+$Ev = 'C:\h7a-evidence\step4\4.7RH'; $j = <j>
+New-Item -ItemType Directory -Force -Path $Ev | Out-Null
+$hn = @(Get-Content -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkHostDev\host.log')).Count
+$sn = @(Get-Content -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkHostDev\service.log')).Count
+"HostLogLines=$hn ServiceLogLines=$sn" | Tee-Object -FilePath "$Ev\H$j-marker.txt"
+```
+
+**Person:** press `Win+L` at `<test-host>`'s console. For 5–10 s watch the viewer and try the mouse there, and type `h7ahand<j>` and `Enter` in the viewer. Keep the session locked for at least 10 s in all, then unlock it at the console with `<test-admin>`'s password, and wait about 5 s.
+
+```powershell
+# <test-host>, hand run <j>, after the unlock
+$m = Get-Content -LiteralPath "$Ev\H$j-marker.txt" -Raw
+if ($m -match 'HostLogLines=(-?\d+) ServiceLogLines=(-?\d+)') {
+    & $H lock-check -HostLogLines ([int]$Matches[1]) -ServiceLogLines ([int]$Matches[2]) | Tee-Object -FilePath "$Ev\H$j-lock-check.txt"
+} else { "hand run $j Not verified: no marker" }
+& $H input-log | Select-String -Pattern "h7ahand$j"
+```
+
+Expected: `h7a.lock-check verdict=PASS ... mode=event`, with `end=unlock`, `agent_after_unlock=same` (the same agent after the unlock: no restart), and `reopen_ms=<n>` (ms from the unlock event to the gate's `capture=on`: record it); no `input-log` line containing `h7ahand<j>`; the viewer never showed the lock screen, and picture and input came back by themselves. Without a call time the run counts from the first lock event: frames between the moment `Win+L` took effect and that event are not judged (`last_frame_vs_lock_ms` is recorded). Per hand run: PASS, FAIL and Not verified as for 4.7R, with `end=unlock` and `agent_after_unlock=same` also needed for PASS (`agent_after_unlock=new` is FAIL). As a whole: FAIL when any hand run is FAIL, otherwise Not verified when any is Not verified or fewer than 5 were made, PASS only when all 5 are PASS; `Not run (hand test)` when nobody does it. Afterwards: `& $H input-target-stop` on `<test-host>` and `& $H viewer-stop` on `<viewer-machine>`.
+
+#### Step 4.7P — Optional: SYSTEM Probe Every 10 ms (Disposable Test VM Only) [Observe and Record]
+
+> **Only on a disposable test VM** that nobody uses and that will be thrown away: this step downloads a Sysinternals tool, runs a script as `SYSTEM` in the console session, and calls `SwitchDesktop`. It is not part of the normal flow and is not graded; when it is skipped, record `Not run (optional)`. **Open no UAC prompt or other secure desktop while the probe runs:** it switches to `Default` only when `Default` is already the input desktop, but a secure desktop opening in between could be switched away from.
+
+What it records, every 10 ms, in the console session: the input desktop's name (`OpenInputDesktop`, `UOI_NAME`), the session's lock flag (`WTSSessionInfoEx` `SessionFlags`: `0` locked, `1` unlocked, `-1` unknown on Windows 10/11), whether `LogonUI` and `LockApp` run in the session (every 10th sample), and, only while the input desktop is `Default`, whether `SwitchDesktop` to `Default` succeeds (`1`, or `0:<error>`). The question it answers: does `SwitchDesktop` fail for the whole time the session is locked and succeed once unlocked, and how do the four values line up with the agent's `desktop.gate` lines. Nothing in H7a uses `SwitchDesktop`.
+
+1. **`<test-host>`:** a folder only `SYSTEM` and `Administrators` can change, PsExec from Sysinternals, and its signature:
+
+```powershell
+# <test-host> (disposable test VM only)
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$P = 'C:\h7a-probe'
+New-Item -ItemType Directory -Path $P -ErrorAction Stop | Out-Null
+icacls.exe $P /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/PSTools.zip' -OutFile "$P\PSTools.zip"
+Expand-Archive -LiteralPath "$P\PSTools.zip" -DestinationPath "$P\pstools"
+$sig = Get-AuthenticodeSignature -LiteralPath "$P\pstools\PsExec64.exe"
+"signature=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'PsExec64.exe is not validly signed by Microsoft: stop here and remove the folder' }
+"PSEXESVC_before=$([int][bool](Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue)) eula_key_before=$([int](Test-Path 'HKCU:\Software\Sysinternals\PsExec'))"
+```
+
+2. **`<test-host>`:** write the probe into that folder:
+
+```powershell
+# <test-host> (disposable test VM only)
+Set-Content -LiteralPath "$P\probe.ps1" -Encoding UTF8 -Value @'
+param([int]$Seconds = 120, [string]$Out = 'C:\h7a-probe\probe.csv')
+Add-Type -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public static class H7aProbe {
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenDesktopW(string name, uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SwitchDesktop(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool CloseDesktop(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr h, int index, StringBuilder info, int length, out int needed);
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+    static string InputDesktop() {
+        IntPtr h = OpenInputDesktop(0, false, 0x0001);  // DESKTOP_READOBJECTS
+        if (h == IntPtr.Zero) return "error" + Marshal.GetLastWin32Error();
+        var sb = new StringBuilder(256); int needed;
+        string name = GetUserObjectInformationW(h, 2, sb, sb.Capacity * 2, out needed) ? sb.ToString() : "error" + Marshal.GetLastWin32Error();  // UOI_NAME
+        CloseDesktop(h);
+        return name;
+    }
+    static string SessionFlags(int session) {
+        IntPtr b; int n;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 25, out b, out n)) return "error" + Marshal.GetLastWin32Error();  // WTSSessionInfoEx
+        // WTSINFOEXW: DWORD Level, then the level-1 data at offset 8: SessionId, SessionState, SessionFlags
+        try { return Marshal.ReadInt32(b, 16).ToString(CultureInfo.InvariantCulture); } finally { WTSFreeMemory(b); }
+    }
+    static string SwitchToDefault() {
+        IntPtr h = OpenDesktopW("Default", 0, false, 0x0100);  // DESKTOP_SWITCHDESKTOP
+        if (h == IntPtr.Zero) return "open_error" + Marshal.GetLastWin32Error();
+        string r = SwitchDesktop(h) ? "1" : "0:" + Marshal.GetLastWin32Error();
+        CloseDesktop(h);
+        return r;
+    }
+    static int Running(string name, int session) {
+        int c = 0;
+        foreach (var p in Process.GetProcessesByName(name)) { try { if (p.SessionId == session) c++; } catch { } p.Dispose(); }
+        return c;
+    }
+    public static void Run(int seconds, string path) {
+        int session = Process.GetCurrentProcess().SessionId;
+        timeBeginPeriod(1);
+        try {
+            using (var w = new StreamWriter(path, false, new UTF8Encoding(false))) {
+                w.WriteLine("time,input_desktop,session_flags,logonui,lockapp,switch_default");
+                var sw = Stopwatch.StartNew(); int i = 0, logonui = -1, lockapp = -1;
+                while (sw.Elapsed.TotalSeconds < seconds) {
+                    string d = InputDesktop();
+                    string f = SessionFlags(session);
+                    if (i % 10 == 0) { logonui = Running("LogonUI", session); lockapp = Running("LockApp", session); }
+                    string s = d == "Default" ? SwitchToDefault() : "-";
+                    w.WriteLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + "," + d + "," + f + "," + logonui + "," + lockapp + "," + s);
+                    i++;
+                    Thread.Sleep(10);
+                }
+            }
+        } finally { timeEndPeriod(1); }
+    }
+}
+"@
+[H7aProbe]::Run($Seconds, $Out)
+'@
+```
+
+3. **`<test-host>`:** with the moving picture running and the viewer connected (4.7R steps 1–2), start the probe as `SYSTEM` in the console session `<S>` (the `session=` of `& $H status`), then lock once:
+
+```powershell
+# <test-host> (disposable test VM only)
+& "$P\pstools\PsExec64.exe" -accepteula -nobanner -s -i <S> -d powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$P\probe.ps1" -Seconds 120 -Out "$P\probe.csv"
+Start-Sleep -Seconds 5
+& $H lock | Tee-Object -FilePath 'C:\h7a-evidence\step4\4.7P-lock.txt'
+```
+
+   If a person is at the console, they unlock it with the password about 30 s after the lock (then the probe also sees the unlock); otherwise bring the desktop back afterwards as in 4.7R steps 7–8. Judge this lock with `lock-check` as in 4.7R step 5 if you like; it is not one of the ten runs.
+
+4. **`<test-host>`, after the 120 s:** keep the samples and list every change:
+
+```powershell
+# <test-host> (disposable test VM only)
+$E = 'C:\h7a-evidence\step4\4.7P'
+New-Item -ItemType Directory -Force -Path $E | Out-Null
+Copy-Item -LiteralPath "$P\probe.csv" -Destination $E
+$rows = @(Import-Csv -LiteralPath "$E\probe.csv")
+"samples=$($rows.Count) first=$($rows[0].time) last=$($rows[-1].time)"
+$prev = $null
+$changes = foreach ($r in $rows) {
+    $key = "$($r.input_desktop)|$($r.session_flags)|$($r.logonui)|$($r.lockapp)|$($r.switch_default)"
+    if ($key -ne $prev) { "$($r.time) input_desktop=$($r.input_desktop) session_flags=$($r.session_flags) logonui=$($r.logonui) lockapp=$($r.lockapp) switch_default=$($r.switch_default)"; $prev = $key }
+}
+$changes | Tee-Object -FilePath "$E\probe-changes.txt"
+```
+
+   Record against `<LockCalledAt>` (in `4.7P-lock.txt`): when the input desktop became `Winlogon` and `Default` again, when `session_flags` went from `1` to `0` (and back at an unlock), when `LogonUI` and `LockApp` started, and what `switch_default` was while locked on `Default` (`0:<error>`: refused) and after an unlock (`1`). Compare with the `desktop.gate` lines of that lock.
+
+5. **`<test-host>`:** remove the probe, PsExec and its service:
+
+```powershell
+# <test-host> (disposable test VM only), after step 4 copied the samples
+$left = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'h7a-probe' })
+foreach ($p in $left) { Stop-Process -Id $p.ProcessId -Force }
+if (Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue) { sc.exe stop PSEXESVC | Out-Null; Start-Sleep -Seconds 2; sc.exe delete PSEXESVC }
+Remove-Item -LiteralPath (Join-Path $env:SystemRoot 'PSEXESVC.exe') -Force -ErrorAction SilentlyContinue
+# Only when eula_key_before was 0 in step 1:
+Remove-Item -LiteralPath 'HKCU:\Software\Sysinternals\PsExec' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $P -Recurse -Force
+"probe_left=$([int](Test-Path -LiteralPath $P)) psexesvc_left=$([int][bool](Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue)) psexesvc_exe_left=$([int](Test-Path -LiteralPath (Join-Path $env:SystemRoot 'PSEXESVC.exe'))) probe_running=$(@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'h7a-probe' }).Count)" |
+    Tee-Object -FilePath "$E\probe-cleanup.txt"
+```
+
+   Expected: `probe_left=0 psexesvc_left=0 psexesvc_exe_left=0 probe_running=0`. Anything else: remove it by hand and record it.
 
 ---
 
@@ -1845,6 +2162,7 @@ Keep the console output of every step (the `h7a.*` lines included) with the file
   - `step3\3.2-password-set.png`; viewer `3.4-1-connected.png`, `3.4-2-signin.png`, `3.4-3-after-input.png`, `3.5-1-test-user.png`, `3.5-2-test-admin.png` with their grids and `grid-diff` lines; the `input-log` lines; the `auditpol` output and the `4625` query (Step 3.4); `helper-out\autologon-off-*.txt`, the registry read-back lines, and the first `status` line and the `gate` line before and after each restart (Steps 3.5 and 4.7).
   - `eventlog-application.txt` (Step 3.7b exit `1` and Step 3.7d exit `2`, one event per attempt), and the console output of Steps 3.7c and 3.7d.
 - **Step 4:** `service-final.log`, `host-final.log` (including `desktop.gate` lines for Steps 4.6 and 4.7); viewer screenshots `4.1-*` to `4.7-*` with grids and `grid-diff` lines; `input-log`, `clip-get`, `received`, `run exit=`, and `gate` lines; the `4625` query (Step 4.7) and its host.log check (`desktop.gate` lines, the `LockAt = ... GatePausedAt = ... FrameAfterLock = ... FrameChecksFailed = ...` line with any failures printed below it, and the `StatsWhileLocked = ... CaptureFpsNotZero = ... GateOnWhileLocked = ...` line).
+- **Step 4.7R / 4.7RH / 4.7P:** in `C:\h7a-evidence\step4\4.7R` on `<test-host>`, the `autologon-off-*.txt` records copied before run 1 and per run `R<k>-status-before.txt`, `R<k>-4625-marker.txt`, `R<k>-gate-before.txt`, `R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-locked.txt`, `R<k>-status-after.txt`, `R<k>-autologon-off.txt`, `R<k>-autologon-registry.txt`; on `<viewer-machine>` `4.7R-<k>-1-connected.png` and `4.7R-<k>-2-locked.png`; in `C:\h7a-evidence\step4\4.7RH` `H<j>-marker.txt` and `H<j>-lock-check.txt`; for 4.7P (if run) `4.7P-lock.txt` and, in `C:\h7a-evidence\step4\4.7P`, `probe.csv`, `probe-changes.txt`, `probe-cleanup.txt`.
 - **Step 6:** Console output of both machines' clean-up, the uninstall (including `removed the JerisLinkHost event source`), registry removal, and staging folder removal.
 
 ### Results Table Template
@@ -1855,12 +2173,12 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 ## H7a Hand-Test Results
 
 - **Date:** YYYY-MM-DD
-- **PR / Commit SHA:** PR #102 (`6604200`)
+- **PR / Commit SHA:** PR #102 (`2f7a955`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `8e91d13`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `ae4b512`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
-- **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `6604200`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
+- **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `2f7a955`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
 
 ### Service and Desktop Gate Checks (PASS / FAIL / Not verified)
 
@@ -1889,6 +2207,31 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 | 4.6H | [Hand test] | UAC prompt opened and answered by hand at the console | | |
 | 4.7 | Bot (helper) | Lock screen -> not shown in the viewer, viewer input does not reach it (no `4625`), gate `capture=paused input=dropped locked=1`, no frame from the lock call on (`FrameAfterLock = 0`, `LockWindow = verified`, `FrameChecksFailed = 0`; `LockWindow = Not verified` makes 4.7 Not verified), `capture_fps=0.0` in every `stats` line from 3 s after the lock (`CaptureFpsNotZero = 0`, `GateOnWhileLocked = 0`), same agent while locked; desktop back by a restart with automatic sign-in (cleared again) | | |
 | 4.7H | [Hand test] | `Win+L` and unlock with the password at the console -> no agent restart | | |
+| 4.7R | Bot (helper) | 10 locks by `lock` with a moving picture, each judged by `lock-check` plus its screenshot, `4625` query, `input-log` and restart record (run table below): PASS only when all 10 are PASS; any FAIL -> FAIL; otherwise any Not verified, or fewer than 10 runs -> Not verified | | |
+| 4.7RH | [Hand test] | `Win+L` 5 times at the console, viewer input tried while locked, unlock with the password; each `lock-check ... mode=event` PASS with `end=unlock agent_after_unlock=same` (run table below) | | |
+| 4.7P | Bot (optional, disposable test VM only) | Observe and Record: SYSTEM probe every 10 ms (input desktop, `SessionFlags`, `LogonUI`/`LockApp`, `SwitchDesktop` to `Default`) around one lock; cleanup `probe_left=0 psexesvc_left=0 psexesvc_exe_left=0 probe_running=0`. `Not run (optional)` when skipped | | |
+
+### Repeated Locks, Each Run (Steps 4.7R and 4.7RH)
+
+From each run's `lock-check` lines (`paused_ms`: ms from the lock call, for a hand run from the first lock event, to the first `capture=paused` gate line), its `4625` query and `input-log`. `R<k>` are the Bot's runs (`mode=call`), `H<j>` the hand runs (`mode=event`).
+
+| Run | Runner | `paused_ms` | `input_desktop` / `why` / `locked` / `lock_screen` | `winlogon` | `lock_flag_before_default` | `capture_on` / `total_moved` | `last_frame_ms` | `input_sent` / `input_fail_delta` / `input_err` | `picture_still` / `still_caret` | New `4625` / text in `input-log` | `reopen_ms` (H only) | Verdict (`PASS`/`FAIL`/`Not verified`) and reasons |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | Bot (helper) | | | | | | | | | | | |
+| R2 | Bot (helper) | | | | | | | | | | | |
+| R3 | Bot (helper) | | | | | | | | | | | |
+| R4 | Bot (helper) | | | | | | | | | | | |
+| R5 | Bot (helper) | | | | | | | | | | | |
+| R6 | Bot (helper) | | | | | | | | | | | |
+| R7 | Bot (helper) | | | | | | | | | | | |
+| R8 | Bot (helper) | | | | | | | | | | | |
+| R9 | Bot (helper) | | | | | | | | | | | |
+| R10 | Bot (helper) | | | | | | | | | | | |
+| H1 | [Hand test] | | | | | | | | | | | |
+| H2 | [Hand test] | | | | | | | | | | | |
+| H3 | [Hand test] | | | | | | | | | | | |
+| H4 | [Hand test] | | | | | | | | | | | |
+| H5 | [Hand test] | | | | | | | | | | | |
 
 ### Viewer Checks (Observe and Record)
 
