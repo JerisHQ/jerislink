@@ -86,11 +86,15 @@
                                 value), AutoAdminLogon=0, remove AutoLogonCount, read it all back;
                                 only when it reads back cleared, remove the task and the marker
                                 (otherwise error=not_cleared and exit code 1, and both stay so it
-                                is tried again)
+                                is tried again). Each run writes out\autologon-off-<time>.txt and
+                                keeps only the newest 10; a record it cannot write does not keep
+                                the task (error=record_not_written)
     autologon-check             read it back, change nothing: cleared=1 (exit code 0) only when
                                 no password is stored (LSA secret or registry value),
                                 AutoAdminLogon is not 1, and the task and the marker are gone;
-                                otherwise cleared=0 (exit code 1)
+                                otherwise cleared=0 (exit code 1). The task is what tries again:
+                                a marker left without it (task removed by hand) is cleared only by
+                                autologon-off or cleanup (no_task_to_retry=1)
     cleanup [-All]              stop and remove the H7aConsole-* tasks and the run folders, the
                                 viewer this helper started (its saved address put back), the test
                                 files and the stored password; clear an automatic sign-in this
@@ -201,6 +205,9 @@ $AutoOffTask = 'H7aConsole-autologon-off'
 # $AutoOffRetryMinutes after that until it reads back cleared (the task is removed then).
 $AutoOffMinutes = 10
 $AutoOffRetryMinutes = 1
+# Each autologon-off run writes its result to its own out\autologon-off-<time>.txt; only the newest
+# this many are kept, so a clear that keeps failing, tried again every minute, cannot fill the disk.
+$AutoOffRecordsKept = 10
 # Set before anything else of an automatic sign-in, removed last: what this helper armed.
 $MarkerKey = 'HKLM:\SOFTWARE\JerisLinkH7aTest'
 $MarkerName = 'AutologonArmed'
@@ -725,10 +732,33 @@ function Clear-Autologon {
     if ($rc -eq 0) { 'deleted' } elseif ($rc -eq 2) { 'was_absent' } else { "error$rc" }
 }
 
+# Write a result line to a record file; $false when it could not. Never throws: a record is evidence
+# only, and a failed write must not stop the clear or keep the task (which would run every minute).
+function Write-AutologonRecord([string]$Record, [string]$Line) {
+    if (-not $Record) { return $true }
+    try { [IO.File]::WriteAllText($Record, $Line); return $true } catch { return $false }
+}
+
+# The record file for this autologon-off run (out\autologon-off-<time>.txt), or $null without out\.
+# The oldest records go first so at most $AutoOffRecordsKept stay with this one: a clear that keeps
+# failing is tried every minute and each try writes one. If that fails, only more files stay.
+function New-AutologonRecord {
+    if (-not (Test-Path -LiteralPath $OutDir)) { return $null }
+    try {
+        $old = @(Get-ChildItem -LiteralPath $OutDir -Filter 'autologon-off-*.txt' -File -Force |
+            Where-Object { $_.Name -match '^autologon-off-\d{8}-\d{6}\.txt$' } | Sort-Object Name)
+        if ($old.Count -ge $AutoOffRecordsKept) {
+            $old | Select-Object -First ($old.Count - $AutoOffRecordsKept + 1) | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        }
+    } catch { }
+    return (Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
+}
+
 # Clear the automatic sign-in this helper armed and read it back. Only when it reads back cleared
 # are the marker and then the task removed (the task last: it may be the one running this, and
 # while it and the marker stay, the next start or cleanup tries again). -Record: a file that gets
-# the result line before the task is removed, and again after. Returns the result line.
+# the result line before the task is removed, and again after; when it cannot be written, the line
+# gets error=record_not_written and the task is removed all the same. Returns the result line.
 function Undo-Autologon([string]$Prefix, [string]$Record) {
     $lsa = 'error'
     try { $lsa = Clear-Autologon } catch { $lsa = "error'$($_.Exception.Message)'" }
@@ -736,19 +766,26 @@ function Undo-Autologon([string]$Prefix, [string]$Record) {
     $state = "auto_admin_logon=$($f.auto_admin_logon) default_user=$($f.default_user) autologon_count=$($f.autologon_count) default_password=$($f.default_password) lsa_secret=$($f.lsa_secret)"
     if ($f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent' -or $f.auto_admin_logon -ne '0' -or $f.autologon_count -ne 'absent') {
         $line = "$Prefix error=not_cleared lsa_clear=$lsa $state off_task=$($f.off_task) marker=$($f.marker) (task and marker kept: run autologon-off again)"
-        if ($Record) { [IO.File]::WriteAllText($Record, $line) }
+        if (-not (Write-AutologonRecord $Record $line)) { $line += ' error=record_not_written' }
         return $line
     }
     Remove-Item -Path $MarkerKey -Recurse -Force -ErrorAction SilentlyContinue
     $mk = [int][bool](Get-AutologonMarker)
     $line = "$Prefix cleared=1 lsa_clear=$lsa $state marker=$mk"
     if ($mk) { $line += ' error=marker_not_removed (task kept)' }
-    if ($Record) { [IO.File]::WriteAllText($Record, $line) }
-    if (-not $mk -and (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
-        try { Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false } catch { $line += ' error=task_not_removed' }
+    $written = $false
+    try {
+        $written = Write-AutologonRecord $Record $line
+    } finally {
+        # Whether or not the record was written (or this run is being stopped): with the stored
+        # password and the marker gone, the task has nothing left to clear.
+        if (-not $mk -and (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
+            try { Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false } catch { $line += ' error=task_not_removed' }
+        }
     }
     $line += " off_task=$([int][bool](Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue))"
-    if ($Record) { [IO.File]::WriteAllText($Record, $line) }
+    if (-not $written) { $line += ' error=record_not_written' }
+    elseif (-not (Write-AutologonRecord $Record $line)) { $line += ' error=record_not_updated' }
     return $line
 }
 
@@ -1516,7 +1553,7 @@ switch ($Action) {
     }
     'autologon-off' {
         $by = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $record = if (Test-Path -LiteralPath $OutDir) { Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss')) } else { $null }
+        $record = New-AutologonRecord
         $why = 'asked'
         if ($AtSignIn) {
             # From the task: at a sign-in of the armed user, 5 minutes after a start, or at until=.
@@ -1529,7 +1566,7 @@ switch ($Action) {
             $armed = Get-AutologonMarker
             if (-not $armed) { $t = Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue; if ($t) { $armed = $t.Description } }
             if (-not $armed) {
-                if ($record) { [IO.File]::WriteAllText($record, "h7a.autologon-off skipped=not_armed by=$by at=$(Get-Date -Format s)") }
+                [void](Write-AutologonRecord $record "h7a.autologon-off skipped=not_armed by=$by at=$(Get-Date -Format s)")
                 exit 0
             }
             $w = @{}
@@ -1553,7 +1590,7 @@ switch ($Action) {
                 elseif ($late -or (& $pastUntil)) { $why = 'no_restart_by_until' }
                 elseif ((Get-BootStamp) -ne $w['boot']) { $why = 'started_without_the_sign_in' }
                 else {
-                    if ($record) { [IO.File]::WriteAllText($record, "h7a.autologon-off skipped=not_the_automatic_sign_in by=$by at=$(Get-Date -Format s)") }
+                    [void](Write-AutologonRecord $record "h7a.autologon-off skipped=not_the_automatic_sign_in by=$by at=$(Get-Date -Format s)")
                     exit 0
                 }
             }
@@ -1567,7 +1604,10 @@ switch ($Action) {
     'autologon-check' {
         $f = Get-AutologonFacts
         $ok = Test-AutologonCleared $f
-        Say "h7a.autologon-check cleared=$([int]$ok) $(Get-AutologonState)"
+        # The task is what tries again: with it gone (removed by hand, say) and the marker left,
+        # nothing clears it on its own any more; autologon-off and cleanup still do, from the marker.
+        $note = if (-not $ok -and $f.marker -and -not $f.off_task) { " no_task_to_retry=1 (run autologon-off)" } else { "" }
+        Say "h7a.autologon-check cleared=$([int]$ok) $(Get-AutologonState)$note"
         if (-not $ok) { exit 1 }
         exit 0
     }
