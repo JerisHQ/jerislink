@@ -35,9 +35,9 @@
   record then.
 
   Actions (both machines):
-    status                      console session, its user, sign-in screen / lock (LogonUI),
-                                UAC prompt (consent.exe), JerisLink processes, automatic sign-in
-                                state, runs
+    status                      last start of Windows, the service's pid, console session, its user,
+                                sign-in screen / lock (LogonUI), UAC prompt (consent.exe), JerisLink
+                                processes, automatic sign-in state, runs
     stage-check                 check this script's folder and everything in it (the staged builds
                                 too): no links, and nobody but SYSTEM, Administrators and
                                 TrustedInstaller may change any of it. Every action checks this first
@@ -64,21 +64,29 @@
     signout                     sign the console user out: ExitWindowsEx(EWX_LOGOFF), called in that
                                 user's own session (a user may always sign itself out). The console
                                 then shows the sign-in screen with nobody signed in
-    autologon -User u -PasswordFile f [-Restart]
-                                arm one automatic sign-in of u (a local account, or DOMAIN\u) with
-                                the password on the first line of f (a file only SYSTEM and
-                                Administrators may read, in a folder only they may change; the
-                                password is never printed). Windows signs u in at the next start
-                                only, not after a sign-out (-Restart: restart in 10 s). Right after
-                                that sign-in a task as SYSTEM clears it again (autologon-off)
+    autologon -User u [-SecurePassword s] [-Restart]
+                                arm one automatic sign-in of u (a local account, or DOMAIN\u).
+                                Without -SecurePassword it asks for u's password once (not shown);
+                                the password stays in memory only, is checked with a test sign-in
+                                (LogonUser) before anything changes, and goes only into the LSA
+                                secret Windows reads for that sign-in (never printed, never on
+                                disk). Order: a marker (HKLM\SOFTWARE\JerisLinkH7aTest), then the
+                                SYSTEM task that clears it again (at u's sign-in, and 5 minutes
+                                after the next start in case u is not signed in), then the password
+                                and AutoAdminLogon=1. A failure at any step, a failed restart
+                                or Ctrl+C included, clears it again at once (and puts back the
+                                user name the sign-in screen showed). Windows signs u in at the next
+                                start only, not after a sign-out (-Restart: restart in 10 s). It
+                                refuses when an automatic sign-in it did not arm is set up
     autologon-off               clear it now: delete the stored password (LSA secret and registry
-                                value), AutoAdminLogon=0, remove AutoLogonCount and the task, then
-                                print the state read back from the registry and LSA
+                                value), AutoAdminLogon=0, remove AutoLogonCount, read it all back;
+                                only when it reads back cleared, remove the task and the marker
+                                (otherwise error=not_cleared, and both stay so it is tried again)
     cleanup [-All]              stop and remove the H7aConsole-* tasks and the run folders, the
                                 viewer this helper started (its saved address put back), the test
-                                files and the stored password; clear an automatic sign-in that is
-                                still armed. -All also removes %ProgramData%\JerisLinkH7aTest
-                                (copy "out" first)
+                                files and the stored password; clear an automatic sign-in this
+                                helper armed (task or marker left), as autologon-off. -All also
+                                removes %ProgramData%\JerisLinkH7aTest (copy "out" first)
 
   <test-host> only:
     password-set [-Exe e]       open JerisLinkHost.exe --connection-settings (elevated, in the
@@ -93,11 +101,14 @@
     uac-dismiss                 end the UAC prompt (stops consent.exe) and report the result
     lock                        lock the console session (LockWorkStation)
     tone -Seconds n             a quiet test tone on the default output
-    gate                        the running agent (pid, session, start) and what it wrote to host.log:
-                                its agent.identity line, its last desktop.gate line (none when it has
-                                only seen the user's own desktop: the gate logs changes only) and the
-                                input and frame counters of its last stats line; last= is the last
-                                desktop.gate line of any agent
+    gate                        the running agent (pid, session, start) and what it wrote to host.log,
+                                counted from its own agent.identity line (the last one, in its
+                                session, not older than the process; error=no_identity when there
+                                is none yet): that line, its last desktop.gate line (none when it
+                                has only seen the user's own desktop: the gate logs changes only)
+                                and the input and frame counters of its last stats line; last= is
+                                the last desktop.gate line of any agent. Supporting only: the
+                                viewer's picture and input-log show what the agent does
 
   <viewer-machine> only:
     viewer-start -HostIp ip [-Exe e]  start the viewer in the console session (default: the
@@ -148,7 +159,7 @@ param(
     [int]$SourceHeight = 0,
     [switch]$Delete,
     [string]$User,
-    [string]$PasswordFile,
+    [Security.SecureString]$SecurePassword,
     [switch]$Restart,
     [switch]$All,
     # internal: the in-session half, and the sign-in task of autologon
@@ -173,6 +184,9 @@ $Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $Self = $PSCommandPath
 $Winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $AutoOffTask = 'H7aConsole-autologon-off'
+# Set before anything else of an automatic sign-in, removed last: what this helper armed.
+$MarkerKey = 'HKLM:\SOFTWARE\JerisLinkH7aTest'
+$MarkerName = 'AutologonArmed'
 $SidSystem = 'S-1-5-18'
 $SidAdmins = 'S-1-5-32-544'
 
@@ -574,8 +588,33 @@ public static class H7aLsa {
     // 0 or a Windows error code. Delete(name) is separate: PowerShell passes $null to a string
     // parameter as "", which would store an empty secret instead of deleting it.
     public static int Store(string name, string value) { return string.IsNullOrEmpty(value) ? 87 : Put(name, value); }
+    // The same from a BSTR (Marshal.SecureStringToBSTR) of n characters, so the password is never a
+    // .NET string; the caller zeroes and frees it (Marshal.ZeroFreeBSTR).
+    public static int StoreBstr(string name, IntPtr bstr, int n) {
+        if (bstr == IntPtr.Zero || n <= 0 || n > 32000) return 87;
+        IntPtr h; uint st = Open(0x20 /* POLICY_CREATE_SECRET */, out h);
+        if (st != 0) return LsaNtStatusToWinError(st);
+        var k = Make(name); var v = new UNI(); v.Buffer = bstr; v.Length = (ushort)(n * 2); v.MaximumLength = (ushort)(n * 2);
+        IntPtr pv = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNI)));
+        try {
+            Marshal.StructureToPtr(v, pv, false);
+            st = LsaStorePrivateData(h, ref k, pv);
+            return st == 0 ? 0 : LsaNtStatusToWinError(st);
+        } finally { Marshal.FreeHGlobal(pv); Marshal.FreeHGlobal(k.Buffer); LsaClose(h); }
+    }
     // 0, or a Windows error code (2: there was none).
     public static int Delete(string name) { return Put(name, null); }
+    // A test sign-in (interactive, like the automatic one) with the password in a BSTR: 0 when it
+    // is accepted, else the Windows error (1326: wrong user name or password). No profile is loaded.
+    [DllImport("advapi32.dll", EntryPoint = "LogonUserW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool LogonUser(string user, string domain, IntPtr password, int type, int provider, out IntPtr token);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    public static int CheckLogon(string user, string domain, IntPtr bstr) {
+        IntPtr t;
+        if (!LogonUser(user, domain, bstr, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, out t)) return Marshal.GetLastWin32Error();
+        CloseHandle(t);
+        return 0;
+    }
     static int Put(string name, string value) {
         IntPtr h; uint st = Open(0x20 /* POLICY_CREATE_SECRET */, out h);
         if (st != 0) return LsaNtStatusToWinError(st);
@@ -620,7 +659,16 @@ public static class H7aLsa {
 
 function Get-BootStamp { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('yyyyMMddHHmmss') }
 
-function Get-AutologonState {
+function Get-BootTime { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('yyyy-MM-dd HH:mm:ss') }
+
+# What this helper armed (the marker's text), or $null.
+function Get-AutologonMarker {
+    $k = Get-ItemProperty -Path $MarkerKey -ErrorAction SilentlyContinue
+    if ($k -and ($k.PSObject.Properties.Name -contains $MarkerName)) { return [string]$k.$MarkerName }
+    return $null
+}
+
+function Get-AutologonFacts {
     Initialize-Lsa
     $k = Get-ItemProperty -Path $Winlogon
     $names = @($k.PSObject.Properties.Name)
@@ -629,9 +677,20 @@ function Get-AutologonState {
         $v[$n] = if ($names -contains $n) { [string]$k.$n } else { 'absent' }
     }
     $lsa = [H7aLsa]::Exists('DefaultPassword')
-    $lsaText = if ($lsa -eq 1) { 'present' } elseif ($lsa -eq 2) { 'empty' } elseif ($lsa -eq 0) { 'absent' } else { "error$(-$lsa)" }
-    $task = [bool](Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)
-    "auto_admin_logon=$($v['AutoAdminLogon']) default_user=$($v['DefaultDomainName'])\$($v['DefaultUserName']) autologon_count=$($v['AutoLogonCount']) default_password=$(if ($names -contains 'DefaultPassword') { 'present' } else { 'absent' }) lsa_secret=$lsaText off_task=$([int]$task)"
+    @{
+        auto_admin_logon = $v['AutoAdminLogon']
+        default_user     = "$($v['DefaultDomainName'])\$($v['DefaultUserName'])"
+        autologon_count  = $v['AutoLogonCount']
+        default_password = if ($names -contains 'DefaultPassword') { 'present' } else { 'absent' }
+        lsa_secret       = if ($lsa -eq 1) { 'present' } elseif ($lsa -eq 2) { 'empty' } elseif ($lsa -eq 0) { 'absent' } else { "error$(-$lsa)" }
+        off_task         = [int][bool](Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)
+        marker           = [int][bool](Get-AutologonMarker)
+    }
+}
+
+function Get-AutologonState {
+    $f = Get-AutologonFacts
+    "auto_admin_logon=$($f.auto_admin_logon) default_user=$($f.default_user) autologon_count=$($f.autologon_count) default_password=$($f.default_password) lsa_secret=$($f.lsa_secret) off_task=$($f.off_task) marker=$($f.marker)"
 }
 
 # Delete the stored password (LSA secret and registry value), AutoAdminLogon=0, no count.
@@ -641,6 +700,33 @@ function Clear-Autologon {
     Set-ItemProperty -Path $Winlogon -Name AutoAdminLogon -Value '0' -Type String
     foreach ($n in 'DefaultPassword', 'AutoLogonCount') { Remove-ItemProperty -Path $Winlogon -Name $n -ErrorAction SilentlyContinue }
     if ($rc -eq 0) { 'deleted' } elseif ($rc -eq 2) { 'was_absent' } else { "error$rc" }
+}
+
+# Clear the automatic sign-in this helper armed and read it back. Only when it reads back cleared
+# are the marker and then the task removed (the task last: it may be the one running this, and
+# while it and the marker stay, the next start or cleanup tries again). -Record: a file that gets
+# the result line before the task is removed, and again after. Returns the result line.
+function Undo-Autologon([string]$Prefix, [string]$Record) {
+    $lsa = 'error'
+    try { $lsa = Clear-Autologon } catch { $lsa = "error'$($_.Exception.Message)'" }
+    $f = Get-AutologonFacts
+    $state = "auto_admin_logon=$($f.auto_admin_logon) default_user=$($f.default_user) autologon_count=$($f.autologon_count) default_password=$($f.default_password) lsa_secret=$($f.lsa_secret)"
+    if ($f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent' -or $f.auto_admin_logon -ne '0' -or $f.autologon_count -ne 'absent') {
+        $line = "$Prefix error=not_cleared lsa_clear=$lsa $state off_task=$($f.off_task) marker=$($f.marker) (task and marker kept: run autologon-off again)"
+        if ($Record) { [IO.File]::WriteAllText($Record, $line) }
+        return $line
+    }
+    Remove-Item -Path $MarkerKey -Recurse -Force -ErrorAction SilentlyContinue
+    $mk = [int][bool](Get-AutologonMarker)
+    $line = "$Prefix cleared=1 lsa_clear=$lsa $state marker=$mk"
+    if ($mk) { $line += ' error=marker_not_removed (task kept)' }
+    if ($Record) { [IO.File]::WriteAllText($Record, $line) }
+    if (-not $mk -and (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
+        try { Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false } catch { $line += ' error=task_not_removed' }
+    }
+    $line += " off_task=$([int][bool](Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue))"
+    if ($Record) { [IO.File]::WriteAllText($Record, $line) }
+    return $line
 }
 
 function Copy-Result([string]$From, [string]$To) {
@@ -1126,30 +1212,60 @@ Assert-SafeSelf
 
 # The running agent (pid, session, start), the lines it wrote to host.log (agent.identity, its last
 # desktop.gate line, the counters of its last stats line) and the last desktop.gate line of any agent.
+# host.log lines carry no pid. An agent writes "agent.identity ... session=<its session> ..." right
+# after its banner, so the agent's own lines start at the last agent.identity line of the log, and
+# only when that line has the agent's session and is not older than the process (host.log times are
+# local milliseconds, like the process start). Nothing before it counts, so a line of an earlier
+# agent (such as its Winlogon line just before this agent started) is never taken for this one's;
+# with no such line yet: error=no_identity and nothing is attributed. Exactly one agent must run.
 # The gate starts at the user's own desktop ("Default") and logs only a change, so an agent that has
-# only seen that desktop has written no desktop.gate line: gate_since_start=none.
-function Get-Gate {
-    if (-not (Test-Path -LiteralPath $HostLog)) { return 'h7a.gate error=no_host_log' }
-    $lines = @(Get-Content -LiteralPath $HostLog -Tail 4000)
-    $agent = Get-CimInstance Win32_Process -Filter "Name='JerisLinkHost.exe'" | Where-Object { $_.CommandLine -match '--agent' } | Select-Object -First 1
-    # host.log times are local, like the process start; 2 s for the agent's first line.
-    $since = if ($agent) { $agent.CreationDate.AddSeconds(-2) } else { [datetime]::MaxValue }
+# only seen that desktop has written no desktop.gate line: gate_since_start=none. This is supporting
+# evidence only; the viewer's picture and input-log show that the agent captures and takes input.
+# Pure (lines and agents in, line out) so it can be tested on a made-up log.
+function Format-Gate([string[]]$Lines, [object[]]$Agents) {
+    if (-not $Lines) { $Lines = @() }
+    if (-not $Agents) { $Agents = @() }
+    $last = "last='$($Lines | Where-Object { $_ -match ' desktop\.gate ' } | Select-Object -Last 1)'"
+    if ($Agents.Count -ne 1) {
+        return "h7a.gate error=agents_$($Agents.Count) pids=$(@($Agents | ForEach-Object { $_.ProcessId }) -join ',') $last"
+    }
+    $a = $Agents[0]
+    $start = [datetime]$a.CreationDate
+    $head = "h7a.gate agent_pid=$($a.ProcessId) agent_session=$($a.SessionId) agent_started='$($start.ToString('yyyy-MM-dd HH:mm:ss.fff'))'"
+    $start = $start.AddTicks(-($start.Ticks % [TimeSpan]::TicksPerMillisecond))
     $inv = [Globalization.CultureInfo]::InvariantCulture
-    $mine = @($lines | Where-Object {
+    $from = -1
+    for ($i = $Lines.Count - 1; $i -ge 0; $i--) { if ($Lines[$i] -match '^.{23} agent\.identity ') { $from = $i; break } }
+    $why = ''
+    if ($from -lt 0) { $why = 'no_identity_line' }
+    else {
         $t = [datetime]::MinValue
-        $_.Length -ge 23 -and [datetime]::TryParseExact($_.Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', $inv, [Globalization.DateTimeStyles]::None, [ref]$t) -and $t -ge $since })
-    $identity = $mine | Where-Object { $_ -match ' agent\.identity ' } | Select-Object -Last 1
+        if (-not [datetime]::TryParseExact($Lines[$from].Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) { $why = 'bad_time' }
+        elseif ($t -lt $start) { $why = 'last_identity_older_than_agent' }
+        elseif ($Lines[$from] -notmatch " session=$($a.SessionId)( |$)") { $why = 'last_identity_other_session' }
+    }
+    if ($why) {
+        $seen = if ($from -ge 0) { $Lines[$from] } else { 'none' }
+        return "$head error=no_identity why=$why last_identity='$seen' gate_since_start='unknown' $last"
+    }
+    $mine = @($Lines[$from..($Lines.Count - 1)])
+    $id = $Lines[$from].Substring(24) -replace '^agent\.identity ', ''
     $gateNow = $mine | Where-Object { $_ -match ' desktop\.gate ' } | Select-Object -Last 1
-    $gate = $lines | Where-Object { $_ -match ' desktop\.gate ' } | Select-Object -Last 1
     $stats = $mine | Where-Object { $_ -match ' stats size=' } | Select-Object -Last 1
     $kv = @{}
     if ($stats) { foreach ($m in [regex]::Matches($stats, '(\w+)=(\S+)')) { $kv[$m.Groups[1].Value] = $m.Groups[2].Value } }
     $counters = @(foreach ($k in 'input', 'input_fail', 'input_dropped', 'input_err', 'capture_fps', 'sent_fps') {
         "$k=$(if ($kv.ContainsKey($k)) { $kv[$k] } else { '?' })" }) -join ' '
     $statsAt = if ($stats) { $stats.Substring(0, 23) } else { 'none' }
-    $started = if ($agent) { $agent.CreationDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '-' }
-    $id = if ($identity) { $identity.Substring(24) -replace '^agent\.identity ', '' } else { 'none' }
-    "h7a.gate agent_pid=$(if ($agent) { $agent.ProcessId } else { 'none' }) agent_session=$(if ($agent) { $agent.SessionId } else { '-' }) agent_started='$started' identity='$id' gate_since_start='$(if ($gateNow) { $gateNow } else { 'none' })' stats_at='$statsAt' $counters last='$gate'"
+    "$head identity='$id' from='$($Lines[$from].Substring(0, 23))' gate_since_start='$(if ($gateNow) { $gateNow } else { 'none' })' stats_at='$statsAt' $counters $last"
+}
+
+function Get-Gate {
+    if (-not (Test-Path -LiteralPath $HostLog)) { return 'h7a.gate error=no_host_log' }
+    $agents = @(Get-CimInstance Win32_Process -Filter "Name='JerisLinkHost.exe'" | Where-Object { $_.CommandLine -match '--agent' })
+    # Read after listing the agents, so the agent's first lines are in it when it just started.
+    $lines = @(Get-Content -LiteralPath $HostLog)
+    Format-Gate $lines $agents
 }
 
 function Get-SavedLog {
@@ -1172,6 +1288,9 @@ function Restore-ViewerAddress([string]$Prefix) {
 
 switch ($Action) {
     'status' {
+        # A restart changes boot= and service_pid= (and the agent's pid): Step 3.5 compares them.
+        $svc = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+        Say "h7a.status boot='$(Get-BootTime)' service=$(if ($svc) { $svc.State } else { 'none' }) service_pid=$(if ($svc -and $svc.ProcessId) { $svc.ProcessId } else { 'none' })"
         Show-Console 'h7a.status'
         foreach ($s in Get-Sessions) { if ($s.Id -ne 65536) { Say "h7a.status session=$($s.Id) station=$($s.Station) state=$($s.State) user=$(if ($s.User) { $s.User } else { 'none' })" } }
         foreach ($p in Get-CimInstance Win32_Process -Filter "Name='JerisLinkHost.exe' OR Name='Jerislink.exe'") {
@@ -1277,67 +1396,112 @@ switch ($Action) {
         Show-Console 'h7a.signout now'
     }
     'autologon' {
-        if (-not $User -or -not $PasswordFile) { throw '-User and -PasswordFile are required' }
-        $pf = (Resolve-Path -LiteralPath $PasswordFile).Path
-        $bad = Get-PathProblem $pf ($WriteMask -bor $ReadMask)
-        if (-not $bad) { $bad = Get-PathProblem (Split-Path -Parent $pf) }
-        if ($bad) { throw "refusing to use the password file: $bad. Only SYSTEM and Administrators may read it, and only they may change its folder." }
+        if (-not $User) { throw '-User is required' }
         if ($User -match '^([^\\]+)\\([^\\]+)$') { $dom = $Matches[1]; $nm = $Matches[2] } else { $dom = $env:COMPUTERNAME; $nm = $User }
         $sid = Get-Sid "$dom\$nm"
-        $pw = [string](@([IO.File]::ReadAllLines($pf)) | Select-Object -First 1)
-        $pw = $pw.Trim()
-        if (-not $pw) { throw "the first line of $pf is empty" }
+        $f = Get-AutologonFacts
+        if ($f.marker -or $f.off_task) { throw "an automatic sign-in armed by this helper is still set up ($(Get-AutologonState)): run autologon-off first" }
+        if ($f.auto_admin_logon -eq '1' -or $f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent') {
+            throw "an automatic sign-in this helper did not arm is set up on this PC ($(Get-AutologonState)); refusing to change it"
+        }
+        # Asked here, once, unless the caller passes it: in memory only, never printed or on disk.
+        $pw = $SecurePassword
+        if (-not $pw) { $pw = Read-Host -AsSecureString "Password of $dom\$nm for one automatic sign-in (not shown, not saved)" }
+        if (-not $pw -or $pw.Length -lt 1) { throw 'no password given; nothing was changed' }
         Initialize-Lsa
-        $rc = [H7aLsa]::Store('DefaultPassword', $pw)
-        $pw = $null
-        if ($rc -ne 0) { throw "storing the password for the automatic sign-in failed (Windows error $rc)" }
-        Remove-ItemProperty -Path $Winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
-        Set-ItemProperty -Path $Winlogon -Name DefaultUserName -Value $nm -Type String
-        Set-ItemProperty -Path $Winlogon -Name DefaultDomainName -Value $dom -Type String
-        Set-ItemProperty -Path $Winlogon -Name AutoLogonCount -Value 1 -Type DWord
-        Set-ItemProperty -Path $Winlogon -Name AutoAdminLogon -Value '1' -Type String
-        # Cleared again by a task as SYSTEM at that user's next sign-in (autologon-off -AtSignIn).
-        $c = Get-Console
-        $armed = "user=$dom\$nm boot=$(Get-BootStamp) session=$($c.Id) console_user=$($c.User)"
-        $a = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Self`" autologon-off -AtSignIn"
-        $tr = New-ScheduledTaskTrigger -AtLogOn -User "$dom\$nm"
-        $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-        $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-        Register-ScheduledTask -TaskName $AutoOffTask -Action $a -Trigger $tr -Principal $p -Settings $s -Description $armed -Force | Out-Null
-        Say "h7a.autologon armed $armed sid=$sid"
-        Say "h7a.autologon $(Get-AutologonState)"
-        if ($Restart) {
-            & shutdown.exe /r /t 10 /d p:0:0 /c 'JerisLink H7a test: restart for one automatic sign-in'
-            Say "h7a.autologon restart=1 shutdown_exit=$LASTEXITCODE in_seconds=10"
+        $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($pw)
+        $changed = $false; $done = $false
+        try {
+            $rc = [H7aLsa]::CheckLogon($nm, $dom, $b)
+            if ($rc -ne 0) { throw "the test sign-in of $dom\$nm failed (Windows error $rc$(if ($rc -eq 1326) { ': wrong user name or password' })); nothing was changed" }
+            $c = Get-Console
+            $armed = "user=$dom\$nm boot=$(Get-BootStamp) session=$($c.Id) console_user=$($c.User)"
+            # The user name shown at the sign-in screen before: put back if this rolls back.
+            $wl = Get-ItemProperty -Path $Winlogon; $prev = @{}
+            foreach ($n in 'DefaultUserName', 'DefaultDomainName') { $prev[$n] = if (@($wl.PSObject.Properties.Name) -contains $n) { [string]$wl.$n } else { $null } }
+            # From here on, any failure (or Ctrl+C) clears it all again in finally.
+            $changed = $true
+            # 1. The marker: what this helper armed (autologon-off, cleanup and the task read it).
+            if (-not (Test-Path -Path $MarkerKey)) { New-Item -Path $MarkerKey -Force | Out-Null }
+            Set-ItemProperty -Path $MarkerKey -Name $MarkerName -Value $armed -Type String
+            # 2. The task as SYSTEM that clears it: at u's sign-in, and 5 minutes after the next start
+            #    in case u is not signed in then (wrong password, or the sign-in did not happen).
+            $a = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Self`" autologon-off -AtSignIn"
+            $atLogOn = New-ScheduledTaskTrigger -AtLogOn -User "$dom\$nm"
+            $atStart = New-ScheduledTaskTrigger -AtStartup
+            $atStart.Delay = 'PT5M'
+            $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+            Register-ScheduledTask -TaskName $AutoOffTask -Action $a -Trigger @($atLogOn, $atStart) -Principal $p -Settings $s -Description $armed -Force | Out-Null
+            if (-not (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) { throw 'the task that clears it again is not registered' }
+            # 3. Only now the password (LSA secret, not the registry) and the automatic sign-in.
+            $rc = [H7aLsa]::StoreBstr('DefaultPassword', $b, $pw.Length)
+            if ($rc -ne 0) { throw "storing the password for the automatic sign-in failed (Windows error $rc)" }
+            Remove-ItemProperty -Path $Winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $Winlogon -Name DefaultUserName -Value $nm -Type String
+            Set-ItemProperty -Path $Winlogon -Name DefaultDomainName -Value $dom -Type String
+            Set-ItemProperty -Path $Winlogon -Name AutoLogonCount -Value 1 -Type DWord
+            Set-ItemProperty -Path $Winlogon -Name AutoAdminLogon -Value '1' -Type String
+            $f = Get-AutologonFacts
+            if ($f.auto_admin_logon -ne '1' -or $f.lsa_secret -ne 'present' -or $f.default_password -ne 'absent' -or
+                $f.autologon_count -ne '1' -or -not $f.off_task -or -not $f.marker) { throw "the automatic sign-in did not read back as armed ($(Get-AutologonState))" }
+            Say "h7a.autologon armed $armed sid=$sid password_checked=1"
+            Say "h7a.autologon $(Get-AutologonState)"
+            if ($Restart) {
+                & shutdown.exe /r /t 10 /d p:0:0 /c 'JerisLink H7a test: restart for one automatic sign-in'
+                $se = $LASTEXITCODE
+                if ($se -ne 0) { throw "the restart did not start (shutdown exit $se)" }
+                Say "h7a.autologon restart=1 shutdown_exit=0 in_seconds=10 (if you abort it with shutdown /a, run autologon-off)"
+            }
+            $done = $true
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)
+            if (-not $SecurePassword) { $pw.Dispose() }
+            $pw = $null
+            if ($changed -and -not $done) {
+                foreach ($n in $prev.Keys) {
+                    try {
+                        if ($null -eq $prev[$n]) { Remove-ItemProperty -Path $Winlogon -Name $n -ErrorAction SilentlyContinue }
+                        else { Set-ItemProperty -Path $Winlogon -Name $n -Value $prev[$n] -Type String }
+                    } catch { }
+                }
+                Say (Undo-Autologon 'h7a.autologon rolled_back=1')
+            }
         }
     }
     'autologon-off' {
         $by = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $record = if (Test-Path -LiteralPath $OutDir) { Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss')) } else { $null }
+        $why = 'asked'
         if ($AtSignIn) {
-            # From the sign-in task: only the automatic sign-in it was armed for clears it (a
-            # sign-in of the same user in another session, such as a remote shell, does not).
-            $t = Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue
+            # From the task: at a sign-in of the armed user, or 5 minutes after a start. Only the
+            # automatic sign-in it was armed for clears it at once (a sign-in of the same user in
+            # the same start, such as a remote shell, does not); a later start without that
+            # sign-in clears it too, since Windows used its one try at that start.
+            $armed = Get-AutologonMarker
+            if (-not $armed) { $t = Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue; if ($t) { $armed = $t.Description } }
+            if (-not $armed) {
+                if ($record) { [IO.File]::WriteAllText($record, "h7a.autologon-off skipped=not_armed by=$by at=$(Get-Date -Format s)") }
+                exit 0
+            }
             $w = @{}
-            if ($t -and $t.Description) { foreach ($m in [regex]::Matches($t.Description, '(\w+)=(\S*)')) { $w[$m.Groups[1].Value] = $m.Groups[2].Value } }
+            foreach ($m in [regex]::Matches($armed, '(\w+)=(\S*)')) { $w[$m.Groups[1].Value] = $m.Groups[2].Value }
             $deadline = (Get-Date).AddSeconds(90); $ok = $false
             do {
                 $c = Get-Console
-                $ok = $c.User -and (-not $w.Count -or ($c.User -eq $w['user'] -and
-                    ((Get-BootStamp) -ne $w['boot'] -or [string]$c.Id -ne $w['session'] -or $c.User -ne $w['console_user'])))
+                $ok = $c.User -and $c.User -eq $w['user'] -and
+                    ((Get-BootStamp) -ne $w['boot'] -or [string]$c.Id -ne $w['session'] -or $c.User -ne $w['console_user'])
                 if (-not $ok) { Start-Sleep -Seconds 3 }
             } while (-not $ok -and (Get-Date) -lt $deadline)
-            if (-not $ok) {
-                if (Test-Path -LiteralPath $OutDir) { [IO.File]::WriteAllText((Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))), "h7a.autologon-off skipped=not_the_automatic_sign_in by=$by at=$(Get-Date -Format s)") }
+            if ($ok) { $why = 'signed_in' }
+            elseif ((Get-BootStamp) -ne $w['boot']) { $why = 'started_without_the_sign_in' }
+            else {
+                if ($record) { [IO.File]::WriteAllText($record, "h7a.autologon-off skipped=not_the_automatic_sign_in by=$by at=$(Get-Date -Format s)") }
                 exit 0
             }
         }
-        $lsa = Clear-Autologon
         $c = Get-Console
-        $line = "h7a.autologon-off lsa_clear=$lsa $(Get-AutologonState) console_user=$(if ($c.User) { $c.User } else { 'none' }) by=$by at=$(Get-Date -Format s)"
-        if (Test-Path -LiteralPath $OutDir) { [IO.File]::WriteAllText((Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))), $line) }
-        # Last: the task may be the one running this.
-        if (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false }
-        Say $line
+        Say (Undo-Autologon "h7a.autologon-off why=$why console_user=$(if ($c.User) { $c.User } else { 'none' }) by=$by at=$(Get-Date -Format s)" $record)
         Say "h7a.autologon-off now $(Get-AutologonState)"
     }
     'input-target' {
@@ -1472,9 +1636,14 @@ switch ($Action) {
         Restore-ViewerAddress 'h7a.viewer-stop'
     }
     'cleanup' {
-        if ((Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
-            Say "h7a.cleanup autologon_cleared lsa_clear=$(Clear-Autologon)"
-            Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false
+        # Only an automatic sign-in this helper armed (its task or marker is left) is cleared.
+        if ((Get-AutologonMarker) -or (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
+            Say (Undo-Autologon 'h7a.cleanup autologon')
+        } else {
+            $f = Get-AutologonFacts
+            if ($f.auto_admin_logon -eq '1' -or $f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent') {
+                Say 'h7a.cleanup autologon_not_from_this_helper=1 (left as it is)'
+            }
         }
         $v = Join-Path (Split-Path -Parent $Self) 'Jerislink.exe'
         if (Test-Path -LiteralPath $v) {
@@ -1482,7 +1651,8 @@ switch ($Action) {
         }
         Remove-Run 'viewer'
         if (Test-Path -LiteralPath $SavedAddr) { try { Restore-ViewerAddress 'h7a.cleanup' } catch { Say "h7a.cleanup error='$($_.Exception.Message)' address_not_restored" } }
-        foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue)) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
+        # Not the automatic sign-in task: it is removed above, and only once that is cleared.
+        foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -ne $AutoOffTask })) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
         foreach ($d in $RunsDir, $FilesDir, $SecretFile) { Remove-Tree $d }
         if ($All) { Remove-Tree $Root }
         Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) runs=$([int](Test-Path -LiteralPath $RunsDir)) root=$([int](Test-Path -LiteralPath $Root))"
