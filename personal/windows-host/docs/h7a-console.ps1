@@ -43,8 +43,11 @@
                                 TrustedInstaller may change any of it. Every action checks this first
     prepare                     make %ProgramData%\JerisLinkH7aTest for the console user and print
                                 the access lists of its folders
-    password-store -Password p  keep the throwaway test password (DPAPI, this machine only;
-                                never printed)
+    password-store [-SecurePassword s]
+                                keep the throwaway test password (DPAPI, this machine only;
+                                never printed). Without -SecurePassword it asks once (not
+                                shown). There is no plain-text -Password: a password on a
+                                command line ends up in the process list and the history
     password-forget             delete it
     shot -Out f.png             screenshot of the console session's desktop
     screen-grid -Out f.txt      8x6 mean colours of the primary screen
@@ -171,7 +174,6 @@ param(
     [string]$Before,
     [string]$After,
     [int]$Tolerance = 12,
-    [string]$Password,
     [string]$Name,
     [int]$SourceWidth = 0,
     [int]$SourceHeight = 0,
@@ -518,7 +520,9 @@ function Initialize-Root {
             }
         }
     }
-    if (Test-Path -LiteralPath $FilesDir) { Set-DirAcl $FilesDir $sid 'ReadAndExecute' }
+    # make-file's folder, made here too so that prepare lists the same five folders every time.
+    if (-not (Test-Path -LiteralPath $FilesDir)) { New-Item -ItemType Directory -Path $FilesDir | Out-Null }
+    Set-DirAcl $FilesDir $sid 'ReadAndExecute'
     Clear-StaleRuns $sid
     return [pscustomobject]@{ User = $c.User; Sid = $sid; Session = $c.Id }
 }
@@ -1443,14 +1447,35 @@ switch ($Action) {
         }
     }
     'password-store' {
-        if (-not $Password) { throw '-Password is required' }
-        [void](Initialize-Root)
-        try { Add-Type -AssemblyName System.Security } catch { }  # PowerShell 7 has it already
-        $plain = [Text.Encoding]::UTF8.GetBytes($Password)
-        $prot = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'LocalMachine')
-        [Array]::Clear($plain, 0, $plain.Length)
-        [IO.File]::WriteAllBytes($SecretFile, $prot)
-        Say "h7a.password-store stored=1 chars=$($Password.Length)"
+        # Asked here, once, unless the caller passes a SecureString: never a plain-text parameter,
+        # so the password is not on a command line, in the history or in a log.
+        $pw = $SecurePassword
+        if (-not $pw) { $pw = Read-Host -AsSecureString 'Throwaway test password to keep for this test (not shown)' }
+        try {
+            if (-not $pw -or $pw.Length -lt 1) { throw 'no password given; nothing was stored' }
+            [void](Initialize-Root)
+            try { Add-Type -AssemblyName System.Security } catch { }  # PowerShell 7 has it already
+            # The UTF-8 bytes for DPAPI come from the SecureString's BSTR through a char array, never
+            # a .NET string; the BSTR, the chars and the bytes are zeroed as soon as DPAPI has them.
+            $n = $pw.Length
+            $chars = New-Object char[] $n
+            $plain = $null
+            $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($pw)
+            try {
+                [Runtime.InteropServices.Marshal]::Copy($b, $chars, 0, $n)
+                $plain = [Text.Encoding]::UTF8.GetBytes($chars)
+                $prot = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'LocalMachine')
+            } finally {
+                [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)
+                [Array]::Clear($chars, 0, $chars.Length)
+                if ($null -ne $plain) { [Array]::Clear($plain, 0, $plain.Length) }
+            }
+            [IO.File]::WriteAllBytes($SecretFile, $prot)
+            Say "h7a.password-store stored=1 chars=$n"
+        } finally {
+            if ($pw -and -not $SecurePassword) { $pw.Dispose() }
+            $pw = $null
+        }
     }
     'password-forget' { Remove-Item -LiteralPath $SecretFile -Force -ErrorAction SilentlyContinue; Say "h7a.password-forget stored=$([int](Test-Path -LiteralPath $SecretFile))" }
     'password-set' {
