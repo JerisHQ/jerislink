@@ -17,6 +17,12 @@
 //     on a thread of its own): WTS_SESSION_LOCK closes the gate at once;
 //     WTS_SESSION_UNLOCK and every other event only make it ask again.
 // A session that cannot be asked counts as locked.
+// Log lines: "desktop.lock start locked=<0|1|unknown>" when the gate is
+// turned on, "desktop.lock events=on" (or "events=off err=<n>"), and
+// "desktop.gate input_desktop=<name> capture=<on|paused> input=<on|dropped>
+// locked=<0|1|unknown>" at each change from what was logged last, starting
+// from the user's own desktop, unlocked: an agent that has only seen that
+// writes no desktop.gate line.
 // The host started any other way (not --agent) runs as a user, who cannot
 // open those desktops anyway: the gate stays off and nothing changes.
 
@@ -68,9 +74,10 @@ struct State {
     std::atomic<bool> on{false};
     std::mutex m;
     std::wstring last = L"Default";
-    bool logged = false;  // a gate line was logged (the first open() logs one)
     service::SessionLock lock = service::SessionLock::unknown;
-    service::SessionLock loggedLock = service::SessionLock::unknown;
+    // What the last desktop.gate line said (at first: the user's own
+    // desktop, unlocked, so that nothing is logged while that holds).
+    service::SessionLock loggedLock = service::SessionLock::unlocked;
     bool asked = false;
     uint64_t askedAt = 0;
     std::function<void(const std::string&)> log;
@@ -128,8 +135,8 @@ inline void watchSessionEvents() {
             State& s = state();
             std::lock_guard<std::mutex> g(s.m);
             if (s.log)
-                s.log(on ? std::string("desktop.gate lock_events=on")
-                         : "desktop.gate lock_events=off err=" + std::to_string(err));
+                s.log(on ? std::string("desktop.lock events=on")
+                         : "desktop.lock events=off err=" + std::to_string(err));
         }
         if (!on) {
             if (w) DestroyWindow(w);
@@ -143,15 +150,16 @@ inline void watchSessionEvents() {
 }
 
 // The agent turns the gate on before it captures or injects; `log` gets one
-// line now (the session's lock state) and one at each change of the input
-// desktop or of the lock state seen by open().
+// line now (the session's lock state), one when the lock events are on or
+// off, and one at each change of the input desktop or of the lock state
+// seen by open().
 inline void enable(std::function<void(const std::string&)> log) {
     State& s = state();
     {
         std::lock_guard<std::mutex> g(s.m);
         s.log = std::move(log);
         askLocked(s);
-        if (s.log) s.log(std::string("desktop.gate start locked=") + service::sessionLockName(s.lock));
+        if (s.log) s.log(std::string("desktop.lock start locked=") + service::sessionLockName(s.lock));
     }
     s.on.store(true);
     watchSessionEvents();
@@ -168,15 +176,14 @@ inline bool open() {
     const bool changed = name != s.last;
     if (service::lockAskDue(changed, s.asked, s.askedAt, GetTickCount64())) askLocked(s);
     const bool ok = service::gateOpen(s.lock, name);
-    if (changed || s.lock != s.loggedLock || !s.logged) {
+    if (changed || s.lock != s.loggedLock) {
         s.last = name;
         s.loggedLock = s.lock;
-        s.logged = true;
         if (s.log) {
             const std::string n = ascii(name);
             s.log("desktop.gate input_desktop=" + (n.empty() ? std::string("unknown") : n) +
-                  " locked=" + service::sessionLockName(s.lock) +
-                  (ok ? " capture=on input=on" : " capture=paused input=dropped"));
+                  (ok ? " capture=on input=on" : " capture=paused input=dropped") +
+                  " locked=" + service::sessionLockName(s.lock));
         }
     }
     return ok;
