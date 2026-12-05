@@ -6213,6 +6213,80 @@ static void testGateHandOutUnder() {
     CHECK(counted == 3);
 }
 
+// Review of #102 r4: input's gate check and its SendInput under one lock
+// (frame_slot.hpp, injectUnder; desktop_gate_win.hpp, inject). `send`
+// stands in for SendInput: it counts the events that went in.
+static void testGateInjectUnder() {
+    using namespace jlh::service;
+    using jlh::injectUnder;
+
+    std::mutex m;  // the gate's lock (desktop_gate_win.hpp, State::m)
+    LockGate g;
+    int sent = 0;
+    bool called = false;
+    auto ask = [&] { return g.check(L"Default", 0) == GateWhy::open; };
+    auto send = [&] {
+        called = true;
+        ++sent;
+        return true;
+    };
+
+    // Closed (no lock watch yet): nothing is sent.
+    CHECK(!injectUnder(m, ask, send));
+    CHECK(!called && sent == 0);
+
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+
+    // Open: sent.
+    CHECK(injectUnder(m, ask, send));
+    CHECK(called && sent == 1);
+
+    // Open, but Windows takes nothing: false, and send() was called (the
+    // agent then reports SendInput's own error, not a closed gate).
+    called = false;
+    CHECK(!injectUnder(m, ask, [&] {
+        called = true;
+        return false;
+    }));
+    CHECK(called && sent == 1);
+
+    // The lock event comes while the events are going in: it waits for
+    // send() to return, and then finds them sent.
+    std::future<int> lockSeen;
+    bool lockWaited = false;
+    CHECK(injectUnder(m, ask, [&] {
+        lockSeen = std::async(std::launch::async, [&] {
+            std::lock_guard<std::mutex> l(m);  // as onSessionEvent()
+            g.event(kWtsSessionLock);
+            return sent;
+        });
+        lockWaited = lockSeen.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+        ++sent;
+        return true;
+    }));
+    CHECK(lockWaited);
+    CHECK(lockSeen.get() == 2);
+
+    // After the lock event nothing is sent, however often it is asked.
+    called = false;
+    CHECK(!injectUnder(m, ask, send));
+    CHECK(!injectUnder(m, ask, send));
+    CHECK(!called && sent == 2);
+
+    // Unlocked again and asked after the unlock: sent again.
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    CHECK(injectUnder(m, ask, send));
+    CHECK(called && sent == 3);
+}
+
 static void testServiceQuoteArg() {
     using jlh::service::quoteArg;
     CHECK(quoteArg(std::string("abc")) == "abc");
@@ -6471,6 +6545,7 @@ int main() {
     testServiceGateLock();
     testGateHandOut();
     testGateHandOutUnder();
+    testGateInjectUnder();
     testServiceQuoteArg();
     testServicePathTrust();
     testServiceParentFolders();

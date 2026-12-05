@@ -37,7 +37,8 @@
 // review of #102 r3), and DDA's staging copy is never handed out again once
 // the gate closed after it was made (frame_slot.hpp, gateHandOut,
 // handOutUnder and stagedCopyUsable); input asks it before each SendInput
-// (input_win.cpp).
+// and, review of #102 r4, makes the SendInput under the gate's lock too
+// (inject, injectUnder; input_win.cpp).
 //
 // Log lines: "desktop.lock events=on" (or "events=off err=<n>", and
 // "events=off ended=1 err=<n>" when the watch ends), then "desktop.lock
@@ -356,6 +357,26 @@ bool handOut(uint64_t closingsAtGrab, Publish&& publish) {
     return handOutUnder(
         s.m, closingsAtGrab, [&](uint64_t& closingsNow) { return openLocked(s, name, closingsNow); }, publish,
         [&] { countFrame(s); });
+}
+
+// Input goes to Windows (input_win.cpp, sendInputs): `send()` injects the
+// events (true: Windows took them all). Review of #102 r4: the gate is
+// asked and send() runs under the gate's lock (frame_slot.hpp,
+// injectUnder), so a lock event comes before the check (nothing is sent)
+// or after send() returned, never between. False: the gate is closed and
+// send() was not called, or send() failed. With the gate off, send() only.
+template <class Send>
+bool inject(Send&& send) {
+    State& s = state();
+    if (!s.on.load(std::memory_order_relaxed)) return send();
+    const std::wstring name = inputDesktopName();
+    return injectUnder(
+        s.m,
+        [&] {
+            uint64_t closings = 0;
+            return openLocked(s, name, closings);
+        },
+        send);
 }
 
 inline uint64_t framesOut() { return state().frames.load(); }

@@ -33,13 +33,22 @@ bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
     // the event counts as one Windows did not take. Review of #102 r2: asked
     // right before each SendInput, and it fails closed (lock event, lock
     // watch not registered or ended, an answer older than the last event,
-    // the user's desktop back for less than kDesktopSettleMs).
-    if (!desktopgate::open()) {
-        lastError = ERROR_ACCESS_DENIED;
-        return false;
-    }
-    if (SendInput(n, in, sizeof(INPUT)) == n) return true;
-    lastError = GetLastError();
+    // the user's desktop back for less than kDesktopSettleMs). Review of
+    // #102 r4: the check and the SendInput are one step under the gate's
+    // lock (desktopgate::inject), so a lock event that comes after the
+    // check waits until the events went in, and every SendInput after it
+    // finds the gate closed. The agent installs no hook of its own, so
+    // SendInput does not come back to this process while the lock is held.
+    bool sent = false;
+    DWORD err = 0;
+    if (desktopgate::inject([&] {
+            sent = true;
+            if (SendInput(n, in, sizeof(INPUT)) == n) return true;
+            err = GetLastError();
+            return false;
+        }))
+        return true;
+    lastError = sent ? err : ERROR_ACCESS_DENIED;
     return false;
 }
 

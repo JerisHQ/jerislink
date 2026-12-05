@@ -227,6 +227,21 @@ bool handOutUnder(Mutex& m, uint64_t closingsAtGrab, Ask&& ask, Publish&& publis
     return true;
 }
 
+// Review of #102 r4: input's check and its injection, the same way, under
+// the gate's lock `m`. `ask()` asks the gate (true: open); only then does
+// `send()` hand the events to Windows (true: Windows took them all), and
+// `m` is let go only after send() returns. A lock event (which takes `m`)
+// therefore comes before the check, and nothing is sent, or after the
+// events went in: never between the check and the injection. False: the
+// gate is closed (send() not called) or send() failed. Lock order: `m`,
+// and send() takes none of the gate's locks.
+template <class Mutex, class Ask, class Send>
+bool injectUnder(Mutex& m, Ask&& ask, Send&& send) {
+    std::lock_guard<Mutex> g(m);
+    if (!ask()) return false;
+    return send();
+}
+
 // The same for DDA's staging copy (capture.cpp, repeat()): it holds the
 // desktop as it was when the copy was made, under `closingsAtCopy`. It may
 // go out again only while the gate is open and has not closed since; once
