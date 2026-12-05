@@ -241,8 +241,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/b5580cf7022c6dcbb018c94081838b08be3b1c10/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = 'b5956946e593e4f94c8861ffe9338c99382fd56ede589256d46238a3e104fdb8'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8f94ab9dcb5ddbf54222cf4bd40244d17074d182/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '7738d43207e282e111abed9443297d626a4f634a4aa86466abcabe4ffb83cc4d'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -254,7 +254,7 @@ Write-Host "helper SHA-256 ok: $got"
 & $H status
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `b5580cf` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `8f94ab9` into the same folder instead, and keep the SHA-256 check.)*
 
 **On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`4cd8b55`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
@@ -264,8 +264,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/b5580cf7022c6dcbb018c94081838b08be3b1c10/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = 'b5956946e593e4f94c8861ffe9338c99382fd56ede589256d46238a3e104fdb8'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8f94ab9dcb5ddbf54222cf4bd40244d17074d182/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '7738d43207e282e111abed9443297d626a4f634a4aa86466abcabe4ffb83cc4d'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -296,13 +296,14 @@ New-Item -ItemType Directory -Force -Path 'C:\h7a-evidence\viewer' | Out-Null
 - `helper SHA-256 ok:` on both machines.
 - On `<viewer-machine>`: three `stage ok: C:\Program Files\JerisLinkViewerStage items=<n>` lines and no `stage UNSAFE:` error. `Jerislink.exe` exists; record its SHA-256 for Section 5.
 - `h7a.stage-check ok dir=<staging folder> items=<n>` on both machines.
-- `h7a.prepare root=C:\ProgramData\JerisLinkH7aTest console_user=<user> sid=<sid>` on both machines (on `<test-host>`, the user is `<test-admin>`), then one `h7a.prepare acl path=... owner=S-1-5-32-544 protected=1 aces=S-1-5-18:Allow:FullControl,S-1-5-32-544:Allow:FullControl` line for the root and each of `out`, `secret`, `runs` and `files`: nobody else has any entry.
+- `h7a.prepare root=C:\ProgramData\JerisLinkH7aTest console_user=<user> sid=<sid>` on both machines (on `<test-host>`, the user is `<test-admin>`), then five `h7a.prepare acl path=...` lines, also on a machine where the helper never ran (`prepare` makes all five folders): one `owner=S-1-5-32-544 protected=1 aces=S-1-5-18:Allow:FullControl,S-1-5-32-544:Allow:FullControl` line for the root and each of `out`, `secret` and `runs`, where nobody else has any entry; and for `files` the same two entries plus `<sid>:Allow:ReadAndExecute+Synchronize`, the console user's (`sid=` above), who may read the test files `make-file` puts there in Step 4.5 but not change them.
 - `h7a.status console_session=<S> state=Active console_user=<user> logonui=0 consent=0` on both machines.
+- `h7a.status autologon ...`: record this line on both machines; Step 6.1 compares with it.
 - On `<viewer-machine>`: `h7a.status udp38402_in_use=0`.
 - No `refusing to run` error (the helper's own check of its folder).
 
 **PASS / FAIL:**
-- **PASS:** Helper SHA-256 matches on both machines, every `Assert-SafeStage` and `stage-check` prints `ok`, `prepare` shows only `SYSTEM` and `Administrators` on its folders, `prepare` and `status` run on both without an error, both consoles are `Active` with `logonui=0`, `Jerislink.exe` is staged with its SHA-256 recorded, and UDP `38402` is free on `<viewer-machine>`.
+- **PASS:** Helper SHA-256 matches on both machines, every `Assert-SafeStage` and `stage-check` prints `ok`, `prepare` lists all five folders with only `SYSTEM` and `Administrators` on them (and the console user's `ReadAndExecute` on `files`), `prepare` and `status` run on both without an error, both consoles are `Active` with `logonui=0`, `Jerislink.exe` is staged with its SHA-256 recorded, and UDP `38402` is free on `<viewer-machine>`.
 - **FAIL:** SHA-256 mismatch, a `stage UNSAFE:` error, the helper refuses to run, a console is not `Active` or shows `logonui=1`, or the viewer zip has no `Jerislink.exe`.
 
 ---
@@ -451,7 +452,7 @@ Get-NetUDPEndpoint -LocalPort 38412 -ErrorAction SilentlyContinue
 
 ### Step 3.2 — With a Password: Agent Starts, Stays Running, and Listens
 
-1. Give both helpers the throwaway test password (kept with DPAPI for this machine only and never printed; the viewer helper types it into the viewer's launch screen in Step 3.4 and Section 4). On `<test-host>`, set it through the settings window in the console session:
+1. Give both helpers the throwaway test password (kept with DPAPI for this machine only and never printed; the viewer helper types it into the viewer's launch screen in Step 3.4 and Section 4). `password-store` asks for it once (`Read-Host -AsSecureString`: not shown, kept in memory only) and has no plain-text password parameter. On `<test-host>`, set it through the settings window in the console session:
 
 ```powershell
 # <test-host>
@@ -459,7 +460,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
 $Ev = 'C:\h7a-evidence\step3'
 New-Item -ItemType Directory -Force -Path $Ev | Out-Null
-& $H password-store -Password '<test-password>'
+& $H password-store   # asks once for <test-password> (not shown)
 & $H password-set -Out "$Ev\3.2-password-set.png"
 ```
 
@@ -467,8 +468,10 @@ New-Item -ItemType Directory -Force -Path $Ev | Out-Null
 # <viewer-machine>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $H = Join-Path $env:ProgramFiles 'JerisLinkViewerStage\h7a-console.ps1'
-& $H password-store -Password '<test-password>'
+& $H password-store   # asks once for <test-password> (not shown)
 ```
+
+   *(A shell that cannot answer a prompt passes `-SecurePassword` with a `SecureString` it builds in memory from its own secret store: `& $H password-store -SecurePassword $TestPassword`. Never put the password in a file, in a log, or in the command text, not even inside `ConvertTo-SecureString -AsPlainText`.)*
 
    Expected: `h7a.password-store stored=1 chars=<n>` on both machines; on `<test-host>`, `h7a.password-set password_status_set=1 password_status='狀態：已設定密碼' ... window_closed=1` and `h7a.password-set registry_password_set=1 shot=C:\h7a-evidence\step3\3.2-password-set.png`. The screenshot shows the settings window after the password was set.
 
@@ -838,7 +841,7 @@ Get-Content -LiteralPath (Join-Path $dir 'service.log') | Select-Object -Skip <S
    Expected:
    - `status`, first line: `boot=` later than `<Boot0>` and `service_pid=` different from `<ServicePid0>` (`<test-host>` restarted and this is a new service process). Then `console_user=<test-host>\<test-user> logonui=0`, and `autologon auto_admin_logon=0 ... autologon_count=absent default_password=absent lsa_secret=absent off_task=0 marker=0`.
    - The `autologon-off` file: `h7a.autologon-off why=signed_in console_user=<test-host>\<test-user> by=NT AUTHORITY\SYSTEM at=... cleared=1 lsa_clear=deleted auto_admin_logon=0 ... autologon_count=absent default_password=absent lsa_secret=absent marker=0 off_task=0`; the registry line `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0 record_present=0`. **If the automatic sign-in is still armed, or there is no file, run `& $H autologon-off` now and record it.** (`why=started_without_the_sign_in`, written 5 minutes after the start, means Windows did not sign `<test-user>` in: this step is FAIL.)
-   - `prepare`: `console_user=<test-host>\<test-user>`, and the access lists of the root, `out`, `secret`, and `runs` still list only `S-1-5-18` and `S-1-5-32-544`; `files` adds `<test-user>`'s SID with `ReadAndExecute`. No entry for `<test-admin>`'s SID anywhere (`prepare` writes the lists again from scratch and removes `<test-admin>`'s old run folders).
+   - `prepare`: `console_user=<test-host>\<test-user>`, and the access lists of the root, `out`, `secret`, and `runs` still list only `S-1-5-18` and `S-1-5-32-544`; `files` adds `<test-user>`'s SID with `ReadAndExecute+Synchronize`. No entry for `<test-admin>`'s SID anywhere (`prepare` writes the lists again from scratch and removes `<test-admin>`'s old run folders).
    - `input-target`: `target.ready screen=<W>x<H> session=<UserSession>`.
    - `gate`: `agent_pid=` different from `<AgentPid0>`, `agent_session=<UserSession>` (the console session in `status`), `agent_started=` after `boot=`, `identity='user=S-1-5-18 session=<UserSession> console=<UserSession> winsta=WinSta0 desktop=Default'`, and `gate_since_start='none'` (this agent has only seen `<test-user>`'s own desktop). `gate` counts only this agent's own lines, from its `agent.identity` line on; `error=no_identity` means it has not written that line yet: run `gate` again after 30 seconds. Note `agent_pid` as `<UserAgentPid>`.
    - The pipe is `\\.\pipe\JerisLinkHost.SendTo.<test-user SID>.<UserSession>`.
@@ -1716,7 +1719,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 - **Date:** YYYY-MM-DD
 - **PR / Commit SHA:** PR #102 (`4cd8b55`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `b5580cf`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `8f94ab9`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `4cd8b55`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
@@ -1839,10 +1842,11 @@ else { Write-Warning 'cleanup did not end with armed_autologon_left=0: the stagi
 - `h7a.cleanup password_stored=0 runs=0 root=0`, `h7a.cleanup autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0`, and `h7a.cleanup armed_autologon_left=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and any automatic sign-in are gone); on `<test-host>` also `h7a.autologon-check cleared=1 ...`.
 - `<test-host>`: `AutologonCleared : True`, `HelperTasks : 0`, `HelperRootExists : False`, `AutologonRecord : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
 - `<viewer-machine>`: `HelperTasks : 0`, `HelperRootExists : False`, `ViewerStageExists : False`, `Udp38402InUse : False`.
+- An automatic sign-in that was already set up before this test stays as it was and is not a FAIL. Compare with the `h7a.status autologon ...` line recorded in Step 1.4: if that line already showed one (for example a number in `autologon_count`, or `lsa_secret=present`, with `off_task=0 marker=0`), `cleanup` prints `h7a.cleanup autologon_not_from_this_helper=1 (left as it is)`, and the same values in `h7a.cleanup autologon ...` mean the helper left it alone, as it should: it never changes an automatic sign-in it did not arm. (`<test-host>` cannot have one: Step 3.5's `autologon` refuses to work over it.)
 
 **PASS / FAIL:**
 - **PASS:** All values as above on both machines.
-- **FAIL:** `cleanup` ends with `armed_autologon_left=1`, `AutologonCleared : False`, or a helper task, the helper folder, an armed automatic sign-in or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
+- **FAIL:** `cleanup` ends with `armed_autologon_left=1`, `AutologonCleared : False`, or a helper task, the helper folder, an automatic sign-in the helper armed or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`, where the Step 1.4 line did not already show them), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
 
 ---
 
