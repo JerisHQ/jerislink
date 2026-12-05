@@ -6,17 +6,29 @@
 .DESCRIPTION
   Used by docs/h7a-service-runbook.md, Steps 3.2-3.5 and Section 4. Disposable
   test machines only. Run it from an elevated PowerShell (Windows PowerShell 5.1
-  or PowerShell 7) from a folder only SYSTEM and Administrators may change
+  or PowerShell 7) from a folder only SYSTEM, Administrators and TrustedInstaller may
+  change, with nothing in it anyone else may change and no links (checked at every run)
   (the runbook stages it in "%ProgramFiles%\JerisLinkHostStage" on <test-host>
   and "%ProgramFiles%\JerisLinkViewerStage" on <viewer-machine>): it refuses to
   run from anywhere else.
 
   A remote shell has no desktop. Actions that need one (screenshots, windows,
-  keyboard and mouse, clipboard) run this script again inside the console
-  session, as the user signed in there, through a temporary scheduled task
-  (named H7aConsole-*); the result comes back to the remote shell. Files go to
-  "%ProgramData%\JerisLinkH7aTest" (SYSTEM and Administrators; the console user
-  may write "out" and "viewer" and read "secret"). -Out copies a result there.
+  keyboard and mouse, clipboard, sign-out) run this script again inside the
+  console session, as the user signed in there, through a temporary scheduled
+  task (named H7aConsole-<run>); the result comes back to the remote shell.
+
+  Files: "%ProgramData%\JerisLinkH7aTest" with "out" (results, copies of
+  screenshots, grids and logs), "secret" (the stored test password) and "runs".
+  All of them are for SYSTEM and Administrators only. Each in-session run gets
+  its own new folder in "runs" with its own access list, and the task works in
+  it: a run at the user's normal level may change only its own folder; an
+  elevated run's folder stays SYSTEM and Administrators only, so the console
+  user's unelevated programs cannot change what it reads or writes. A run's task
+  and folder are removed when it ends, also after a failure or a timeout (runs
+  that keep going, such as the viewer, when they are stopped). Before anything
+  runs, run folders of another console user and finished runs are removed, and
+  the folders' access lists are written again from scratch, so no entry for an
+  earlier console user stays. -Out copies a result to your own path.
 
   Every action prints "h7a.<action> key=value ..." lines. A line with
   "error=" means the action did not do what it says; the runbook says what to
@@ -24,8 +36,13 @@
 
   Actions (both machines):
     status                      console session, its user, sign-in screen / lock (LogonUI),
-                                UAC prompt (consent.exe), JerisLink processes
-    prepare                     make %ProgramData%\JerisLinkH7aTest for the console user
+                                UAC prompt (consent.exe), JerisLink processes, automatic sign-in
+                                state, runs
+    stage-check                 check this script's folder and everything in it (the staged builds
+                                too): no links, and nobody but SYSTEM, Administrators and
+                                TrustedInstaller may change any of it. Every action checks this first
+    prepare                     make %ProgramData%\JerisLinkH7aTest for the console user and print
+                                the access lists of its folders
     password-store -Password p  keep the throwaway test password (DPAPI, this machine only;
                                 never printed)
     password-forget             delete it
@@ -37,39 +54,56 @@
                                 <= n (default 12); after_dark=1 when every cell of -After is dark
     clip-set -Text t | clip-get the console user's clipboard (text)
     run -Exe e [-Arguments a] [-Elevated] [-Env 'N=V'] [-ViewerEnv] [-TimeoutSec n]
-                                run a program in the console session, return its exit code
-    make-file -Name n           a small test file in the out folder (prints its path and SHA-256)
+                                run a program in the console session (working folder: the run's
+                                folder), return its exit code; after -TimeoutSec (default 60) it is
+                                ended with what it started (error=timeout)
+    make-file -Name n           a small test file the console user may read (prints its path and
+                                SHA-256)
     received -Name n [-Delete]  a file JerisLink received for the console user (Downloads\JerisLink):
                                 size, owner, SHA-256; -Delete removes it afterwards
-    disconnect                  disconnect the console session: the console shows the sign-in
-                                screen and the session stays signed in (tsdiscon, as SYSTEM)
-    attach [-SessionId n]       put that session back on the console (tscon, as SYSTEM);
-                                default: the one "disconnect" left
-    cleanup                     stop and remove the H7aConsole-* tasks, the viewer this helper
-                                started, and the password file
+    signout                     sign the console user out: ExitWindowsEx(EWX_LOGOFF), called in that
+                                user's own session (a user may always sign itself out). The console
+                                then shows the sign-in screen with nobody signed in
+    autologon -User u -PasswordFile f [-Restart]
+                                arm one automatic sign-in of u (a local account, or DOMAIN\u) with
+                                the password on the first line of f (a file only SYSTEM and
+                                Administrators may read, in a folder only they may change; the
+                                password is never printed). Windows signs u in at the next start
+                                only, not after a sign-out (-Restart: restart in 10 s). Right after
+                                that sign-in a task as SYSTEM clears it again (autologon-off)
+    autologon-off               clear it now: delete the stored password (LSA secret and registry
+                                value), AutoAdminLogon=0, remove AutoLogonCount and the task, then
+                                print the state read back from the registry and LSA
+    cleanup [-All]              stop and remove the H7aConsole-* tasks and the run folders, the
+                                viewer this helper started (its saved address put back), the test
+                                files and the stored password; clear an automatic sign-in that is
+                                still armed. -All also removes %ProgramData%\JerisLinkH7aTest
+                                (copy "out" first)
 
   <test-host> only:
     password-set [-Exe e]       open JerisLinkHost.exe --connection-settings (elevated, in the
                                 console session), type the stored password into both boxes,
                                 press the set button, screenshot, close the window
     input-target -Seconds n     full-screen test picture with a text box that logs clicks and
-                                typing (out\input-target.log); input-log prints the log so far,
-                                input-target-stop ends it and prints the log
+                                typing; input-log prints the log so far, input-target-stop ends it
+                                and prints the log (saved in out\target-<time>-input-target.log)
     uac                         ask for elevation from the console user's own desktop: a UAC
                                 prompt on the secure desktop. Approval would write
-                                out\uac-marker.txt (it must never appear)
+                                uac-marker.txt (it must never appear)
     uac-dismiss                 end the UAC prompt (stops consent.exe) and report the result
     lock                        lock the console session (LockWorkStation)
-    unlock                      disconnect and attach the session again (no password typed)
     tone -Seconds n             a quiet test tone on the default output
-    gate                        the host's last desktop.gate line, its agent and the input and
-                                frame counters of the last stats line
+    gate                        the running agent (pid, session, start) and what it wrote to host.log:
+                                its agent.identity line, its last desktop.gate line (none when it has
+                                only seen the user's own desktop: the gate logs changes only) and the
+                                input and frame counters of its last stats line; last= is the last
+                                desktop.gate line of any agent
 
   <viewer-machine> only:
     viewer-start -HostIp ip [-Exe e]  start the viewer in the console session (default: the
                                 Jerislink.exe next to this script) with its own LOCALAPPDATA and
-                                TEMP; the user's saved viewer address is kept and put back by
-                                viewer-stop. It runs at most 4 hours
+                                TEMP in its run folder; the user's saved viewer address is kept and
+                                put back by viewer-stop. It runs at most 4 hours
     viewer-connect -HostIp ip   fill the launch screen (stored password, Remember off), Connect
     viewer-state                the viewer's windows
     viewer-shot -Out f.png      screenshot of the viewer window only
@@ -87,9 +121,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('status', 'prepare', 'password-store', 'password-forget', 'password-set', 'shot',
-        'screen-grid', 'grid-diff', 'clip-set', 'clip-get', 'run', 'make-file', 'disconnect', 'attach',
-        'input-target', 'input-target-stop', 'uac', 'uac-dismiss', 'lock', 'unlock', 'tone', 'gate',
+    [ValidateSet('status', 'stage-check', 'prepare', 'password-store', 'password-forget', 'password-set', 'shot',
+        'screen-grid', 'grid-diff', 'clip-set', 'clip-get', 'run', 'make-file', 'signout', 'autologon',
+        'autologon-off', 'input-target', 'input-target-stop', 'uac', 'uac-dismiss', 'lock', 'tone', 'gate',
         'viewer-start', 'viewer-connect', 'viewer-state', 'viewer-shot', 'viewer-grid', 'viewer-input',
         'viewer-stop', 'input-log', 'received', 'cleanup', 'in-session')]
     [string]$Action,
@@ -100,7 +134,6 @@ param(
     [string]$Text,
     [string[]]$Keys,
     [switch]$Click,
-    [int]$SessionId = -1,
     [int]$Seconds = 600,
     [int]$TimeoutSec = 60,
     [switch]$Elevated,
@@ -114,8 +147,13 @@ param(
     [int]$SourceWidth = 0,
     [int]$SourceHeight = 0,
     [switch]$Delete,
-    # internal: the in-session half
-    [string]$Blob
+    [string]$User,
+    [string]$PasswordFile,
+    [switch]$Restart,
+    [switch]$All,
+    # internal: the in-session half, and the sign-in task of autologon
+    [string]$Blob,
+    [switch]$AtSignIn
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -123,14 +161,20 @@ Set-StrictMode -Version 2
 $Root = Join-Path $env:ProgramData 'JerisLinkH7aTest'
 $OutDir = Join-Path $Root 'out'
 $SecretDir = Join-Path $Root 'secret'
-$ViewerDir = Join-Path $Root 'viewer'
+$RunsDir = Join-Path $Root 'runs'
+$FilesDir = Join-Path $Root 'files'
 $SecretFile = Join-Path $SecretDir 'test-password.bin'
-$LastDisc = Join-Path $Root 'disconnected-session.txt'
+$SavedAddr = Join-Path $Root 'viewer-saved-address.txt'
+$SavedRx = '^(present=0|present=1 value=[0-9A-Za-z.:\-]*)$'
 $HostDir = Join-Path $env:ProgramFiles 'JerisLinkHostDev'
 $HostExe = Join-Path $HostDir 'JerisLinkHost.exe'
 $HostLog = Join-Path $HostDir 'host.log'
 $Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $Self = $PSCommandPath
+$Winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$AutoOffTask = 'H7aConsole-autologon-off'
+$SidSystem = 'S-1-5-18'
+$SidAdmins = 'S-1-5-32-544'
 
 if (-not ('H7aWts' -as [type])) { Add-Type -TypeDefinition @'
 using System;
@@ -192,11 +236,16 @@ function Get-Console {
 }
 
 # --- the helper's own folder: only SYSTEM, Administrators and TrustedInstaller may change it ---
-$AdminSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$AdminSids = @($SidSystem, $SidAdmins, 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 # WriteData/AddFile, AppendData/AddSubdirectory, WriteEA, DeleteChild, WriteAttributes, Delete,
 # WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE
-$WriteMask = 0x500D0156
-function Get-PathProblem([string]$Path) {
+$WriteMask = [int64]0x500D0156
+# ReadData/ListDirectory, GENERIC_READ, GENERIC_ALL (for the password file of autologon)
+$ReadMask = [int64]0x1 -bor [int64]2147483648 -bor [int64]0x10000000
+# Not a link, owner SYSTEM, Administrators or TrustedInstaller, and no Allow entry for anyone else
+# with a right in $Mask. Inherit-only entries count too (they go to what is made inside), except
+# CREATOR OWNER, which becomes the owner of each new item (checked on that item).
+function Get-PathProblem([string]$Path, [int64]$Mask = $WriteMask) {
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$Path is a link (reparse point)" }
     $acl = Get-Acl -LiteralPath $Path
@@ -204,18 +253,35 @@ function Get-PathProblem([string]$Path) {
     if ($AdminSids -notcontains $owner) { return "$Path is owned by $owner" }
     foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($ace.AccessControlType -ne 'Allow') { continue }
-        if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
         $sid = $ace.IdentityReference.Value
-        if ($AdminSids -contains $sid) { continue }
-        if (([int64]$ace.FileSystemRights -band $WriteMask) -ne 0) { return "$Path`: $sid may change it ($($ace.FileSystemRights))" }
+        if ($AdminSids -contains $sid -or $sid -eq 'S-1-3-0') { continue }
+        if (([int64]$ace.FileSystemRights -band $Mask) -ne 0) { return "$Path`: $sid has $($ace.FileSystemRights)" }
+    }
+    return $null
+}
+# A staging folder and everything in it (this script, the builds next to it): every folder and
+# file passes Get-PathProblem; the folders above it are no links, and below the drive root also
+# pass it.
+function Get-StageProblem([string]$Dir) {
+    $full = [IO.Path]::GetFullPath($Dir)
+    for ($p = Split-Path -Parent $full; $p; $p = Split-Path -Parent $p) {
+        $i = Get-Item -LiteralPath $p -Force
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$p is a link (reparse point)" }
+        if (Split-Path -Parent $p) { $bad = Get-PathProblem $p; if ($bad) { return $bad } }
+    }
+    $todo = New-Object 'Collections.Generic.Queue[string]'
+    $todo.Enqueue($full); $script:StageItems = 0
+    while ($todo.Count) {
+        $x = $todo.Dequeue(); $script:StageItems++
+        $bad = Get-PathProblem $x
+        if ($bad) { return $bad }
+        if ((Get-Item -LiteralPath $x -Force).PSIsContainer) { foreach ($c in @(Get-ChildItem -LiteralPath $x -Force)) { $todo.Enqueue($c.FullName) } }
     }
     return $null
 }
 function Assert-SafeSelf {
-    foreach ($p in @($Self, (Split-Path -Parent $Self))) {
-        $bad = Get-PathProblem $p
-        if ($bad) { throw "refusing to run: $bad. Stage this script in a folder only SYSTEM and Administrators may change (see the runbook)." }
-    }
+    $bad = Get-StageProblem (Split-Path -Parent $Self)
+    if ($bad) { throw "refusing to run: $bad. Stage this script in a folder only SYSTEM and Administrators may change (see the runbook)." }
 }
 
 function Assert-Admin {
@@ -231,30 +297,66 @@ function Get-ConsoleUser {
     return $c
 }
 
+function Get-Sid([string]$Account) { ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value }
+
 function Invoke-Icacls([string[]]$a) {
     $o = & icacls.exe @a 2>&1
     if ($LASTEXITCODE -ne 0) { throw "icacls $($a -join ' ') exit $LASTEXITCODE`: $o" }
 }
 
-function Initialize-Root {
-    $c = Get-ConsoleUser
-    $sid = ([Security.Principal.NTAccount]$c.User).Translate([Security.Principal.SecurityIdentifier]).Value
-    if (Test-Path -LiteralPath $Root) {
-        $owner = (Get-Acl -LiteralPath $Root).GetOwner([Security.Principal.SecurityIdentifier]).Value
-        if ($AdminSids -notcontains $owner) { throw "$Root exists and is owned by $owner; delete it, then run prepare again" }
-        if ((Get-Item -LiteralPath $Root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Root is a link; delete it, then run prepare again" }
+function Test-Link($Item) { [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+
+# Delete a file or folder tree without ever following a link: a junction or symbolic link
+# found on the way is removed itself, never what it points to.
+function Remove-Tree([string]$Path) {
+    $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $i) { return }
+    if (Test-Link $i) {
+        if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }
+        return
+    }
+    if ($i.PSIsContainer) {
+        foreach ($c in @(Get-ChildItem -LiteralPath $i.FullName -Force)) { Remove-Tree $c.FullName }
+        [IO.Directory]::Delete($i.FullName, $false)
     } else {
-        New-Item -ItemType Directory -Path $Root | Out-Null
+        if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }
+        [IO.File]::Delete($i.FullName)
     }
-    Invoke-Icacls @($Root, '/setowner', '*S-1-5-32-544', '/Q')
-    Invoke-Icacls @($Root, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/Q')
-    foreach ($d in $OutDir, $SecretDir, $ViewerDir, (Join-Path $ViewerDir 'local'), (Join-Path $ViewerDir 'temp')) {
-        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
+}
+
+# A folder's whole access list, written from scratch (nothing inherited, no other entries):
+# owner Administrators, full control for SYSTEM and Administrators, and optionally one user.
+function Set-DirAcl([string]$Path, [string]$UserSid = '', [string]$UserRights = 'Modify') {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]$SidAdmins)
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [Security.AccessControl.PropagationFlags]::None
+    $sids = @(@($SidSystem, 'FullControl'), @($SidAdmins, 'FullControl'))
+    if ($UserSid) { $sids += , @($UserSid, $UserRights) }
+    foreach ($s in $sids) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            [Security.Principal.SecurityIdentifier]$s[0], [Security.AccessControl.FileSystemRights]$s[1], $inh, $none, 'Allow')))
     }
-    Invoke-Icacls @($OutDir, '/grant:r', "*$($sid):(OI)(CI)M", '/Q')
-    Invoke-Icacls @($ViewerDir, '/grant:r', "*$($sid):(OI)(CI)M", '/Q')
-    Invoke-Icacls @($SecretDir, '/grant:r', "*$($sid):(OI)(CI)RX", '/Q')
-    return [pscustomobject]@{ User = $c.User; Sid = $sid; Session = $c.Id }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Get-AclText([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $aces = @(foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        "$($a.IdentityReference.Value):$($a.AccessControlType):$(([string]$a.FileSystemRights) -replace ', ', '+')$(if ($a.IsInherited) { ':inherited' })" })
+    "owner=$($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) protected=$([int]$acl.AreAccessRulesProtected) aces=$($aces -join ',')"
+}
+
+# A file in a run folder, only if neither it nor its folder is a link and it has no other
+# name (hard link): the console user may change a normal-level run folder.
+function Get-RunFile([string]$Path) {
+    $dir = Get-Item -LiteralPath (Split-Path -Parent $Path) -Force -ErrorAction SilentlyContinue
+    if (-not $dir -or (Test-Link $dir)) { return $null }
+    $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $i -or $i.PSIsContainer -or (Test-Link $i)) { return $null }
+    if ($i.PSObject.Properties['LinkType'] -and $i.LinkType) { return $null }
+    return $i
 }
 
 function Remove-Task([string]$TaskName) {
@@ -277,65 +379,268 @@ function Wait-TaskStopped([string]$TaskName, [int]$Timeout) {
 
 function Read-Text([string]$Path) { [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) }
 
-# Run this script's in-session half in the console session as the console user.
-# -Wait:$false leaves it running (input-target, uac) under -TaskName; -Keep reads the
-# result and leaves the task running (the viewer: it ends with the task).
-function Invoke-InSession {
-    param([string]$Inner, [hashtable]$Data = @{}, [switch]$Highest, [int]$Timeout = 60,
-          [bool]$Wait = $true, [string]$TaskName, [int]$Minutes = 0, [switch]$Keep)
-    $u = Initialize-Root
-    $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
-    if (-not $TaskName) { $TaskName = "H7aConsole-$tag" }
-    $resultFile = Join-Path $OutDir "result-$tag.txt"
-    $Data['inner'] = $Inner
-    $Data['result'] = $resultFile
-    $json = ConvertTo-Json -InputObject $Data -Compress
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-    $arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Self`" in-session -Blob $b64"
-    if ($Minutes -le 0) { $Minutes = [math]::Ceiling($Timeout / 60) + 1 }
-    $a = New-ScheduledTaskAction -Execute $Ps -Argument $arg -WorkingDirectory $OutDir
-    $level = if ($Highest) { 'Highest' } else { 'Limited' }
-    $p = New-ScheduledTaskPrincipal -UserId $u.User -LogonType Interactive -RunLevel $level
-    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes $Minutes) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $a -Principal $p -Settings $s -Force | Out-Null
-    Start-ScheduledTask -TaskName $TaskName
-    if (-not $Wait) { return [pscustomobject]@{ Task = $TaskName; Result = $resultFile; User = $u.User } }
-    $started = Get-Date
-    $deadline = $started.AddSeconds($Timeout)
-    while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $resultFile)) {
-        Start-Sleep -Milliseconds 300
-        $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        # Ended without a result (give the scheduler a few seconds to start it first).
-        if ((-not $t -or $t.State -ne 'Running') -and ((Get-Date) - $started).TotalSeconds -gt 5) {
-            Start-Sleep -Milliseconds 500; break
+# Remove one run: stop and delete its task, delete its folder. -Save first copies its
+# .txt and .log files to out\<run>-<time>-<file> (new files there, owned by Administrators).
+function Remove-Run([string]$Name, [switch]$Save) {
+    $run = Join-Path $RunsDir $Name
+    try { Remove-Task "H7aConsole-$Name" } catch { Write-Warning "task H7aConsole-$Name`: $($_.Exception.Message)" }
+    if (Test-Path -LiteralPath $run) {
+        if ($Save -and (Test-Path -LiteralPath $OutDir)) {
+            $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            foreach ($f in @(Get-ChildItem -LiteralPath $run -Force -File -ErrorAction SilentlyContinue)) {
+                if (@('.txt', '.log') -notcontains $f.Extension) { continue }
+                $g = Get-RunFile $f.FullName
+                if ($g) { [IO.File]::WriteAllBytes((Join-Path $OutDir "$Name-$stamp-$($f.Name)"), [IO.File]::ReadAllBytes($g.FullName)) }
+            }
+        }
+        try { Remove-Tree $run }
+        catch {
+            Write-Warning "could not delete $run`: $($_.Exception.Message); its access list is set to SYSTEM and Administrators only"
+            try { Set-DirAcl $run } catch { }
         }
     }
-    $text = if (Test-Path -LiteralPath $resultFile) { Read-Text $resultFile } else {
-        $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-        "h7a.$Inner error=no_result task_result=$(if ($info) { '0x{0:x}' -f $info.LastTaskResult } else { 'none' }) user=$($u.User) level=$level"
-    }
-    Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
-    if (-not $Keep) {
-        # Let it exit on its own: stopping a task also ends what it started.
-        [void](Wait-TaskStopped $TaskName 10)
-        Remove-Task $TaskName
-    }
-    return $text.TrimEnd()
+    Remove-Item -LiteralPath "$run.owner" -Force -ErrorAction SilentlyContinue
 }
 
-# SYSTEM, for tscon / tsdiscon (no password needed).
-function Invoke-AsSystem([string]$File, [string]$ArgText) {
-    $TaskName = 'H7aConsole-system'
-    $a = New-ScheduledTaskAction -Execute $File -Argument $ArgText
-    $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
-    Register-ScheduledTask -TaskName $TaskName -Action $a -Principal $p -Settings $s -Force | Out-Null
-    Start-ScheduledTask -TaskName $TaskName
-    [void](Wait-TaskStopped $TaskName 30)
-    $r = (Get-ScheduledTaskInfo -TaskName $TaskName).LastTaskResult
-    Remove-Task $TaskName
-    return $r
+# Runs of another console user go at once; finished runs go when they are older than 2 minutes
+# (a run that was just made may not have started yet).
+function Clear-StaleRuns([string]$Sid) {
+    if (-not (Test-Path -LiteralPath $RunsDir)) { return }
+    foreach ($i in @(Get-ChildItem -LiteralPath $RunsDir -Force)) {
+        # Removing a run also removes its .owner file, which may come later in this list.
+        if (-not (Test-Path -LiteralPath $i.FullName)) { continue }
+        $old = ((Get-Date) - $i.CreationTime).TotalSeconds -gt 120
+        if ($i.Name -like '*.owner') {
+            if ($old -and -not (Test-Path -LiteralPath ($i.FullName -replace '\.owner$', ''))) { Remove-Item -LiteralPath $i.FullName -Force }
+            continue
+        }
+        $ownerFile = "$($i.FullName).owner"
+        $owner = if (Test-Path -LiteralPath $ownerFile) { (Read-Text $ownerFile).Trim() } else { '' }
+        $t = Get-ScheduledTask -TaskName "H7aConsole-$($i.Name)" -ErrorAction SilentlyContinue
+        $running = $t -and $t.State -eq 'Running'
+        if (($owner -and $owner -ne $Sid) -or ($old -and (-not $running -or -not $owner))) { Remove-Run $i.Name -Save }
+    }
+}
+
+function Initialize-RootDir {
+    if (Test-Path -LiteralPath $Root) {
+        $i = Get-Item -LiteralPath $Root -Force
+        if ((Test-Link $i) -or -not $i.PSIsContainer) { throw "$Root is a link or a file; delete it, then run prepare again" }
+        $owner = (Get-Acl -LiteralPath $Root).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($AdminSids -notcontains $owner) { throw "$Root exists and is owned by $owner; delete it, then run prepare again" }
+        return $false
+    }
+    New-Item -ItemType Directory -Path $Root | Out-Null
+    Set-DirAcl $Root
+    return $true
+}
+
+# The helper's folders for the current console user. Links and folders that do not belong
+# are removed first (never followed); then every access list is written again from scratch.
+function Initialize-Root {
+    $c = Get-ConsoleUser
+    $sid = Get-Sid $c.User
+    [void](Initialize-RootDir)
+    foreach ($d in $OutDir, $SecretDir, $RunsDir, $FilesDir) {
+        $i = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+        if ($i -and ((Test-Link $i) -or -not $i.PSIsContainer)) { Remove-Tree $d }
+    }
+    # Left by earlier versions of this helper.
+    foreach ($n in 'viewer', 'disconnected-session.txt', 'uac-result.txt') { Remove-Tree (Join-Path $Root $n) }
+    foreach ($d in $OutDir, $SecretDir) {
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        foreach ($i in @(Get-ChildItem -LiteralPath $d -Force)) {
+            if ($i.PSIsContainer -or (Test-Link $i)) { Remove-Tree $i.FullName }
+        }
+    }
+    Set-DirAcl $Root
+    foreach ($d in $OutDir, $SecretDir, $RunsDir) {
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
+        Set-DirAcl $d
+    }
+    # Files an earlier console user owned or had its own entry on: owner Administrators, only
+    # the folder's entries.
+    foreach ($d in $OutDir, $SecretDir) {
+        foreach ($i in @(Get-ChildItem -LiteralPath $d -Force -File)) {
+            $acl = Get-Acl -LiteralPath $i.FullName
+            $explicit = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])).Count
+            if ($explicit -or ($AdminSids -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value)) {
+                Invoke-Icacls @($i.FullName, '/setowner', "*$SidAdmins", '/Q')
+                Invoke-Icacls @($i.FullName, '/reset', '/Q')
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $FilesDir) { Set-DirAcl $FilesDir $sid 'ReadAndExecute' }
+    Clear-StaleRuns $sid
+    return [pscustomobject]@{ User = $c.User; Sid = $sid; Session = $c.Id }
+}
+
+# Run this script's in-session half in the console session as the console user, in a new run
+# folder runs\<Name> and a task H7aConsole-<Name>. Normal level (default): the user may change
+# that folder. -Highest: the folder stays SYSTEM and Administrators only (an elevated token
+# writes there, the user's unelevated programs cannot). -Secret copies the stored password into
+# it, -Marker makes empty files there before the user may change it, -File names the output
+# file, copied to out when the run has written it. -Wait:$false leaves it running; -Keep keeps a
+# run that answered (the viewer: it ends with the task). Otherwise the task and the folder are
+# removed when the call returns, also after an error or a timeout.
+function Invoke-InSession {
+    param([string]$Inner, [hashtable]$Data = @{}, [switch]$Highest, [int]$Timeout = 60,
+          [bool]$Wait = $true, [string]$Name, [int]$Minutes = 0, [switch]$Keep, [string]$File,
+          [switch]$Secret, [string[]]$Marker = @())
+    $u = Initialize-Root
+    if (-not $Name) { $Name = [guid]::NewGuid().ToString('N').Substring(0, 8) }
+    $task = "H7aConsole-$Name"
+    $run = Join-Path $RunsDir $Name
+    Remove-Run $Name
+    $level = if ($Highest) { 'Highest' } else { 'Limited' }
+    $kept = $false
+    try {
+        [IO.File]::WriteAllText("$run.owner", $u.Sid)
+        New-Item -ItemType Directory -Path $run | Out-Null
+        Set-DirAcl $run
+        if ($Secret) {
+            if (-not (Test-Path -LiteralPath $SecretFile)) { throw 'no stored test password: run password-store first' }
+            Copy-Item -LiteralPath $SecretFile -Destination (Join-Path $run 'secret.bin')
+            $Data['secret'] = Join-Path $run 'secret.bin'
+        }
+        foreach ($m in $Marker) { [IO.File]::WriteAllText((Join-Path $run $m), '') }
+        if (-not $Highest) { Set-DirAcl $run $u.Sid 'Modify' }
+        if ($File) { $Data['file'] = Join-Path $run $File }
+        $Data['inner'] = $Inner
+        $Data['run'] = $run
+        $Data['result'] = Join-Path $run 'result.txt'
+        $json = ConvertTo-Json -InputObject $Data -Compress
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+        $arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Self`" in-session -Blob $b64"
+        if ($Minutes -le 0) { $Minutes = [math]::Ceiling($Timeout / 60) + 1 }
+        $a = New-ScheduledTaskAction -Execute $Ps -Argument $arg -WorkingDirectory $run
+        $p = New-ScheduledTaskPrincipal -UserId $u.User -LogonType Interactive -RunLevel $level
+        $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit (New-TimeSpan -Minutes $Minutes) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
+        Start-ScheduledTask -TaskName $task
+        if (-not $Wait) {
+            $kept = $true
+            return [pscustomobject]@{ Task = $task; Run = $run; Result = $Data['result']; User = $u.User; Sid = $u.Sid }
+        }
+        $started = Get-Date
+        $deadline = $started.AddSeconds($Timeout)
+        while ((Get-Date) -lt $deadline -and -not (Get-RunFile $Data['result'])) {
+            Start-Sleep -Milliseconds 300
+            $t = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+            # Ended without a result (give the scheduler a few seconds to start it first).
+            if ((-not $t -or $t.State -ne 'Running') -and ((Get-Date) - $started).TotalSeconds -gt 5) {
+                Start-Sleep -Milliseconds 500; break
+            }
+        }
+        $r = Get-RunFile $Data['result']
+        $text = if ($r) { Read-Text $r.FullName } else {
+            $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
+            "h7a.$Inner error=no_result task_result=$(if ($info) { '0x{0:x}' -f $info.LastTaskResult } else { 'none' }) user=$($u.User) level=$level"
+        }
+        if ($File) {
+            $f = Get-RunFile $Data['file']
+            if ($f) { [IO.File]::WriteAllBytes((Join-Path $OutDir $File), [IO.File]::ReadAllBytes($f.FullName)) }
+        }
+        if ($Keep -and $r) { $kept = $true }
+        else {
+            # Let it exit on its own first: stopping a task also ends what it started.
+            [void](Wait-TaskStopped $task 10)
+        }
+        return $text.TrimEnd()
+    } finally {
+        if (-not $kept) { Remove-Run $Name }
+    }
+}
+
+# --- automatic sign-in (autologon): the password is kept as the LSA secret DefaultPassword ---
+function Initialize-Lsa {
+    if ('H7aLsa' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class H7aLsa {
+    [StructLayout(LayoutKind.Sequential)] struct UNI { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)] struct OA { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref OA oa, uint access, out IntPtr h);
+    [DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr h, ref UNI key, IntPtr data);
+    [DllImport("advapi32.dll")] static extern uint LsaRetrievePrivateData(IntPtr h, ref UNI key, out IntPtr data);
+    [DllImport("advapi32.dll")] static extern uint LsaFreeMemory(IntPtr p);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr h);
+    [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint s);
+    static UNI Make(string s) { var u = new UNI(); u.Buffer = Marshal.StringToHGlobalUni(s); u.Length = (ushort)(s.Length * 2); u.MaximumLength = (ushort)(s.Length * 2 + 2); return u; }
+    static void Zero(IntPtr p, int n) { for (int i = 0; i < n; i++) Marshal.WriteByte(p, i, 0); }
+    static uint Open(uint access, out IntPtr h) { var oa = new OA(); oa.Length = Marshal.SizeOf(typeof(OA)); return LsaOpenPolicy(IntPtr.Zero, ref oa, access, out h); }
+    // 0 or a Windows error code. Delete(name) is separate: PowerShell passes $null to a string
+    // parameter as "", which would store an empty secret instead of deleting it.
+    public static int Store(string name, string value) { return string.IsNullOrEmpty(value) ? 87 : Put(name, value); }
+    // 0, or a Windows error code (2: there was none).
+    public static int Delete(string name) { return Put(name, null); }
+    static int Put(string name, string value) {
+        IntPtr h; uint st = Open(0x20 /* POLICY_CREATE_SECRET */, out h);
+        if (st != 0) return LsaNtStatusToWinError(st);
+        var k = Make(name); IntPtr pv = IntPtr.Zero; var v = new UNI();
+        try {
+            if (value != null) { v = Make(value); pv = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNI))); Marshal.StructureToPtr(v, pv, false); }
+            st = LsaStorePrivateData(h, ref k, pv);  // pv NULL: delete the secret
+            return st == 0 ? 0 : LsaNtStatusToWinError(st);
+        } finally {
+            Marshal.FreeHGlobal(k.Buffer);
+            if (v.Buffer != IntPtr.Zero) { Zero(v.Buffer, v.MaximumLength); Marshal.FreeHGlobal(v.Buffer); }
+            if (pv != IntPtr.Zero) Marshal.FreeHGlobal(pv);
+            LsaClose(h);
+        }
+    }
+    // 1 present, 2 present but empty, 0 absent, -n a Windows error. The value is wiped at once,
+    // never returned.
+    public static int Exists(string name) {
+        IntPtr h; uint st = Open(0x4 /* POLICY_GET_PRIVATE_INFORMATION */, out h);
+        if (st != 0) return -LsaNtStatusToWinError(st);
+        var k = Make(name); IntPtr data = IntPtr.Zero;
+        try {
+            st = LsaRetrievePrivateData(h, ref k, out data);
+            if (st == 0xC0000034) return 0;  // STATUS_OBJECT_NAME_NOT_FOUND
+            if (st != 0) return -LsaNtStatusToWinError(st);
+            int len = 0;
+            if (data != IntPtr.Zero) {
+                var u = (UNI)Marshal.PtrToStructure(data, typeof(UNI));
+                len = u.Length;
+                if (u.Buffer != IntPtr.Zero) Zero(u.Buffer, u.Length);
+            }
+            return len > 0 ? 1 : 2;
+        } finally {
+            if (data != IntPtr.Zero) LsaFreeMemory(data);
+            Marshal.FreeHGlobal(k.Buffer);
+            LsaClose(h);
+        }
+    }
+}
+'@
+}
+
+function Get-BootStamp { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('yyyyMMddHHmmss') }
+
+function Get-AutologonState {
+    Initialize-Lsa
+    $k = Get-ItemProperty -Path $Winlogon
+    $names = @($k.PSObject.Properties.Name)
+    $v = @{}
+    foreach ($n in 'AutoAdminLogon', 'DefaultUserName', 'DefaultDomainName', 'AutoLogonCount') {
+        $v[$n] = if ($names -contains $n) { [string]$k.$n } else { 'absent' }
+    }
+    $lsa = [H7aLsa]::Exists('DefaultPassword')
+    $lsaText = if ($lsa -eq 1) { 'present' } elseif ($lsa -eq 2) { 'empty' } elseif ($lsa -eq 0) { 'absent' } else { "error$(-$lsa)" }
+    $task = [bool](Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)
+    "auto_admin_logon=$($v['AutoAdminLogon']) default_user=$($v['DefaultDomainName'])\$($v['DefaultUserName']) autologon_count=$($v['AutoLogonCount']) default_password=$(if ($names -contains 'DefaultPassword') { 'present' } else { 'absent' }) lsa_secret=$lsaText off_task=$([int]$task)"
+}
+
+# Delete the stored password (LSA secret and registry value), AutoAdminLogon=0, no count.
+function Clear-Autologon {
+    Initialize-Lsa
+    $rc = [H7aLsa]::Delete('DefaultPassword')
+    Set-ItemProperty -Path $Winlogon -Name AutoAdminLogon -Value '0' -Type String
+    foreach ($n in 'DefaultPassword', 'AutoLogonCount') { Remove-ItemProperty -Path $Winlogon -Name $n -ErrorAction SilentlyContinue }
+    if ($rc -eq 0) { 'deleted' } elseif ($rc -eq 2) { 'was_absent' } else { "error$rc" }
 }
 
 function Copy-Result([string]$From, [string]$To) {
@@ -363,10 +668,12 @@ function Get-StagedViewer {
     return $p
 }
 
-function Get-StoredPassword {
+# The stored test password, from the copy in this run's folder.
+function Get-StoredPassword($d) {
     Add-Type -AssemblyName System.Security
-    if (-not (Test-Path -LiteralPath $SecretFile)) { throw 'no stored test password: run password-store first' }
-    $plain = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($SecretFile), $null, 'LocalMachine')
+    $f = if ($d.PSObject.Properties['secret']) { [string]$d.secret } else { '' }
+    if (-not $f -or -not [IO.File]::Exists($f)) { throw 'no stored test password: run password-store first' }
+    $plain = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($f), $null, 'LocalMachine')
     try { return [Text.Encoding]::UTF8.GetString($plain) } finally { [Array]::Clear($plain, 0, $plain.Length) }
 }
 
@@ -412,6 +719,7 @@ public static class H7aUi {
     [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
     [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint code, uint type);
     [DllImport("user32.dll")] public static extern bool LockWorkStation();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool ExitWindowsEx(uint flags, uint reason);
     public static string Cls(IntPtr h) { var s = new StringBuilder(256); GetClassNameW(h, s, 256); return s.ToString(); }
     // WM_GETTEXT works across processes, for controls too.
     public static string Txt(IntPtr h) { var s = new StringBuilder(2048); SendMessageW(h, 0x000D, (IntPtr)2048, s); return s.ToString(); }
@@ -521,7 +829,6 @@ function Show-ViewerState([string]$Path) {
 # Status text of the settings window after the password is set (Traditional Chinese, built
 # from code points so that this file stays ASCII).
 $PwSetText = -join ([char[]](0x72c0, 0x614b, 0xff1a, 0x5df2, 0x8a2d, 0x5b9a, 0x5bc6, 0x78bc))
-
 function Invoke-Inner($d) {
     Initialize-Ui
     switch ($d.inner) {
@@ -542,13 +849,19 @@ function Invoke-Inner($d) {
             $psi = New-Object Diagnostics.ProcessStartInfo $d.exe, $d.args
             $psi.UseShellExecute = $false
             foreach ($e in @($d.env)) { if ($e) { $k, $v = $e.Split('=', 2); $psi.EnvironmentVariables[$k] = $v } }
-            if ($d.viewerEnv) {
-                $psi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $ViewerDir 'local'
-                $psi.EnvironmentVariables['TEMP'] = Join-Path $ViewerDir 'temp'
-                $psi.EnvironmentVariables['TMP'] = Join-Path $ViewerDir 'temp'
+            # The working folder is this run's own folder (the task's).
+            if ($d.viewerDir) {
+                $psi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $d.viewerDir 'local'
+                $psi.EnvironmentVariables['TEMP'] = Join-Path $d.viewerDir 'temp'
+                $psi.EnvironmentVariables['TMP'] = Join-Path $d.viewerDir 'temp'
             }
             $p = [Diagnostics.Process]::Start($psi)
-            if ($p.WaitForExit([int]$d.timeoutMs)) { Say "h7a.run exit=$($p.ExitCode)" } else { Say "h7a.run error=still_running pid=$($p.Id)" }
+            if ($p.WaitForExit([int]$d.timeoutMs)) { Say "h7a.run exit=$($p.ExitCode)" }
+            else {
+                # Too long: end it and what it started, so nothing keeps the run folder.
+                & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+                Say "h7a.run error=timeout pid=$($p.Id) stopped=$([int]$p.WaitForExit(5000))"
+            }
         }
         'password-set' {
             $proc = Start-Process -FilePath $d.exe -ArgumentList '--connection-settings' -PassThru
@@ -561,7 +874,7 @@ function Invoke-Inner($d) {
                 }
             }
             if ($main -eq [IntPtr]::Zero) { Say "h7a.password-set error=no_settings_window exited=$([int]$proc.HasExited)"; break }
-            $pw = Get-StoredPassword
+            $pw = Get-StoredPassword $d
             [void][H7aUi]::SendMessageW([H7aUi]::GetDlgItem($main, 105), 0x000C, [IntPtr]::Zero, $pw)
             [void][H7aUi]::SendMessageW([H7aUi]::GetDlgItem($main, 107), 0x000C, [IntPtr]::Zero, $pw)
             $pw = $null
@@ -584,9 +897,10 @@ function Invoke-Inner($d) {
             Say "h7a.password-set password_status_set=$([int]($status -eq $PwSetText)) password_status='$status' message='$msg' window_closed=$([int]$proc.HasExited)"
         }
         'input-target' {
-            $log = Join-Path $OutDir 'input-target.log'
-            $stop = Join-Path $OutDir 'input-target.stop'
-            function TL([string]$s) { Add-Content -LiteralPath $log -Value ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $s) }
+            # Runs until the time is up or input-target-stop deletes the .keep file.
+            $log = Join-Path $d.run 'input-target.log'
+            $keep = Join-Path $d.run 'input-target.keep'
+            function TL([string]$s) { [IO.File]::AppendAllText($log, ("{0} {1}`r`n" -f (Get-Date -Format 'HH:mm:ss.fff'), $s)) }
             $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $f = New-Object System.Windows.Forms.Form
             $f.Text = 'JerisLink H7a test picture'
@@ -613,14 +927,14 @@ function Invoke-Inner($d) {
             $tb.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Return') { TL "target.enter value='$($tb.Text)'" } })
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $t = New-Object System.Windows.Forms.Timer; $t.Interval = 500
-            $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or (Test-Path -LiteralPath $stop)) { $t.Stop(); $f.Close() } })
+            $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or -not [IO.File]::Exists($keep)) { $t.Stop(); $f.Close() } })
             $f.Add_Shown({ $t.Start(); $f.Activate(); TL "target.ready screen=$($scr.Width)x$($scr.Height) session=$((Get-Process -Id $PID).SessionId)" })
             [System.Windows.Forms.Application]::Run($f)
             TL 'target.end'
             Say 'h7a.input-target ended'
         }
         'uac' {
-            $marker = Join-Path $OutDir 'uac-marker.txt'
+            $marker = Join-Path $d.run 'uac-marker.txt'
             # A small window of this process in front, so that the prompt opens on the secure
             # desktop at once (a background request only flashes on the taskbar).
             $f = New-Object System.Windows.Forms.Form
@@ -639,9 +953,17 @@ function Invoke-Inner($d) {
                 $how = "not_approved($code)"
             }
             $f.Close()
-            Say "h7a.uac requester_front=$([int]$front) result=$how marker=$([int](Test-Path -LiteralPath $marker))"
+            Say "h7a.uac requester_front=$([int]$front) result=$how marker=$([int][IO.File]::Exists($marker))"
         }
         'lock' { Say "h7a.lock called=$([int][H7aUi]::LockWorkStation())" }
+        'signout' {
+            # EWX_LOGOFF (0) | EWX_FORCEIFHUNG (0x10): sign out this process's own user. It returns
+            # at once; the sign-out goes on after this result is written.
+            $sess = (Get-Process -Id $PID).SessionId
+            $ok = [H7aUi]::ExitWindowsEx([uint32]0x10, [uint32]2147483648)  # reason: planned, other
+            $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            Write-Result $d "h7a.signout called=$([int]$ok) err=$err session=$sess"
+        }
         'received' {
             # Where JerisLink puts received files: the user's Downloads folder, JerisLink.
             $dl = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
@@ -666,19 +988,20 @@ function Invoke-Inner($d) {
             catch { Say "h7a.tone error='$($_.Exception.Message)'" }
         }
         'viewer-start' {
-            # The user's saved viewer address: kept once, put back by viewer-stop.
-            $key = 'HKCU:\Software\Jeris\Jerislink'
-            $saved = Join-Path $ViewerDir 'saved-address.txt'
-            if (-not (Test-Path -LiteralPath $saved)) {
-                $v = (Get-ItemProperty -Path $key -Name HostIp -ErrorAction SilentlyContinue)
+            # The user's saved viewer address, once: the remote-shell half keeps it, viewer-stop
+            # puts it back.
+            if ($d.save) {
+                $v = (Get-ItemProperty -Path 'HKCU:\Software\Jeris\Jerislink' -Name HostIp -ErrorAction SilentlyContinue)
                 $line = if ($v) { 'present=1 value=' + $v.HostIp } else { 'present=0' }
-                [IO.File]::WriteAllText($saved, $line)
+                [IO.File]::WriteAllText((Join-Path $d.run 'saved-address.txt'), $line)
             }
+            $local = Join-Path $d.run 'local'; $temp = Join-Path $d.run 'temp'
+            foreach ($p in $local, $temp) { [void][IO.Directory]::CreateDirectory($p) }
             $psi = New-Object Diagnostics.ProcessStartInfo $d.exe, "--source-ip $($d.hostIp)"
             $psi.UseShellExecute = $false
-            $psi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $ViewerDir 'local'
-            $psi.EnvironmentVariables['TEMP'] = Join-Path $ViewerDir 'temp'
-            $psi.EnvironmentVariables['TMP'] = Join-Path $ViewerDir 'temp'
+            $psi.EnvironmentVariables['LOCALAPPDATA'] = $local
+            $psi.EnvironmentVariables['TEMP'] = $temp
+            $psi.EnvironmentVariables['TMP'] = $temp
             $p = [Diagnostics.Process]::Start($psi)
             $deadline = (Get-Date).AddSeconds(30); $launch = $null
             while ((Get-Date) -lt $deadline -and -not $launch) {
@@ -694,7 +1017,7 @@ function Invoke-Inner($d) {
             if (-not $w) { Say 'h7a.viewer-connect error=no_launch_screen'; Show-ViewerState $d.exe; break }
             $dlg = $w.Hwnd; $ok = [H7aUi]::GetDlgItem($dlg, 1)
             [void][H7aUi]::SendMessageW([H7aUi]::GetDlgItem($dlg, 1003), 0x000C, [IntPtr]::Zero, [string]$d.hostIp)
-            $pw = Get-StoredPassword
+            $pw = Get-StoredPassword $d
             [void][H7aUi]::SendMessageW([H7aUi]::GetDlgItem($dlg, 1071), 0x000C, [IntPtr]::Zero, $pw)
             $pw = $null
             # "Remember" stays off: the test password must not be saved on this PC.
@@ -764,31 +1087,29 @@ function Invoke-Inner($d) {
             Say "h7a.viewer-input front=$([int]$front) events_sent=$n"
         }
         'viewer-restore' {
-            $saved = Join-Path $ViewerDir 'saved-address.txt'
-            if (-not (Test-Path -LiteralPath $saved)) { Say 'h7a.viewer-stop address=unchanged'; break }
-            $line = [IO.File]::ReadAllText($saved)
             $key = 'HKCU:\Software\Jeris\Jerislink'
-            if ($line -match '^present=1 value=(.*)$') {
+            if ($d.line -match '^present=1 value=([0-9A-Za-z.:\-]*)$') {
                 if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
                 Set-ItemProperty -Path $key -Name HostIp -Value $Matches[1] -Type String
                 Say 'h7a.viewer-stop address=restored'
-            } else {
+            } elseif ($d.line -eq 'present=0') {
                 Remove-ItemProperty -Path $key -Name HostIp -ErrorAction SilentlyContinue
                 Say 'h7a.viewer-stop address=removed (there was none before)'
-            }
-            Remove-Item -LiteralPath $saved -Force
+            } else { Say 'h7a.viewer-stop error=bad_saved_address' }
         }
         default { Say "h7a.in-session error=unknown_inner inner=$($d.inner)" }
     }
 }
 
-# The result goes back to the remote shell through a file. An action that must keep running
-# after it has answered (the viewer) writes it itself, early.
+# The result goes back to the remote shell through a file in the run's folder. An action that
+# must keep running after it has answered (the viewer) writes it itself, early.
 $script:ResultWritten = $false
 function Write-Result($d, [string]$text) {
     if ($script:ResultWritten) { return }
     [IO.File]::WriteAllText("$($d.result).tmp", $text, [Text.Encoding]::UTF8)
-    Move-Item -LiteralPath "$($d.result).tmp" -Destination $d.result -Force
+    # .NET, not the cmdlets: the user may not read the folders above the run folder.
+    if ([IO.File]::Exists($d.result)) { [IO.File]::Delete($d.result) }
+    [IO.File]::Move("$($d.result).tmp", $d.result)
     $script:ResultWritten = $true
 }
 
@@ -803,18 +1124,50 @@ if ($Action -eq 'in-session') {
 Assert-Admin
 Assert-SafeSelf
 
+# The running agent (pid, session, start), the lines it wrote to host.log (agent.identity, its last
+# desktop.gate line, the counters of its last stats line) and the last desktop.gate line of any agent.
+# The gate starts at the user's own desktop ("Default") and logs only a change, so an agent that has
+# only seen that desktop has written no desktop.gate line: gate_since_start=none.
 function Get-Gate {
     if (-not (Test-Path -LiteralPath $HostLog)) { return 'h7a.gate error=no_host_log' }
     $lines = @(Get-Content -LiteralPath $HostLog -Tail 4000)
-    $gate = $lines | Where-Object { $_ -match 'desktop\.gate ' } | Select-Object -Last 1
-    $stats = $lines | Where-Object { $_ -match ' stats size=' } | Select-Object -Last 1
     $agent = Get-CimInstance Win32_Process -Filter "Name='JerisLinkHost.exe'" | Where-Object { $_.CommandLine -match '--agent' } | Select-Object -First 1
+    # host.log times are local, like the process start; 2 s for the agent's first line.
+    $since = if ($agent) { $agent.CreationDate.AddSeconds(-2) } else { [datetime]::MaxValue }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $mine = @($lines | Where-Object {
+        $t = [datetime]::MinValue
+        $_.Length -ge 23 -and [datetime]::TryParseExact($_.Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', $inv, [Globalization.DateTimeStyles]::None, [ref]$t) -and $t -ge $since })
+    $identity = $mine | Where-Object { $_ -match ' agent\.identity ' } | Select-Object -Last 1
+    $gateNow = $mine | Where-Object { $_ -match ' desktop\.gate ' } | Select-Object -Last 1
+    $gate = $lines | Where-Object { $_ -match ' desktop\.gate ' } | Select-Object -Last 1
+    $stats = $mine | Where-Object { $_ -match ' stats size=' } | Select-Object -Last 1
     $kv = @{}
     if ($stats) { foreach ($m in [regex]::Matches($stats, '(\w+)=(\S+)')) { $kv[$m.Groups[1].Value] = $m.Groups[2].Value } }
     $counters = @(foreach ($k in 'input', 'input_fail', 'input_dropped', 'input_err', 'capture_fps', 'sent_fps') {
         "$k=$(if ($kv.ContainsKey($k)) { $kv[$k] } else { '?' })" }) -join ' '
-    $statsAt = if ($stats) { $stats.Substring(0, [Math]::Min(23, $stats.Length)) } else { 'none' }
-    "h7a.gate agent_pid=$(if ($agent) { $agent.ProcessId } else { 'none' }) agent_session=$(if ($agent) { $agent.SessionId } else { '-' }) stats_at='$statsAt' $counters last='$gate'"
+    $statsAt = if ($stats) { $stats.Substring(0, 23) } else { 'none' }
+    $started = if ($agent) { $agent.CreationDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '-' }
+    $id = if ($identity) { $identity.Substring(24) -replace '^agent\.identity ', '' } else { 'none' }
+    "h7a.gate agent_pid=$(if ($agent) { $agent.ProcessId } else { 'none' }) agent_session=$(if ($agent) { $agent.SessionId } else { '-' }) agent_started='$started' identity='$id' gate_since_start='$(if ($gateNow) { $gateNow } else { 'none' })' stats_at='$statsAt' $counters last='$gate'"
+}
+
+function Get-SavedLog {
+    if (-not (Test-Path -LiteralPath $OutDir)) { return $null }
+    Get-ChildItem -LiteralPath $OutDir -Filter 'target-*-input-target.log' -File -Force | Sort-Object Name | Select-Object -Last 1
+}
+
+function Restore-ViewerAddress([string]$Prefix) {
+    if (-not (Test-Path -LiteralPath $SavedAddr)) { Say "$Prefix address=unchanged"; return }
+    $t = (Read-Text $SavedAddr).Trim()
+    $c = Get-Console
+    if (-not $c.User) { Say "$Prefix error=nobody_signed_in address_not_restored"; return }
+    $owner = ''; $line = ''
+    if ($t -match '^sid=(\S+) (.*)$') { $owner = $Matches[1]; $line = $Matches[2] }
+    if ($line -notmatch $SavedRx) { Say "$Prefix error=bad_saved_address"; return }
+    if ($owner -ne (Get-Sid $c.User)) { Say "$Prefix error=console_user_changed address_not_restored"; return }
+    Say (Invoke-InSession -Inner 'viewer-restore' -Data @{ line = $line })
+    Remove-Item -LiteralPath $SavedAddr -Force
 }
 
 switch ($Action) {
@@ -827,36 +1180,49 @@ switch ($Action) {
         $udp = @(Get-NetUDPEndpoint -LocalPort 38402 -ErrorAction SilentlyContinue)
         Say "h7a.status udp38402_in_use=$([int]($udp.Count -gt 0)) owner_pids=$((@($udp | ForEach-Object OwningProcess) | Sort-Object -Unique) -join ',')"
         Say "h7a.status password_stored=$([int](Test-Path -LiteralPath $SecretFile))"
+        Say "h7a.status autologon $(Get-AutologonState)"
+        $runs = if (Test-Path -LiteralPath $RunsDir) { @(Get-ChildItem -LiteralPath $RunsDir -Directory -Force | ForEach-Object Name) } else { @() }
+        $tasks = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TaskName):$($_.State)" })
+        Say "h7a.status runs=$($runs -join ',') tasks=$($tasks -join ',')"
     }
-    'prepare' { $u = Initialize-Root; Say "h7a.prepare root=$Root console_user=$($u.User) sid=$($u.Sid)" }
+    'stage-check' { Say "h7a.stage-check ok dir=$(Split-Path -Parent $Self) items=$script:StageItems" }
+    'prepare' {
+        $u = Initialize-Root
+        Say "h7a.prepare root=$Root console_user=$($u.User) sid=$($u.Sid)"
+        foreach ($d in $Root, $OutDir, $SecretDir, $RunsDir, $FilesDir) {
+            if (Test-Path -LiteralPath $d) { Say "h7a.prepare acl path=$d $(Get-AclText $d)" }
+        }
+    }
     'password-store' {
         if (-not $Password) { throw '-Password is required' }
         [void](Initialize-Root)
         try { Add-Type -AssemblyName System.Security } catch { }  # PowerShell 7 has it already
         $plain = [Text.Encoding]::UTF8.GetBytes($Password)
-        $blob = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'LocalMachine')
+        $prot = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'LocalMachine')
         [Array]::Clear($plain, 0, $plain.Length)
-        [IO.File]::WriteAllBytes($SecretFile, $blob)
+        [IO.File]::WriteAllBytes($SecretFile, $prot)
         Say "h7a.password-store stored=1 chars=$($Password.Length)"
     }
     'password-forget' { Remove-Item -LiteralPath $SecretFile -Force -ErrorAction SilentlyContinue; Say "h7a.password-forget stored=$([int](Test-Path -LiteralPath $SecretFile))" }
     'password-set' {
         $e = if ($Exe) { (Resolve-Path -LiteralPath $Exe).Path } else { $HostExe }
-        $file = Join-Path $OutDir ('password-set-{0}.png' -f (Get-Date -Format 'HHmmss'))
-        Invoke-InSession -Inner 'password-set' -Data @{ exe = $e; file = $file } -Highest -Timeout 90
+        $n = 'password-set-{0}.png' -f (Get-Date -Format 'HHmmss')
+        Say (Invoke-InSession -Inner 'password-set' -Data @{ exe = $e } -Highest -Secret -File $n -Timeout 90)
+        $file = Join-Path $OutDir $n
         $k = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost' -ErrorAction SilentlyContinue
         $set = if ($k -and ($k.PSObject.Properties.Name -contains 'PasswordSet')) { $k.PasswordSet } else { 0 }
         Say "h7a.password-set registry_password_set=$set shot=$(if (Test-Path -LiteralPath $file) { Copy-Result $file $Out } else { 'none' })"
     }
     'shot' {
-        $file = Join-Path $OutDir ('shot-{0}.png' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
-        $r = Invoke-InSession -Inner 'shot' -Data @{ file = $file }
-        Say $r
+        $n = 'shot-{0}.png' -f [guid]::NewGuid().ToString('N').Substring(0, 8)
+        Say (Invoke-InSession -Inner 'shot' -File $n)
+        $file = Join-Path $OutDir $n
         if (Test-Path -LiteralPath $file) { Say "h7a.shot file=$(Copy-Result $file $Out)" }
     }
     'screen-grid' {
-        $file = Join-Path $OutDir ('grid-{0}.txt' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
-        Say (Invoke-InSession -Inner 'screen-grid' -Data @{ file = $file })
+        $n = 'grid-{0}.txt' -f [guid]::NewGuid().ToString('N').Substring(0, 8)
+        Say (Invoke-InSession -Inner 'screen-grid' -File $n)
+        $file = Join-Path $OutDir $n
         if (Test-Path -LiteralPath $file) { Say "h7a.grid $(Read-Text $file)"; Say "h7a.screen-grid file=$(Copy-Result $file $Out)" }
     }
     'grid-diff' {
@@ -879,89 +1245,170 @@ switch ($Action) {
     'clip-set' { if (-not $Text) { throw '-Text is required' }; Say (Invoke-InSession -Inner 'clip-set' -Data @{ text = $Text }) }
     'clip-get' { Say (Invoke-InSession -Inner 'clip-get') }
     'make-file' {
-        [void](Initialize-Root)
+        $u = Initialize-Root
         $n = if ($Name) { $Name } else { 'h7a-test-{0}.txt' -f (Get-Date -Format 'HHmmss') }
-        $f = Join-Path $OutDir $n
+        if ($n -match '[\\/:*?"<>|]' -or $n -match '^\.+$') { throw "-Name must be a plain file name" }
+        if (-not (Test-Path -LiteralPath $FilesDir)) { New-Item -ItemType Directory -Path $FilesDir | Out-Null }
+        Set-DirAcl $FilesDir $u.Sid 'ReadAndExecute'
+        $f = Join-Path $FilesDir $n
+        Remove-Tree $f
         [IO.File]::WriteAllText($f, "JerisLink H7a test file $n $(Get-Date -Format s)`r`n")
         Say "h7a.make-file file=$f bytes=$((Get-Item -LiteralPath $f).Length) sha256=$((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLower())"
     }
     'run' {
         if (-not $Exe) { throw '-Exe is required' }
         $e = (Resolve-Path -LiteralPath $Exe).Path
-        Say (Invoke-InSession -Inner 'run' -Data @{ exe = $e; args = $Arguments; env = @($Env); viewerEnv = [bool]$ViewerEnv; timeoutMs = $TimeoutSec * 1000 } -Highest:$Elevated -Timeout ($TimeoutSec + 15))
-    }
-    'disconnect' {
-        $c = Get-ConsoleUser
-        [IO.File]::WriteAllText($LastDisc, [string]$c.Id)
-        $r = Invoke-AsSystem (Join-Path $env:SystemRoot 'System32\tsdiscon.exe') "$($c.Id)"
-        Start-Sleep -Seconds 3
-        Say "h7a.disconnect session=$($c.Id) user=$($c.User) task_result=$r"
-        Show-Console 'h7a.disconnect now'
-    }
-    'attach' {
-        $id = $SessionId
-        if ($id -lt 0) {
-            if (-not (Test-Path -LiteralPath $LastDisc)) { throw 'no -SessionId and no session left by disconnect' }
-            $id = [int](Read-Text $LastDisc)
+        $vd = ''
+        if ($ViewerEnv) {
+            $vd = Join-Path $RunsDir 'viewer'
+            if (-not (Test-Path -LiteralPath (Join-Path $vd 'local'))) { throw '-ViewerEnv needs the viewer started by viewer-start' }
         }
-        $r = Invoke-AsSystem (Join-Path $env:SystemRoot 'System32\tscon.exe') "$id /dest:console"
-        Start-Sleep -Seconds 3
+        Say (Invoke-InSession -Inner 'run' -Data @{ exe = $e; args = $Arguments; env = @($Env); viewerDir = $vd; timeoutMs = $TimeoutSec * 1000 } -Highest:$Elevated -Timeout ($TimeoutSec + 15))
+    }
+    'signout' {
+        $c = Get-ConsoleUser
+        # The sign-out runs in the user's own session (Microsoft: tsdiscon, tscon and logoff do
+        # not support the console session; ExitWindowsEx signs out the calling process's user).
+        Say (Invoke-InSession -Inner 'signout' -Timeout 30)
+        $deadline = (Get-Date).AddSeconds(120); $now = $null
+        do { Start-Sleep -Seconds 2; $now = Get-Console } while ((Get-Date) -lt $deadline -and ($now.User -or -not $now.LogonUi))
+        $left = @(Get-Sessions | Where-Object { $_.Id -eq $c.Id -and $_.User }).Count -gt 0
+        Say "h7a.signout session=$($c.Id) user=$($c.User) signed_out=$([int](-not $now.User -and $now.LogonUi)) old_session_signed_in=$([int]$left)"
+        Show-Console 'h7a.signout now'
+    }
+    'autologon' {
+        if (-not $User -or -not $PasswordFile) { throw '-User and -PasswordFile are required' }
+        $pf = (Resolve-Path -LiteralPath $PasswordFile).Path
+        $bad = Get-PathProblem $pf ($WriteMask -bor $ReadMask)
+        if (-not $bad) { $bad = Get-PathProblem (Split-Path -Parent $pf) }
+        if ($bad) { throw "refusing to use the password file: $bad. Only SYSTEM and Administrators may read it, and only they may change its folder." }
+        if ($User -match '^([^\\]+)\\([^\\]+)$') { $dom = $Matches[1]; $nm = $Matches[2] } else { $dom = $env:COMPUTERNAME; $nm = $User }
+        $sid = Get-Sid "$dom\$nm"
+        $pw = [string](@([IO.File]::ReadAllLines($pf)) | Select-Object -First 1)
+        $pw = $pw.Trim()
+        if (-not $pw) { throw "the first line of $pf is empty" }
+        Initialize-Lsa
+        $rc = [H7aLsa]::Store('DefaultPassword', $pw)
+        $pw = $null
+        if ($rc -ne 0) { throw "storing the password for the automatic sign-in failed (Windows error $rc)" }
+        Remove-ItemProperty -Path $Winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
+        Set-ItemProperty -Path $Winlogon -Name DefaultUserName -Value $nm -Type String
+        Set-ItemProperty -Path $Winlogon -Name DefaultDomainName -Value $dom -Type String
+        Set-ItemProperty -Path $Winlogon -Name AutoLogonCount -Value 1 -Type DWord
+        Set-ItemProperty -Path $Winlogon -Name AutoAdminLogon -Value '1' -Type String
+        # Cleared again by a task as SYSTEM at that user's next sign-in (autologon-off -AtSignIn).
         $c = Get-Console
-        Say "h7a.attach session=$id task_result=$r on_console=$([int]($c.Id -eq $id))"
-        Show-Console 'h7a.attach now'
+        $armed = "user=$dom\$nm boot=$(Get-BootStamp) session=$($c.Id) console_user=$($c.User)"
+        $a = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Self`" autologon-off -AtSignIn"
+        $tr = New-ScheduledTaskTrigger -AtLogOn -User "$dom\$nm"
+        $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+        Register-ScheduledTask -TaskName $AutoOffTask -Action $a -Trigger $tr -Principal $p -Settings $s -Description $armed -Force | Out-Null
+        Say "h7a.autologon armed $armed sid=$sid"
+        Say "h7a.autologon $(Get-AutologonState)"
+        if ($Restart) {
+            & shutdown.exe /r /t 10 /d p:0:0 /c 'JerisLink H7a test: restart for one automatic sign-in'
+            Say "h7a.autologon restart=1 shutdown_exit=$LASTEXITCODE in_seconds=10"
+        }
+    }
+    'autologon-off' {
+        $by = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ($AtSignIn) {
+            # From the sign-in task: only the automatic sign-in it was armed for clears it (a
+            # sign-in of the same user in another session, such as a remote shell, does not).
+            $t = Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue
+            $w = @{}
+            if ($t -and $t.Description) { foreach ($m in [regex]::Matches($t.Description, '(\w+)=(\S*)')) { $w[$m.Groups[1].Value] = $m.Groups[2].Value } }
+            $deadline = (Get-Date).AddSeconds(90); $ok = $false
+            do {
+                $c = Get-Console
+                $ok = $c.User -and (-not $w.Count -or ($c.User -eq $w['user'] -and
+                    ((Get-BootStamp) -ne $w['boot'] -or [string]$c.Id -ne $w['session'] -or $c.User -ne $w['console_user'])))
+                if (-not $ok) { Start-Sleep -Seconds 3 }
+            } while (-not $ok -and (Get-Date) -lt $deadline)
+            if (-not $ok) {
+                if (Test-Path -LiteralPath $OutDir) { [IO.File]::WriteAllText((Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))), "h7a.autologon-off skipped=not_the_automatic_sign_in by=$by at=$(Get-Date -Format s)") }
+                exit 0
+            }
+        }
+        $lsa = Clear-Autologon
+        $c = Get-Console
+        $line = "h7a.autologon-off lsa_clear=$lsa $(Get-AutologonState) console_user=$(if ($c.User) { $c.User } else { 'none' }) by=$by at=$(Get-Date -Format s)"
+        if (Test-Path -LiteralPath $OutDir) { [IO.File]::WriteAllText((Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))), $line) }
+        # Last: the task may be the one running this.
+        if (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false }
+        Say $line
+        Say "h7a.autologon-off now $(Get-AutologonState)"
     }
     'input-target' {
-        [void](Initialize-Root)
-        $log = Join-Path $OutDir 'input-target.log'
-        Remove-Item -LiteralPath (Join-Path $OutDir 'input-target.stop') -Force -ErrorAction SilentlyContinue
-        Remove-Task 'H7aConsole-target'
-        [IO.File]::WriteAllText($log, '')
-        [void](Invoke-InSession -Inner 'input-target' -Data @{ seconds = $Seconds } -Wait $false -TaskName 'H7aConsole-target' -Minutes ([math]::Ceiling($Seconds / 60) + 2))
+        $t = Invoke-InSession -Inner 'input-target' -Data @{ seconds = $Seconds } -Wait $false -Name 'target' -Marker 'input-target.keep' -Minutes ([math]::Ceiling($Seconds / 60) + 2)
+        $log = Join-Path $t.Run 'input-target.log'
         $deadline = (Get-Date).AddSeconds(20); $ready = $null
-        while ((Get-Date) -lt $deadline -and -not $ready) { Start-Sleep -Milliseconds 500; $ready = Get-Content -LiteralPath $log | Where-Object { $_ -match 'target\.ready' } | Select-Object -First 1 }
+        while ((Get-Date) -lt $deadline -and -not $ready) {
+            Start-Sleep -Milliseconds 500
+            $g = Get-RunFile $log
+            if ($g) { $ready = Get-Content -LiteralPath $g.FullName | Where-Object { $_ -match 'target\.ready' } | Select-Object -First 1 }
+        }
+        if (-not $ready) { Remove-Run 'target' -Save }
         Say "h7a.input-target ready=$([int][bool]$ready) $ready"
     }
     'input-log' {
-        $log = Join-Path $OutDir 'input-target.log'
-        if (-not (Test-Path -LiteralPath $log)) { Say 'h7a.input-log error=no_log'; break }
-        Get-Content -LiteralPath $log | ForEach-Object { Say "h7a.input-log $_" }
+        $g = Get-RunFile (Join-Path $RunsDir 'target\input-target.log')
+        if (-not $g) { $g = Get-SavedLog }
+        if (-not $g) { Say 'h7a.input-log error=no_log'; break }
+        Get-Content -LiteralPath $g.FullName | ForEach-Object { Say "h7a.input-log $_" }
     }
     'received' {
         if (-not $Name) { throw '-Name is required' }
         Say (Invoke-InSession -Inner 'received' -Data @{ name = $Name; delete = [bool]$Delete })
     }
     'input-target-stop' {
-        $log = Join-Path $OutDir 'input-target.log'
-        [IO.File]::WriteAllText((Join-Path $OutDir 'input-target.stop'), 'stop')
-        $deadline = (Get-Date).AddSeconds(10)
-        while ((Get-Date) -lt $deadline -and -not (Get-Content -LiteralPath $log | Where-Object { $_ -match 'target\.end' })) { Start-Sleep -Milliseconds 500 }
-        Remove-Task 'H7aConsole-target'
-        Get-Content -LiteralPath $log | ForEach-Object { Say "h7a.input-target-stop $_" }
+        $run = Join-Path $RunsDir 'target'
+        $ri = Get-Item -LiteralPath $run -Force -ErrorAction SilentlyContinue
+        if ($ri) {
+            if (-not (Test-Link $ri)) { Remove-Item -LiteralPath (Join-Path $run 'input-target.keep') -Force -ErrorAction SilentlyContinue }
+            $deadline = (Get-Date).AddSeconds(10)
+            while ((Get-Date) -lt $deadline) {
+                $g = Get-RunFile (Join-Path $run 'input-target.log')
+                if ($g -and (Select-String -LiteralPath $g.FullName -Pattern 'target\.end' -Quiet)) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            [void](Wait-TaskStopped 'H7aConsole-target' 10)
+            Remove-Run 'target' -Save
+        }
+        $g = Get-SavedLog
+        if (-not $g) { Say 'h7a.input-target-stop error=no_log'; break }
+        Get-Content -LiteralPath $g.FullName | ForEach-Object { Say "h7a.input-target-stop $_" }
+        Say "h7a.input-target-stop file=$($g.FullName)"
     }
     'uac' {
-        Remove-Item -LiteralPath (Join-Path $OutDir 'uac-marker.txt') -Force -ErrorAction SilentlyContinue
-        Remove-Task 'H7aConsole-uac'
-        $t = Invoke-InSession -Inner 'uac' -Wait $false -TaskName 'H7aConsole-uac' -Minutes 30
-        [IO.File]::WriteAllText((Join-Path $Root 'uac-result.txt'), $t.Result)
+        $t = Invoke-InSession -Inner 'uac' -Wait $false -Name 'uac' -Minutes 30
         $deadline = (Get-Date).AddSeconds(20); $c = $null
         do { Start-Sleep -Milliseconds 500; $c = Get-Console } while ((Get-Date) -lt $deadline -and -not $c.Consent)
         Start-Sleep -Seconds 2
         Say "h7a.uac prompt_open=$([int]$c.Consent)"
+        if (-not $c.Consent) {
+            [void](Wait-TaskStopped $t.Task 10)
+            $r = Get-RunFile $t.Result
+            if ($r) { Say (Read-Text $r.FullName).TrimEnd() }
+            Remove-Run 'uac' -Save
+        }
         Say (Get-Gate)
     }
     'uac-dismiss' {
         $c = Get-Console
         foreach ($p in @(Get-Process -Name consent -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $c.Id })) { Stop-Process -Id $p.Id -Force }
-        $rf = Join-Path $Root 'uac-result.txt'
-        $resultFile = if (Test-Path -LiteralPath $rf) { Read-Text $rf } else { '' }
+        $run = Join-Path $RunsDir 'uac'
+        $rf = Join-Path $run 'result.txt'
         $deadline = (Get-Date).AddSeconds(20)
-        while ((Get-Date) -lt $deadline -and $resultFile -and -not (Test-Path -LiteralPath $resultFile)) { Start-Sleep -Milliseconds 500 }
+        while ((Get-Date) -lt $deadline -and (Test-Path -LiteralPath $run) -and -not (Get-RunFile $rf)) { Start-Sleep -Milliseconds 500 }
         Start-Sleep -Seconds 2
         $c = Get-Console
-        Say "h7a.uac-dismiss prompt_open=$([int]$c.Consent) marker=$([int](Test-Path -LiteralPath (Join-Path $OutDir 'uac-marker.txt')))"
-        if ($resultFile -and (Test-Path -LiteralPath $resultFile)) { Say (Read-Text $resultFile).TrimEnd(); Remove-Item -LiteralPath $resultFile -Force }
-        Remove-Task 'H7aConsole-uac'
-        Remove-Item -LiteralPath $rf -Force -ErrorAction SilentlyContinue
+        Say "h7a.uac-dismiss prompt_open=$([int]$c.Consent) marker=$([int](Test-Path -LiteralPath (Join-Path $run 'uac-marker.txt')))"
+        $r = Get-RunFile $rf
+        if ($r) { Say (Read-Text $r.FullName).TrimEnd() }
+        [void](Wait-TaskStopped 'H7aConsole-uac' 10)
+        Remove-Run 'uac' -Save
         Say (Get-Gate)
     }
     'lock' {
@@ -970,45 +1417,48 @@ switch ($Action) {
         Show-Console 'h7a.lock now'
         Say (Get-Gate)
     }
-    'unlock' {
-        $c = Get-ConsoleUser
-        [IO.File]::WriteAllText($LastDisc, [string]$c.Id)
-        $r1 = Invoke-AsSystem (Join-Path $env:SystemRoot 'System32\tsdiscon.exe') "$($c.Id)"
-        Start-Sleep -Seconds 3
-        $r2 = Invoke-AsSystem (Join-Path $env:SystemRoot 'System32\tscon.exe') "$($c.Id) /dest:console"
-        Start-Sleep -Seconds 5
-        $now = Get-Console
-        Say "h7a.unlock session=$($c.Id) disconnect_result=$r1 attach_result=$r2 on_console=$([int]($now.Id -eq $c.Id)) still_locked=$([int]$now.LogonUi)"
-        Show-Console 'h7a.unlock now'
-    }
     'tone' { Say (Invoke-InSession -Inner 'tone' -Data @{ seconds = [math]::Min($Seconds, 30) } -Timeout 60) }
     'gate' { Say (Get-Gate) }
     'viewer-start' {
         if (-not $HostIp) { throw '-HostIp is required' }
         $e = Get-StagedViewer
         if (Get-ViewerProcs $e) { throw "a viewer from $e is already running (viewer-stop first)" }
-        Remove-Task 'H7aConsole-viewer'
         $udp = @(Get-NetUDPEndpoint -LocalPort 38402 -ErrorAction SilentlyContinue)
         if ($udp.Count) {
             $owners = @($udp | ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; "$($_.OwningProcess):$(if ($p) { $p.ProcessName } else { '?' })" }) -join ','
             throw "UDP port 38402 is in use on this PC ($owners): another JerisLink viewer is connected here. Wait until it is free; do not stop it."
         }
+        $save = -not (Test-Path -LiteralPath $SavedAddr)
         # The task stays running with the viewer (up to 4 hours); viewer-stop ends both.
-        Say (Invoke-InSession -Inner 'viewer-start' -Data @{ exe = $e; hostIp = $HostIp } -TaskName 'H7aConsole-viewer' -Minutes 240 -Keep -Timeout 45)
+        Say (Invoke-InSession -Inner 'viewer-start' -Data @{ exe = $e; hostIp = $HostIp; save = $save } -Name 'viewer' -Minutes 240 -Keep -Timeout 45)
+        if ($save) {
+            $g = Get-RunFile (Join-Path $RunsDir 'viewer\saved-address.txt')
+            $ownerFile = Join-Path $RunsDir 'viewer.owner'
+            if ($g -and (Test-Path -LiteralPath $ownerFile)) {
+                $line = (Read-Text $g.FullName).Trim()
+                if ($line -match $SavedRx) {
+                    [IO.File]::WriteAllText($SavedAddr, "sid=$((Read-Text $ownerFile).Trim()) $line")
+                    Say 'h7a.viewer-start address_saved=1'
+                } else { Say 'h7a.viewer-start error=bad_saved_address' }
+                Remove-Item -LiteralPath $g.FullName -Force
+            }
+        }
     }
     'viewer-connect' {
         if (-not $HostIp) { throw '-HostIp is required' }
-        Say (Invoke-InSession -Inner 'viewer-connect' -Data @{ exe = (Get-StagedViewer); hostIp = $HostIp } -Timeout 120)
+        Say (Invoke-InSession -Inner 'viewer-connect' -Data @{ exe = (Get-StagedViewer); hostIp = $HostIp } -Secret -Timeout 120)
     }
     'viewer-state' { Say (Invoke-InSession -Inner 'viewer-state' -Data @{ exe = (Get-StagedViewer) }) }
     'viewer-shot' {
-        $file = Join-Path $OutDir ('viewer-{0}.png' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
-        Say (Invoke-InSession -Inner 'viewer-shot' -Data @{ exe = (Get-StagedViewer); file = $file })
+        $n = 'viewer-{0}.png' -f [guid]::NewGuid().ToString('N').Substring(0, 8)
+        Say (Invoke-InSession -Inner 'viewer-shot' -Data @{ exe = (Get-StagedViewer) } -File $n)
+        $file = Join-Path $OutDir $n
         if (Test-Path -LiteralPath $file) { Say "h7a.viewer-shot file=$(Copy-Result $file $Out)" }
     }
     'viewer-grid' {
-        $file = Join-Path $OutDir ('vgrid-{0}.txt' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
-        Say (Invoke-InSession -Inner 'viewer-grid' -Data @{ exe = (Get-StagedViewer); file = $file; sw = $SourceWidth; sh = $SourceHeight })
+        $n = 'vgrid-{0}.txt' -f [guid]::NewGuid().ToString('N').Substring(0, 8)
+        Say (Invoke-InSession -Inner 'viewer-grid' -Data @{ exe = (Get-StagedViewer); sw = $SourceWidth; sh = $SourceHeight } -File $n)
+        $file = Join-Path $OutDir $n
         if (Test-Path -LiteralPath $file) { Say "h7a.grid $(Read-Text $file)"; Say "h7a.viewer-grid file=$(Copy-Result $file $Out)" }
     }
     'viewer-input' {
@@ -1016,23 +1466,26 @@ switch ($Action) {
     }
     'viewer-stop' {
         $e = Get-StagedViewer
-        Remove-Task 'H7aConsole-viewer'
         foreach ($p in Get-ViewerProcs $e) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Say "h7a.viewer-stop stopped pid=$($p.ProcessId)" }
-        if (Get-Console | Where-Object User) { Say (Invoke-InSession -Inner 'viewer-restore') } else { Say 'h7a.viewer-stop error=nobody_signed_in address_not_restored' }
+        Start-Sleep -Seconds 1
+        Remove-Run 'viewer'
+        Restore-ViewerAddress 'h7a.viewer-stop'
     }
     'cleanup' {
-        foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue)) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
+        if ((Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
+            Say "h7a.cleanup autologon_cleared lsa_clear=$(Clear-Autologon)"
+            Unregister-ScheduledTask -TaskName $AutoOffTask -Confirm:$false
+        }
         $v = Join-Path (Split-Path -Parent $Self) 'Jerislink.exe'
         if (Test-Path -LiteralPath $v) {
             foreach ($p in Get-ViewerProcs $v) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Say "h7a.cleanup stopped_viewer=$($p.ProcessId)" }
-            if ((Test-Path -LiteralPath (Join-Path $ViewerDir 'saved-address.txt')) -and (Get-Console | Where-Object User)) { Say (Invoke-InSession -Inner 'viewer-restore') }
         }
-        Remove-Item -LiteralPath $SecretFile -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $OutDir) {
-            Get-ChildItem -LiteralPath $OutDir -Filter 'result-*' -Force | Remove-Item -Force
-            Remove-Item -LiteralPath (Join-Path $OutDir 'input-target.stop') -Force -ErrorAction SilentlyContinue
-        }
-        Remove-Item -LiteralPath (Join-Path $Root 'uac-result.txt') -Force -ErrorAction SilentlyContinue
-        Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) kept=$Root"
+        Remove-Run 'viewer'
+        if (Test-Path -LiteralPath $SavedAddr) { try { Restore-ViewerAddress 'h7a.cleanup' } catch { Say "h7a.cleanup error='$($_.Exception.Message)' address_not_restored" } }
+        foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue)) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
+        foreach ($d in $RunsDir, $FilesDir, $SecretFile) { Remove-Tree $d }
+        if ($All) { Remove-Tree $Root }
+        Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) runs=$([int](Test-Path -LiteralPath $RunsDir)) root=$([int](Test-Path -LiteralPath $Root))"
+        Say "h7a.cleanup autologon $(Get-AutologonState)"
     }
 }
