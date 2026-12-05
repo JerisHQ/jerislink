@@ -74,7 +74,8 @@
                                 SYSTEM task that clears it again (at u's sign-in; 5 minutes after
                                 the next start in case u is not signed in; and 10 minutes from now
                                 (until=) in case this start goes on, a restart cancelled with
-                                shutdown /a or never made), then the password and
+                                shutdown /a or never made, then every minute until it reads back
+                                cleared), then the password and
                                 AutoAdminLogon=1. A failure at any step, a failed restart
                                 or Ctrl+C included, clears it again at once (and puts back the
                                 user name the sign-in screen showed). Windows signs u in at the next
@@ -196,8 +197,10 @@ $Self = $PSCommandPath
 $Winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $AutoOffTask = 'H7aConsole-autologon-off'
 # The task also clears an automatic sign-in this many minutes after it was armed if the PC has not
-# restarted by then (a restart cancelled with shutdown /a, or never made).
+# restarted by then (a restart cancelled with shutdown /a, or never made), and tries again every
+# $AutoOffRetryMinutes after that until it reads back cleared (the task is removed then).
 $AutoOffMinutes = 10
+$AutoOffRetryMinutes = 1
 # Set before anything else of an automatic sign-in, removed last: what this helper armed.
 $MarkerKey = 'HKLM:\SOFTWARE\JerisLinkH7aTest'
 $MarkerName = 'AutologonArmed'
@@ -1449,19 +1452,33 @@ switch ($Action) {
             Set-ItemProperty -Path $MarkerKey -Name $MarkerName -Value $armed -Type String
             # 2. The task as SYSTEM that clears it: at u's sign-in; 5 minutes after the next start in
             #    case u is not signed in then (wrong password, or the sign-in did not happen); and at
-            #    $until in this start, in case the restart is cancelled (shutdown /a) or never made.
+            #    $until in this start, in case the restart is cancelled (shutdown /a) or never made,
+            #    then again every $AutoOffRetryMinutes with no end. A start can be lost: with
+            #    IgnoreNew, Task Scheduler skips a start while a run of this task is still going (the
+            #    sign-in branch waits up to 90 s), and a clear can fail (error=not_cleared, task and
+            #    marker kept). The repeat gives a fresh run a minute later in both cases, and stops
+            #    only when a run reads it back cleared and removes the task. IgnoreNew stays on
+            #    purpose: two runs at once (Parallel) would clear the same secret and task together,
+            #    and a run already going clears it itself once until= has passed. StartWhenAvailable
+            #    runs a start missed while the PC was off or asleep as soon as it can.
             $a = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Self`" autologon-off -AtSignIn"
             $atLogOn = New-ScheduledTaskTrigger -AtLogOn -User "$dom\$nm"
             $atStart = New-ScheduledTaskTrigger -AtStartup
             $atStart.Delay = 'PT5M'
-            $atUntil = New-ScheduledTaskTrigger -Once -At $until
+            $atUntil = New-ScheduledTaskTrigger -Once -At $until -RepetitionInterval (New-TimeSpan -Minutes $AutoOffRetryMinutes)
             $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-            $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+            $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+                -MultipleInstances IgnoreNew -StartWhenAvailable
             Register-ScheduledTask -TaskName $AutoOffTask -Action $a -Trigger @($atLogOn, $atStart, $atUntil) -Principal $p -Settings $s -Description $armed -Force | Out-Null
             $t = Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue
             if (-not $t) { throw 'the task that clears it again is not registered' }
-            $clearBy = @($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' } | ForEach-Object { $_.StartBoundary })
-            if ($clearBy.Count -ne 1 -or @($t.Triggers).Count -ne 3) { throw 'the task that clears it again does not have its three triggers' }
+            $tt = @($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' })
+            $clearBy = @($tt | ForEach-Object { $_.StartBoundary })
+            $retry = "PT$($AutoOffRetryMinutes)M"
+            if ($clearBy.Count -ne 1 -or @($t.Triggers).Count -ne 3 -or $tt[0].Repetition.Interval -ne $retry -or $tt[0].Repetition.Duration -or
+                [string]$t.Settings.MultipleInstances -ne 'IgnoreNew' -or -not $t.Settings.StartWhenAvailable) {
+                throw 'the task that clears it again does not read back with its three triggers, the repeat after until= and its settings'
+            }
             # 3. Only now the password (LSA secret, not the registry) and the automatic sign-in.
             $rc = [H7aLsa]::StoreBstr('DefaultPassword', $b, $pw.Length)
             if ($rc -ne 0) { throw "storing the password for the automatic sign-in failed (Windows error $rc)" }
@@ -1473,13 +1490,13 @@ switch ($Action) {
             $f = Get-AutologonFacts
             if ($f.auto_admin_logon -ne '1' -or $f.lsa_secret -ne 'present' -or $f.default_password -ne 'absent' -or
                 $f.autologon_count -ne '1' -or -not $f.off_task -or -not $f.marker) { throw "the automatic sign-in did not read back as armed ($(Get-AutologonState))" }
-            Say "h7a.autologon armed $armed sid=$sid password_checked=1 clear_by='$($clearBy[0])'"
+            Say "h7a.autologon armed $armed sid=$sid password_checked=1 clear_by='$($clearBy[0])' retry_every=$retry"
             Say "h7a.autologon $(Get-AutologonState)"
             if ($Restart) {
                 & shutdown.exe /r /t 10 /d p:0:0 /c 'JerisLink H7a test: restart for one automatic sign-in'
                 $se = $LASTEXITCODE
                 if ($se -ne 0) { throw "the restart did not start (shutdown exit $se)" }
-                Say "h7a.autologon restart=1 shutdown_exit=0 in_seconds=10 (if it is cancelled with shutdown /a or does not happen, the task clears it at until=; autologon-off clears it now)"
+                Say "h7a.autologon restart=1 shutdown_exit=0 in_seconds=10 (if it is cancelled with shutdown /a or does not happen, the task clears it at until= and tries again every minute until cleared; autologon-off clears it now)"
             }
             $done = $true
         } finally {
@@ -1506,7 +1523,9 @@ switch ($Action) {
             # Only the automatic sign-in it was armed for clears it at once (a sign-in of the same
             # user in the same start, such as a remote shell, does not); a later start without that
             # sign-in clears it too, since Windows used its one try at that start; and so does
-            # reaching until= in the same start (the restart was cancelled or never made).
+            # reaching until= in the same start (the restart was cancelled or never made), checked
+            # again while this run waits and before it gives up: a run that is still waiting at
+            # until= makes Task Scheduler skip the until= start (IgnoreNew), so it clears it itself.
             $armed = Get-AutologonMarker
             if (-not $armed) { $t = Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue; if ($t) { $armed = $t.Description } }
             if (-not $armed) {
@@ -1518,17 +1537,20 @@ switch ($Action) {
             $until = [datetime]::MinValue
             $hasUntil = $w.ContainsKey('until') -and [datetime]::TryParseExact($w['until'], 'yyyyMMddHHmmss',
                 [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$until)
-            if ((Get-BootStamp) -eq $w['boot'] -and $hasUntil -and (Get-Date).AddSeconds(5) -ge $until) {
+            $pastUntil = { $hasUntil -and (Get-BootStamp) -eq $w['boot'] -and (Get-Date).AddSeconds(5) -ge $until }
+            if (& $pastUntil) {
                 $why = 'no_restart_by_until'
             } else {
-                $deadline = (Get-Date).AddSeconds(90); $ok = $false
+                $deadline = (Get-Date).AddSeconds(90); $ok = $false; $late = $false
                 do {
                     $c = Get-Console
                     $ok = $c.User -and $c.User -eq $w['user'] -and
                         ((Get-BootStamp) -ne $w['boot'] -or [string]$c.Id -ne $w['session'] -or $c.User -ne $w['console_user'])
-                    if (-not $ok) { Start-Sleep -Seconds 3 }
-                } while (-not $ok -and (Get-Date) -lt $deadline)
+                    if (-not $ok) { $late = & $pastUntil }
+                    if (-not $ok -and -not $late) { Start-Sleep -Seconds 3 }
+                } while (-not $ok -and -not $late -and (Get-Date) -lt $deadline)
                 if ($ok) { $why = 'signed_in' }
+                elseif ($late -or (& $pastUntil)) { $why = 'no_restart_by_until' }
                 elseif ((Get-BootStamp) -ne $w['boot']) { $why = 'started_without_the_sign_in' }
                 else {
                     if ($record) { [IO.File]::WriteAllText($record, "h7a.autologon-off skipped=not_the_automatic_sign_in by=$by at=$(Get-Date -Format s)") }
