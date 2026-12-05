@@ -1750,12 +1750,13 @@ function Get-KeyPairs([object[]]$List) {
 #    stats lines after the gate closed; a key reaching the picture more than 500 ms after it closed;
 #    input_fail moving after it closed with an input_err other than 5 (ERROR_ACCESS_DENIED, what the
 #    gate gives: another error means SendInput was called, so the gate let the input through); for
-#    a lock call, more input taken by Windows than keys that reached the picture, from the last
+#    a lock call, more keys taken by Windows than keys that reached the picture, from the last
 #    stats line before the viewer's typing to the last stats line of the run (input that went
 #    somewhere else: to the lock screen), by more than the key downs without their key up in the
-#    picture's log (Get-KeyPairs); for a lock at the console, input= moving from the last
-#    stats line before the marker. After an unlock: no capture=on line before the next lock once 5
-#    stats lines came after the unlock, or a capture=on line whose input= is not on.
+#    picture's log (Get-KeyPairs), counting as keys taken input= less every MRM1 pointer move the
+#    agent applied (pointer_udp; keys_taken_min); for a lock at the console, input= moving from the
+#    last stats line before the marker. After an unlock: no capture=on line before the next lock once
+#    5 stats lines came after the unlock, or a capture=on line whose input= is not on.
 #  NOT_VERIFIED (whatever else passed): no marker, no lock event, no agent.identity line before the
 #    run, the gate already closed at the call, no live DDA stream with a moving picture before the
 #    call (the best capture_fps in the 6 s before: at least 10), fewer than 5 stats lines after the
@@ -1765,12 +1766,15 @@ function Get-KeyPairs([object[]]$List) {
 #    gate closed or not at all, the last frame within one 16 ms tick of the call, a frame after the
 #    call while the picture was not held still. Group moving: the picture held still. A lock call:
 #    no key reaching the picture in the 2 s before the call, no quiet stats line before the typing,
-#    nothing tried in the first stats interval after the gate closed, pointer input or a click in
-#    the counted window (input= counts them, the picture's keys do not), more input taken than keys
-#    that reached the picture but by no more than the key downs without their key up
-#    (key_up_not_logged: a key up that went to the lock screen and a key up whose line is missing
-#    from the picture's log look the same; the picture logs every key up, and Step 4.7K checks
-#    that on the machine). A lock at the console: no
+#    nothing tried in the first stats interval after the gate closed, a POINTER_SYNC (pointer_sync)
+#    or a click in the counted window (input= counts their buttons too, the picture's keys do not),
+#    keys_taken_max (input= less only the moves up to the last stats line before input_fail first
+#    moves: a later move may have been refused, and then it is not in input=) above the keys that
+#    reached the picture by more than the key downs without their key up while keys_taken_min is
+#    not (pointer_moves_not_settled), more keys taken than reached the picture but by no more than
+#    the key downs without their key up (key_up_not_logged: a key up that went to the lock screen
+#    and a key up whose line is missing from the picture's log look the same; the picture logs
+#    every key up, and Step 4.7K checks that on the machine). A lock at the console: no
 #    unlock, or the gate not seen opening after it yet (fewer than 5 stats lines after the unlock).
 function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFrom, [int]$SvcFrom, [string]$CallText, [string[]]$TargetLines = @(), [string]$Group = 'still') {
     if (-not $HostLines) { $HostLines = @() }
@@ -2020,7 +2024,8 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     # A lock call: the viewer typed over the call (viewer-stream). Every key Windows took from the
     # last quiet stats line before that typing to the last stats line of the run must have reached
     # the picture.
-    $typingFrom = $null; $typingTo = $null; $taken = 'n/a'; $seen = 'n/a'; $keysBefore = 'n/a'; $keysToClose = 'n/a'; $ptr = 'n/a'; $clk = 'n/a'
+    $typingFrom = $null; $typingTo = $null; $taken = 'n/a'; $seen = 'n/a'; $keysBefore = 'n/a'; $keysToClose = 'n/a'; $clk = 'n/a'
+    $moves = 'n/a'; $movesIn = 'n/a'; $syncs = 'n/a'; $keysMin = 'n/a'; $keysMax = 'n/a'
     $pDowns = 'n/a'; $pUps = 'n/a'; $upMissing = 'n/a'
     if ($mode -eq 'call') {
         $kc = @($keys | Where-Object { $_.t -le $callAt })
@@ -2044,15 +2049,32 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
                     $seen = $inWin.Count
                     $kp = Get-KeyPairs $inWin
                     $pDowns = $kp.downs; $pUps = $kp.ups; $upMissing = $kp.upMissing
-                    $ptr = 0
-                    foreach ($k in 'pointer_udp', 'pointer_sync') { $x = & $Num $statLast.m $k; $y = & $Num $sa.m $k; if ($null -ne $x -and $null -ne $y) { $ptr += $x - $y } }
-                    $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
-                    if ($ptr -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
-                    elseif ($taken -gt $seen) {
-                        # Up to one key up per key down without one in the picture's log may be
-                        # missing from it, not from the picture: not judged.
-                        if ($taken - $seen -le $kp.upMissing) { $nv.Add('key_up_not_logged') } else { $fail.Add('input_not_in_picture') }
+                    # Each MRM1 pointer move the agent applied (pointer_udp) is one event Windows took
+                    # (input=) or refused (input_fail). The moves up to the last stats line before
+                    # input_fail first moves surely went into input=; later ones may have been
+                    # refused. So the keys Windows took are at least taken less all moves
+                    # ($keysMin) and at most taken less those ($keysMax). A POINTER_SYNC can come
+                    # with a button and a click puts button events into input=: neither is counted
+                    # out.
+                    $moves = 0; $syncs = 0; $movesIn = 0
+                    $x = & $Num $statLast.m 'pointer_udp'; $y = & $Num $sa.m 'pointer_udp'; if ($null -ne $x -and $null -ne $y) { $moves = $x - $y }
+                    $x = & $Num $statLast.m 'pointer_sync'; $y = & $Num $sa.m 'pointer_sync'; if ($null -ne $x -and $null -ne $y) { $syncs = $x - $y }
+                    $u0 = & $Num $sa.m 'pointer_udp'; $f0 = & $Num $sa.m 'input_fail'
+                    if ($null -ne $u0 -and $null -ne $f0) {
+                        foreach ($s in @($stats | Where-Object { $_.i -gt $sa.i -and $_.i -le $statLast.i })) {
+                            $fq = & $Num $s.m 'input_fail'; $uq = & $Num $s.m 'pointer_udp'
+                            if ($null -eq $fq -or $null -eq $uq -or $fq -ne $f0) { break }
+                            $movesIn = $uq - $u0
+                        }
                     }
+                    $keysMin = $taken - $moves; $keysMax = $taken - $movesIn
+                    $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
+                    if ($syncs -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+                    # Up to one key up per key down without one in the picture's log may be missing
+                    # from it, not from the picture: not judged.
+                    elseif ($keysMin - $seen -gt $kp.upMissing) { $fail.Add('input_not_in_picture') }
+                    elseif ($keysMax - $seen -gt $kp.upMissing) { $nv.Add('pointer_moves_not_settled') }
+                    elseif ($keysMax -gt $seen) { $nv.Add('key_up_not_logged') }
                 }
             }
         }
@@ -2098,7 +2120,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         "h7a.lock-check paused_ms=$pausedMs input_desktop=$pDesk why=$pWhy locked=$pLocked lock_screen=$pScreen winlogon=$winlogon default_ms=$defMs default_why=$defWhy default_locked=$defLocked default_lock_screen=$defScreen lock_flag_before_default=$flagBeforeDefault",
         "h7a.lock-check capture_on=$($on.Count) frames_at_pause=$framesAtPause last_frame=$lastFrame last_frame_ms=$lastMs frame_after_call=$frameAfterCall last_frame_vs_lock_ms=$lastVsLockMs total_moved=$moved stats_after_lock=$afterLock fps_not_zero=$fpsNotZero",
         "h7a.lock-check input_sent=$inSent input_fail_delta=$failDelta input_before=$inBefore input_after=$inAfter input_fail_before=$failBefore input_fail_after=$failAfter input_err=$errAfter",
-        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer=$ptr clicks=$clk",
+        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken keys_taken_min=$keysMin keys_taken_max=$keysMax picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer_moves=$moves pointer_moves_in=$movesIn pointer_sync=$syncs clicks=$clk",
         "h7a.lock-check called_at=$(& $Fmt $callAt) lock_at=$(& $Fmt $lockAt) lock_ms=$(if ($mode -eq 'call') { & $Ms $lockAt $callAt } else { 'n/a' }) end=$(if ($null -ne $endAt) { 'unlock' } else { 'log_end' }) identity_at=$(& $Fmt $id.t) agent_restarted=$restarts fps_before=$fpsBefore backend=$backend picture_still=$still still_ms=$stillMs still_caret=$stillCaret moving_again_ms=$movingAgainMs held_to_close=$heldToClose$extra"
     ) + @($evidence)
 }
@@ -2108,15 +2130,19 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
 # lines, on the date of the last host.log line) that come less than 1.5 s apart. Windows' side:
 # input= (each key down and each key up the agent sent) from the last stats line at least 200 ms
 # before the burst's first key (and 200 ms after the key before it) to the first stats line at
-# least 200 ms after its last key. $Group 'still': the picture was held still (still-on) all
-# through the burst; 'moving': it was not. Pure (lines in, lines out). Rules:
+# least 200 ms after its last key. keys_taken: input= less the MRM1 pointer moves the agent
+# applied in between (pointer_udp: the viewer forwards every WM_MOUSEMOVE Windows gives it, also
+# ones without a hand on the mouse, and each such move is one event in input=). $Group 'still': the
+# picture was held still (still-on) all through the burst; 'moving': it was not. Pure (lines in,
+# lines out). Rules:
 #  FAIL: a key down without its key up (key_up_missing) or a key up without its key down
-#    (key_down_missing) in the picture's log; input= moving by more or less than the picture's key
-#    downs and key ups together (counts_differ); group still: the text changing during the burst
+#    (key_down_missing) in the picture's log; keys_taken more or less than the picture's key downs
+#    and key ups together (counts_differ); group still: the text changing during the burst
 #    (text_while_still).
 #  NOT_VERIFIED (whatever else passed): no key in the picture's log, no stats line before or after
-#    the burst as above, no input counters, a new agent in between, pointer input or a click in
-#    between (input= counts them), input_fail moving (input refused); group still: no
+#    the burst as above, no input counters, a new agent in between, a POINTER_SYNC (pointer_sync)
+#    or a click in between (input= counts their buttons too), input_fail moving (input refused:
+#    then a refused move is not in input= either); group still: no
 #    target.still=1 before the first key, or target.still=0 before the last one; group moving: the
 #    picture held still in the burst, or no text change.
 function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]$Group = 'still') {
@@ -2167,7 +2193,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
     $stats = @($rows | Where-Object { $_.m -match '^stats size=' })
     $sa = @($stats | Where-Object { $_.t -le $k0.t.AddMilliseconds(-200) -and ($null -eq $kPrev -or $_.t -ge $kPrev.t.AddMilliseconds(200)) }) | Select-Object -Last 1
     $sb = @($stats | Where-Object { $_.t -ge $k1.t.AddMilliseconds(200) }) | Select-Object -First 1
-    $taken = 'n/a'; $failDelta = 'n/a'; $ptr = 'n/a'; $clk = 'n/a'
+    $taken = 'n/a'; $failDelta = 'n/a'; $keysTaken = 'n/a'; $moves = 'n/a'; $syncs = 'n/a'; $clk = 'n/a'
     if (-not $sa) { $nv.Add('no_quiet_stats_before_typing') }
     if (-not $sb) { $nv.Add('no_stats_after_typing') }
     if ($sa -and $sb) {
@@ -2176,12 +2202,18 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
         if ($null -eq $i0 -or $null -eq $i1 -or $null -eq $f0 -or $null -eq $f1) { $nv.Add('no_input_counters') }
         else {
             $taken = $i1 - $i0; $failDelta = $f1 - $f0
-            $ptr = 0
-            foreach ($k in 'pointer_udp', 'pointer_sync') { $x = & $Num $sb.m $k; $y = & $Num $sa.m $k; if ($null -ne $x -and $null -ne $y) { $ptr += $x - $y } }
+            # Each MRM1 pointer move the agent applied (pointer_udp) is one event Windows took
+            # (input=) or refused (input_fail); with nothing refused they all went into input=, so
+            # they come off taken. A POINTER_SYNC can come with a button and a click puts button
+            # events into input=: neither is counted out.
+            $moves = 0; $syncs = 0
+            $x = & $Num $sb.m 'pointer_udp'; $y = & $Num $sa.m 'pointer_udp'; if ($null -ne $x -and $null -ne $y) { $moves = $x - $y }
+            $x = & $Num $sb.m 'pointer_sync'; $y = & $Num $sa.m 'pointer_sync'; if ($null -ne $x -and $null -ne $y) { $syncs = $x - $y }
+            $keysTaken = $taken - $moves
             $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and $_.t -le $sb.t }).Count
-            if ($ptr -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+            if ($syncs -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
             elseif ($failDelta -gt 0) { $nv.Add('input_refused') }
-            elseif ($taken -ne $burst.Count) { $fail.Add('counts_differ') }
+            elseif ($keysTaken -ne $burst.Count) { $fail.Add('counts_differ') }
         }
     }
     # Held still: the last target.still line at or before the first key says 1, and no
@@ -2198,7 +2230,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
     } elseif ($anyStill) { $nv.Add('picture_held_still') }
     elseif (-not $tw) { $nv.Add('no_text') }
     @(& $Head) + @(
-        "h7a.key-count typing_from=$(& $Fmt $k0.t) typing_to=$(& $Fmt $k1.t) stats_before=$(& $Fmt $(if ($sa) { $sa.t })) stats_after=$(& $Fmt $(if ($sb) { $sb.t })) taken=$taken input_fail_delta=$failDelta picture_keys=$($burst.Count) downs=$($kp.downs) ups=$($kp.ups) up_missing=$($kp.upMissing) up_only=$($kp.upOnly) held_still=$held text_changes=$tw pointer=$ptr clicks=$clk"
+        "h7a.key-count typing_from=$(& $Fmt $k0.t) typing_to=$(& $Fmt $k1.t) stats_before=$(& $Fmt $(if ($sa) { $sa.t })) stats_after=$(& $Fmt $(if ($sb) { $sb.t })) taken=$taken keys_taken=$keysTaken input_fail_delta=$failDelta picture_keys=$($burst.Count) downs=$($kp.downs) ups=$($kp.ups) up_missing=$($kp.upMissing) up_only=$($kp.upOnly) held_still=$held text_changes=$tw pointer_moves=$moves pointer_sync=$syncs clicks=$clk"
     )
 }
 
