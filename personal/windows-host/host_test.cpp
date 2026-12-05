@@ -13,6 +13,9 @@
 // H6: the NACK cache, retransmit budget, ABR (the shared golden trace) and
 // test link (host_netq.hpp), and a simulated link between the host sender
 // and the viewer's own receiver: NACK repair and ABR down and up.
+// H7a: the service's restart policy, the options it refuses, command-line
+// quoting (against CommandLineToArgvW on Windows) and who may change the
+// exe and the folders above it.
 // Nothing here injects input, captures the screen or opens a sound device.
 
 #include "color_convert.hpp"
@@ -22,6 +25,7 @@
 #include "capture_output.hpp" // 2026-11-29: --capture-output and its pin, DXGI error names, reopen backoff
 #include "host_netq.hpp"      // H6: NACK cache, retransmit budget, ABR, test link
 #include "host_auth.hpp"      // H6: kTagBytes, the tag each MR02 datagram carries
+#include "host_service.hpp"   // H7a: the service's restart policy, option refusal, quoting, exe path trust
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -36,6 +40,7 @@
 #include <windows.h>
 #include <mfapi.h>
 #include <objbase.h>
+#include <shellapi.h>  // H7a: CommandLineToArgvW
 #endif
 
 #include <algorithm>
@@ -5632,6 +5637,1213 @@ static void testEncoderLiveBitrate() {
 }
 #endif
 
+// ---- H7a: the service's decisions (host_service.hpp)
+
+static void testServiceExitKind() {
+    using namespace jlh::service;
+    CHECK(exitKind(64) == ExitKind::Config);
+    CHECK(exitKind(77) == ExitKind::Config);
+    CHECK(exitKind(78) == ExitKind::Config);
+    for (uint32_t c : {0u, 1u, 2u, 3u, 63u, 65u, 76u, 79u, 0xC0000005u, 0x4A4C0001u, 0xFFFFFFFFu, 0x40010003u,
+                       0x40010005u, 0xC0010004u})
+        CHECK(exitKind(c) == ExitKind::Crash);
+    // DBG_TERMINATE_PROCESS: Windows ends a signed-out session's processes
+    // with it, but so may anything else. Review of #102 r6 (item 1): not a
+    // sign-out by the code alone; SignOutCheck decides (never exitKind).
+    CHECK(exitKind(0x40010004u) == ExitKind::MaybeSignOut);
+    CHECK(exitKind(1073807364u) == ExitKind::MaybeSignOut);
+    for (uint32_t c : {0u, 1u, 2u, 64u, 77u, 78u, 0xC0000005u, 0x40010004u, 0xFFFFFFFFu}) {
+        CHECK(exitKind(c) != ExitKind::SessionEnd);
+        CHECK(exitKind(c) != ExitKind::IdentityChanged);
+    }
+    CHECK(std::string(exitKindName(ExitKind::Config)) == "config");
+    CHECK(std::string(exitKindName(ExitKind::Crash)) == "crash");
+    CHECK(std::string(exitKindName(ExitKind::MaybeSignOut)) == "pending");
+    CHECK(std::string(exitKindName(ExitKind::SessionEnd)) == "session_end");
+    CHECK(std::string(exitKindName(ExitKind::IdentityChanged)) == "identity_changed");
+}
+
+static void testServiceSupervisor() {
+    using jlh::service::Supervisor;
+    {
+        // A crash backs off 1, 2, 4 ... and stays at 60 s.
+        Supervisor s;
+        const uint64_t want[] = {1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000};
+        for (uint64_t w : want) CHECK(s.exited(2, 0) == w);
+        CHECK(s.crashes() == 9);
+    }
+    {
+        // A settings exit waits 30 s and leaves the crash backoff alone.
+        Supervisor s;
+        CHECK(s.exited(78, 0) == 30000);
+        CHECK(s.exited(64, 0) == 30000);
+        CHECK(s.exited(77, 0) == 30000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(1, 0) == 1000);
+        CHECK(s.exited(1, 0) == 2000);
+        CHECK(s.exited(78, 0) == 30000);
+        CHECK(s.crashes() == 2);
+        CHECK(s.exited(1, 0) == 4000);
+    }
+    {
+        // An agent that ran 60 s resets the backoff; 59.999 s does not.
+        Supervisor s;
+        s.exited(1, 0);
+        s.exited(1, 0);
+        CHECK(s.exited(1, 59999) == 4000);
+        CHECK(s.exited(1, 60000) == 1000);
+        CHECK(s.exited(1, 0) == 2000);
+        CHECK(s.exited(78, 60000) == 30000);
+        CHECK(s.crashes() == 0);
+    }
+    {
+        // A new session or user starts the next agent with a fresh backoff.
+        Supervisor s;
+        for (int i = 0; i < 5; ++i) s.exited(2, 0);
+        s.sessionChanged();
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(2, 0) == 1000);
+    }
+    {
+        // An exit with 0x40010004: the 10 s SignOutCheck waits for proof,
+        // and the backoff waits for its decision (not counted yet).
+        Supervisor s;
+        CHECK(s.exited(0x40010004u, 82047) == 10000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(2, 0) == 1000);
+    }
+    {
+        // Proof of a sign-out leaves an earlier crash backoff where it was
+        // (nothing more is called).
+        Supervisor s;
+        s.exited(2, 0);
+        s.exited(2, 0);
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.crashes() == 2);
+        CHECK(s.exited(2, 0) == 4000);
+        // An agent that ran 60 s before such an exit still resets it.
+        CHECK(s.exited(0x40010004u, 60000) == 10000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(2, 0) == 1000);
+    }
+    {
+        // Review of #102 r6 (item 1): no proof by the deadline: a crash,
+        // counted and backed off like any other (1, 2, 4 ... 60 s).
+        Supervisor s;
+        const uint64_t want[] = {1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000};
+        for (uint64_t w : want) {
+            CHECK(s.exited(0x40010004u, 0) == 10000);
+            CHECK(s.notSignedOut() == w);
+        }
+        CHECK(s.crashes() == 8);
+        // ... and it shares the backoff with the other crashes.
+        CHECK(s.exited(0xC0000005u, 0) == 60000);
+        s.sessionChanged();
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.notSignedOut() == 1000);
+        CHECK(s.exited(2, 0) == 2000);
+        // An agent that ran 60 s, then such an exit without proof: from 1 s.
+        CHECK(s.exited(0x40010004u, 60000) == 10000);
+        CHECK(s.notSignedOut() == 1000);
+    }
+}
+
+static void testServiceLogExit() {
+    using jlh::service::Supervisor;
+    Supervisor s;
+    // A crash is always logged.
+    CHECK(s.logExit(2, 0));
+    CHECK(s.logExit(2, 1));
+    // A settings exit: once, then again only every 10 minutes.
+    CHECK(s.logExit(78, 1000));
+    CHECK(!s.logExit(78, 31000));
+    CHECK(!s.logExit(78, 600999));
+    CHECK(s.logExit(78, 601000));
+    CHECK(!s.logExit(78, 631000));
+    // Another settings code is logged at once, and so is the first again.
+    CHECK(s.logExit(64, 632000));
+    CHECK(s.logExit(78, 633000));
+    // A crash between two settings exits: the next one is logged.
+    CHECK(s.logExit(0xC0000005u, 634000));
+    CHECK(s.logExit(78, 635000));
+    CHECK(!s.logExit(78, 636000));
+    // An exit with 0x40010004 (a sign-out or not, decided later) is always
+    // logged, and counts as a break like a crash.
+    CHECK(s.logExit(0x40010004u, 637000));
+    CHECK(s.logExit(0x40010004u, 637001));
+    CHECK(s.logExit(78, 638000));
+    CHECK(!s.logExit(78, 639000));
+}
+
+static void testServiceSessionKey() {
+    using namespace jlh::service;
+    CHECK(!runnable(SessionKey{}));
+    CHECK(!runnable(SessionKey{kNoSession, 0}));
+    CHECK(!runnable(SessionKey{0, 0}));
+    CHECK(!runnable(SessionKey{0, 7}));
+    CHECK(runnable(SessionKey{1, 0}));   // the sign-in screen: an agent, with no user
+    CHECK(runnable(SessionKey{2, 7}));
+    CHECK((SessionKey{1, 5} == SessionKey{1, 5}));
+    CHECK((SessionKey{1, 5} != SessionKey{1, 6}));   // another user (or logon) in the same session
+    CHECK((SessionKey{1, 5} != SessionKey{2, 5}));
+    CHECK((SessionKey{1, 0} != SessionKey{1, 5}));   // a logon at the sign-in screen
+}
+
+// Review of #102 r6 (items 1 and 2) and r7 (items 1 and 2): an exit with
+// 0x40010004 is a sign-out only with proof that happened within 10 s (a
+// logoff of that session heard after the agent started, or that session
+// now with nobody, as Windows says); another logon in that session is an
+// identity change, logged apart; else a crash at the deadline. After
+// either, the logon that ended gets no agent again, and its session none
+// for a user the service could not read until that session shows nobody,
+// as Windows says, or a new logon.
+static void testServiceSignOutCheck() {
+    using namespace jlh::service;
+    using O = SignOutCheck::Outcome;
+    using W = SignOutCheck::Why;
+    using H = SignOutCheck::Hold;
+    const SessionKey user{1, 0x3E7A1};      // the user's logon in session 1
+    const SessionKey none1{1, 0};           // session 1, no user read
+    const SessionKey gone{kNoSession, 0};   // no console session
+    const SessionKey none2{2, 0};           // the new sign-in screen
+    CHECK(SignOutCheck::kWaitMs == 10000);
+    {
+        // Nothing to decide: none, and nothing held.
+        SignOutCheck c;
+        CHECK(c.step(user, false, 1000) == O::none);
+        CHECK(c.hold(user, false) == H::none);
+        CHECK(!c.pending());
+    }
+    {
+        // Step 3.4 as a test host logged it: the agent (started at 5000)
+        // ends at 82000; the logoff comes 1 s later while the user's token
+        // can still be read; the console then has no session, then session
+        // 2 with nobody signed in.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.pending());
+        CHECK(c.deadline() == 92000);
+        CHECK(c.step(user, false, 82000) == O::pending);
+        CHECK(c.hold(user, false) == H::pending);
+        CHECK(c.hold(none2, true) == H::pending);   // nothing starts while it waits
+        CHECK(c.step(user, false, 82900) == O::pending);
+        c.logoff(1, 83010);
+        CHECK(c.step(user, false, 83011) == O::signedOut);
+        CHECK(c.why() == W::logoff);
+        CHECK(c.waitedMs() == 1010);   // up to the logoff, not to the step
+        CHECK(!c.pending());
+        // Decided once.
+        CHECK(c.step(user, false, 83012) == O::none);
+        CHECK(c.step(user, false, 99000) == O::none);
+        // The logon that ended: never again, also past the deadline.
+        CHECK(c.hold(user, false) == H::signed_out);
+        // Session 1 with a user the service could not read: not a new user.
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        // Session 1 with nobody, as Windows says: the sign-in screen.
+        CHECK(c.hold(none1, true) == H::none);
+        // Another user in session 1.
+        CHECK(c.hold(SessionKey{1, 0x3E7B2}, false) == H::none);
+        // The console leaves session 1: the logon that ended is held
+        // anywhere, and session 1 stays held (r7 item 2) ...
+        CHECK(c.step(gone, false, 84000) == O::none);
+        CHECK(c.step(none2, true, 85000) == O::none);
+        CHECK(c.hold(none2, true) == H::none);
+        CHECK(c.hold(none2, false) == H::none);
+        CHECK(c.hold(SessionKey{2, 0x3E7A1}, false) == H::signed_out);
+        CHECK(c.step(none1, false, 86000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        // ... until it shows nobody there, as Windows says.
+        CHECK(c.step(none1, true, 87000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // The logoff came before the service saw the exit: it counts.
+        SignOutCheck c;
+        c.logoff(1, 81990);
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 82000) == O::signedOut);
+        CHECK(c.why() == W::logoff);
+        CHECK(c.waitedMs() == 0);
+    }
+    {
+        // A logoff of an earlier session 1, heard before this agent started,
+        // and a logoff of another session: no proof. 10 s later, a crash,
+        // and nothing held: the agent starts again for the same user.
+        SignOutCheck c;
+        c.logoff(1, 4999);
+        c.logoff(2, 82500);
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 82000) == O::pending);
+        CHECK(c.step(user, false, 91999) == O::pending);
+        CHECK(c.step(user, false, 92000) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.waitedMs() == 10000);
+        CHECK(c.step(user, false, 92001) == O::none);
+        CHECK(c.hold(user, false) == H::none);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // Review of #102 r7 (item 1): judged by when the proof happened,
+        // not by when step() runs. A logoff heard at the deadline is no
+        // proof, even when step() first runs after it: a crash, nothing
+        // held ...
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 85000) == O::pending);
+        c.logoff(1, 92000);
+        CHECK(c.step(user, false, 92001) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.waitedMs() == 10001);
+        CHECK(c.hold(user, false) == H::none);
+        // ... and one heard just before it is, even when step() first runs
+        // long after: waited up to the logoff, below 10 s.
+        SignOutCheck d;
+        d.begin(user, 5000, 82000);
+        CHECK(d.step(user, false, 85000) == O::pending);
+        d.logoff(1, 91999);
+        CHECK(d.step(user, false, 95000) == O::signedOut);
+        CHECK(d.why() == W::logoff);
+        CHECK(d.waitedMs() == 9999);
+    }
+    {
+        // Review of #102 r7 (item 1): what the console shows happened, as
+        // far as the service can tell, when step() saw it: at the deadline
+        // that is too late (a crash), just before it in time.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(none1, true, 92000) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.hold(none1, false) == H::none);
+        SignOutCheck d;
+        d.begin(user, 5000, 82000);
+        CHECK(d.step(none1, true, 91999) == O::signedOut);
+        CHECK(d.why() == W::no_user);
+        CHECK(d.waitedMs() == 9999);
+        SignOutCheck e;
+        e.begin(user, 5000, 82000);
+        CHECK(e.step(SessionKey{1, 0x3E7B2}, false, 92000) == O::notSignedOut);
+    }
+    {
+        // Review of #102 r8: a console query that begins before the
+        // deadline (92000) and returns after it gives its answer too late,
+        // timed when it returned (seeConsole): not_confirmed, a crash, for
+        // nobody signed in as for another logon. One that returns in time
+        // is a proof.
+        uint64_t t = 91990;
+        auto clock = [&] { return t; };
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        const ConsoleSeen late = seeConsole(
+            [&](bool& nu) {
+                t = 92010;
+                nu = true;
+                return none1;
+            },
+            clock);
+        CHECK(late.atMs == 92010);
+        CHECK(c.step(late) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.waitedMs() == 10010);
+        t = 91990;
+        SignOutCheck d;
+        d.begin(user, 5000, 82000);
+        const ConsoleSeen other = seeConsole(
+            [&](bool& nu) {
+                t = 92010;
+                nu = false;
+                return SessionKey{1, 0x3E7B2};
+            },
+            clock);
+        CHECK(d.step(other) == O::notSignedOut);
+        CHECK(d.why() == W::not_confirmed);
+        t = 91990;
+        SignOutCheck e;
+        e.begin(user, 5000, 82000);
+        const ConsoleSeen inTime = seeConsole(
+            [&](bool& nu) {
+                t = 91999;
+                nu = true;
+                return none1;
+            },
+            clock);
+        CHECK(e.step(inTime) == O::signedOut);
+        CHECK(e.why() == W::no_user);
+        CHECK(e.waitedMs() == 9999);
+    }
+    {
+        // A logoff exactly when the agent started counts (heard after it
+        // started, to the millisecond).
+        SignOutCheck c;
+        c.logoff(1, 5000);
+        c.begin(user, 5000, 6000);
+        CHECK(c.step(user, false, 6000) == O::signedOut);
+    }
+    {
+        // Review of #102 r7 (item 1): another user's logon now in session 1
+        // is an identity change, not a sign-out (it does not say why the
+        // agent ended). The old logon still gets no agent again; the new
+        // one may start, and as a new logon it frees session 1.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 83000) == O::identityChanged);
+        CHECK(c.why() == W::new_logon);
+        CHECK(c.waitedMs() == 1000);
+        CHECK(c.hold(SessionKey{1, 0x3E7B2}, false) == H::none);
+        CHECK(c.hold(user, false) == H::signed_out);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // Nobody signed in to session 1, as Windows says: proof (no_user).
+        // A token that could not be read for another reason is not.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(none1, false, 82500) == O::pending);
+        CHECK(c.hold(none1, false) == H::pending);
+        CHECK(c.step(none1, true, 83000) == O::signedOut);
+        CHECK(c.why() == W::no_user);
+        CHECK(c.waitedMs() == 1000);
+        CHECK(c.hold(none1, true) == H::none);
+        // Nobody there, as Windows says, is what frees session 1 (r7 item
+        // 2): a user it cannot read there later is a new one.
+        CHECK(c.hold(none1, false) == H::none);
+        CHECK(c.hold(user, false) == H::signed_out);
+    }
+    {
+        // The console in another session (a user switch, a remote session):
+        // no proof, whoever is there.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(none2, true, 83000) == O::pending);
+        CHECK(c.step(SessionKey{2, 0x3E7B2}, false, 84000) == O::pending);
+        CHECK(c.step(gone, false, 85000) == O::pending);
+        CHECK(c.step(SessionKey{2, 0x3E7B2}, false, 92000) == O::notSignedOut);
+        CHECK(c.hold(SessionKey{2, 0x3E7B2}, false) == H::none);
+        CHECK(c.hold(user, false) == H::none);
+    }
+    {
+        // An agent that ran for nobody (the sign-in screen): only a logoff
+        // proves it; nobody or another user in that session does not.
+        SignOutCheck c;
+        c.begin(none1, 5000, 82000);
+        CHECK(c.step(none1, true, 83000) == O::pending);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 84000) == O::pending);
+        c.logoff(1, 85000);
+        CHECK(c.step(none1, false, 85001) == O::signedOut);
+        CHECK(c.why() == W::logoff);
+        // No logon ended; session 1 with nobody as Windows says may start,
+        // with a user the service cannot read not (held).
+        CHECK(c.hold(none1, true) == H::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+    }
+    {
+        // Review of #102 r7 (item 2): decided while the console is away
+        // from session 1 (no session, then the sign-in screen in session
+        // 2). Back in session 1 with a token the service cannot read, as
+        // often as it comes back: still held. The logon that ended does not
+        // free it, nobody in session 2 does not; nobody there, as Windows
+        // says, does.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        c.logoff(1, 83000);
+        CHECK(c.step(gone, false, 83001) == O::signedOut);
+        CHECK(c.hold(user, false) == H::signed_out);
+        CHECK(c.step(none2, true, 84000) == O::none);
+        CHECK(c.hold(none2, true) == H::none);
+        CHECK(c.step(none1, false, 85000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(gone, false, 86000) == O::none);
+        CHECK(c.step(none1, false, 87000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(user, false, 88000) == O::none);
+        CHECK(c.hold(user, false) == H::signed_out);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(none1, true, 89000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // ... and a new logon in session 1 frees it too.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        c.logoff(1, 83000);
+        CHECK(c.step(none2, true, 83001) == O::signedOut);
+        CHECK(c.step(none1, false, 85000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(SessionKey{2, 0x3E7B2}, false, 86000) == O::none);   // in session 2: not
+        CHECK(c.step(none1, false, 87000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 88000) == O::none);
+        CHECK(c.step(none1, false, 89000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // A second exit after a sign-out: a logoff from before the new
+        // agent started is no proof for it.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        c.logoff(1, 83000);
+        CHECK(c.step(none1, true, 83001) == O::signedOut);
+        c.begin(none1, 84000, 90000);   // the sign-in-screen agent, started in session 1
+        CHECK(c.step(none1, true, 90000) == O::pending);
+        CHECK(c.step(none1, true, 100000) == O::notSignedOut);
+        // The first sign-out's hold stays.
+        CHECK(c.hold(user, false) == H::signed_out);
+    }
+    {
+        // The logoffs kept are bounded; the newest count.
+        SignOutCheck c;
+        for (uint32_t i = 0; i < 40; ++i) c.logoff(100 + i, 1000 + i);
+        c.logoff(1, 83000);
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 83001) == O::signedOut);
+        SignOutCheck d;
+        d.logoff(1, 83000);
+        for (uint32_t i = 0; i < SignOutCheck::kKeepLogoffs; ++i) d.logoff(100 + i, 84000 + i);
+        d.begin(user, 5000, 82000);
+        CHECK(d.step(user, false, 85000) == O::pending);   // pushed out
+    }
+    CHECK(std::string(signOutWhyName(W::logoff)) == "logoff");
+    CHECK(std::string(signOutWhyName(W::new_logon)) == "new_logon");
+    CHECK(std::string(signOutWhyName(W::no_user)) == "no_user");
+    CHECK(std::string(signOutWhyName(W::not_confirmed)) == "not_confirmed");
+    CHECK(std::string(signOutHoldName(H::signed_out)) == "signed_out");
+    CHECK(std::string(signOutHoldName(H::user_unknown)) == "user_unknown");
+    CHECK(std::string(signOutHoldName(H::pending)) == "pending");
+}
+
+static void testServiceOptionRefusal() {
+    using jlh::service::serviceOptionRefusal;
+    CHECK(!serviceOptionRefusal({}));
+    CHECK(!serviceOptionRefusal({"--bind", "100.64.0.1", "--fps", "60", "--log", "C:\\x\\host.log", "--no-audio"}));
+    CHECK(!serviceOptionRefusal({"--capture", "dda", "--capture-output", "0", "--nack", "off"}));
+    const char* refused[] = {"--probe",       "--connection-settings", "--audio-probe",
+                             "--video-bench", "--snapshot",            "--seconds",
+                             "--send-to",     "--send-to-too-many",    "--install-send-to",
+                             "--service",     "--agent",               "--audio-probe-keepalive-fault",
+                             "--check-service-path", "--check-service-folder"};
+    for (const char* r : refused) {
+        const auto why = serviceOptionRefusal({"--fps", "30", r, "1"});
+        CHECK(why && why->find(r) == 0);
+    }
+    CHECK(!serviceOptionRefusal({"--probes"}));   // exact names only; the host's parser refuses the rest
+}
+
+// Review of #102 (item 4): the agent shows and drives only the user's own
+// desktop; the UAC prompt, lock and sign-in screens ("Winlogon"), a screen
+// saver and a desktop it cannot name are not.
+static void testServiceNormalDesktop() {
+    using jlh::service::normalDesktop;
+    CHECK(normalDesktop(L"Default"));
+    CHECK(normalDesktop(L"default"));
+    CHECK(normalDesktop(L"DEFAULT"));
+    CHECK(!normalDesktop(L"Winlogon"));
+    CHECK(!normalDesktop(L"Screen-saver"));
+    CHECK(!normalDesktop(L"Disconnect"));
+    CHECK(!normalDesktop(L""));
+    CHECK(!normalDesktop(L"Default2"));
+    CHECK(!normalDesktop(L"Defaul"));
+}
+
+// Lock screen on Windows 11: after the lock, the input desktop is
+// "Default" again (it shows the lock screen) while the session stays
+// locked. Review of #102 r2: the gate (LockGate) fails closed. Driven here
+// as desktop_gate_win.hpp drives it: open() asks the session when askDue()
+// says so, then check() with the input desktop's name; a session event
+// goes to event(), and the session is asked again after any but a lock.
+static void testServiceGateLock() {
+    using namespace jlh::service;
+    CHECK(sessionLockFromFlags(0) == SessionLock::locked);     // WTS_SESSIONSTATE_LOCK
+    CHECK(sessionLockFromFlags(1) == SessionLock::unlocked);   // WTS_SESSIONSTATE_UNLOCK
+    CHECK(sessionLockFromFlags(-1) == SessionLock::unknown);   // WTS_SESSIONSTATE_UNKNOWN
+    CHECK(sessionLockFromFlags(2) == SessionLock::unknown);
+    CHECK(std::string(sessionLockName(SessionLock::locked)) == "1");
+    CHECK(std::string(sessionLockName(SessionLock::unlocked)) == "0");
+    CHECK(std::string(sessionLockName(SessionLock::unknown)) == "unknown");
+    CHECK(kWtsSessionLock == 7 && kWtsSessionUnlock == 8);
+
+    CHECK(std::string(gateWhyName(GateWhy::open)) == "open");
+    CHECK(std::string(gateWhyName(GateWhy::events_pending)) == "events_pending");
+    CHECK(std::string(gateWhyName(GateWhy::events_off)) == "events_off");
+    CHECK(std::string(gateWhyName(GateWhy::lock_event)) == "lock_event");
+    CHECK(std::string(gateWhyName(GateWhy::not_asked)) == "not_asked");
+    CHECK(std::string(gateWhyName(GateWhy::locked)) == "locked");
+    CHECK(std::string(gateWhyName(GateWhy::unknown)) == "unknown");
+    CHECK(std::string(gateWhyName(GateWhy::desktop)) == "desktop");
+    CHECK(std::string(gateWhyName(GateWhy::settle)) == "settle");
+    CHECK(std::string(gateWhyName(GateWhy::lock_screen)) == "lock_screen");
+    CHECK(std::string(gateWhyName(GateWhy::lock_screen_unknown)) == "lock_screen_unknown");
+    CHECK(std::string(lockScreenName(LockScreen::shown)) == "1");
+    CHECK(std::string(lockScreenName(LockScreen::absent)) == "0");
+    CHECK(std::string(lockScreenName(LockScreen::unknown)) == "unknown");
+    // The lock screen of a session: LogonUI.exe in that session, any case.
+    CHECK(lockScreenProcess(3, L"LogonUI.exe", 3));
+    CHECK(lockScreenProcess(3, L"LOGONUI.EXE", 3));
+    CHECK(lockScreenProcess(3, L"logonui.exe", 3));
+    CHECK(!lockScreenProcess(2, L"LogonUI.exe", 3));  // another session's
+    CHECK(!lockScreenProcess(3, L"LogonUI.ex", 3));
+    CHECK(!lockScreenProcess(3, L"LogonUI.exe2", 3));
+    CHECK(!lockScreenProcess(3, L"xLogonUI.exe", 3));
+    CHECK(!lockScreenProcess(3, L"consent.exe", 3));  // the UAC prompt
+    CHECK(!lockScreenProcess(3, L"LockApp.exe", 3));
+    CHECK(!lockScreenProcess(3, L"", 3));
+    CHECK(!lockScreenProcess(3, nullptr, 3));
+
+    // A gate as the agent has it once the lock watch is registered and the
+    // session said unlocked, on the user's own desktop.
+    auto opened = [](LockGate& g, uint64_t now) {
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, now);
+        return g.check(L"Default", now);
+    };
+
+    // The table: only unlocked on "Default" opens it.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        CHECK(g.shown() == SessionLock::unlocked);
+        CHECK(g.closings() == 0);
+        g.answer(SessionLock::locked, LockScreen::absent, 10);  // the lock screen on "Default"
+        CHECK(g.check(L"Default", 10) == GateWhy::locked);
+        g.answer(SessionLock::unknown, LockScreen::absent, 20);  // the session could not be asked
+        CHECK(g.check(L"Default", 20) == GateWhy::unknown);
+        CHECK(g.shown() == SessionLock::unknown);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 30);
+        CHECK(g.check(L"Default", 30) == GateWhy::open);
+        CHECK(g.check(L"Winlogon", 40) == GateWhy::desktop);  // UAC prompt, sign-in screen
+        CHECK(g.check(L"", 50) == GateWhy::desktop);          // could not be named
+        CHECK(g.check(L"Screen-saver", 60) == GateWhy::desktop);
+        CHECK(g.check(L"default", 70) == GateWhy::settle);
+        CHECK(g.check(L"default", 1069) == GateWhy::settle);
+        CHECK(g.check(L"default", 1070) == GateWhy::open);
+    }
+
+    // Registering fails (no WM_WTSSESSION_CHANGE): closed before the watch
+    // is registered whatever the session says, and closed for good once it
+    // failed, after an unlock event and an unlocked answer too.
+    {
+        LockGate g;
+        CHECK(g.check(L"Default", 0) == GateWhy::events_pending);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(g.check(L"Default", 5000) == GateWhy::events_pending);
+        g.eventsOff();
+        CHECK(g.check(L"Default", 5000) == GateWhy::events_off);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 5100);
+        CHECK(g.check(L"Default", 60000) == GateWhy::events_off);
+        g.eventsOn();  // too late: stays off
+        g.answer(SessionLock::unlocked, LockScreen::absent, 60000);
+        CHECK(g.check(L"Default", 60000) == GateWhy::events_off);
+    }
+    // The watch's message loop ends: closed at once, and the count moves.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c = g.closings();
+        g.eventsOff();
+        CHECK(g.closings() > c);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 100);
+        CHECK(g.check(L"Default", 100) == GateWhy::events_off);
+    }
+    // An answer from before the watch was registered does not count.
+    {
+        LockGate g;
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        g.eventsOn();
+        CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
+        CHECK(g.shown() == SessionLock::unknown);
+        CHECK(g.askDue(false, 0));
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+    }
+
+    // When the session is asked again: never asked, any event since the
+    // answer, a change of the input desktop, an answer kLockAskMs old.
+    {
+        LockGate g;
+        CHECK(g.askDue(false, 0));
+        CHECK(opened(g, 1000) == GateWhy::open);
+        CHECK(!g.askDue(false, 1000));
+        CHECK(!g.askDue(false, 1000 + kLockAskMs - 1));
+        CHECK(g.askDue(false, 1000 + kLockAskMs));
+        CHECK(g.askDue(true, 1001));
+        g.event(5);  // WTS_SESSION_LOGON, any event
+        CHECK(g.askDue(false, 1001));
+    }
+
+    // Notice late, the query behind: the sequence seen on a Windows 11 test
+    // host (locked, "Winlogon" for about 0.6 s, "Default" again while
+    // locked), with the lock event 1.5 s after the switch and the session
+    // still answering "unlocked" all the while.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c0 = g.closings();
+        CHECK(g.askDue(true, 1000));
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1000);  // the query behind
+        CHECK(g.check(L"Winlogon", 1000) == GateWhy::desktop);
+        CHECK(g.closings() == c0 + 1);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1600);
+        CHECK(g.check(L"Default", 1600) == GateWhy::settle);  // the lock screen, on "Default"
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2000);
+        CHECK(g.check(L"Default", 2000) == GateWhy::settle);
+        CHECK(g.check(L"Default", 2499) == GateWhy::settle);
+        g.event(kWtsSessionLock);  // 2.5 s: the lock event, 1.5 s late
+        CHECK(g.closings() > c0 + 1);
+        CHECK(g.shown() == SessionLock::locked);
+        CHECK(g.check(L"Default", 2500) == GateWhy::lock_event);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2600);  // still behind: does not open it
+        CHECK(g.check(L"Default", 2600) == GateWhy::lock_event);
+        CHECK(g.check(L"Default", 30000) == GateWhy::lock_event);
+        CHECK(g.shown() == SessionLock::locked);
+        // Signing in: "Winlogon", then "Default"; the unlock event.
+        CHECK(g.check(L"Winlogon", 40000) == GateWhy::lock_event);
+        CHECK(g.check(L"Default", 40500) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        CHECK(g.shown() == SessionLock::unknown);
+        CHECK(g.check(L"Default", 40600) == GateWhy::not_asked);  // the answer before the event
+        g.answer(SessionLock::locked, LockScreen::absent, 40600);  // the query behind the other way
+        CHECK(g.check(L"Default", 40600) == GateWhy::locked);
+        CHECK(g.askDue(false, 40600 + kLockAskMs));
+        g.answer(SessionLock::unlocked, LockScreen::absent, 40850);
+        CHECK(g.check(L"Default", 40850) == GateWhy::settle);  // "Default" only since 40500
+        g.answer(SessionLock::unlocked, LockScreen::absent, 41499);
+        CHECK(g.check(L"Default", 41499) == GateWhy::settle);
+        CHECK(g.check(L"Default", 41500) == GateWhy::open);
+    }
+
+    // Review of #102 r3: the lock event comes after the settle window and
+    // the session still answers "unlocked" all the while. The lock screen
+    // (LogonUI.exe in the session) keeps the gate closed until the lock
+    // event, and after the unlock until it is gone. (r2 opened the gate at
+    // 2.6 s here: "Default" had held for kDesktopSettleMs.)
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        CHECK(g.screen() == LockScreen::absent);
+        const uint64_t c0 = g.closings();
+        // 1 s: the lock. "Winlogon", the query behind, LogonUI.exe up.
+        CHECK(g.askDue(true, 1000));
+        g.answer(SessionLock::unlocked, LockScreen::shown, 1000);
+        CHECK(g.check(L"Winlogon", 1000) == GateWhy::lock_screen);
+        CHECK(g.closings() == c0 + 1);
+        // 1.6 s: "Default" again, behind the lock screen.
+        CHECK(g.askDue(true, 1600));
+        g.answer(SessionLock::unlocked, LockScreen::shown, 1600);
+        CHECK(g.check(L"Default", 1600) == GateWhy::lock_screen);
+        // From 2.6 s ("Default" for kDesktopSettleMs) to 12 s: no lock event,
+        // the session asked every kLockAskMs and still saying "unlocked".
+        for (uint64_t t = 1600 + kDesktopSettleMs; t < 12000; t += kLockAskMs) {
+            CHECK(g.askDue(false, t));
+            g.answer(SessionLock::unlocked, LockScreen::shown, t);
+            CHECK(g.check(L"Default", t) == GateWhy::lock_screen);
+            CHECK(g.shown() == SessionLock::unlocked);  // as the log shows it: locked=0
+            CHECK(g.screen() == LockScreen::shown);     // lock_screen=1
+        }
+        CHECK(g.closings() == c0 + 1);  // closed all the while, never open in between
+        // 12 s: the lock event, 11 s late.
+        g.event(kWtsSessionLock);
+        CHECK(g.check(L"Default", 12000) == GateWhy::lock_event);
+        CHECK(g.screen() == LockScreen::unknown);  // the answer before the event
+        // Signing in: "Winlogon", "Default", the unlock event; LogonUI.exe
+        // still there at the first answer after it.
+        CHECK(g.check(L"Winlogon", 40000) == GateWhy::lock_event);
+        CHECK(g.check(L"Default", 40500) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::shown, 40600);
+        CHECK(g.check(L"Default", 40600) == GateWhy::lock_screen);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 40850);
+        CHECK(g.check(L"Default", 40850) == GateWhy::settle);  // "Default" only since 40500
+        CHECK(g.check(L"Default", 41500) == GateWhy::open);
+    }
+
+    // The lock screen while the gate is open (no event, the query behind):
+    // closed at once, the count moves. A list of processes that could not
+    // be had keeps it closed too.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c0 = g.closings();
+        g.answer(SessionLock::unlocked, LockScreen::shown, 300);
+        CHECK(g.check(L"Default", 300) == GateWhy::lock_screen);
+        CHECK(g.closings() == c0 + 1);
+        g.answer(SessionLock::unlocked, LockScreen::unknown, 600);
+        CHECK(g.check(L"Default", 600) == GateWhy::lock_screen_unknown);
+        CHECK(g.check(L"Default", 60000) == GateWhy::lock_screen_unknown);
+        CHECK(g.screen() == LockScreen::unknown);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 60000);
+        CHECK(g.check(L"Default", 60000) == GateWhy::open);
+        CHECK(g.closings() == c0 + 1);
+    }
+    // Never asked: the lock screen counts as up.
+    {
+        LockGate g;
+        g.eventsOn();
+        CHECK(g.screen() == LockScreen::unknown);
+        CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
+    }
+
+    // A lock event while the gate is open closes it at once, before the
+    // desktop changes and whatever the last answer said; the count moves.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c0 = g.closings();
+        g.event(kWtsSessionLock);
+        CHECK(g.closings() > c0);
+        CHECK(g.check(L"Default", 10) == GateWhy::lock_event);
+        // The session is not asked after a lock event (desktop_gate_win.hpp);
+        // asked anyway and still behind, it changes nothing.
+        g.answer(SessionLock::unlocked, LockScreen::absent, 10);
+        CHECK(g.check(L"Default", 2000) == GateWhy::lock_event);
+    }
+
+    // The query behind across events other than lock and unlock: an answer
+    // from before any event does not count until the session is asked again.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        for (unsigned long e : {1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 9ul, 10ul, 11ul, 99ul}) {
+            g.event(e);
+            CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
+            CHECK(g.shown() == SessionLock::unknown);
+            g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+            CHECK(g.check(L"Default", 0) == GateWhy::open);
+        }
+        // An unlock event with no lock before it does not open anything.
+        g.answer(SessionLock::locked, LockScreen::absent, 100);
+        CHECK(g.check(L"Default", 100) == GateWhy::locked);
+        g.event(kWtsSessionUnlock);
+        CHECK(g.check(L"Default", 100) == GateWhy::not_asked);
+        g.answer(SessionLock::locked, LockScreen::absent, 110);
+        CHECK(g.check(L"Default", 110) == GateWhy::locked);
+    }
+
+    // The count of closings: one at each open-to-closed change, at each
+    // lock event and at eventsOff; never while it stays closed or open.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        CHECK(g.check(L"Default", 10) == GateWhy::open && g.closings() == 0);
+        CHECK(g.check(L"Winlogon", 20) == GateWhy::desktop && g.closings() == 1);
+        CHECK(g.check(L"Winlogon", 30) == GateWhy::desktop && g.closings() == 1);
+        CHECK(g.check(L"Default", 40) == GateWhy::settle && g.closings() == 1);
+        CHECK(g.check(L"Default", 1040) == GateWhy::open && g.closings() == 1);
+        g.event(kWtsSessionLock);
+        CHECK(g.closings() == 2);
+        CHECK(g.check(L"Default", 1050) == GateWhy::lock_event && g.closings() == 3);
+        CHECK(g.check(L"Default", 1060) == GateWhy::lock_event && g.closings() == 3);
+    }
+}
+
+// Review of #102 r2: a frame goes out only while the gate is open and has
+// not closed since its grab began, and DDA's staging copy is never handed
+// out again once the gate closed after it was made. Driven as the capture
+// thread and capture.cpp drive them, with a LockGate in place of the
+// agent's.
+static void testGateHandOut() {
+    using namespace jlh::service;
+    using jlh::gateHandOut;
+    using jlh::stagedCopyUsable;
+    CHECK(gateHandOut(true, 3, 3));
+    CHECK(!gateHandOut(false, 3, 3));
+    CHECK(!gateHandOut(true, 3, 4));
+    CHECK(!stagedCopyUsable(false, 3, true, 3));
+    CHECK(stagedCopyUsable(true, 3, true, 3));
+    CHECK(!stagedCopyUsable(true, 3, false, 3));
+    CHECK(!stagedCopyUsable(true, 3, true, 5));
+
+    LockGate g;
+    g.eventsOn();
+    g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    CHECK(g.check(L"Default", 0) == GateWhy::open);
+    // The gate asked first, then its count read (as open(closings) does).
+    auto openNow = [&](uint64_t now) { return g.check(L"Default", now) == GateWhy::open; };
+
+    // A grab begun while open and handed out while open: goes out; its
+    // staging copy may go out again (a new session on a still desktop).
+    const uint64_t atCopy = g.closings();
+    bool o = openNow(10);
+    CHECK(gateHandOut(o, atCopy, g.closings()));
+    o = openNow(20);
+    CHECK(stagedCopyUsable(true, atCopy, o, g.closings()));
+
+    // A grab begun, then a lock and an unlock before it is handed out
+    // (the gate open again by then): dropped.
+    const uint64_t atGrab = g.closings();
+    g.event(kWtsSessionLock);
+    o = openNow(30);
+    CHECK(!o);
+    CHECK(!gateHandOut(o, atGrab, g.closings()));
+    // While locked: no repeat of the copy for a new session.
+    o = openNow(40);
+    CHECK(!stagedCopyUsable(true, atCopy, o, g.closings()));
+    g.event(kWtsSessionUnlock);
+    g.answer(SessionLock::unlocked, LockScreen::absent, 5000);
+    o = openNow(5000);
+    CHECK(o);
+    CHECK(!gateHandOut(o, atGrab, g.closings()));
+    // The copy made before the lock: not usable after the unlock either.
+    CHECK(!stagedCopyUsable(true, atCopy, o, g.closings()));
+    // A grab begun after the unlock goes out.
+    const uint64_t after = g.closings();
+    o = openNow(5010);
+    CHECK(gateHandOut(o, after, g.closings()));
+    o = openNow(5020);
+    CHECK(stagedCopyUsable(true, after, o, g.closings()));
+
+    // A UAC prompt that comes and goes during one grab: dropped too.
+    const uint64_t atGrab2 = g.closings();
+    CHECK(g.check(L"Winlogon", 6000) == GateWhy::desktop);
+    CHECK(g.check(L"Default", 6100) == GateWhy::settle);
+    o = openNow(7100);
+    CHECK(o);
+    CHECK(!gateHandOut(o, atGrab2, g.closings()));
+    CHECK(!stagedCopyUsable(true, after, o, g.closings()));
+}
+
+// Review of #102 r3: the check, the publish into the slot and the count of
+// a frame are one step under the gate's lock (handOutUnder): a lock event
+// (recorded under that lock) comes before the check, and the frame is not
+// published, or after the publish and the count, never between them.
+static void testGateHandOutUnder() {
+    using namespace jlh::service;
+    using jlh::handOutUnder;
+
+    // putCurrent: true when the item went in (a replaced one included),
+    // false only when stale.
+    {
+        jlh::LatestSlot<int> slot;
+        int a = 1, b = 2, c = 3;
+        CHECK(slot.putCurrent(a, slot.epoch()));
+        CHECK(slot.putCurrent(b, slot.epoch()));  // replaces a: still in
+        const uint64_t old = slot.epoch();
+        slot.advanceEpoch();
+        CHECK(!slot.putCurrent(c, old));
+        CHECK(c == 3 && slot.stale() == 2 && slot.puts() == 3);
+        int got = 0;
+        CHECK(!slot.take(got, std::chrono::steady_clock::now()));  // the epoch dropped b
+    }
+
+    std::mutex m;  // the gate's lock (desktop_gate_win.hpp, State::m)
+    LockGate g;
+    jlh::LatestSlot<int> slot;
+    uint64_t counted = 0;  // capture_total
+    auto ask = [&](uint64_t& closingsNow) {
+        const bool o = g.check(L"Default", 0) == GateWhy::open;
+        closingsNow = g.closings();
+        return o;
+    };
+    auto count = [&] { ++counted; };
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    uint64_t epoch = slot.epoch();
+    int item = 1;
+
+    // Open: published, then counted.
+    const uint64_t at1 = g.closings();
+    CHECK(handOutUnder(m, at1, ask, [&] { return slot.putCurrent(item, epoch); }, count));
+    CHECK(counted == 1 && slot.puts() == 1);
+
+    // The lock event comes while the frame is being published: it waits
+    // for the hand-out, and then finds the frame published and counted.
+    item = 2;
+    const uint64_t at2 = g.closings();
+    std::future<std::pair<uint64_t, uint64_t>> lockSeen;
+    bool lockWaited = false;
+    CHECK(handOutUnder(
+        m, at2, ask,
+        [&] {
+            lockSeen = std::async(std::launch::async, [&] {
+                std::lock_guard<std::mutex> l(m);  // as onSessionEvent()
+                g.event(kWtsSessionLock);
+                return std::make_pair(slot.puts(), counted);
+            });
+            lockWaited = lockSeen.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+            return slot.putCurrent(item, epoch);
+        },
+        count));
+    CHECK(lockWaited);
+    const auto seen = lockSeen.get();
+    CHECK(seen.first == 2 && seen.second == 2);
+
+    // After the lock event: neither a grab begun before it nor one begun
+    // after it is published or counted.
+    bool published = false;
+    auto publishSeen = [&] {
+        published = true;
+        return slot.putCurrent(item, epoch);
+    };
+    CHECK(!handOutUnder(m, at2, ask, publishSeen, count));
+    CHECK(!handOutUnder(m, g.closings(), ask, publishSeen, count));
+    CHECK(!published && counted == 2 && slot.puts() == 2);
+
+    // Open again, but the grab is stale (a new viewer session): not in the
+    // slot, so not counted.
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    const uint64_t at3 = g.closings();
+    slot.advanceEpoch();
+    CHECK(!handOutUnder(m, at3, ask, [&] { return slot.putCurrent(item, epoch); }, count));
+    CHECK(counted == 2 && slot.stale() >= 1);
+    epoch = slot.epoch();
+    CHECK(handOutUnder(m, at3, ask, [&] { return slot.putCurrent(item, epoch); }, count));
+    CHECK(counted == 3);
+}
+
+// Review of #102 r4: input's gate check and its SendInput under one lock
+// (frame_slot.hpp, injectUnder; desktop_gate_win.hpp, inject). `send`
+// stands in for SendInput: it counts the events that went in.
+static void testGateInjectUnder() {
+    using namespace jlh::service;
+    using jlh::injectUnder;
+
+    std::mutex m;  // the gate's lock (desktop_gate_win.hpp, State::m)
+    LockGate g;
+    int sent = 0;
+    bool called = false;
+    auto ask = [&] { return g.check(L"Default", 0) == GateWhy::open; };
+    auto send = [&] {
+        called = true;
+        ++sent;
+        return true;
+    };
+
+    // Closed (no lock watch yet): nothing is sent.
+    CHECK(!injectUnder(m, ask, send));
+    CHECK(!called && sent == 0);
+
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+
+    // Open: sent.
+    CHECK(injectUnder(m, ask, send));
+    CHECK(called && sent == 1);
+
+    // Open, but Windows takes nothing: false, and send() was called (the
+    // agent then reports SendInput's own error, not a closed gate).
+    called = false;
+    CHECK(!injectUnder(m, ask, [&] {
+        called = true;
+        return false;
+    }));
+    CHECK(called && sent == 1);
+
+    // The lock event comes while the events are going in: it waits for
+    // send() to return, and then finds them sent.
+    std::future<int> lockSeen;
+    bool lockWaited = false;
+    CHECK(injectUnder(m, ask, [&] {
+        lockSeen = std::async(std::launch::async, [&] {
+            std::lock_guard<std::mutex> l(m);  // as onSessionEvent()
+            g.event(kWtsSessionLock);
+            return sent;
+        });
+        lockWaited = lockSeen.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+        ++sent;
+        return true;
+    }));
+    CHECK(lockWaited);
+    CHECK(lockSeen.get() == 2);
+
+    // After the lock event nothing is sent, however often it is asked.
+    called = false;
+    CHECK(!injectUnder(m, ask, send));
+    CHECK(!injectUnder(m, ask, send));
+    CHECK(!called && sent == 2);
+
+    // Unlocked again and asked after the unlock: sent again.
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    CHECK(injectUnder(m, ask, send));
+    CHECK(called && sent == 3);
+}
+
+static void testServiceQuoteArg() {
+    using jlh::service::quoteArg;
+    CHECK(quoteArg(std::string("abc")) == "abc");
+    CHECK(quoteArg(std::string("C:\\a\\b.exe")) == "C:\\a\\b.exe");
+    CHECK(quoteArg(std::string("")) == "\"\"");
+    CHECK(quoteArg(std::string("a b")) == "\"a b\"");
+    CHECK(quoteArg(std::string("a\tb")) == "\"a\tb\"");
+    CHECK(quoteArg(std::string("a\"b")) == "\"a\\\"b\"");
+    CHECK(quoteArg(std::string("a\\\"b")) == "\"a\\\\\\\"b\"");
+    CHECK(quoteArg(std::string("a\\b c")) == "\"a\\b c\"");
+    CHECK(quoteArg(std::string("C:\\Program Files\\x\\")) == "\"C:\\Program Files\\x\\\\\"");
+    CHECK(quoteArg(std::wstring(L"C:\\Program Files\\x.exe")) == L"\"C:\\Program Files\\x.exe\"");
+#ifdef _WIN32
+    // What CommandLineToArgvW (and so the C runtime) reads back.
+    const std::wstring tricky[] = {L"",           L"a",        L"a b",        L"a\"b",          L"a\\\"b",
+                                   L"a\\\\\"b",   L"a\\b c",   L"trail\\",    L"trail sp\\",    L"x\\\\",
+                                   L"\"",         L"\\\"",     L"C:\\Program Files\\JerisLinkHostDev\\host.log"};
+    for (const auto& t : tricky) {
+        const std::wstring line = L"x.exe " + quoteArg(t) + L" next";
+        int n = 0;
+        LPWSTR* av = CommandLineToArgvW(line.c_str(), &n);
+        CHECK(av && n == 3 && t == av[1] && std::wstring(L"next") == av[2]);
+        if (av) LocalFree(av);
+    }
+#endif
+}
+
+static jlh::service::ObjectSecurity svcSec(const std::string& owner, std::vector<jlh::service::Ace> aces) {
+    jlh::service::ObjectSecurity s;
+    s.owner = owner;
+    s.daclPresent = true;
+    s.aces = std::move(aces);
+    return s;
+}
+
+static jlh::service::Ace svcAce(const std::string& sid, uint32_t mask, bool allow = true, bool inheritOnly = false) {
+    jlh::service::Ace a;
+    a.sid = sid;
+    a.mask = mask;
+    a.allow = allow;
+    a.inheritOnly = inheritOnly;
+    return a;
+}
+
+static void testServicePathTrust() {
+    using namespace jlh::service;
+    const std::string SY = sid::kSystem, BA = sid::kAdministrators, TI = sid::kTrustedInstaller;
+    const std::string AU = "S-1-5-11", Users = "S-1-5-32-545", Everyone = "S-1-1-0", CreatorOwner = "S-1-3-0";
+    const std::string AppPackages = "S-1-15-2-1", Someone = "S-1-5-21-1-2-3-1001";
+    const uint32_t full = 0x1F01FF, modify = 0x1301BF, rx = 0x1200A9;
+    const PathRole roles[] = {PathRole::Exe, PathRole::ExeFolder, PathRole::Ancestor, PathRole::NewFolderParent};
+
+    // The install folder as the dev script leaves it, and the exe in it.
+    const ObjectSecurity installed = svcSec(BA, {svcAce(SY, full), svcAce(BA, full), svcAce(Users, rx)});
+    for (PathRole r : roles) CHECK(!pathTrust(installed, r));
+    // "C:\Program Files" (TrustedInstaller's, with the app package groups).
+    const ObjectSecurity programFiles =
+        svcSec(TI, {svcAce(TI, full), svcAce(SY, modify), svcAce(BA, modify), svcAce(Users, rx),
+                    svcAce(CreatorOwner, 0x10000000, true, true), svcAce(AppPackages, rx)});
+    CHECK(!pathTrust(programFiles, PathRole::Ancestor));
+    CHECK(!pathTrust(programFiles, PathRole::ExeFolder));
+    CHECK(!pathTrust(programFiles, PathRole::NewFolderParent));   // the install folder may be made there
+    // "C:\": anyone signed in may make a folder there (append data on this
+    // folder, modify on what they make): fine above, not as the exe's folder.
+    const ObjectSecurity driveRoot =
+        svcSec(TI, {svcAce(BA, full), svcAce(SY, full), svcAce(Users, rx), svcAce(AU, 0x4),
+                    svcAce(AU, modify, true, true), svcAce(CreatorOwner, 0x10000000, true, true)});
+    CHECK(!pathTrust(driveRoot, PathRole::Ancestor));
+    CHECK(pathTrust(driveRoot, PathRole::ExeFolder) == std::optional<std::string>("grant S-1-5-11 0x4"));
+    // Review of #102 (round 2, item 1): nor as the folder the install folder
+    // is made in: anyone could take the name first.
+    CHECK(pathTrust(driveRoot, PathRole::NewFolderParent) == std::optional<std::string>("grant S-1-5-11 0x4"));
+
+    // The owner: only SYSTEM, Administrators or TrustedInstaller.
+    for (PathRole r : roles) {
+        CHECK(pathTrust(svcSec("", {svcAce(SY, full)}), r) == std::optional<std::string>("owner unknown"));
+        CHECK(pathTrust(svcSec(Someone, {svcAce(SY, full)}), r) == "owner " + Someone);
+        CHECK(pathTrust(svcSec(Users, {svcAce(SY, full)}), r) == "owner " + Users);
+        CHECK(!pathTrust(svcSec(SY, {svcAce(SY, full)}), r));
+        CHECK(!pathTrust(svcSec(TI, {svcAce(SY, full)}), r));
+    }
+    // No DACL or a NULL one lets everyone in.
+    for (PathRole r : roles) {
+        ObjectSecurity none = svcSec(BA, {});
+        none.daclPresent = false;
+        CHECK(pathTrust(none, r) == std::optional<std::string>("no dacl"));
+        ObjectSecurity nullDacl = svcSec(BA, {});
+        nullDacl.nullDacl = true;
+        CHECK(pathTrust(nullDacl, r) == std::optional<std::string>("no dacl"));
+        CHECK(!pathTrust(svcSec(BA, {}), r));   // an empty DACL: nobody may do anything
+    }
+    // An ACE type the check does not know (an object or callback ACE): unsafe,
+    // even for a trusted group.
+    for (PathRole r : roles) {
+        Ace odd = svcAce(SY, full);
+        odd.known = false;
+        CHECK(pathTrust(svcSec(BA, {svcAce(SY, full), odd}), r) == std::optional<std::string>("ace type unknown"));
+    }
+
+    // Each forbidden right, alone, granted to someone else; each allowed
+    // one too. The table is winnt.h's, per role.
+    struct Bit { uint32_t mask; bool exe, folder, ancestor, newParent; };
+    const Bit bits[] = {
+        {access::kWriteData, true, true, false, true},     {access::kAppendData, true, true, false, true},
+        {access::kDeleteChild, false, true, true, true},   {access::kDelete, true, true, true, true},
+        {access::kWriteDac, true, true, true, true},       {access::kWriteOwner, true, true, true, true},
+        {access::kGenericAll, true, true, true, true},     {access::kGenericWrite, true, true, false, true},
+        {0x0001, false, false, false, false} /* read data */, {0x0020, false, false, false, false} /* execute, traverse */,
+        {0x0080, false, false, false, false} /* read attributes */, {0x0100, false, false, false, false} /* write attributes */,
+        {0x0010, false, false, false, false} /* write EA */, {0x00020000, false, false, false, false} /* read control */,
+        {0x00100000, false, false, false, false} /* synchronize */, {0x80000000u, false, false, false, false} /* generic read */,
+    };
+    for (const Bit& b : bits) {
+        const bool forbidden[] = {b.exe, b.folder, b.ancestor, b.newParent};
+        for (int i = 0; i < 4; ++i) {
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "0x%x", unsigned(b.mask));
+            const auto got = pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Users, rx | b.mask)}), roles[i]);
+            if (forbidden[i]) CHECK(got == "grant " + Users + " " + hex);
+            else CHECK(!got);
+            // The same right to SYSTEM, Administrators or TrustedInstaller is fine.
+            for (const std::string& t : {SY, BA, TI}) CHECK(!pathTrust(svcSec(BA, {svcAce(t, b.mask)}), roles[i]));
+            // Inherit-only: for what is made inside later, not this object.
+            CHECK(!pathTrust(svcSec(BA, {svcAce(Users, b.mask, true, true)}), roles[i]));
+            // A deny ACE is never a grant, and never makes a grant safe.
+            CHECK(!pathTrust(svcSec(BA, {svcAce(Everyone, b.mask, false)}), roles[i]));
+            const auto denied = pathTrust(svcSec(BA, {svcAce(Users, b.mask, false), svcAce(Users, b.mask)}), roles[i]);
+            CHECK(bool(denied) == forbidden[i]);
+        }
+    }
+    // Only the forbidden bits of a wider grant are named.
+    CHECK(pathTrust(svcSec(BA, {svcAce(AU, modify)}), PathRole::Exe) ==
+          std::optional<std::string>("grant S-1-5-11 0x10006"));
+    CHECK(pathTrust(svcSec(BA, {svcAce(AU, modify)}), PathRole::Ancestor) ==
+          std::optional<std::string>("grant S-1-5-11 0x10000"));
+    // The first unsafe ACE is the one named.
+    CHECK(pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Everyone, access::kWriteDac), svcAce(AU, access::kDelete)}),
+                    PathRole::Ancestor) == std::optional<std::string>("grant S-1-1-0 0x40000"));
+}
+
+static void testServiceParentFolders() {
+    using jlh::service::parentFolders;
+    using V = std::vector<std::wstring>;
+    CHECK(parentFolders(L"C:\\Program Files\\JerisLinkHostDev\\JerisLinkHost.exe") ==
+          (V{L"C:\\Program Files\\JerisLinkHostDev", L"C:\\Program Files", L"C:\\"}));
+    CHECK(parentFolders(L"C:\\x.exe") == (V{L"C:\\"}));
+    CHECK(parentFolders(L"d:\\a\\b.exe") == (V{L"d:\\a", L"d:\\"}));
+    CHECK(parentFolders(L"C:\\a\\..x.exe") == (V{L"C:\\a", L"C:\\"}));
+    // Not a plain local drive path: nothing to check, the service refuses it.
+    for (const wchar_t* p : {L"", L"C:\\", L"x.exe", L"C:x.exe", L"C:/a/x.exe", L"C:\\a/b\\x.exe", L"1:\\x.exe",
+                             L"\\\\server\\share\\x.exe", L"\\\\?\\C:\\x.exe", L"\\\\.\\C:\\x.exe", L"C:\\a\\\\x.exe",
+                             L"C:\\a\\..\\x.exe", L"C:\\a\\.\\x.exe", L"C:\\..\\x.exe", L"C:\\a\\", L"C:\\a\\.",
+                             L"C:\\a\\.."})
+        CHECK(parentFolders(p).empty());
+
+    // Review of #102 (round 2, item 1).
+    using jlh::service::installFolders;
+    using jlh::service::withoutLongPrefix;
+    CHECK(withoutLongPrefix(L"\\\\?\\C:\\Program Files\\x.exe") == L"C:\\Program Files\\x.exe");
+    CHECK(withoutLongPrefix(L"\\\\?\\d:\\") == L"d:\\");
+    for (const wchar_t* p : {L"C:\\a\\x.exe", L"\\\\?\\UNC\\server\\share\\x.exe", L"\\\\?\\C:", L"\\\\.\\C:\\x.exe", L"\\\\?\\Volume{1}\\x.exe", L""})
+        CHECK(withoutLongPrefix(p) == p);
+    CHECK(installFolders(L"C:\\Program Files\\JerisLinkHostDev") ==
+          (V{L"C:\\Program Files\\JerisLinkHostDev", L"C:\\Program Files", L"C:\\"}));
+    CHECK(installFolders(L"C:\\Program Files\\JerisLinkHostDev\\") ==
+          (V{L"C:\\Program Files\\JerisLinkHostDev", L"C:\\Program Files", L"C:\\"}));
+    CHECK(installFolders(L"d:\\a") == (V{L"d:\\a", L"d:\\"}));
+    // A drive root, or a path that is not a plain local folder: none (the script refuses it).
+    for (const wchar_t* p : {L"", L"C:", L"C:\\", L"C:\\a\\\\", L"\\\\server\\share\\a", L"\\\\?\\C:\\a", L"a",
+                             L"C:\\a\\..", L"C:\\a\\.", L"C:\\a/b"})
+        CHECK(installFolders(p).empty());
+}
+
 int main() {
     testPacketizeRoundTrip();
     testCaptureTimePackets();
@@ -5707,6 +6919,21 @@ int main() {
     testNackLoopbackRandomLoss();
     testAbrLoopbackLimit();
     testAbrLoopbackDelay();
+    // H7a
+    testServiceExitKind();
+    testServiceSupervisor();
+    testServiceLogExit();
+    testServiceSessionKey();
+    testServiceSignOutCheck();
+    testServiceOptionRefusal();
+    testServiceNormalDesktop();
+    testServiceGateLock();
+    testGateHandOut();
+    testGateHandOutUnder();
+    testGateInjectUnder();
+    testServiceQuoteArg();
+    testServicePathTrust();
+    testServiceParentFolders();
 #ifdef _WIN32
     testEncoderLoopback();
     testEncoderLiveBitrate();  // H6

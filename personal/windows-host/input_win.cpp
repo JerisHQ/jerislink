@@ -1,5 +1,7 @@
 #include "input_win.hpp"
 
+#include "desktop_gate_win.hpp"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -26,8 +28,27 @@ static_assert(vk::Oem1 == VK_OEM_1 && vk::OemPlus == VK_OEM_PLUS && vk::OemComma
 namespace {
 
 bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
-    if (SendInput(n, in, sizeof(INPUT)) == n) return true;
-    lastError = GetLastError();
+    // H7a, review of #102 (item 4): nothing goes to a secure desktop (the
+    // UAC prompt, the lock or sign-in screen) while the agent's gate is on;
+    // the event counts as one Windows did not take. Review of #102 r2: asked
+    // right before each SendInput, and it fails closed (lock event, lock
+    // watch not registered or ended, an answer older than the last event,
+    // the user's desktop back for less than kDesktopSettleMs). Review of
+    // #102 r4: the check and the SendInput are one step under the gate's
+    // lock (desktopgate::inject), so a lock event that comes after the
+    // check waits until the events went in, and every SendInput after it
+    // finds the gate closed. The agent installs no hook of its own, so
+    // SendInput does not come back to this process while the lock is held.
+    bool sent = false;
+    DWORD err = 0;
+    if (desktopgate::inject([&] {
+            sent = true;
+            if (SendInput(n, in, sizeof(INPUT)) == n) return true;
+            err = GetLastError();
+            return false;
+        }))
+        return true;
+    lastError = sent ? err : ERROR_ACCESS_DENIED;
     return false;
 }
 
@@ -170,13 +191,20 @@ bool InputInjector::key(uint16_t semantic, bool down, HeldInput::Owner owner, He
     const uint16_t v = semanticToVk(semantic);
     if (!v) { ++ignored_; return false; }
     // Caps Lock comes as a tap (down, up); it toggles, nothing stays held.
-    if (!down) return countUp(held.releaseKey(v, owner, [this](uint16_t x) { return sendKeyVk(x, false); }));
+    if (!down) {
+        const HeldInput::Up r = held.releaseKey(v, owner, [this](uint16_t x) { return sendKeyVk(x, false); });
+        if (r == HeldInput::Up::Sent) ++keysIn_;
+        else if (r == HeldInput::Up::Failed) ++keysFailed_;
+        return countUp(r);
+    }
     if (!sendKeyVk(v, true)) {
         ++failed_;
+        ++keysFailed_;
         return false;
     }
     held.pressKey(v, owner);
     ++injected_;
+    ++keysIn_;
     return true;
 }
 

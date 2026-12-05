@@ -1031,7 +1031,7 @@ void testManifestAndPush() {
     CHECK(writeFileW(gRoot + L"\\push.txt", "hello"));
     {
         fw::PushBuild b = fw::buildPush(user, {gRoot + L"\\push.txt"});
-        CHECK(!b.refused && b.files.size() == 1);
+        CHECK(!b.refused && b.files.size() == 1 && b.step == nullptr);
         if (b.files.size() == 1) {
             CHECK(b.files[0].size == 5 && b.files[0].name == bytes("push.txt"));
             auto job = std::make_shared<jf::PushJob>(std::move(b.files));
@@ -1052,6 +1052,15 @@ void testManifestAndPush() {
                                     gRoot + L"\\nope.txt"}) {
         const fw::PushBuild b = fw::buildPush(user, {bad});
         CHECK(b.refused && *b.refused == jl::sendto::Reply::BadRequest && b.files.empty());
+        CHECK(b.step != nullptr && b.item == 0);
+    }
+    // The step that refused it (sendto.request step= status=).
+    {
+        const fw::PushBuild rel = fw::buildPush(user, {std::wstring(L"relative.txt")});
+        CHECK(rel.step && std::string(rel.step) == "path");
+        const fw::PushBuild gone = fw::buildPush(user, {gRoot + L"\\push.txt", gRoot + L"\\nope.txt"});
+        CHECK(gone.step && std::string(gone.step) == "open" && gone.item == 1 && gone.status == fsw::kNameNotFound);
+        CHECK(gone.files.empty());
     }
     CHECK(fw::pipeReply(jf::PushReply::Ok) == jl::sendto::Reply::Started);
     CHECK(fw::pipeReply(jf::PushReply::NotConnected) == jl::sendto::Reply::NotConnected);
@@ -1123,6 +1132,8 @@ public:
     }
     std::wstring knownFolder(const KNOWNFOLDERID&) override { return {}; }
     bool may(HANDLE, ACCESS_MASK) override { return true; }
+    bool isUser(PSID) override { return false; }
+    std::wstring userSid() override { return {}; }
 };
 
 // A folder or file made with the security descriptor `sddl`.
@@ -2309,6 +2320,7 @@ void testPathWalk() {
     CHECK(md.refused && std::string(md.refused) == "unreadable" && md.items.empty());
     const fw::PushBuild b = fw::buildPush(user, {gRoot + L"\\via\\in\\f.txt"});
     CHECK(b.refused && *b.refused == jl::sendto::Reply::BadRequest && b.files.empty());
+    CHECK(b.step && std::string(b.step) == "open" && b.status == fsw::kRefusedLink);
     // The same file by its real path is taken.
     const jf::Manifest real = fw::buildManifest(user, {gRoot + L"\\deep\\in\\f.txt"});
     CHECK(real.refused == nullptr && real.items.size() == 1);
@@ -2342,6 +2354,7 @@ void testPathWalk() {
         CHECK(fm.refused && std::string(fm.refused) == "unreadable");
         const fw::PushBuild fb = fw::buildPush(user, {secret});
         CHECK(fb.refused && *fb.refused == jl::sendto::Reply::BadRequest);
+        CHECK(fb.step && std::string(fb.step) == "open" && fb.status == long(0xC0000022));
         long status = 0;
         bool opened = true;
         CHECK(user.run([&] {

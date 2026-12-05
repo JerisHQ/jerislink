@@ -36,7 +36,7 @@ jobs:
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
       - name: Host file test (H5; uploads, the Explorer copy announce and Send to pushes against an in-memory disk, then the real disk under %TEMP% with the clipboard and Explorer injected; junctions refused or skipped, never followed; no write over an existing name; name (2).ext on a clash; a swapped file not served; Mark of the Web on landed files; BCrypt SHA-256)
         run: build\Release\JerisLinkHostFileTest.exe
-      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64)
+      - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64); H7a, --service not started by the service control manager and --agent not run as SYSTEM (64)
         shell: pwsh
         run: |
           $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
@@ -75,7 +75,11 @@ jobs:
             @('--capture dda --capture-output 01', 64),
             @('--capture dda --capture-output DISPLAY0', 64),
             @('--capture dda --capture-output \\.\DISPLAY', 64),
-            @('--capture dda --capture-output MONITOR2', 64)
+            @('--capture dda --capture-output MONITOR2', 64),
+            @('--service', 64),
+            @('--fps 30 --service', 64),
+            @('--agent', 64),
+            @('--agent --probe', 64)
           )
           foreach ($c in $cases) {
             $a = @()
@@ -168,7 +172,220 @@ jobs:
             default { Write-Host "OK: --capture-output 0 opened and pinned to $($r.Target)" }
           }
           exit 0
+      - name: Service (H7a; tools/host-service-dev.ps1 installs it under Program Files; its agent runs as SYSTEM in the console session on WinSta0\Default; with no password the agent exits 78 and the service tries again every 30 s; with a CI-only password and ListenMode loopback the agent listens on 127.0.0.1:38400, is started again when killed and ends with the service; host options the host refuses stop the service with exit code 1 and an Application log event saying why; a folder another group may change and a junction are refused at install, before anything is written, and a path changed to one after the install stops the service with 2, nothing written and an Application log event saying why; no test path is one a low-privilege user may change)
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = (Resolve-Path tools\host-service-dev.ps1).Path
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          $authTest = (Resolve-Path build\Release\JerisLinkHostAuthTest.exe).Path
+          $dir = Join-Path $env:ProgramFiles 'JerisLinkHostDev'
+          $svcLog = Join-Path $dir 'service.log'
+          $hostLog = Join-Path $dir 'host.log'
+          function Read-Log($p) { if (Test-Path -LiteralPath $p) { @(Get-Content -LiteralPath $p) } else { @() } }
+          function Wait-Line($p, $pattern, $seconds, $skip = 0) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $hit = Read-Log $p | Select-Object -Skip $skip | Where-Object { $_ -match $pattern } | Select-Object -First 1
+              if ($hit) { return $hit }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            return $null
+          }
+          function Get-Listener { Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 38400 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          function Wait-Listener($procId, $seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $l = Get-Listener
+              if ($l -and $l.OwningProcess -eq $procId) { return $l }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            return $null
+          }
+          function Wait-Stopped($seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $s = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+              if ($s.State -eq 'Stopped') { return $s }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            throw "service still $($s.State) after $seconds s"
+          }
+          function Start-Refused($want, $what) {
+            try { Start-Service -Name JerisLinkHost } catch { Write-Host "Start-Service: $($_.Exception.Message)" }
+            $s = Wait-Stopped 20
+            Write-Host "$what`: exit $($s.ExitCode) service-specific $($s.ServiceSpecificExitCode)"
+            if ($s.ExitCode -ne 1066 -or $s.ServiceSpecificExitCode -ne $want) { throw "$what`: want exit 1066 (service-specific) with $want" }
+          }
+          # The service's events (review of #102, round 2, item 2): only one newer than
+          # the last one before an attempt counts for that attempt.
+          $eventXPath = "*[System[Provider[@Name='JerisLinkHost']]]"
+          function Get-HostEvents {
+            try { Get-WinEvent -LogName Application -FilterXPath $eventXPath -MaxEvents 20 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+          }
+          function Get-LastEventId { $e = @(Get-HostEvents) | Select-Object -First 1; if ($e) { $e.RecordId } else { 0 } }
+          function Wait-HostEvent($afterId, $pattern, $what) {
+            for ($i = 0; $i -lt 20; $i++) {
+              $hit = @(Get-HostEvents) | Where-Object { $_.RecordId -gt $afterId -and $_.Message -match $pattern } | Select-Object -First 1
+              if ($hit) { Write-Host "event $($hit.RecordId) id $($hit.Id) $($hit.LevelDisplayName): $($hit.Message)"; return $hit }
+              Start-Sleep -Milliseconds 500
+            }
+            @(Get-HostEvents) | Where-Object { $_.RecordId -gt $afterId } | ForEach-Object { Write-Host "other event $($_.RecordId): $($_.Message)" }
+            throw "no JerisLinkHost event after record $afterId for $what"
+          }
+          # Step 7's test objects, made there and removed in finally.
+          $nobody = 'jlhnobody' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $unsafe = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafe'
+          $linkTarget = Join-Path $env:ProgramFiles 'JerisLinkHostCiTarget'
+          $installLink = Join-Path $env:ProgramFiles 'JerisLinkHostCiInstallLink'
+          $startLink = Join-Path $env:ProgramFiles 'JerisLinkHostCiStartLink'
+          function Last-Agent { $m = Read-Log $svcLog | Where-Object { $_ -match 'agent\.started pid=(\d+) session=(\d+)' } | Select-Object -Last 1; if ($m -and $m -match 'pid=(\d+) session=(\d+)') { [pscustomobject]@{ Pid = [int]$Matches[1]; Session = [int]$Matches[2] } } }
+          & $authTest --ci-host-password clear
+          if ($LASTEXITCODE -ne 0) { throw "--ci-host-password clear exit $LASTEXITCODE" }
+          try {
+            # 1. Installed, started: one agent, SYSTEM, in the console session.
+            & $script -Install -Exe $exe
+            $started = Wait-Line $svcLog 'agent\.started |service\.waiting ' 30
+            if (-not $started) { throw 'no agent.started or service.waiting in service.log within 30 s' }
+            if ($started -match 'service\.waiting') { throw "no console session on this runner: $started" }
+            $a = Last-Agent
+            $svc = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+            $svcProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($svc.ProcessId)"
+            if ($svc.StartName -ne 'LocalSystem' -or $svcProc.SessionId -ne 0) { throw "service: $($svc.StartName) session $($svcProc.SessionId), want LocalSystem in session 0" }
+            $identity = Wait-Line $hostLog 'agent\.identity ' 30
+            Write-Host "service pid $($svc.ProcessId) session 0; agent pid $($a.Pid): $identity"
+            if ($identity -notmatch 'agent\.identity user=S-1-5-18 session=(\d+) console=(\d+) winsta=WinSta0 desktop=Default$') { throw "agent identity: $identity" }
+            if ($Matches[1] -ne $Matches[2] -or $Matches[1] -eq '0' -or [int]$Matches[1] -ne $a.Session) { throw "agent not in the console session: $identity" }
+            # The process itself is checked in 3: with no password it exits in a few ms.
+            # 2. No password: exit 78, retried every 30 s, nothing listens.
+            $exit = Wait-Line $svcLog "agent\.exit pid=$($a.Pid) code=78 kind=config ran_ms=\d+ next_ms=30000" 30
+            if (-not $exit) { throw 'no agent.exit code=78 kind=config next_ms=30000' }
+            if (Get-Listener) { throw 'something listens on 127.0.0.1:38400 with no password' }
+            Write-Host "OK: $exit"
+            # 3. A password (CI only) and loopback: the next try listens.
+            $env:JLH_CI_PASSWORD = 'Ci-' + [guid]::NewGuid().ToString('N') + '!'
+            Write-Host "::add-mask::$env:JLH_CI_PASSWORD"
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            $before = (Read-Log $svcLog).Count
+            $next = Wait-Line $svcLog 'agent\.started pid=' 45 $before
+            if (-not $next) { throw 'the agent was not started again within 45 s of the password' }
+            $a = Last-Agent
+            if (-not (Wait-Listener $a.Pid 30)) { throw "agent $($a.Pid) does not listen on 127.0.0.1:38400" }
+            Write-Host "OK: agent $($a.Pid) listens on 127.0.0.1:38400"
+            $agentProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($a.Pid)"
+            if (-not $agentProc) { throw "agent $($a.Pid) is gone right after listening" }
+            $owner = Invoke-CimMethod -InputObject $agentProc -MethodName GetOwner
+            if ($owner.User -ne 'SYSTEM' -or $agentProc.SessionId -ne $a.Session -or $agentProc.ParentProcessId -ne $svc.ProcessId) { throw "agent process: $($owner.Domain)\$($owner.User) session $($agentProc.SessionId) parent $($agentProc.ParentProcessId)" }
+            Write-Host "OK: agent $($a.Pid) runs as $($owner.Domain)\$($owner.User) in session $($agentProc.SessionId), started by the service"
+            # 4. Killed: started again at once, listening again.
+            $before = (Read-Log $svcLog).Count
+            Stop-Process -Id $a.Pid -Force
+            $crash = Wait-Line $svcLog "agent\.exit pid=$($a.Pid) code=\d+ kind=crash" 15 $before
+            $next = Wait-Line $svcLog 'agent\.started pid=' 15 $before
+            if (-not $crash -or -not $next) { throw "after killing agent $($a.Pid): exit [$crash] start [$next]" }
+            $b = Last-Agent
+            if ($b.Pid -eq $a.Pid -or -not (Wait-Listener $b.Pid 30)) { throw "the new agent $($b.Pid) does not listen" }
+            Write-Host "OK: killed $($a.Pid), the service started $($b.Pid), which listens"
+            # 5. The service stops: so does its agent, and nothing listens.
+            Stop-Service -Name JerisLinkHost
+            Start-Sleep -Seconds 1
+            if (Get-Process -Id $b.Pid -ErrorAction SilentlyContinue) { throw "agent $($b.Pid) outlived the service" }
+            if (Get-Listener) { throw 'something still listens on 127.0.0.1:38400' }
+            if (-not (Wait-Line $svcLog "agent\.ended pid=$($b.Pid) why=service_stop gone" 1) -or -not (Wait-Line $svcLog 'service\.stopped' 1)) { throw 'no agent.ended why=service_stop gone / service.stopped' }
+            Write-Host 'OK: the agent ended with the service'
+            foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
+            # 6. Host options the host refuses: the service does not start (1),
+            # and this attempt's Application log event says why (review of #102, round 2, item 2).
+            & $script -Uninstall
+            & $script -Install -Exe $exe -HostOptions '--bind', '0.0.0.0' -NoStart
+            $after = Get-LastEventId
+            Start-Refused 1 'service with --bind 0.0.0.0'
+            Wait-HostEvent $after ('not started: ' + [regex]::Escape('--bind must be a tailnet IPv4 on this PC (100.64.0.0/10), got 0.0.0.0') + '\s*$') 'the --bind refusal' | Out-Null
+            if (Test-Path -LiteralPath $svcLog) { throw 'service.log written although the options were refused' }
+            & $script -Uninstall
+            # 7. Paths the service must not run from (review of #102, round 2, items 1 and 2), and
+            # none a low-privilege user can change: a folder only a local group made for this
+            # test may change (no members; the check does not know that), and junctions an
+            # administrator made, in Program Files.
+            $null = net.exe localgroup $nobody /add /comment:'JerisLinkHost CI: no members'
+            if ($LASTEXITCODE -ne 0) { throw "net localgroup $nobody /add exit $LASTEXITCODE" }
+            $nobodySid = ([Security.Principal.NTAccount]$nobody).Translate([Security.Principal.SecurityIdentifier]).Value
+            $listed = @(net.exe localgroup $nobody)
+            if ($LASTEXITCODE -ne 0) { throw "net localgroup $nobody exit $LASTEXITCODE" }
+            $rule = [array]::FindIndex([string[]]$listed, [Predicate[string]] { param($l) $l -match '^-{10,}$' })
+            $members = @($listed | Select-Object -Skip ($rule + 1) | Where-Object { $_.Trim() -and $_ -notmatch '^The command completed' })
+            if ($rule -lt 0 -or $members.Count) { throw "group $nobody ($nobodySid) has members or an unknown listing: $($listed -join ' | ')" }
+            New-Item -ItemType Directory -Path $unsafe | Out-Null
+            $null = icacls.exe $unsafe /grant "*$($nobodySid):(OI)(CI)M" /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $unsafe exit $LASTEXITCODE" }
+            New-Item -ItemType Directory -Path $linkTarget | Out-Null
+            New-Item -ItemType Junction -Path $installLink -Target $linkTarget | Out-Null
+            Write-Host "group $nobody $nobodySid (no members); $unsafe`:"
+            icacls.exe $unsafe | ForEach-Object { Write-Host $_ }
+            # 7a. Refused at install, before anything is written: nothing registered, nothing made.
+            function Install-Refused($folder, $pattern, $what) {
+              $refused = ''
+              try { & $script -Install -Exe $exe -Folder $folder -NoStart } catch { $refused = $_.Exception.Message }
+              Write-Host "install in $what`: $refused"
+              if ($refused -notmatch ('^refused to install the JerisLinkHost service: service path unsafe: ' + $pattern + '\. Install it where only SYSTEM and Administrators may write .+ \(exit 2\)$')) { throw "the install in $what was not refused as expected" }
+              if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) { throw "a service was registered although the install in $what was refused" }
+            }
+            Install-Refused (Join-Path $unsafe 'JerisLinkHostDev') ([regex]::Escape($unsafe) + ': grant ' + $nobodySid + ' 0x[0-9a-f]+') 'a folder another group may change'
+            if (Test-Path -LiteralPath (Join-Path $unsafe 'JerisLinkHostDev')) { throw 'the refused install made a folder' }
+            Install-Refused $installLink ([regex]::Escape($installLink) + ': a reparse point \(junction, symbolic link or mount point\)') 'a junction'
+            if (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count) { throw "the refused install wrote in $linkTarget" }
+            Install-Refused (Join-Path $installLink 'JerisLinkHostDev') ([regex]::Escape($installLink) + ': a reparse point \(junction, symbolic link or mount point\)') 'a folder in a junction'
+            if (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count) { throw "the refused install wrote in $linkTarget" }
+            Write-Host 'OK: refused at install, nothing written'
+            # 7b. A path changed after the install: the service's own check refuses to start (2),
+            # writes nothing, and this attempt's Application log event says why.
+            & $script -Install -Exe $exe -NoStart
+            Copy-Item -LiteralPath $exe -Destination $unsafe -Force
+            New-Item -ItemType Junction -Path $startLink -Target $dir | Out-Null
+            function Start-RefusedAt($exePath, $pattern, $what) {
+              $svc = Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'"
+              $changed = Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments @{ PathName = ('"' + $exePath + '" --service') }
+              if ($changed.ReturnValue -ne 0) { throw "Win32_Service.Change returned $($changed.ReturnValue)" }
+              $after = Get-LastEventId
+              Start-Refused 2 "service in $what"
+              Wait-HostEvent $after ('not started: ' + $pattern + '\. Install it where only SYSTEM and Administrators may write') $what | Out-Null
+            }
+            Start-RefusedAt (Join-Path $unsafe 'JerisLinkHost.exe') ([regex]::Escape($unsafe) + ': grant ' + $nobodySid + ' 0x[0-9a-f]+') 'a folder another group may change'
+            $written = @(Get-ChildItem -LiteralPath $unsafe -Force | Where-Object { $_.Name -ne 'JerisLinkHost.exe' })
+            if ($written.Count) { throw "written in $unsafe`: $($written.Name -join ', ')" }
+            # The installed folder itself, through a junction: the old check (the path it resolves
+            # to) let this one start.
+            Start-RefusedAt (Join-Path $startLink 'JerisLinkHost.exe') ([regex]::Escape($startLink) + ': a reparse point \(junction, symbolic link or mount point\)') 'a junction to the install folder'
+            $written = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -ne 'JerisLinkHost.exe' })
+            if ($written.Count) { throw "written in $dir`: $($written.Name -join ', ')" }
+            & $script -Uninstall
+            if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\JerisLinkHost') { throw '-Uninstall left the event source' }
+            Write-Host 'OK: refused options (1), unsafe folders and junctions refused at install with nothing written, and at start (2), each with its event'
+          } finally {
+            if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) {
+              # Exit codes, what Windows logged when it is not running, and both logs.
+              & $script -Status
+              # A failed clean-up must not hide why the step failed.
+              try { & $script -Uninstall } catch { Write-Host "::warning::uninstall: $($_.Exception.Message)" }
+            } else {
+              foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
+            }
+            & $authTest --ci-host-password clear
+            # Step 7's objects: the junctions first (removed as links, never followed).
+            foreach ($l in $installLink, $startLink) { try { [IO.Directory]::Delete($l) } catch [IO.DirectoryNotFoundException] { } }
+            foreach ($d in $unsafe, $linkTarget) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+            $null = net.exe localgroup $nobody /delete 2>&1
+          }
+          exit 0
+      - name: Service install script next to the host (for hand tests)
+        shell: pwsh
+        run: Copy-Item tools/host-service-dev.ps1 build/Release/
       - uses: actions/upload-artifact@v4
         with:
           name: jerislink-windows-host-h5-unsigned
-          path: personal/windows-host/build/Release/JerisLinkHost.exe
+          # Both at the top of the zip.
+          path: |
+            personal/windows-host/build/Release/JerisLinkHost.exe
+            personal/windows-host/build/Release/host-service-dev.ps1

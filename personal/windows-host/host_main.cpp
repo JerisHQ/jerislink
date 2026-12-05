@@ -103,6 +103,8 @@
 #include "audio_wasapi.hpp"  // H4; its windows.h after the Winsock headers
 // H5: clipboard text and files, Send to (host_files_win.hpp says how).
 #include "host_files_win.hpp"
+#include "desktop_gate_win.hpp"    // H7a, review of #102 (item 4)
+#include "host_service_win.hpp"  // H7a
 #include "../windows-client/send_to_win.hpp"
 #include <shellapi.h>  // CommandLineToArgvW
 // H4: --audio-probe plays what it sends through the viewer's own parser
@@ -183,6 +185,9 @@ struct Options {
     bool nack = true, abr = true;
     double testDropPct = 0;
     int testLinkMbps = 0;
+    // H7a: started by the service (host_service_win.hpp) in the console
+    // session, as SYSTEM: file work runs as that session's user.
+    bool agent = false;
 };
 
 std::mutex gLogMutex;
@@ -240,6 +245,7 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (k == "--probe") o.probe = true;
         else if (k == "--connection-settings") o.connectionSettings = true;
+        else if (k == "--agent") o.agent = true;
         else if (k == "--no-audio") o.audio = false;
         else if (k == "--audio-probe") {
             if (!val(v)) return false;
@@ -318,6 +324,12 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
     if (int(o.probe) + int(o.connectionSettings) + int(o.audioProbeSeconds > 0) +
         int(o.videoBenchSeconds > 0) > 1) {
         err = "--probe, --audio-probe, --video-bench and --connection-settings do not go together";
+        return false;
+    }
+    if (o.agent && (o.probe || o.connectionSettings || o.audioProbeSeconds > 0 || o.videoBenchSeconds > 0 ||
+                    !o.snapshotPath.empty() || o.seconds != 0)) {
+        err = "--agent serves only: no --probe, --audio-probe, --video-bench, --connection-settings, --snapshot or "
+              "--seconds";
         return false;
     }
     if (o.audioProbeSeconds > 0 && !o.audio) {
@@ -2456,6 +2468,9 @@ private:
         while (!stop_.stopped()) {
             if (stop_.waitUntil(next)) break;  // at once when behind; ends at stop()
             const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
+            // H7a, review of #102 r2: the desktop gate's count of closings
+            // before the grab begins (0 with the gate off).
+            const uint64_t closings = jlh::desktopgate::closings();
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
             // A rotated DDA frame is turned straight into the grab (review of
@@ -2464,8 +2479,9 @@ private:
             int r = cap.acquire(waitMs, f, err);
             // DDA, nothing changed since the last frame, and none put under
             // this epoch (a new session on a still desktop): that frame is
-            // the desktop now.
-            if (r == 0 && dda && repeat.wanted(epoch)) r = cap.repeat(f, err);
+            // the desktop now. Not when the gate closed (review of #102 r2):
+            // that is no picture, not an unchanged one.
+            if (r == 0 && dda && !f.gated && repeat.wanted(epoch)) r = cap.repeat(f, err);
             const auto t1 = Clock::now();
             if (r < 0) {
                 std::lock_guard<std::mutex> l(m_);
@@ -2488,15 +2504,22 @@ private:
                 work.desktop = cap.desktopRect();
                 work.captureUs = f.captureUs;
                 const auto t2 = Clock::now();
-                {
-                    std::lock_guard<std::mutex> l(m_);
-                    ++grabs_;
-                    grabMs_ += msBetween(t0, t1);
-                    copyMs_ += msBetween(t1, t2);
-                    if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
+                // H7a, review of #102 r2: the gate asked once more as the
+                // frame is handed out; closed now, or closed and open again
+                // since the grab began, and the frame is dropped. Review of
+                // #102 r3: put in the slot under the gate's lock, and counted
+                // (capture_total) only once it is there (a stale frame is
+                // neither).
+                if (jlh::desktopgate::handOut(closings, [&] { return slot_.putCurrent(work, epoch); })) {
+                    {
+                        std::lock_guard<std::mutex> l(m_);
+                        ++grabs_;
+                        grabMs_ += msBetween(t0, t1);
+                        copyMs_ += msBetween(t1, t2);
+                        if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
+                    }
+                    repeat.put(epoch);
                 }
-                slot_.put(work, epoch);
-                repeat.put(epoch);
             }
             next += interval_;
             const auto now = Clock::now();
@@ -3084,6 +3107,10 @@ void videoLoop(State& st) {
             // the fields before it read as they did. capture_ms is the BitBlt
             // (GDI) or the acquire, its wait for a new frame included (DDA);
             // copy_ms is the copy out of the DIB section or staging texture.
+            // H7a, review of #102 r2: capture_total, last, is every frame the
+            // capture thread handed out since the host started (as on the
+            // desktop.gate lines), so a frame handed out while the gate is
+            // closed shows as a count that moved.
             const auto c = pipe->takeCounters();
             const uint64_t nCaptured = c.grabs, capDropped = c.dropped;
             const double capMs = c.grabs ? c.grabMs / double(c.grabs) : 0.0;
@@ -3103,7 +3130,7 @@ void videoLoop(State& st) {
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
-                 "capture_to_send_ms_avg=%.1f",
+                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -3136,7 +3163,9 @@ void videoLoop(State& st) {
                  "threaded", capMs, copyMs, nConverted ? nv12MsSum / double(nConverted) : 0.0,
                  nEncoded ? sendMsSum / double(nEncoded) : 0.0, gapP50, gapP90, gapMax,
                  (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
-                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0);
+                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
+                 (unsigned long long)jlh::desktopgate::framesOut(), (unsigned long long)st.input.keysIn(),
+                 (unsigned long long)st.input.keysFailed());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
@@ -3216,7 +3245,12 @@ jl::sendto::Reply onSendTo(State& st, std::vector<std::wstring>&& items) {
     st.files->update([](jlh::files::Shared::Stats& s) { ++s.sendToRequests; });
     jlh::fileswin::PushBuild built = jlh::fileswin::buildPush(*st.user, items);
     if (built.refused) {
-        logf("sendto.request items=%zu result=%s", items.size(), jl::sendto::name(*built.refused));
+        // The step that refused it, the item (0-based) and, for "open", the
+        // NTSTATUS (review of #102, item 6). Never the path: it is the
+        // user's.
+        logf("sendto.request items=%zu result=%s step=%s item=%zu status=0x%08lx", items.size(),
+             jl::sendto::name(*built.refused), built.step ? built.step : "unknown", built.item,
+             (unsigned long)built.status);
         return *built.refused;
     }
     const auto job = std::make_shared<jlh::files::PushJob>(std::move(built.files));
@@ -3233,6 +3267,24 @@ int main(int argc, char** argv) {
                       std::strcmp(argv[1], "--install-send-to") == 0)) {
         return runSendToCommand();
     }
+    // H7a, review of #102 (item 1): the install script asks the build's own
+    // exe whether the copy it is about to register as a service is safe
+    // (the service's own start check), before the service exists.
+    if (argc >= 2 && std::strcmp(argv[1], "--check-service-path") == 0) return jlh::service::checkServicePath();
+    // Review of #102 (round 2, item 1): and, before it writes anything,
+    // whether it may make or use the install folder.
+    if (argc >= 2 && std::strcmp(argv[1], "--check-service-folder") == 0) return jlh::service::checkServiceFolder();
+    // H7a: the service. The host options after --service are its agent's;
+    // the service refuses to start on any the host would refuse.
+    if (argc >= 2 && std::strcmp(argv[1], "--service") == 0) {
+        const std::vector<std::string> rest(argv + 2, argv + argc);
+        return jlh::service::runService(rest, [](const std::vector<std::string>& args, std::string& why) {
+            std::vector<char*> av{const_cast<char*>("JerisLinkHost")};
+            for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+            Options checked;
+            return parseArgs(int(av.size()), av.data(), checked, why);
+        });
+    }
     Options o;
     std::string err;
     if (!parseArgs(argc, argv, o, err)) {
@@ -3247,7 +3299,12 @@ int main(int argc, char** argv) {
                      "[--max-size WxH]\n"
                      "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n"
                      "       JerisLinkHost --send-to <files>\n"
-                     "       JerisLinkHost --install-send-to\n");
+                     "       JerisLinkHost --install-send-to\n"
+                     "       JerisLinkHost --service [host options] (as a Windows service only)\n");
+        return 64;
+    }
+    if (o.agent && !jlh::service::processIsSystem()) {
+        std::fprintf(stderr, "JerisLinkHost: --agent is started by the JerisLinkHost service only\n");
         return 64;
     }
     if (o.connectionSettings) return runSettings();
@@ -3261,6 +3318,13 @@ int main(int argc, char** argv) {
     logf("JerisLinkHost %s (H5: capture + MF software H.264 + MR02 + SendInput + cursor shape + password + "
          "loopback Opus audio + clipboard text and files)",
          JERISLINK_VERSION_STRING);
+    if (o.agent) {
+        logf("agent.identity %s", jlh::service::processIdentity().c_str());
+        // Review of #102 (item 4): only the user's own desktop is captured
+        // and driven (desktop_gate_win.hpp); each switch is logged.
+        jlh::desktopgate::enable([](const std::string& line) { logf("%s", line.c_str()); });
+        logf("agent.desktop_gate on");
+    }
     if (o.probe) {
         const int rc = runProbe(o);
         MFShutdown();
@@ -3381,9 +3445,17 @@ int main(int argc, char** argv) {
     st.mrm1BadTag = &mrm1BadTag;
     st.sendDrops = &sendDrops;
     // H5: every file action runs inside the user's context: the user's own
-    // unelevated rights (host_user_context.hpp); until H7 made from the
-    // host's token for the logged-on user.
-    static jlh::SelfContext user;
+    // unelevated rights (host_user_context.hpp). Run by hand, made from the
+    // host's own token; H7a's agent (SYSTEM), from the token of the user
+    // logged on to its session.
+    static jlh::SelfContext selfUser;
+    static std::optional<jlh::SessionContext> sessionUser;
+    if (o.agent) {
+        DWORD session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        sessionUser.emplace(session);
+    }
+    jlh::UserContext& user = o.agent ? static_cast<jlh::UserContext&>(*sessionUser) : selfUser;
     static jlh::fileswin::Memory fileMemory;
     static jlh::files::Shared files;
     static jlh::files::PushBroker pushBroker(jlh::files::monoMs, logLine);
@@ -3391,8 +3463,11 @@ int main(int argc, char** argv) {
     st.fileMemory = &fileMemory;
     st.files = &files;
     st.pushBroker = &pushBroker;
-    logf("files.user_context token=%s%s%s", user.tokenKind(), user.failure().empty() ? "" : " failed=",
-         user.failure().c_str());
+    {
+        const std::string failed = o.agent ? sessionUser->failure() : selfUser.failure();
+        logf("files.user_context token=%s%s%s", o.agent ? sessionUser->tokenKind() : selfUser.tokenKind(),
+             failed.empty() ? "" : " failed=", failed.c_str());
+    }
     {
         // The staging ledger's key: "machine" when the elevated host keeps
         // it in HKLM out of the user's reach, else "run" and why. Loaded
@@ -3404,12 +3479,15 @@ int main(int argc, char** argv) {
     }
     // H5: Send to on this PC ("--send-to" runs of this exe, not elevated).
     // The pipe is owned by Administrators (the client checks that), and a
-    // request is taken only from this user in this session.
+    // request is taken only from this user in this session. H7a's agent:
+    // the pipe of the user logged on to its session, none at the sign-in
+    // screen.
     static jl::sendto::Server sendToServer;
     jl::sendto::ServerOptions sendToOptions;
     sendToOptions.owner = L"BA";
     sendToOptions.trustClient = [](HANDLE pipe) {
-        const bool ok = jlh::fileswin::clientIsUser(pipe);
+        const bool ok = gState->opt.agent ? jlh::fileswin::clientIsUser(pipe, *gState->user)
+                                          : jlh::fileswin::clientIsUser(pipe);
         if (!ok) {
             ULONG session = ULONG(-1);
             GetNamedPipeClientSessionId(pipe, &session);
@@ -3417,10 +3495,18 @@ int main(int argc, char** argv) {
         }
         return ok;
     };
-    const bool sendToOn = sendToServer.start(
-        jlh::fileswin::hostPipeName(),
-        [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); }, std::move(sendToOptions));
-    logf("sendto.pipe=%s err=%lu", sendToOn ? "on" : "off", sendToOn ? 0ul : (unsigned long)sendToServer.error());
+    const std::wstring pipeUser = o.agent ? user.userSid() : L"self";
+    if (pipeUser.empty()) {
+        logf("sendto.pipe=off reason=no_user");
+    } else {
+        // The agent runs as SYSTEM; the console user's "--send-to" opens the pipe.
+        if (o.agent) sendToOptions.clientSid = pipeUser;
+        const bool sendToOn = sendToServer.start(
+            o.agent ? jlh::fileswin::hostPipeName(pipeUser) : jlh::fileswin::hostPipeName(),
+            [](std::vector<std::wstring>&& items) { return onSendTo(*gState, std::move(items)); },
+            std::move(sendToOptions));
+        logf("sendto.pipe=%s err=%lu", sendToOn ? "on" : "off", sendToOn ? 0ul : (unsigned long)sendToServer.error());
+    }
     SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 
     SOCKET ctl = listenOn(st.bindAddr, kControlPort, SOCK_STREAM);

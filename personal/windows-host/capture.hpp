@@ -43,6 +43,11 @@ struct CapturedFrame {
     // only copy the caller then needs. Null: capture's own buffer, valid
     // until the next acquire(). Unused unrotated and on GDI.
     std::vector<uint8_t>* turnInto = nullptr;
+    // H7a, review of #102 r2: set by acquire() and repeat() when they
+    // returned 0 because the agent's desktop gate is closed (or closed
+    // since the copy repeat() would hand out was made), not because nothing
+    // changed. The caller then must not ask repeat() for the held frame.
+    bool gated = false;
 };
 
 class ScreenCapture {

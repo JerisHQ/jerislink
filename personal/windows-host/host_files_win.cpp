@@ -1,6 +1,7 @@
 #include "host_files_win.hpp"
 
 #include "../windows-client/file_path_safety.hpp"
+#include "../windows-client/send_to_win.hpp"  // kClientAccess
 
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -1419,9 +1420,31 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
     // with the host's token, out of the user context: reading another
     // process's token is not file work. The files stay where they landed.
     DWORD pid = 0;
-    if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid)) return shell;
-    if (cfg_.openFolder) cfg_.openFolder(f.path);   // still held
-    else openInUserShell(f.path, std::move(held), pid, log_, transfer);
+    if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid, ctx_)) return shell;
+    if (cfg_.openFolder) {
+        cfg_.openFolder(f.path);   // still held
+    } else if (ctx_.startsExplorer()) {
+        // The agent (SYSTEM): Explorer started with the user's own
+        // restricted token (SessionContext::startExplorer), not the shell
+        // COM path. It hands the folder to the user's shell checked above
+        // and ends; the folder stays held until then and 3 s more (at most
+        // 13 s), as openInUserShell does.
+        HANDLE process = nullptr;
+        DWORD err = 0;
+        if (const char* failed = ctx_.startExplorer(f.path, process, err)) {
+            log(fmt("file.open_folder=failed transfer=%u step=%s err=%lu", transfer, failed, (unsigned long)err));
+            return "open_failed";
+        }
+        log(fmt("file.open_folder=started transfer=%u how=explorer pid=%lu", transfer,
+                (unsigned long)GetProcessId(process)));
+        std::thread([p = fsw::Handle(process), h = std::move(held)]() mutable {
+            WaitForSingleObject(p.get(), 10000);
+            Sleep(3000);
+            h.reset();
+        }).detach();
+    } else {
+        openInUserShell(f.path, std::move(held), pid, log_, transfer);
+    }
     return "ok";
 }
 
@@ -1623,22 +1646,34 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items) {
     const auto checked = jl::sendto::checkItems(items);
     if (checked != jl::sendto::Reply::Started) {
         out.refused = checked;
+        out.step = "path";
         return out;
     }
     const bool ran = ctx.run([&] {
-        for (const std::wstring& full : items) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            const std::wstring& full = items[i];
+            // Review of #102 (item 6): the first step that refuses the item
+            // is kept for the log (sendto.request step= item= status=).
+            const auto refuse = [&](const char* step, long status) {
+                out.refused = jl::sendto::Reply::BadRequest;
+                out.step = step;
+                out.item = i;
+                out.status = status;
+                out.files.clear();
+            };
             fsw::Handle h = fsw::openPath(full, GENERIC_READ, kShareReaders);
+            if (!h) return refuse("open", fsw::lastStatus());
+            if (fsw::isReparse(h.get())) return refuse("link", 0);
+            if (fsw::isDirectory(h.get())) return refuse("folder", 0);
+            if (!ctx.may(h.get(), FILE_READ_DATA)) return refuse("access", 0);
             const std::wstring leaf = leafOf(full);
             const std::string utf8 = fsw::narrow(leaf);
             const auto v = jl::file::path::validate(std::vector<uint8_t>(utf8.begin(), utf8.end()), false);
-            const auto size = h ? fsw::sizeOf(h.get()) : std::nullopt;
-            const auto mtime = h ? fsw::mtimeOf(h.get()) : std::nullopt;
-            if (!h || fsw::isReparse(h.get()) || fsw::isDirectory(h.get()) || !ctx.may(h.get(), FILE_READ_DATA) ||
-                leaf.empty() || !v.ok() || !size || !mtime) {
-                out.refused = jl::sendto::Reply::BadRequest;
-                out.files.clear();
-                return;
-            }
+            if (leaf.empty() || !v.ok()) return refuse("name", 0);
+            const auto size = fsw::sizeOf(h.get());
+            if (!size) return refuse("size", 0);
+            const auto mtime = fsw::mtimeOf(h.get());
+            if (!mtime) return refuse("mtime", 0);
             files::PushFile f;
             f.name.assign(v.utf8.begin(), v.utf8.end());
             f.size = *size;
@@ -1649,6 +1684,7 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items) {
     });
     if (!ran) {   // never read as the host itself
         out.refused = jl::sendto::Reply::Failed;
+        out.step = "user_context";
         out.files.clear();
     }
     return out;
@@ -1782,7 +1818,10 @@ const char* shellTokenVerdict(HANDLE token, PSID user, DWORD session) {
     return nullptr;
 }
 
-const char* desktopShellVerdict(DWORD& pid) {
+namespace {
+
+// desktopShellVerdict's body: the shell checked against `user`.
+const char* shellVerdictFor(DWORD& pid, PSID user) {
     pid = 0;
     // Asked with the host's own token only: a thread that impersonates is
     // not told yes.
@@ -1799,11 +1838,30 @@ const char* desktopShellVerdict(DWORD& pid) {
     HANDLE token = nullptr;
     if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return "shell_unverified";
     fsw::Handle holdToken(token);
-    auto me = processUser();
-    return shellTokenVerdict(token, userSid(me), mySession());
+    return shellTokenVerdict(token, user, mySession());
 }
 
-bool clientIsUser(HANDLE pipe) {
+}  // namespace
+
+const char* desktopShellVerdict(DWORD& pid) {
+    auto me = processUser();
+    return shellVerdictFor(pid, userSid(me));
+}
+
+const char* desktopShellVerdict(DWORD& pid, UserContext& ctx) {
+    pid = 0;
+    PSID user = nullptr;
+    const std::wstring text = ctx.userSid();
+    if (text.empty() || !ConvertStringSidToSidW(text.c_str(), &user) || !user) return "shell_unverified";
+    const char* verdict = shellVerdictFor(pid, user);
+    LocalFree(user);
+    return verdict;
+}
+
+namespace {
+
+// clientIsUser's body: `isUser` says whether the client's token user is the one.
+bool clientIs(HANDLE pipe, const std::function<bool(PSID)>& isUser) {
     const DWORD session = mySession();
     ULONG clientSession = ULONG(-1);
     if (session == DWORD(-1) || !GetNamedPipeClientSessionId(pipe, &clientSession) || clientSession != session)
@@ -1820,9 +1878,20 @@ bool clientIsUser(HANDLE pipe) {
     if (!GetTokenInformation(token, TokenSessionId, &tokenSession, sizeof(tokenSession), &got) || tokenSession != session)
         return false;
     auto theirs = tokenUser(token);
+    const PSID a = userSid(theirs);
+    return a && isUser(a);
+}
+
+}  // namespace
+
+bool clientIsUser(HANDLE pipe) {
     auto mine = processUser();
-    const PSID a = userSid(theirs), b = userSid(mine);
-    return a && b && EqualSid(a, b);
+    const PSID b = userSid(mine);
+    return clientIs(pipe, [b](PSID a) { return b && EqualSid(a, b) != FALSE; });
+}
+
+bool clientIsUser(HANDLE pipe, UserContext& ctx) {
+    return clientIs(pipe, [&ctx](PSID a) { return ctx.isUser(a); });
 }
 
 bool serverIsHost(HANDLE pipe, std::string* why) {
@@ -1867,7 +1936,9 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
     fsw::Handle pipe;
     for (;;) {
         // Identification only: the host can see who we are, not act as us.
-        HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        // Review of #102 (item 2): a client's rights only (kClientAccess),
+        // what the agent's pipe grants the console user.
+        HANDLE h = CreateFileW(name.c_str(), jl::sendto::kClientAccess, 0, nullptr, OPEN_EXISTING,
                                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             pipe = fsw::Handle(h);
@@ -1901,8 +1972,9 @@ jl::sendto::Reply askHost(const std::wstring& name, const std::vector<std::wstri
     return reply;
 }
 
-std::wstring hostPipeName() {
-    const std::wstring sid = sessionSid();
+std::wstring hostPipeName() { return hostPipeName(sessionSid()); }
+
+std::wstring hostPipeName(const std::wstring& sid) {
     DWORD session = 0;
     if (sid.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session)) return {};
     return L"\\\\.\\pipe\\JerisLinkHost.SendTo." + sid + L"." + std::to_wstring(session);
