@@ -135,8 +135,10 @@
     input-target -Seconds n [-Moving]
                                 full-screen test picture with a text box that logs clicks and
                                 typing (target.ready ... front=1: it is in front, input reaches
-                                it); input-log prints the log so far, input-target-stop ends it
-                                and prints the log (saved in out\target-<time>-input-target.log).
+                                it; target.key down|up vk=<n> for every key that reaches it,
+                                target.text value='<the last 64 characters>'); input-log prints
+                                the log so far, input-target-stop ends it and prints the log
+                                (saved in out\target-<time>-input-target.log).
                                 -Moving: a white block 8 px high runs along the top edge, redrawn
                                 about every 15 ms, so the picture changes all the time
                                 (target.ready ... moving=1), except while `lock` holds it still
@@ -145,17 +147,19 @@
                                 prompt on the secure desktop. Approval would write
                                 uac-marker.txt (it must never appear)
     uac-dismiss                 end the UAC prompt (stops consent.exe) and report the result
-    lock                        lock the console session (LockWorkStation): first
+    lock [-Moving]              lock the console session (LockWorkStation): first
                                 h7a.lock marker host_log_lines=<n> service_log_lines=<m> (the lines
                                 in host.log and service.log before the call, -1 when there is no
-                                such file), then h7a.lock picture_still=<0|1> and
-                                h7a.lock called=<0|1>
+                                such file), then h7a.lock picture_still=<0|1> group=<still|moving>
+                                and h7a.lock called=<0|1>
                                 at=<local time just before the call, yyyy-MM-ddTHH:mm:ss.fff>.
                                 With input-target running, its picture stands still from about
-                                0.5 s before the call until about 3 s after it (picture_still=1),
-                                so the desktop itself does not change then and a frame handed
-                                out after the call can only come from the lock
-    lock-check [-LockCalledAt t] -HostLogLines n -ServiceLogLines m
+                                0.5 s before the call until about 3 s after it (picture_still=1;
+                                keys reaching it do not change the text then), so the desktop
+                                itself does not change then and a frame handed out after the
+                                call can only come from the lock. -Moving: the picture is not
+                                held still (group=moving, picture_still=0)
+    lock-check [-LockCalledAt t [-Moving]] -HostLogLines n -ServiceLogLines m
                                 one lock, judged from host.log and service.log after the marker
                                 (the lines `lock` counted): the first capture=paused desktop.gate
                                 line (ms after the call, its input_desktop, why, locked,
@@ -168,7 +172,12 @@
                                 -LockCalledAt it counts from the first lock event after the marker
                                 (a lock made at the console, Win+L). With -LockCalledAt it also
                                 reads the test picture's log: a frame after the call is FAIL
-                                only when the picture stood still at the call. Prints
+                                only when the picture stood still from 250 ms before the call
+                                until the gate closed (-Moving: the group whose picture never
+                                stood still; a frame after the lock event is FAIL in both), and
+                                every key Windows took while the viewer typed over the call
+                                (viewer-stream) must have reached the picture. After an unlock
+                                the gate must open again (capture=on, input=on). Prints
                                 h7a.lock-check verdict=<PASS|FAIL|NOT_VERIFIED> fail=<..> not_verified=<..>
                                 and the details; changes nothing
     tone -Seconds n             a quiet test tone on the default output
@@ -195,6 +204,13 @@
                                 bring the viewer to the front, click the middle of its picture,
                                 type (a-z 0-9 and -) and press keys: they go to the host. With
                                 nothing else it only brings the viewer to the front
+    viewer-stream -Seconds n    bring the viewer to the front once and, after 2 s, type a letter
+                                (A to Z in turn) every 100 ms for n seconds (5 to 120) or until
+                                viewer-stream-stop; it stops if the viewer leaves the front
+                                (h7a.viewer-stream ready=1 stream.ready front=1 ...)
+    viewer-stream-stop          end viewer-stream; prints its log without the key lines, then
+                                key_lines= first_key= last_key= and file= (saved in
+                                out\stream-<time>-viewer-stream.log)
     viewer-stop                 close the viewer this helper started and put the saved address back
 
   Example:
@@ -207,7 +223,7 @@ param(
         'screen-grid', 'grid-diff', 'clip-set', 'clip-get', 'run', 'make-file', 'signout', 'autologon',
         'autologon-off', 'autologon-check', 'input-target', 'input-target-stop', 'uac', 'uac-dismiss', 'lock', 'lock-check', 'tone', 'gate',
         'viewer-start', 'viewer-connect', 'viewer-state', 'viewer-shot', 'viewer-grid', 'viewer-input',
-        'viewer-stop', 'input-log', 'received', 'cleanup', 'in-session')]
+        'viewer-stream', 'viewer-stream-stop', 'viewer-stop', 'input-log', 'received', 'cleanup', 'in-session')]
     [string]$Action,
     [string]$Out,
     [string]$Exe,
@@ -1317,8 +1333,9 @@ function Invoke-Inner($d) {
             $moving = [bool]($d.PSObject.Properties['moving'] -and $d.moving)
             # While `lock` (run elevated) keeps input-target.still in this run's folder, the block
             # stands still where it is (target.still=1 in the log, target.still=0 when it moves
-            # again) and the text box's blinking caret is hidden (a blink is a change, and a frame,
-            # too): around the lock call the desktop itself does not change.
+            # again), the text box's blinking caret is hidden (a blink is a change, and a frame,
+            # too) and a key does not change the text: around the lock call the desktop itself
+            # does not change.
             $stillFile = Join-Path $d.run 'input-target.still'
             $st = @{ still = $false; bx = -10000 }
             $f.Add_Paint({ param($s, $e)
@@ -1341,8 +1358,17 @@ function Invoke-Inner($d) {
             $f.Controls.Add($tb)
             $tb.Add_MouseDown({ param($s, $e) TL "target.click where=textbox button=$($e.Button) x=$($e.X) y=$($e.Y)" })
             $f.Add_MouseDown({ param($s, $e) TL "target.click where=picture button=$($e.Button) x=$($e.X) y=$($e.Y)" })
-            $tb.Add_TextChanged({ TL "target.text value='$($tb.Text)'" })
-            $tb.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Return') { TL "target.enter value='$($tb.Text)'" } })
+            # The text box's value in the log: its last 64 characters at most ('...' before them),
+            # so a long typing run (Step 4.7R) does not make the log grow with its square.
+            function TV { $v = [string]$tb.Text; if ($v.Length -gt 64) { '...' + $v.Substring($v.Length - 64) } else { $v } }
+            $tb.Add_TextChanged({ TL "target.text value='$(TV)'" })
+            $tb.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Return') { TL "target.enter value='$(TV)'" } })
+            # Every key that reaches the picture (the form sees it before the text box: KeyPreview):
+            # target.key down|up vk=<n>. Step 4.7R counts them against the input Windows took. While
+            # the picture is held still the key goes no further (no new text, so no frame from it).
+            $f.KeyPreview = $true
+            $f.Add_KeyDown({ param($s, $e) TL "target.key down vk=$([int]$e.KeyCode)"; if ($st.still) { $e.SuppressKeyPress = $true } })
+            $f.Add_KeyUp({ param($s, $e) TL "target.key up vk=$([int]$e.KeyCode)" })
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $t = New-Object System.Windows.Forms.Timer; $t.Interval = 500
             $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or -not [IO.File]::Exists($keep)) { $t.Stop(); $mt.Stop(); $f.Close() } })
@@ -1524,6 +1550,35 @@ function Invoke-Inner($d) {
             }
             Say "h7a.viewer-input front=$([int]$front) events_sent=$n"
         }
+        'viewer-stream' {
+            # Step 4.7R: the viewer types all through a lock call. The viewer is brought to the front
+            # once; after delayMs of quiet a letter (A to Z in turn) goes every 100 ms (down, 30 ms,
+            # up, 70 ms) until the time is up, viewer-stream-stop deletes the .keep file, or the
+            # viewer is no longer in front (it is never brought back: input would go elsewhere).
+            $log = Join-Path $d.run 'viewer-stream.log'
+            $keep = Join-Path $d.run 'viewer-stream.keep'
+            function SLog([string]$s) { [IO.File]::AppendAllText($log, ("{0} {1}`r`n" -f (Get-Date -Format 'HH:mm:ss.fff'), $s)) }
+            $w = Get-SessionWindow $d.exe
+            $front = if ($w) { [H7aUi]::Front($w.Hwnd) } else { $false }
+            SLog "stream.ready front=$([int]$front) delay_ms=$($d.delayMs) seconds=$($d.seconds)$(if (-not $w) { ' error=no_session_window' })"
+            $i = 0; $n = 0; $why = 'not_front'
+            if ($front) {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                Start-Sleep -Milliseconds ([int]$d.delayMs)
+                while ($true) {
+                    if ($sw.Elapsed.TotalSeconds -ge $d.seconds) { $why = 'time'; break }
+                    if (-not [IO.File]::Exists($keep)) { $why = 'stopped'; break }
+                    if ([H7aUi]::GetForegroundWindow() -ne $w.Hwnd) { $why = 'not_front'; break }
+                    $streamKey = 0x41 + ($i % 26)
+                    $k = [H7aUi]::Key([uint16]$streamKey, $false); Start-Sleep -Milliseconds 30
+                    $k += [H7aUi]::Key([uint16]$streamKey, $true); Start-Sleep -Milliseconds 70
+                    $n += $k; $i++
+                    SLog "stream.key vk=$streamKey sent=$k"
+                }
+            }
+            SLog "stream.end keys=$i events_sent=$n reason=$why"
+            Say "h7a.viewer-stream keys=$i events_sent=$n reason=$why"
+        }
         'viewer-restore' {
             $key = 'HKCU:\Software\Jeris\Jerislink'
             if ($d.line -match '^present=1 value=([0-9A-Za-z.:\-]*)$') {
@@ -1620,31 +1675,46 @@ function Get-Gate {
     Format-Gate $lines $agents
 }
 
-# One lock, judged from the logs (Step 4.7, repeated locks): lock-check. $HostFrom and $SvcFrom are
+# One lock, judged from the logs (Steps 4.7R and 4.7RH): lock-check. $HostFrom and $SvcFrom are
 # the lines host.log and service.log had before the lock (the marker `lock` prints); $CallText is
 # the at= time `lock` printed (the lock call), or '' for a lock made at the console (Win+L): then it
 # counts from the first lock event after the marker. The run lasts until the first unlock event
 # after it (service.log type=unlock or host.log desktop.lock event=8), or the end of the logs.
-# $TargetLines: the test picture's log (input-target.log, "HH:mm:ss.fff target.still=1 caret=1"
-# lines, on the call's date): for a lock call, whether the picture stood still at the call
-# (still_caret: 1 the text box's caret was hidden then, 0 the box had no caret to hide).
+# $TargetLines: the test picture's log (input-target.log, "HH:mm:ss.fff target...." lines, on the
+# run's date): target.still=1 / target.still=0 (`lock` held the picture still, and it moved again),
+# target.key down|up vk=<n> (each key that reached the picture) and target.click lines. $Group, for
+# a lock call: 'still' (`lock` held the picture still around the call) or 'moving' (`lock -Moving`:
+# the picture never stopped). "The gate closed": the first desktop.gate line with input=dropped
+# (and capture=paused for frames) after the call, or after the marker for a lock at the console.
 # Pure (lines in, lines out) so it can be tested on a made-up log. Rules:
 #  FAIL: a capture=on desktop.gate line from the call (or lock event) to the unlock; a frame handed
-#    out after the call while the test picture stood still (capture_last of the first
-#    capture=paused line later than the call; nothing tells when the lock itself took effect, and
-#    the desktop did not change, so such a frame can only come from the lock) or after the first
-#    lock event; capture_total moving from that line on; capture_fps above 0.0 in a stats line that
-#    counts only time after the lock; input= (input Windows took) moving from the last stats line
-#    before the call; no capture=paused line although the session locked; a new agent in the run.
-#  NOT_VERIFIED (whatever else passed): no marker, no lock event, no agent.identity line before
-#    the run, the gate already closed at the call, no live DDA stream with a moving picture before
-#    the call (the last stats line: backend=dda, capture_fps at least 10), the last frame within
-#    one 16 ms tick of the call, a frame after the call (before the lock event) while the picture
-#    did not stand still or with no picture log, a picture that stood still at the call and did not
-#    move again, a gate or stats line without capture_total, fewer than 5 stats lines
-#    after the lock, or input_fail= not moving (the viewer's input while locked never reached the
-#    agent, so the input part was not tried).
-function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFrom, [int]$SvcFrom, [string]$CallText, [string[]]$TargetLines = @()) {
+#    out after the first lock event, or (group still) after the call while the picture stood still
+#    from at least 250 ms before the call until the gate closed (the desktop did not change, so
+#    such a frame can only come from the lock); capture_total moving after the gate closed;
+#    capture_fps above 0.0 in a stats line that counts only time after the lock; no capture=paused
+#    line although the session locked; gate lines with input= but none with input=dropped; a new
+#    agent in the run, or after the unlock. Input: input= (input Windows took) moving between two
+#    stats lines after the gate closed; a key reaching the picture more than 500 ms after it closed;
+#    input_fail moving after it closed with an input_err other than 5 (ERROR_ACCESS_DENIED, what the
+#    gate gives: another error means SendInput was called, so the gate let the input through); for
+#    a lock call, more input taken by Windows than keys that reached the picture, from the last
+#    stats line before the viewer's typing to the last stats line of the run (input that went
+#    somewhere else: to the lock screen); for a lock at the console, input= moving from the last
+#    stats line before the marker. After an unlock: no capture=on line before the next lock once 5
+#    stats lines came after the unlock, or a capture=on line whose input= is not on.
+#  NOT_VERIFIED (whatever else passed): no marker, no lock event, no agent.identity line before the
+#    run, the gate already closed at the call, no live DDA stream with a moving picture before the
+#    call (the best capture_fps in the 6 s before: at least 10), fewer than 5 stats lines after the
+#    lock, a gate or stats line without capture_total, no input tried after the gate closed
+#    (input_fail and input_up_pending not moving). Group still: no picture log, no target.still=1
+#    at the call, the picture still for less than 250 ms before the call, moving again before the
+#    gate closed or not at all, the last frame within one 16 ms tick of the call, a frame after the
+#    call while the picture was not held still. Group moving: the picture held still. A lock call:
+#    no key reaching the picture in the 2 s before the call, no quiet stats line before the typing,
+#    nothing tried in the first stats interval after the gate closed, pointer input or a click in
+#    the counted window (input= counts them, the picture's keys do not). A lock at the console: no
+#    unlock, or the gate not seen opening after it yet (fewer than 5 stats lines after the unlock).
+function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFrom, [int]$SvcFrom, [string]$CallText, [string[]]$TargetLines = @(), [string]$Group = 'still') {
     if (-not $HostLines) { $HostLines = @() }
     if (-not $SvcLines) { $SvcLines = @() }
     if (-not $TargetLines) { $TargetLines = @() }
@@ -1668,10 +1738,14 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     }
     $Ms = { param($a, $b) if ($null -eq $a -or $null -eq $b) { 'none' } else { [string][int][math]::Round(($a - $b).TotalMilliseconds) } }
     $Kv = { param($line, $k) if ($line -match "(^|\s)$k=(\S+)") { $Matches[2] } else { '?' } }
+    $Num = { param($line, $k) $v = & $Kv $line $k; if ($v -match '^\d+$') { [int64]$v } else { $null } }
     $Fmt = { param($t) if ($null -eq $t) { 'none' } else { $t.ToString('yyyy-MM-dd HH:mm:ss.fff', $inv) } }
     $mode = if ($CallText) { 'call' } else { 'event' }
+    if ($mode -eq 'event') { $Group = 'n/a' }
     $verdict = { if ($fail.Count) { 'FAIL' } elseif ($nv.Count) { 'NOT_VERIFIED' } else { 'PASS' } }
-    $Head = { "h7a.lock-check verdict=$(& $verdict) fail=$(if ($fail.Count) { $fail -join ',' } else { 'none' }) not_verified=$(if ($nv.Count) { $nv -join ',' } else { 'none' }) mode=$mode" }
+    $Head = { "h7a.lock-check verdict=$(& $verdict) fail=$(if ($fail.Count) { $fail -join ',' } else { 'none' }) not_verified=$(if ($nv.Count) { $nv -join ',' } else { 'none' }) mode=$mode group=$Group" }
+    $Once = { param($list, $r) if (-not $list.Contains($r)) { $list.Add($r) } }
+    if ($mode -eq 'call' -and @('still', 'moving') -notcontains $Group) { $nv.Add('bad_group'); return @(& $Head) }
     if ($HostFrom -lt 0 -or $HostFrom -gt $HostLines.Count) { $nv.Add('no_host_marker'); return @(& $Head) }
     if ($SvcFrom -lt 0 -or $SvcFrom -gt $SvcLines.Count) { $nv.Add('no_service_marker'); $SvcFrom = $SvcLines.Count }
     $callAt = $null
@@ -1693,31 +1767,49 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         Where-Object { $_.t -gt $start } | Sort-Object t)
     $endAt = if ($unlocks.Count) { $unlocks[0].t } else { $null }
     $InRun = { param($r) $r.t -ge $start -and ($null -eq $endAt -or $r.t -lt $endAt) }
+    $BeforeEnd = { param($r) $null -eq $endAt -or $r.t -lt $endAt }
     # The agent: its own lines start at the last agent.identity line before the run.
     $ids = @($rows | Where-Object { $_.m -match '^agent\.identity ' -and $_.t -le $start })
     if (-not $ids.Count) { $nv.Add('no_identity'); return @(& $Head) }
     $id = $ids[-1]
     $mine = @($rows | Where-Object { $_.i -ge $id.i })
-    $restarts = @($mine | Where-Object { $_.i -gt $id.i -and $_.m -match '^agent\.identity ' -and ($null -eq $endAt -or $_.t -lt $endAt) }).Count +
-        @($newSvc | Where-Object { $_.m -match '^agent\.(ended|started) ' -and $_.t -ge $start -and ($null -eq $endAt -or $_.t -lt $endAt) }).Count
+    $restarts = @($mine | Where-Object { $_.i -gt $id.i -and $_.m -match '^agent\.identity ' -and (& $BeforeEnd $_) }).Count +
+        @($newSvc | Where-Object { $_.m -match '^agent\.(ended|started) ' -and $_.t -ge $start -and (& $BeforeEnd $_) }).Count
     if ($restarts) { $fail.Add('agent_restarted') }
-    # The test picture at the call: the last target.still line at or before it says 1.
-    $still = 'n/a'; $stillMs = 'none'; $movingAgainMs = 'none'; $stillCaret = 'n/a'
+    # The test picture's log, on the run's date.
+    $marks = New-Object 'Collections.Generic.List[object]'
+    $keys = New-Object 'Collections.Generic.List[object]'
+    $clicks = New-Object 'Collections.Generic.List[object]'
+    foreach ($l in $TargetLines) {
+        if ([string]$l -notmatch '^(\d\d:\d\d:\d\d\.\d{3}) (target\.\S+)(.*)$') { continue }
+        $tt = $Matches[1]; $what = $Matches[2]; $rest = $Matches[3]; $ts = [TimeSpan]::Zero
+        if (-not [TimeSpan]::TryParseExact($tt, 'hh\:mm\:ss\.fff', $inv, [ref]$ts)) { continue }
+        $t = $start.Date + $ts
+        if ($what -match '^target\.still=([01])$') {
+            $v = $Matches[1]
+            $c = if ($rest -match '^ caret=(\d)\s*$') { $Matches[1] } else { 'none' }
+            $marks.Add([pscustomobject]@{ t = $t; v = $v; c = $c })
+        } elseif ($what -eq 'target.key' -and $rest -match '^ (down|up) vk=(\d+)\s*$') {
+            $keys.Add([pscustomobject]@{ t = $t; dir = $Matches[1]; vk = $Matches[2] })
+        } elseif ($what -eq 'target.click') { $clicks.Add([pscustomobject]@{ t = $t }) }
+    }
+    # Group still: the last target.still line at or before the call says 1, from at least 250 ms
+    # before it, and the picture moves again only after the gate closed.
+    $still = 'n/a'; $stillMs = 'none'; $movingAgainMs = 'none'; $stillCaret = 'n/a'; $m0 = $null; $m1 = $null
     if ($mode -eq 'call') {
-        $marks = New-Object 'Collections.Generic.List[object]'
-        foreach ($l in $TargetLines) {
-            $ts = [TimeSpan]::Zero
-            if ([string]$l -match '^(\d\d:\d\d:\d\d\.\d{3}) target\.still=([01])(?: caret=(\d))?\s*$' -and [TimeSpan]::TryParseExact($Matches[1], 'hh\:mm\:ss\.fff', $inv, [ref]$ts)) {
-                $marks.Add([pscustomobject]@{ t = $callAt.Date + $ts; v = $Matches[2]; c = $(if ($Matches[3]) { $Matches[3] } else { 'none' }) })
-            }
-        }
-        if (-not $TargetLines.Count) { $still = 'no_log' }
+        if (-not $TargetLines.Count) { $still = 'no_log'; $nv.Add('no_picture_log') }
         else {
             $m0 = @($marks | Where-Object { $_.t -le $callAt }) | Select-Object -Last 1
-            if ($m0 -and $m0.v -eq '1') { $still = '1'; $stillMs = & $Ms $m0.t $callAt; $stillCaret = $m0.c } else { $still = '0' }
+            if ($m0 -and $m0.v -eq '1') { $still = '1'; $stillMs = & $Ms $m0.t $callAt; $stillCaret = $m0.c } else { $still = '0'; $m0 = $null }
             $m1 = @($marks | Where-Object { $_.t -gt $callAt -and $_.v -eq '0' }) | Select-Object -First 1
             if ($m1) { $movingAgainMs = & $Ms $m1.t $callAt }
-            elseif ($still -eq '1') { $nv.Add('picture_not_moving_again') }
+            if ($Group -eq 'still') {
+                if ($still -ne '1') { $nv.Add('no_still_record') }
+                else {
+                    if (($callAt - $m0.t).TotalMilliseconds -lt 250) { $nv.Add('still_too_short_before') }
+                    if (-not $m1) { $nv.Add('picture_not_moving_again') }
+                }
+            } elseif (@($marks | Where-Object { $_.v -eq '1' -and $_.t -ge $callAt.AddSeconds(-10) -and (& $BeforeEnd $_) }).Count) { $nv.Add('picture_held_still') }
         }
     }
     $gates = @($mine | Where-Object { $_.m -match '^desktop\.gate ' })
@@ -1735,7 +1827,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         $inBefore = & $Kv $statBefore.m 'input'; $failBefore = & $Kv $statBefore.m 'input_fail'
         if ($backend -ne 'dda') { $nv.Add("backend_$backend") }
         # Moving: the best capture_fps of the stats lines in the 6 s up to the last one before the
-        # run (the picture stands still for about a second before a lock call).
+        # run (in group still the picture stands still for a moment before the call).
         $best = -1.0
         foreach ($s in @($stats | Where-Object { (& $Before $_) -and $_.t -ge $statBefore.t.AddSeconds(-6) })) {
             $v = 0.0
@@ -1744,24 +1836,39 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         $fpsBefore = if ($best -ge 0) { $best.ToString('0.0', $inv) } else { '?' }
         if ($best -lt 10.0) { $nv.Add('not_moving') }
     }
-    # The first capture=paused line after the marker (and, for a lock call, at or after the call).
-    $p = @($gates | Where-Object { $_.i -ge $HostFrom -and $_.m -match ' capture=paused ' -and ($mode -eq 'event' -or $_.t -ge $callAt) -and ($null -eq $endAt -or $_.t -lt $endAt) }) | Select-Object -First 1
+    # The first capture=paused line after the marker (and, for a lock call, at or after the call),
+    # and the first input=dropped line.
+    $After = { param($r) $r.i -ge $HostFrom -and ($mode -eq 'event' -or $r.t -ge $callAt) -and (& $BeforeEnd $r) }
+    $p = @($gates | Where-Object { (& $After $_) -and $_.m -match ' capture=paused ' }) | Select-Object -First 1
+    $pIn = @($gates | Where-Object { (& $After $_) -and $_.m -match ' input=dropped ' }) | Select-Object -First 1
+    if (-not $pIn -and $null -ne $lockAt) {
+        if (@($gates | Where-Object { (& $After $_) -and $_.m -match ' input=' }).Count) { $fail.Add('input_not_dropped') }
+        elseif ($p) { $pIn = $p; $nv.Add('no_input_field') }
+    }
     $ref = if ($mode -eq 'call') { $callAt } else { $lockAt }
+    # Group still: held still until the gate closed (the first capture=paused line, or the lock event).
+    $holdTo = if ($p) { $p.t } else { $lockAt }
+    $heldToClose = 'n/a'
+    if ($Group -eq 'still' -and $m0) {
+        $heldToClose = if ($m1 -and $null -ne $holdTo -and $m1.t -le $holdTo) { '0' } else { '1' }
+        if ($heldToClose -eq '0') { $nv.Add('moved_before_pause') }
+    }
+    $heldStill = $Group -eq 'still' -and $null -ne $m0 -and ($callAt - $m0.t).TotalMilliseconds -ge 250 -and $heldToClose -eq '1'
     $pausedMs = 'none'; $pDesk = '?'; $pWhy = '?'; $pLocked = '?'; $pScreen = '?'
     $winlogon = 0; $defMs = 'n/a'; $defWhy = 'n/a'; $defLocked = 'n/a'; $defScreen = 'n/a'; $flagBeforeDefault = 'n/a'
-    $framesAtPause = 'missing'; $lastFrame = 'missing'; $lastMs = 'none'; $lastVsLockMs = 'none'; $moved = 0
+    $framesAtPause = 'missing'; $lastFrame = 'missing'; $lastMs = 'none'; $lastVsLockMs = 'none'; $moved = 0; $frameAfterCall = 'n/a'
     if (-not $p) { if ($null -ne $lockAt) { $fail.Add('gate_not_paused') } }
     else {
         $pausedMs = & $Ms $p.t $ref
         $pDesk = & $Kv $p.m 'input_desktop'; $pWhy = & $Kv $p.m 'why'; $pLocked = & $Kv $p.m 'locked'; $pScreen = & $Kv $p.m 'lock_screen'
-        $after = @($gates | Where-Object { $_.i -ge $p.i -and ($null -eq $endAt -or $_.t -lt $endAt) })
-        foreach ($g in $after) { $evidence.Add("h7a.lock-check gate $($g.l)") }
-        $w = @($after | Where-Object { $_.m -match ' input_desktop=Winlogon ' }) | Select-Object -First 1
+        $sincePause = @($gates | Where-Object { $_.i -ge $p.i -and (& $BeforeEnd $_) })
+        foreach ($g in $sincePause) { $evidence.Add("h7a.lock-check gate $($g.l)") }
+        $w = @($sincePause | Where-Object { $_.m -match ' input_desktop=Winlogon ' }) | Select-Object -First 1
         if ($w) {
             $winlogon = 1
-            $def = @($after | Where-Object { $_.i -gt $w.i -and $_.m -match ' input_desktop=Default ' }) | Select-Object -First 1
-            $upTo = if ($def) { $def.i } else { [int]::MaxValue }
-            $flagBeforeDefault = if (@($after | Where-Object { $_.i -le $upTo -and ($_.m -match ' locked=1 ' -or $_.m -match ' lock_screen=1(\s|$)') }).Count) { 1 } else { 0 }
+            $def = @($sincePause | Where-Object { $_.i -gt $w.i -and $_.m -match ' input_desktop=Default ' }) | Select-Object -First 1
+            $defaultAt = if ($def) { $def.i } else { [int]::MaxValue }
+            $flagBeforeDefault = if (@($sincePause | Where-Object { $_.i -le $defaultAt -and ($_.m -match ' locked=1 ' -or $_.m -match ' lock_screen=1(\s|$)') }).Count) { 1 } else { 0 }
             if ($def) {
                 $defMs = & $Ms $def.t $ref
                 $defWhy = & $Kv $def.m 'why'; $defLocked = & $Kv $def.m 'locked'; $defScreen = & $Kv $def.m 'lock_screen'
@@ -1771,15 +1878,19 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
             $framesAtPause = $Matches[1]; $lastFrame = $Matches[2]
             $lf = [datetime]::MinValue
             if ([datetime]::TryParseExact($lastFrame, "yyyy-MM-dd'T'HH:mm:ss.fff", $inv, [Globalization.DateTimeStyles]::None, [ref]$lf)) {
-                if ($mode -eq 'call') { $lastMs = & $Ms $lf $callAt }
+                if ($mode -eq 'call') { $lastMs = & $Ms $lf $callAt; $frameAfterCall = [string][int]($lf -gt $callAt) }
                 if ($null -ne $lockAt) { $lastVsLockMs = & $Ms $lf $lockAt }
                 if ($null -ne $lockAt -and $lf -gt $lockAt) { $fail.Add('frame_after_lock') }
-                elseif ($mode -eq 'call' -and $lf -gt $callAt) { if ($still -eq '1') { $fail.Add('frame_after_call') } else { $nv.Add('frame_after_call_picture_not_still') } }
-                elseif ($mode -eq 'call' -and $lf -gt $callAt.AddMilliseconds(-16)) { $nv.Add('frame_within_tick_of_call') }
+                elseif ($mode -eq 'call' -and $lf -gt $callAt) {
+                    # Group moving: the picture changed then too; recorded (frame_after_call=1), not judged.
+                    if ($heldStill) { $fail.Add('frame_after_call') }
+                    elseif ($Group -eq 'still') { $nv.Add('frame_after_call_picture_not_still') }
+                }
+                elseif ($mode -eq 'call' -and $Group -eq 'still' -and $lf -gt $callAt.AddMilliseconds(-16)) { $nv.Add('frame_within_tick_of_call') }
             } elseif ($lastFrame -eq 'none') { $nv.Add('no_frame') }
             else { $nv.Add('bad_capture_last') }
-            foreach ($r in @($mine | Where-Object { $_.i -gt $p.i -and ($null -eq $endAt -or $_.t -lt $endAt) -and $_.m -match '^(desktop\.gate |stats size=)' })) {
-                if ($r.m -notmatch ' capture_total=(\d+)(\s|$)') { if (-not $nv.Contains('no_capture_total')) { $nv.Add('no_capture_total') } }
+            foreach ($r in @($mine | Where-Object { $_.i -gt $p.i -and (& $BeforeEnd $_) -and $_.m -match '^(desktop\.gate |stats size=)' })) {
+                if ($r.m -notmatch ' capture_total=(\d+)(\s|$)') { & $Once $nv 'no_capture_total' }
                 elseif ($Matches[1] -ne $framesAtPause) { $moved++ }
             }
             if ($moved) { $fail.Add('total_moved') }
@@ -1802,35 +1913,134 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     }
     if ($fpsNotZero) { $fail.Add('fps_after_lock') }
     if ($afterLock -lt 5) { $nv.Add('few_stats_after_lock') }
-    # The viewer's input while locked: input= (taken by Windows) must stay, input_fail= must move.
+    # The viewer's input, counted from the last stats line before the call (or marker): for the
+    # record; for a lock at the console input= must not move.
     $inAfter = '?'; $failAfter = '?'; $errAfter = '?'; $inSent = '?'; $failDelta = '?'
     if ($statLast) { $inAfter = & $Kv $statLast.m 'input'; $failAfter = & $Kv $statLast.m 'input_fail'; $errAfter = & $Kv $statLast.m 'input_err' }
     if ($inBefore -match '^\d+$' -and $inAfter -match '^\d+$' -and $failBefore -match '^\d+$' -and $failAfter -match '^\d+$') {
         $inSent = [string]([int64]$inAfter - [int64]$inBefore); $failDelta = [string]([int64]$failAfter - [int64]$failBefore)
-        if ([int64]$inSent -ne 0) { $fail.Add('input_sent') }
-        if ([int64]$failDelta -le 0) { $nv.Add('no_input_tried') }
+        if ($mode -eq 'event' -and [int64]$inSent -ne 0) { $fail.Add('input_sent') }
     } else { $nv.Add('no_input_counters') }
-    $extra = ''
-    if ($mode -eq 'event') {
-        $reopen = 'none'
-        if ($null -ne $endAt) {
-            $o = @($gates | Where-Object { $_.t -ge $endAt -and $_.m -match ' capture=on ' }) | Select-Object -First 1
-            if ($o) { $reopen = & $Ms $o.t $endAt }
+    # After the gate closed (input=dropped): each stats interval that starts after it.
+    $closedMs = 'none'; $sentAfter = 'n/a'; $triedAfter = 'n/a'; $firstTried = 'n/a'; $errs = 'n/a'; $keysLate = 'n/a'
+    if ($pIn) {
+        $closedMs = & $Ms $pIn.t $ref
+        $sentAfter = 0; $triedAfter = 0; $firstTried = 'none'; $errList = New-Object 'Collections.Generic.List[string]'
+        $prev = $null
+        foreach ($s in $stats) {
+            if ($null -ne $endAt -and $s.t -ge $endAt) { break }
+            if ($null -ne $prev -and $prev.t -ge $pIn.t) {
+                $dIn = $null; $dFail = $null
+                $a = & $Num $s.m 'input'; $b = & $Num $prev.m 'input'; if ($null -ne $a -and $null -ne $b) { $dIn = $a - $b }
+                $a = & $Num $s.m 'input_fail'; $b = & $Num $prev.m 'input_fail'; if ($null -ne $a -and $null -ne $b) { $dFail = $a - $b }
+                $a = & $Num $s.m 'input_up_pending'; $b = & $Num $prev.m 'input_up_pending'; $dPend = if ($null -ne $a -and $null -ne $b) { $a - $b } else { 0 }
+                if ($null -eq $dIn -or $null -eq $dFail) { & $Once $nv 'no_input_counters' }
+                else {
+                    if ($dIn -gt 0) { $sentAfter += $dIn; $evidence.Add("h7a.lock-check input $($s.l)") }
+                    $triedAfter += $dFail + $dPend
+                    if ($firstTried -eq 'none') { $firstTried = [string]($dFail + $dPend) }
+                    if ($dFail -gt 0) {
+                        $e = & $Kv $s.m 'input_err'
+                        if (-not $errList.Contains($e)) { $errList.Add($e) }
+                        if ($e -ne '5') { & $Once $fail 'input_err_not_gate'; $evidence.Add("h7a.lock-check input_err $($s.l)") }
+                    }
+                }
+            }
+            $prev = $s
         }
-        $newAgent = if ($null -eq $endAt) { 'unknown' } elseif (@($rows | Where-Object { $_.t -ge $endAt -and $_.m -match '^agent\.identity ' }).Count + @($svc | Where-Object { $_.t -ge $endAt -and $_.m -match '^agent\.(ended|started) ' }).Count) { 'new' } else { 'same' }
-        $extra = " unlock_at=$(& $Fmt $endAt) reopen_ms=$reopen agent_after_unlock=$newAgent"
+        $errs = if ($errList.Count) { $errList -join ',' } else { 'none' }
+        if ($sentAfter -gt 0) { $fail.Add('input_sent_after_close') }
+        if ($triedAfter -le 0) { $nv.Add('no_input_tried') }
+        elseif ($mode -eq 'call' -and $firstTried -eq '0') { $nv.Add('input_not_right_after_close') }
+        $late = @($keys | Where-Object { $_.t -gt $pIn.t.AddMilliseconds(500) -and (& $BeforeEnd $_) })
+        $keysLate = $late.Count
+        if ($keysLate) {
+            $fail.Add('input_after_close')
+            foreach ($k in @($late | Select-Object -First 5)) { $evidence.Add("h7a.lock-check picture_key $($k.t.ToString('HH:mm:ss.fff', $inv)) $($k.dir) vk=$($k.vk)") }
+        }
+    }
+    # A lock call: the viewer typed over the call (viewer-stream). Every key Windows took from the
+    # last quiet stats line before that typing to the last stats line of the run must have reached
+    # the picture.
+    $typingFrom = $null; $typingTo = $null; $taken = 'n/a'; $seen = 'n/a'; $keysBefore = 'n/a'; $keysToClose = 'n/a'; $ptr = 'n/a'; $clk = 'n/a'
+    if ($mode -eq 'call') {
+        $kc = @($keys | Where-Object { $_.t -le $callAt })
+        $keysBefore = @($kc | Where-Object { $_.t -ge $callAt.AddSeconds(-2) }).Count
+        if (-not $keysBefore) { $nv.Add('input_not_before_call') }
+        if ($pIn) { $keysToClose = @($keys | Where-Object { $_.t -gt $callAt -and $_.t -le $pIn.t }).Count }
+        if ($kc.Count) {
+            # Back from the last key before the call while the keys come less than 1.5 s apart.
+            $j = $kc.Count - 1
+            while ($j -gt 0 -and ($kc[$j].t - $kc[$j - 1].t).TotalMilliseconds -lt 1500) { $j-- }
+            $k0 = $kc[$j]; $kPrev = if ($j -gt 0) { $kc[$j - 1] } else { $null }
+            $sa = @($stats | Where-Object { $_.t -le $k0.t.AddMilliseconds(-200) -and ($null -eq $kPrev -or $_.t -ge $kPrev.t.AddMilliseconds(200)) }) | Select-Object -Last 1
+            if (-not $sa) { $nv.Add('no_quiet_stats_before_typing') }
+            elseif ($statLast) {
+                $typingFrom = $sa.t; $typingTo = $statLast.t
+                $i0 = & $Num $sa.m 'input'; $i1 = & $Num $statLast.m 'input'
+                if ($null -eq $i0 -or $null -eq $i1) { & $Once $nv 'no_input_counters' }
+                else {
+                    $taken = $i1 - $i0
+                    $seen = @($keys | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
+                    $ptr = 0
+                    foreach ($k in 'pointer_udp', 'pointer_sync') { $x = & $Num $statLast.m $k; $y = & $Num $sa.m $k; if ($null -ne $x -and $null -ne $y) { $ptr += $x - $y } }
+                    $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
+                    if ($ptr -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+                    elseif ($taken -gt $seen) { $fail.Add('input_not_in_picture') }
+                }
+            }
+        }
+    }
+    # After an unlock (a lock at the console; a lock call that a person unlocked): the same agent
+    # opens the gate again (capture=on, input=on) before the next lock.
+    $extra = ''
+    if ($null -ne $endAt -or $mode -eq 'event') {
+        $reopen = 'none'; $reopenInput = 'none'; $fpsReopen = 'none'; $inReopen = 'none'; $newAgent = 'unknown'
+        if ($null -eq $endAt) { $nv.Add('no_unlock') }
+        else {
+            $nextLock = @(@($svc | Where-Object { $_.m -match '^service\.session_event type=lock ' }) + @($rows | Where-Object { $_.m -match '^desktop\.lock event=7\s*$' }) |
+                Where-Object { $_.t -gt $endAt } | Sort-Object t) | Select-Object -First 1
+            $Upto = { param($r) $r.t -ge $endAt -and ($null -eq $nextLock -or $r.t -lt $nextLock.t) }
+            $newAgent = if (@($rows | Where-Object { (& $Upto $_) -and $_.m -match '^agent\.identity ' }).Count + @($svc | Where-Object { (& $Upto $_) -and $_.m -match '^agent\.(ended|started) ' }).Count) { 'new' } else { 'same' }
+            if ($newAgent -eq 'new') { $fail.Add('agent_after_unlock') }
+            $o = @($gates | Where-Object { (& $Upto $_) -and $_.m -match ' capture=on ' }) | Select-Object -First 1
+            $statsAfter = @($stats | Where-Object { & $Upto $_ })
+            if ($o) {
+                $reopen = & $Ms $o.t $endAt; $reopenInput = & $Kv $o.m 'input'
+                $evidence.Add("h7a.lock-check reopen $($o.l)")
+                if ($reopenInput -ne 'on') { $fail.Add('input_not_reopened') }
+                # For the record: frames and input after the gate opened again.
+                $best = -1.0; $pr = $null; $firstIn = $null; $lastIn = $null
+                foreach ($s in $statsAfter) {
+                    if ($s.t -lt $o.t) { $pr = $s; continue }
+                    $v = 0.0
+                    if ($null -ne $pr -and $pr.t -ge $o.t -and [double]::TryParse((& $Kv $s.m 'capture_fps'), [Globalization.NumberStyles]::Float, $inv, [ref]$v) -and $v -gt $best) { $best = $v }
+                    $x = & $Num $s.m 'input'
+                    if ($null -ne $x) { if ($null -eq $firstIn) { $firstIn = $x }; $lastIn = $x }
+                    $pr = $s
+                }
+                $fpsReopen = if ($best -ge 0) { $best.ToString('0.0', $inv) } else { 'none' }
+                $inReopen = if ($null -ne $firstIn) { [string]($lastIn - $firstIn) } else { 'none' }
+            } elseif ($newAgent -ne 'new') {
+                if ($statsAfter.Count -ge 5) { $fail.Add('not_reopened') } else { $nv.Add('reopen_not_seen') }
+            }
+        }
+        $extra = " unlock_at=$(& $Fmt $endAt) reopen_ms=$reopen reopen_input=$reopenInput fps_after_reopen=$fpsReopen input_after_reopen=$inReopen agent_after_unlock=$newAgent"
+        if ($mode -eq 'event') { $extra += ' not_covered=before_first_lock_event' }
     }
     @(& $Head) + @(
         "h7a.lock-check paused_ms=$pausedMs input_desktop=$pDesk why=$pWhy locked=$pLocked lock_screen=$pScreen winlogon=$winlogon default_ms=$defMs default_why=$defWhy default_locked=$defLocked default_lock_screen=$defScreen lock_flag_before_default=$flagBeforeDefault",
-        "h7a.lock-check capture_on=$($on.Count) frames_at_pause=$framesAtPause last_frame=$lastFrame last_frame_ms=$lastMs last_frame_vs_lock_ms=$lastVsLockMs total_moved=$moved stats_after_lock=$afterLock fps_not_zero=$fpsNotZero",
+        "h7a.lock-check capture_on=$($on.Count) frames_at_pause=$framesAtPause last_frame=$lastFrame last_frame_ms=$lastMs frame_after_call=$frameAfterCall last_frame_vs_lock_ms=$lastVsLockMs total_moved=$moved stats_after_lock=$afterLock fps_not_zero=$fpsNotZero",
         "h7a.lock-check input_sent=$inSent input_fail_delta=$failDelta input_before=$inBefore input_after=$inAfter input_fail_before=$failBefore input_fail_after=$failAfter input_err=$errAfter",
-        "h7a.lock-check called_at=$(& $Fmt $callAt) lock_at=$(& $Fmt $lockAt) lock_ms=$(if ($mode -eq 'call') { & $Ms $lockAt $callAt } else { 'n/a' }) end=$(if ($null -ne $endAt) { 'unlock' } else { 'log_end' }) identity_at=$(& $Fmt $id.t) agent_restarted=$restarts fps_before=$fpsBefore backend=$backend picture_still=$still still_ms=$stillMs still_caret=$stillCaret moving_again_ms=$movingAgainMs$extra"
+        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken picture_keys=$seen keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer=$ptr clicks=$clk",
+        "h7a.lock-check called_at=$(& $Fmt $callAt) lock_at=$(& $Fmt $lockAt) lock_ms=$(if ($mode -eq 'call') { & $Ms $lockAt $callAt } else { 'n/a' }) end=$(if ($null -ne $endAt) { 'unlock' } else { 'log_end' }) identity_at=$(& $Fmt $id.t) agent_restarted=$restarts fps_before=$fpsBefore backend=$backend picture_still=$still still_ms=$stillMs still_caret=$stillCaret moving_again_ms=$movingAgainMs held_to_close=$heldToClose$extra"
     ) + @($evidence)
 }
 
-function Get-SavedLog {
+# The newest saved copy of a run's log in out (Remove-Run -Save): the test picture's by default.
+function Get-SavedLog([string]$Pattern = 'target-*-input-target.log') {
     if (-not (Test-Path -LiteralPath $OutDir)) { return $null }
-    Get-ChildItem -LiteralPath $OutDir -Filter 'target-*-input-target.log' -File -Force | Sort-Object Name | Select-Object -Last 1
+    Get-ChildItem -LiteralPath $OutDir -Filter $Pattern -File -Force | Sort-Object Name | Select-Object -Last 1
 }
 
 function Restore-ViewerAddress([string]$Prefix) {
@@ -2223,16 +2433,17 @@ switch ($Action) {
         # The test picture (input-target) stands still from about 0.5 s before the call until
         # 3 s after it: input-target.still in its run folder, made new (CreateNew: never through
         # a name that is already there) in a folder that is no link, and removed as a file.
+        # -Moving (Step 4.7R, group moving): the picture is not held still.
         $still = 0
         $trun = Join-Path $RunsDir 'target'
         $sf = Join-Path $trun 'input-target.still'
         $ti = Get-Item -LiteralPath $trun -Force -ErrorAction SilentlyContinue
-        if ($ti -and $ti.PSIsContainer -and -not (Test-Link $ti) -and (Get-RunFile (Join-Path $trun 'input-target.keep'))) {
+        if (-not $Moving -and $ti -and $ti.PSIsContainer -and -not (Test-Link $ti) -and (Get-RunFile (Join-Path $trun 'input-target.keep'))) {
             if (Get-RunFile $sf) { $still = 1 }
             else { try { ([IO.File]::Open($sf, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)).Dispose(); $still = 1 } catch { $still = 0 } }
             if ($still) { Start-Sleep -Milliseconds 500 }
         }
-        Say "h7a.lock picture_still=$still"
+        Say "h7a.lock picture_still=$still group=$(if ($Moving) { 'moving' } else { 'still' })"
         Say (Invoke-InSession -Inner 'lock')
         Start-Sleep -Seconds 3
         if ($still) { $g = Get-RunFile $sf; if ($g) { [IO.File]::Delete($g.FullName) } }
@@ -2248,7 +2459,8 @@ switch ($Action) {
         $g = Get-RunFile (Join-Path $RunsDir 'target\input-target.log')
         if (-not $g) { $g = Get-SavedLog }
         $tl = if ($g) { @(Get-Content -LiteralPath $g.FullName) } else { @() }
-        foreach ($l in @(Measure-LockRun $hl $sl $HostLogLines $ServiceLogLines $LockCalledAt $tl)) { Say $l }
+        $group = if ($Moving) { 'moving' } else { 'still' }
+        foreach ($l in @(Measure-LockRun $hl $sl $HostLogLines $ServiceLogLines $LockCalledAt $tl $group)) { Say $l }
     }
     'viewer-start' {
         if (-not $HostIp) { throw '-HostIp is required' }
@@ -2294,6 +2506,42 @@ switch ($Action) {
     }
     'viewer-input' {
         Say (Invoke-InSession -Inner 'viewer-input' -Data @{ exe = (Get-StagedViewer); click = [bool]$Click; text = [string]$Text; keys = @($Keys) })
+    }
+    'viewer-stream' {
+        $sec = [math]::Max(5, [math]::Min($Seconds, 120))
+        $t = Invoke-InSession -Inner 'viewer-stream' -Data @{ exe = (Get-StagedViewer); seconds = $sec; delayMs = 2000 } -Wait $false -Name 'stream' -Marker 'viewer-stream.keep' -Minutes ([math]::Ceiling($sec / 60) + 2)
+        $log = Join-Path $t.Run 'viewer-stream.log'
+        $deadline = (Get-Date).AddSeconds(20); $ready = $null
+        while ((Get-Date) -lt $deadline -and -not $ready) {
+            Start-Sleep -Milliseconds 300
+            $g = Get-RunFile $log
+            if ($g) { $ready = Get-Content -LiteralPath $g.FullName | Where-Object { $_ -match 'stream\.ready' } | Select-Object -First 1 }
+        }
+        if (-not $ready) { Remove-Run 'stream' -Save }
+        Say "h7a.viewer-stream ready=$([int][bool]$ready) $ready"
+    }
+    'viewer-stream-stop' {
+        $run = Join-Path $RunsDir 'stream'
+        $ri = Get-Item -LiteralPath $run -Force -ErrorAction SilentlyContinue
+        if ($ri) {
+            if (-not (Test-Link $ri)) { Remove-Item -LiteralPath (Join-Path $run 'viewer-stream.keep') -Force -ErrorAction SilentlyContinue }
+            $deadline = (Get-Date).AddSeconds(10)
+            while ((Get-Date) -lt $deadline) {
+                $g = Get-RunFile (Join-Path $run 'viewer-stream.log')
+                if ($g -and (Select-String -LiteralPath $g.FullName -Pattern 'stream\.end' -Quiet)) { break }
+                Start-Sleep -Milliseconds 300
+            }
+            [void](Wait-TaskStopped 'H7aConsole-stream' 10)
+            Remove-Run 'stream' -Save
+        }
+        $g = Get-SavedLog 'stream-*-viewer-stream.log'
+        if (-not $g) { Say 'h7a.viewer-stream-stop error=no_log'; break }
+        $ls = @(Get-Content -LiteralPath $g.FullName)
+        $k = @($ls | Where-Object { $_ -match ' stream\.key ' })
+        foreach ($l in @($ls | Where-Object { $_ -notmatch ' stream\.key ' })) { Say "h7a.viewer-stream-stop $l" }
+        $first = if ($k.Count) { $k[0].Substring(0, 12) } else { 'none' }
+        $last = if ($k.Count) { $k[-1].Substring(0, 12) } else { 'none' }
+        Say "h7a.viewer-stream-stop key_lines=$($k.Count) first_key=$first last_key=$last file=$($g.FullName)"
     }
     'viewer-stop' {
         $e = Get-StagedViewer
