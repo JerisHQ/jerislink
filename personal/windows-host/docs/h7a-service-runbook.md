@@ -241,8 +241,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8ba04d0a4005225037c8396363a57290002c4bc5/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '1364b11d6d971493953c416e090c8b1d6e21b9e2801c91c1ed63274bfd4234a2'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/e1403fb922e2fb25f1343c9d2860d37412ac8b19/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = 'dae0f6ccaaf1768bdbef96e41290ca6d1eeffb515cf841d100b40533bc11322a'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -254,7 +254,7 @@ Write-Host "helper SHA-256 ok: $got"
 & $H status
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `8ba04d0` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `e1403fb` into the same folder instead, and keep the SHA-256 check.)*
 
 **On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`4cd8b55`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
@@ -264,8 +264,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8ba04d0a4005225037c8396363a57290002c4bc5/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '1364b11d6d971493953c416e090c8b1d6e21b9e2801c91c1ed63274bfd4234a2'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/e1403fb922e2fb25f1343c9d2860d37412ac8b19/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = 'dae0f6ccaaf1768bdbef96e41290ca6d1eeffb515cf841d100b40533bc11322a'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -793,11 +793,11 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
 ### Step 3.5 — Sign-In of `<test-user>`, Then `<test-admin>`: Agent Replaced Each Time
 
-Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in, and 5 minutes after the next start of Windows in case the sign-in does not happen), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again). It writes the result to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
+Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in; 5 minutes after the next start of Windows in case the sign-in does not happen; and at the `until=` time, 10 minutes after arming, in case Windows has not restarted by then because the restart was cancelled with `shutdown /a` or never started), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again; `autologon-off` then prints `error=not_cleared` and exits with code 1). It writes the result to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
 
 *(A shell that cannot answer a prompt passes `-SecurePassword` with a `SecureString` it builds in memory from its own secret store. Never put the password in a file, on a command line, or in a log.)*
 
-**How a restart is graded:** by what changes across it: the start of Windows (`boot=` in the first `status` line), the service process (`service_pid=`), and the agent (`agent_pid=` in `gate`, with its own `agent.identity` line in the signed-in account's console session). Record `service.log` across the restart, but do not grade it: at shutdown the service ends its agent with `why=service_stop` (as in Step 3.6). When a user is signed in, Windows may end that user's session first: then the user's agent, and an agent the service starts again before the sign-out is over, exits on its own (`agent.exit pid=<that agent> code=1073807364 kind=crash`, the code Windows gives processes it ends at a sign-out), then the service starts a sign-in-screen agent (`service.session_event type=logoff`, `agent.started ... logon=none`), and that one gets `why=service_stop`; record it as a finding, it is not a FAIL here. After the start the sign-in-screen agent may be replaced when the automatic sign-in happens. A user switch within one start of Windows (`why=session_change`) is the [Hand test] below.
+**How a restart is graded:** by what changes across it: the start of Windows (`boot=` in the first `status` line), the service process (`service_pid=`), and the agent (`agent_pid=` in `gate`, with its own `agent.identity` line in the signed-in account's console session). Record `service.log` across the restart, but do not grade it: at shutdown the service ends its agent with `why=service_stop` (as in Step 3.6). When a user is signed in, Windows may end that user's session first: then the user's agent, and an agent the service starts again before the sign-out is over, exits on its own (`agent.exit pid=<that agent> code=1073807364 kind=crash`), then the service starts a sign-in-screen agent (`service.session_event type=logoff`, `agent.started ... logon=none`), and that one gets `why=service_stop`. `1073807364` is `0x40010004`, which Microsoft defines as `DBG_TERMINATE_PROCESS` (see References); in this test it is the exit code of that agent while Windows signs the user out for the restart, and the service logs it as `kind=crash`. Record it as an observed result; it is not graded and not a FAIL here (a follow-up for the service). After the start the sign-in-screen agent may be replaced when the automatic sign-in happens. A user switch within one start of Windows (`why=session_change`) is the [Hand test] below.
 
 1. **`<test-host>`:** note the start, the service, and the agent, then sign `<test-user>` in (restart 1 of 2). From the sign-in screen left by Step 3.4:
 
@@ -810,7 +810,7 @@ $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
 & $H autologon -User '<test-user>' -Restart
 ```
 
-   Expected: `h7a.status boot='<Boot0>' service=Running service_pid=<ServicePid0>` and `h7a.gate agent_pid=<AgentPid0> ...` (the sign-in-screen agent of Step 3.4): note the three values. Then the password prompt for `<test-user>`, `h7a.autologon armed user=<test-host>\<test-user> ... password_checked=1`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1 marker=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes. **If it prints `rolled_back=1` instead** (wrong password, the restart could not start, or any other error), nothing stays armed and `<test-host>` does not restart: fix the cause and run the block again.
+   Expected: `h7a.status boot='<Boot0>' service=Running service_pid=<ServicePid0>` and `h7a.gate agent_pid=<AgentPid0> ...` (the sign-in-screen agent of Step 3.4): note the three values. Then the password prompt for `<test-user>`, `h7a.autologon armed user=<test-host>\<test-user> boot=... until=<time> ... password_checked=1 clear_by='<time>'`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1 marker=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes. **If it prints `rolled_back=1` instead** (wrong password, the restart could not start, or any other error), nothing stays armed and `<test-host>` does not restart: fix the cause and run the block again. **If the restart does not happen** (cancelled with `shutdown /a`, or the remote shell still answers after 2 minutes), do not arm again: run `& $H autologon-off`, which must end with exit code 0 and `cleared=1`. If it prints `error=not_cleared` (exit code 1), the task clears it at the `until=` time in this start (`why=no_restart_by_until`); after that time `& $H autologon-check` must print `h7a.autologon-check cleared=1`. If it still does not, stop the run and go to the stop condition of Step 6.1.
 
 2. **`<test-host>`:** check the restart and that the automatic sign-in was cleared, then the new agent, the Send to pipe, and the logs; put the test picture on `<test-user>`'s desktop:
 
@@ -1584,7 +1584,7 @@ Get-Content -LiteralPath $svcLog | Select-Object -Skip <ServiceLogLines>
 & $H autologon -User '<test-admin>' -Restart
 ```
 
-   After about 2 minutes, connect again:
+   After about 2 minutes, connect again (if the restart does not happen, do as in Step 3.5 step 1):
 
 ```powershell
 # <test-host>
@@ -1716,7 +1716,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 - **Date:** YYYY-MM-DD
 - **PR / Commit SHA:** PR #102 (`4cd8b55`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `8ba04d0`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `e1403fb`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `4cd8b55`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
@@ -1767,9 +1767,9 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 
 | Step | Runner | Check | Result (`PASS`/`FAIL`) | Notes |
 | --- | --- | --- | --- | --- |
-| 6.1 | Bot (helper) | Helper tasks, files, password files, automatic sign-in, viewer stage, and Step 3.7c/3.7d test objects removed (both machines) | | |
+| 6.1 | Bot (helper) | Helper tasks, files, password files, automatic sign-in (`autologon-check cleared=1`, else stop), viewer stage, and Step 3.7c/3.7d test objects removed (both machines) | | |
 | 6.2 | Bot | Service uninstalled, event source removed & dev folder removed | | |
-| 6.3 | Bot | Test password, registry config, Send to shortcut & staging folder removed; audit setting restored | | |
+| 6.3 | Bot | Test password, registry config, Send to shortcut & staging folder (only after `autologon-check cleared=1`) removed; audit setting restored | | |
 ```
 
 ---
@@ -1778,12 +1778,17 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 
 ### Step 6.1 — Remove the Helper's Tasks and Files and the Step 3.7 Test Objects (Both Machines)
 
-Only after Step 5.1 has copied the evidence. On `<test-host>`:
+Only after Step 5.1 has copied the evidence. On `<test-host>` (`cleanup` clears an automatic sign-in the helper armed and keeps its task and record when that does not read back cleared; `autologon-check` then reads everything back without changing anything):
 
 ```powershell
 # <test-host>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-& (Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1') cleanup -All
+$H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
+$Clean = @(& $H cleanup -All)
+$Clean
+$Check = $null
+$Check = @(& $H autologon-check)
+$Check
 $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 
 # Step 3.7c/3.7d objects, in case those steps stopped half-way (links first, removed as links only)
@@ -1798,6 +1803,7 @@ foreach ($d in 'JerisLinkHostTestUnsafe', 'JerisLinkHostTestTarget') {
 $null = net.exe localgroup jlh7anobody /delete 2>&1
 
 [pscustomobject]@{
+    AutologonCleared = [bool]($Check -match '^h7a\.autologon-check cleared=1 ')
     HelperTasks      = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
     HelperRootExists = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
     AutologonRecord  = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\JerisLinkH7aTest')
@@ -1814,8 +1820,11 @@ On `<viewer-machine>` (`cleanup` also closes a viewer the helper started and put
 # <viewer-machine>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
-& (Join-Path $VStage 'h7a-console.ps1') cleanup -All
-Remove-Item -LiteralPath $VStage -Recurse -Force
+$Clean = @(& (Join-Path $VStage 'h7a-console.ps1') cleanup -All)
+$Clean
+# Only when no automatic sign-in the helper armed is left: its task runs the helper from this folder
+if ($Clean -contains 'h7a.cleanup armed_autologon_left=0') { Remove-Item -LiteralPath $VStage -Recurse -Force }
+else { Write-Warning 'cleanup did not end with armed_autologon_left=0: the staging folder is kept; stop (see below)' }
 [pscustomobject]@{
     HelperTasks       = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
     HelperRootExists  = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
@@ -1824,20 +1833,22 @@ Remove-Item -LiteralPath $VStage -Recurse -Force
 } | Format-List
 ```
 
+**Stop condition (before Step 6.2 and 6.3):** on `<test-host>`, `cleanup` must end with `h7a.cleanup armed_autologon_left=0` and `autologon-check` with `h7a.autologon-check cleared=1` (`AutologonCleared : True`); on `<viewer-machine>`, `cleanup` must end with `h7a.cleanup armed_autologon_left=0`. If `cleanup` prints `armed_autologon_left=1 error=not_cleared` (exit code 1), `autologon-check` prints `cleared=0` (exit code 1), or `AutologonRecord`, `AutoAdminLogon`, `DefaultPassword` or `HelperTasks` differ from the values below: **stop**. Do not run Step 6.2 or 6.3 and do not delete the staging folder: the task that clears the automatic sign-in runs the helper from there. Run `& $H autologon-off` (exit code 0 and `cleared=1` once it is cleared), then this block again. If it still does not read back cleared, record FAIL with the output and leave the machine as it is for its owner.
+
 **What to look for:**
-- `h7a.cleanup password_stored=0 runs=0 root=0` and `h7a.cleanup autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and any automatic sign-in are gone).
-- `<test-host>`: `HelperTasks : 0`, `HelperRootExists : False`, `AutologonRecord : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
+- `h7a.cleanup password_stored=0 runs=0 root=0`, `h7a.cleanup autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0`, and `h7a.cleanup armed_autologon_left=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and any automatic sign-in are gone); on `<test-host>` also `h7a.autologon-check cleared=1 ...`.
+- `<test-host>`: `AutologonCleared : True`, `HelperTasks : 0`, `HelperRootExists : False`, `AutologonRecord : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
 - `<viewer-machine>`: `HelperTasks : 0`, `HelperRootExists : False`, `ViewerStageExists : False`, `Udp38402InUse : False`.
 
 **PASS / FAIL:**
 - **PASS:** All values as above on both machines.
-- **FAIL:** A helper task, the helper folder, an armed automatic sign-in or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
+- **FAIL:** `cleanup` ends with `armed_autologon_left=1`, `AutologonCleared : False`, or a helper task, the helper folder, an armed automatic sign-in or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
 
 ---
 
 ### Step 6.2 — Uninstall the Service and Remove Dev Files
 
-Run in the elevated PowerShell on `<test-host>`:
+Only after Step 6.1 met its stop condition (`AutologonCleared : True`). Run in the elevated PowerShell on `<test-host>`:
 
 ```powershell
 # <test-host>
@@ -1880,12 +1891,19 @@ $prof = (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").LocalPath
 $lnk = Join-Path $prof 'AppData\Roaming\Microsoft\Windows\SendTo\JerisLink.lnk'
 Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
 
-# Remove the protected staging folder created in Step 1.2 (C:\h7a-evidence is separate)
+# Remove the protected staging folder created in Step 1.2 (C:\h7a-evidence is separate), only when the
+# automatic sign-in reads back cleared: the task that clears it runs the helper from this folder
 $StageDir = Join-Path $env:ProgramFiles 'JerisLinkHostStage'
-Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+$Check = $null
+$Check = @(& (Join-Path $StageDir 'h7a-console.ps1') autologon-check)
+$Check
+$AutologonCleared = [bool]($Check -match '^h7a\.autologon-check cleared=1 ')
+if ($AutologonCleared) { Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue }
+else { Write-Warning 'The automatic sign-in does not read back as cleared: the staging folder is kept. Stop (Step 6.1, stop condition).' }
 
 # Verify password/settings key, shortcut, and staging folder are gone
 [pscustomobject]@{
+    AutologonCleared  = $AutologonCleared
     RegistryKeyExists = (Test-Path 'HKLM:\SOFTWARE\Jeris\JerisLinkHost')
     SendToLinkExists  = (Test-Path -LiteralPath $lnk)
     StageDirExists    = (Test-Path -LiteralPath $StageDir)
@@ -1900,13 +1918,14 @@ Then put back what the test changed:
 *(Note: if you built `JerisLinkHostAuthTest.exe` from source for CI-style testing, `$env:CI='true'; .\JerisLinkHostAuthTest.exe --ci-host-password clear` deletes the exact same `HKLM\SOFTWARE\Jeris\JerisLinkHost` key.)*
 
 **What to look for:**
+- `h7a.autologon-check cleared=1 ...` and `AutologonCleared : True` before the staging folder is removed.
 - `RegistryKeyExists : False` (`HKLM:\SOFTWARE\Jeris\JerisLinkHost` is gone).
 - `SendToLinkExists : False`.
 - `StageDirExists : False` (`%ProgramFiles%\JerisLinkHostStage` is gone).
 
 **PASS / FAIL:**
 - **PASS:** `HKLM:\SOFTWARE\Jeris\JerisLinkHost`, `<test-admin>`'s `JerisLink.lnk`, and `%ProgramFiles%\JerisLinkHostStage` no longer exist (test password, listen settings, shortcut, and staging folder removed), and the audit setting is back as it was before Step 3.4.
-- **FAIL:** `RegistryKeyExists`, `SendToLinkExists`, or `StageDirExists` still returns `True`.
+- **FAIL:** `AutologonCleared : False` (the staging folder is kept: stop as in Step 6.1), or `RegistryKeyExists`, `SendToLinkExists`, or `StageDirExists` still returns `True`.
 
 ---
 
@@ -1916,3 +1935,4 @@ Then put back what the test changed:
 - `ExitWindowsEx` (`EWX_LOGOFF` signs out the calling process's session; used by `signout`): https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-exitwindowsex
 - Automatic sign-in (`AutoAdminLogon`, `DefaultUserName`, `DefaultDomainName`, `AutoLogonCount`; used by `autologon`): https://learn.microsoft.com/troubleshoot/windows-server/user-profiles-and-logon/turn-on-automatic-logon
 - LSA private data (where `autologon` keeps the password instead of the registry `DefaultPassword` value): https://learn.microsoft.com/windows/win32/api/ntsecapi/nf-ntsecapi-lsastoreprivatedata
+- NTSTATUS values (`0x40010004` is `DBG_TERMINATE_PROCESS`, the agent exit code recorded in Step 3.5): https://learn.microsoft.com/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55
