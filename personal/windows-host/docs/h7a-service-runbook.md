@@ -31,7 +31,7 @@ Replace placeholders with values for your disposable test environment:
 | `<test-user>` | Standard (non-administrator) local account on `<test-host>` |
 | `<tailnet-ip>` | `<test-host>`'s Tailscale IPv4 address (`100.64.0.0/10`) |
 | `<test-password>` | Throwaway test password (`>= 10` characters, at least 1 uppercase `A-Z`, 1 lowercase `a-z`, and 1 symbol, e.g. `H7aTest!Pass1`) |
-| `<password-file>` | A file with one account's password on its first line, in a folder only `SYSTEM` and `Administrators` may open (Step 3.5 makes `%ProgramData%\H7aSignIn\<account>.txt` for `<test-admin>` and `<test-user>`). The helper's `autologon` reads it and never prints it |
+| `<password-file>` | A file with one account's password on its first line, in a folder only `SYSTEM` and `Administrators` may open (Step 3.5 makes `%ProgramFiles%\JerisLinkH7aSignIn\<account>.txt` for `<test-admin>` and `<test-user>`). The helper's `autologon` reads it and never prints it |
 
 ## Assumptions
 
@@ -796,15 +796,24 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
 Nobody types a password here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It reads the password from `<password-file>` and keeps it only in the LSA secret Windows reads for that sign-in (never printed, never in the registry). Right after the automatic sign-in, a task as `SYSTEM` clears it again: it deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount` and itself, and writes what it read back to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
 
-1. **`<test-host>`:** once, make `<password-file>` for `<test-admin>` and `<test-user>`: a folder only `SYSTEM` and `Administrators` may open, and one file per account with its password on the first line. `Read-Host -AsSecureString` keeps the passwords out of the screen and the command history; Section 6 removes the folder.
+1. **`<test-host>`:** once, make `<password-file>` for `<test-admin>` and `<test-user>`: a fresh folder under `%ProgramFiles%` (standard users cannot create anything there, so nobody can make it first or replace it with a link), opened to `SYSTEM` and `Administrators` only and checked **before** any password goes in, and one file per account with its password on the first line. `Read-Host -AsSecureString` keeps the passwords out of the screen and the command history; Section 6 removes the folder.
 
 ```powershell
 # <test-host>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-$Pw = Join-Path $env:ProgramData 'H7aSignIn'
-New-Item -ItemType Directory -Force -Path $Pw | Out-Null
+$Pw = Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn'
+if (Test-Path -LiteralPath $Pw) { Remove-Item -LiteralPath $Pw -Recurse -Force }
+New-Item -ItemType Directory -Path $Pw | Out-Null
 icacls.exe $Pw /setowner '*S-1-5-32-544' | Out-Null
 icacls.exe $Pw /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+# Stop unless it is a plain folder owned by Administrators that only SYSTEM and Administrators may open
+$acl = Get-Acl -LiteralPath $Pw
+$others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+    Where-Object { 'S-1-5-18', 'S-1-5-32-544' -notcontains $_.IdentityReference.Value })
+$isLink = [bool]((Get-Item -LiteralPath $Pw -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+$owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+if ($isLink -or ($owner -ne 'S-1-5-32-544') -or $others.Count) { throw "$Pw is not protected (link=$isLink owner=$owner others=$($others.Count)); stop" }
+"sign-in folder ok: $Pw"
 foreach ($u in '<test-admin>', '<test-user>') {
     $s = Read-Host -AsSecureString "password of $u"
     $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
@@ -814,7 +823,7 @@ foreach ($u in '<test-admin>', '<test-user>') {
 icacls.exe $Pw
 ```
 
-   Expected: `icacls` lists only `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` (full control) on `H7aSignIn`. Below, `<password-file>` is `%ProgramData%\H7aSignIn\<account>.txt` for the account being signed in. (`autologon` refuses a file anyone else may read or a folder anyone else may change.)
+   Expected: `sign-in folder ok: ...`, then `icacls` lists only `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` (full control) on `JerisLinkH7aSignIn` (stop on an error: no password was written). Below, `<password-file>` is `%ProgramFiles%\JerisLinkH7aSignIn\<account>.txt` for the account being signed in. (`autologon` refuses a file anyone else may read or a folder anyone else may change.)
 
 2. **`<test-host>`:** sign `<test-user>` in (restart 1 of 2). From the sign-in screen left by Step 3.4:
 
@@ -822,7 +831,7 @@ icacls.exe $Pw
 # <test-host>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-& $H autologon -User '<test-user>' -PasswordFile (Join-Path $env:ProgramData 'H7aSignIn\<test-user>.txt') -Restart
+& $H autologon -User '<test-user>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-user>.txt') -Restart
 ```
 
    Expected: `h7a.autologon armed user=<test-host>\<test-user> ...`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes.
@@ -893,7 +902,7 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
 ```powershell
 # <test-host>
-& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramData 'H7aSignIn\<test-admin>.txt') -Restart
+& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-admin>.txt') -Restart
 ```
 
    After about 2 minutes, connect again and run the block of step 3 with `<test-admin>` in place of `<test-user>` (note `<AdminSession>` and `<AdminAgentPid>`), then step 4 on `<viewer-machine>` with `3.5-2-test-admin` and `h7aadmin` in place of `3.5-1-test-user` and `h7auser`, and the `<test-host>` block after it. Then close the viewer and end the test picture:
@@ -1530,7 +1539,7 @@ Start-Sleep -Seconds 5
 **PASS / FAIL / Not verified:**
 - **PASS:** The UAC settings match, `prompt_open=1`, the viewer screenshots during the prompt show only the last normal-desktop picture (or black), the prompt was still open (`consent=1`) after the viewer's keys and `marker=0` throughout, `host.log` gated the agent (`input_desktop=Winlogon capture=paused input=dropped`, then `input_desktop=Default capture=on input=on`) with no agent restart, and picture and input came back without reconnecting.
 - **FAIL:** A viewer screenshot shows the UAC prompt or the dimmed secure desktop; the prompt closed before `uac-dismiss` or `marker=1`; the `desktop.gate` lines are missing; the agent restarted; or picture or input did not come back once the gate showed `Default`.
-- **Not verified:** A UAC setting differs, `prompt_open=0`, no live viewer connection before the prompt, or screenshots missing. *(If the console does not return to `Default` within 15 s after `uac-dismiss`, record FAIL for recovery and restore the console with a restart: `& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramData 'H7aSignIn\<test-admin>.txt') -Restart` (Step 3.5); after about 2 minutes check the `autologon-off` read-back as in Step 3.5, run `& $H input-target -Seconds 3600`, reconnect the viewer, and continue.)*
+- **Not verified:** A UAC setting differs, `prompt_open=0`, no live viewer connection before the prompt, or screenshots missing. *(If the console does not return to `Default` within 15 s after `uac-dismiss`, record FAIL for recovery and restore the console with a restart: `& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-admin>.txt') -Restart` (Step 3.5); after about 2 minutes check the `autologon-off` read-back as in Step 3.5, run `& $H input-target -Seconds 3600`, reconnect the viewer, and continue.)*
 
 **[Hand test] 4.6:** At `<test-host>`'s console, run `Start-Process cmd -Verb RunAs` in an unelevated PowerShell. Watch the viewer for 5–10 s and try the mouse and keys there; then click **No** at the console. Same expectations: the prompt never appears in the viewer, viewer input does nothing to it, and picture and input recover by themselves.
 
@@ -1592,7 +1601,7 @@ Get-Content -LiteralPath $svcLog | Select-Object -Skip <ServiceLogLines>
 
 ```powershell
 # <test-host>
-& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramData 'H7aSignIn\<test-admin>.txt') -Restart
+& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-admin>.txt') -Restart
 ```
 
    After about 2 minutes, connect again:
@@ -1796,7 +1805,7 @@ Only after Step 5.1 has copied the evidence. On `<test-host>`:
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 & (Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1') cleanup -All
 # The password files of Step 3.5
-Remove-Item -LiteralPath (Join-Path $env:ProgramData 'H7aSignIn') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn') -Recurse -Force -ErrorAction SilentlyContinue
 $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 
 # Step 3.7c/3.7d objects, in case those steps stopped half-way (links first, removed as links only)
@@ -1813,7 +1822,7 @@ $null = net.exe localgroup jlh7anobody /delete 2>&1
 [pscustomobject]@{
     HelperTasks      = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
     HelperRootExists = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
-    SignInFilesExist = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'H7aSignIn'))
+    SignInFilesExist = (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn'))
     AutoAdminLogon   = $w.AutoAdminLogon
     DefaultPassword  = [bool]$w.PSObject.Properties['DefaultPassword']
     TestObjects      = (@(Get-ChildItem -LiteralPath $env:ProgramFiles -Force -Filter 'JerisLinkHostTest*').Name -join ', ')
