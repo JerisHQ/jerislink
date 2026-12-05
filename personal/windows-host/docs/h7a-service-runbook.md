@@ -1,6 +1,6 @@
 # JerisLink Windows Host — H7a Service and Per-Session Agent Hand-Test Runbook
 
-This runbook guides a tester through verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `56fe85a`, in full `56fe85a4f8de6f8e4bb3cc94b0b37cc13712caa6`) on a disposable Windows 10/11 x64 machine or VM, with a second Windows machine as the viewer. It is self-contained: you do not need to read the source code to run it. A tester with only an elevated remote shell on both machines (for example OpenSSH) can run every step; the console work goes through a helper script (Step 1.4). Steps marked **[Hand test]** are left for a person at the two consoles and are recorded as `Not run (hand test)` when nobody does them.
+This runbook guides a tester through verifying **H7a** (PR `#102`, branch `feat/h7a-service-agent`, head `b8d1f73`, in full `b8d1f73c098ef0854a20cfe64a622bd6f2bfce33`) on a disposable Windows 10/11 x64 machine or VM, with a second Windows machine as the viewer. It is self-contained: you do not need to read the source code to run it. A tester with only an elevated remote shell on both machines (for example OpenSSH) can run every step; the console work goes through a helper script (Step 1.4). Steps marked **[Hand test]** are left for a person at the two consoles and are recorded as `Not run (hand test)` when nobody does them.
 
 ## Scope: What H7a Does and Does Not Include
 
@@ -34,7 +34,7 @@ Replace placeholders with values for your disposable test environment:
 
 ## Assumptions
 
-- **CI artifacts:** On head `56fe85a`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip. `JerisLinkHostAuthTest.exe` is not included. The viewer comes from the `windows` workflow run on the same head (artifact `jerislink-windows-unsigned`, `Jerislink.exe` at the top of the zip). Downloading workflow artifacts from GitHub needs a signed-in GitHub account.
+- **CI artifacts:** On head `b8d1f73`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip. `JerisLinkHostAuthTest.exe` is not included. The viewer comes from the `windows` workflow run on the same head (artifact `jerislink-windows-unsigned`, `Jerislink.exe` at the top of the zip). Downloading workflow artifacts from GitHub needs a signed-in GitHub account.
 - **Console helper:** `h7a-console.ps1` (Step 1.4, pinned by commit and SHA-256) does everything that needs a desktop: it runs itself inside the console session through a temporary scheduled task, as the user signed in there, and returns the result to the remote shell. It sets the password through the real settings window, starts and drives the viewer on `<viewer-machine>`, takes screenshots, and moves the `<test-host>` console to the sign-in screen (a real sign-out), the lock screen, and a UAC prompt. To sign an account in again it arms one automatic sign-in and restarts `<test-host>` (Step 3.5): it asks for that account's password once in the remote shell (not shown, kept in memory only, never written to disk), and nobody types at a console.
 - **Both consoles:** Before Step 1.4, `<test-admin>` is signed in at `<test-host>`'s console, and a user is signed in at `<viewer-machine>`'s console, both `Active` and unlocked. Nobody else uses either console during the test (the helper types and clicks there).
 - **Restarts:** Steps 3.5 and 4.7 restart `<test-host>` three times, and Step 4.7R (repeated locks, runs `R1`–`R10`) ten more: 13 restarts in all (3 when a person at the console unlocks each repeated lock instead: runs `U1`–`U10`). The remote shell to `<test-host>` must come back by itself after a restart (for example the OpenSSH server service set to start automatically), and the host service starts with Windows.
@@ -124,8 +124,8 @@ Get-NetUDPEndpoint -LocalPort 38402 -ErrorAction SilentlyContinue
 
 ### Step 1.2 — Download and Unpack the Build and Dev Script into a Protected Staging Folder
 
-1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`56fe85a` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to your normal Downloads folder (e.g., `$env:USERPROFILE\Downloads\jerislink-windows-host-h5-unsigned.zip`).
-   - On head `56fe85a`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
+1. On GitHub, open the **`windows-host`** workflow run for PR `#102` head (`b8d1f73` on branch `feat/h7a-service-agent`) and download the CI artifact zip named **`jerislink-windows-host-h5-unsigned`** to your normal Downloads folder (e.g., `$env:USERPROFILE\Downloads\jerislink-windows-host-h5-unsigned.zip`).
+   - On head `b8d1f73`, this single zip contains **both `JerisLinkHost.exe` and `host-service-dev.ps1`** at the top of the archive (no separate script download is needed). It still does **not** contain `JerisLinkHostAuthTest.exe`.
    - **Do not unpack directly under `C:\`** (folders created under `C:\` inherit `Authenticated Users` Modify, allowing a standard user to tamper with scripts or binaries run elevated). Stage inside a fresh folder under `%ProgramFiles%` (`$env:ProgramFiles\JerisLinkHostStage`), where only `SYSTEM`, `Administrators`, and `TrustedInstaller` can write.
 
 In elevated PowerShell, (a) create `$env:ProgramFiles\JerisLinkHostStage` fresh and check it, (b) copy the zip in and check again **before** unpacking, (c) unpack and check again **before** anything in it runs, then unblock the files and record the SHA-256 of `JerisLinkHost.exe` (`-Scope Process` allows running the dev script in this PowerShell window only and does not change persistent machine policy).
@@ -266,7 +266,7 @@ Set-Content -LiteralPath 'C:\h7a-evidence\1.4-autologon-before.txt' -Value $Befo
 
 *(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `42f4bf9` into the same folder instead, and keep the SHA-256 check.)*
 
-**On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`56fe85a`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
+**On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`b8d1f73`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
@@ -1166,7 +1166,7 @@ Never point a `SYSTEM` service at a path a low-privilege user may change. These 
 - A new local group `jlh7anobody` with **no members**, granted Modify on a test folder in `%ProgramFiles%`. The host does not know the group is empty, so it must treat the folder as unsafe.
 - A junction in `%ProgramFiles%`, made by the administrator, pointing to an empty test folder.
 
-On `56fe85a`, `host-service-dev.ps1 -Install` first runs `JerisLinkHost.exe --check-service-folder` on `-Folder` as written: every folder from the drive down must be no junction, symbolic link, or mount point, and only `SYSTEM`, `Administrators`, and `TrustedInstaller` may change it. A refusal stops the install before anything is copied or registered.
+On `b8d1f73`, `host-service-dev.ps1 -Install` first runs `JerisLinkHost.exe --check-service-folder` on `-Folder` as written: every folder from the drive down must be no junction, symbolic link, or mount point, and only `SYSTEM`, `Administrators`, and `TrustedInstaller` may change it. A refusal stops the install before anything is copied or registered.
 
 ```powershell
 # <test-host>
@@ -1527,7 +1527,7 @@ Get-Content -LiteralPath "$env:ProgramFiles\JerisLinkHostDev\host.log" |
 
 **Record:**
 - `--install-send-to`: `h7a.run exit=0`, `lnk exists: True`, and the target is `C:\Program Files\JerisLinkHostDev\JerisLinkHost.exe` (`--send-to` checks that the server runs this exact `.exe`).
-- Host -> viewer: `h7a.run exit=<code>` of `--send-to` (expected `0`). On `56fe85a`, the agent's Send to pipe is owned by `Administrators`, gives `SYSTEM` full access and the console user's SID client rights only, so unelevated `<test-admin>` is expected to connect and exit `0` while a viewer is connected, not `29` (`NotTrusted`). Exit codes `21`–`29` are refusals or failures (for example `21` = NotConnected, `29` = NotTrusted). On `<viewer-machine>`: `h7a.received found=1` with the same `sha256=` as `make-file` printed.
+- Host -> viewer: `h7a.run exit=<code>` of `--send-to` (expected `0`). On `b8d1f73`, the agent's Send to pipe is owned by `Administrators`, gives `SYSTEM` full access and the console user's SID client rights only, so unelevated `<test-admin>` is expected to connect and exit `0` while a viewer is connected, not `29` (`NotTrusted`). Exit codes `21`–`29` are refusals or failures (for example `21` = NotConnected, `29` = NotTrusted). On `<viewer-machine>`: `h7a.received found=1` with the same `sha256=` as `make-file` printed.
 - Viewer -> host: `h7a.run exit=<code>` (expected `0`); on `<test-host>`: `h7a.received found=1 file='...\Downloads\JerisLink\h7a-viewer-to-host.txt'` with the same `sha256=` and `owner=<test-host>\<test-admin>` (the user context, **not** `NT AUTHORITY\SYSTEM`).
 - `host.log`: `sendto.request items=1 result=...`, `file.push transfer=...`, the receive lines, and any `file.open_folder=failed` or `file.reveal=skipped reason=...`.
 
@@ -2439,12 +2439,12 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 ## H7a Hand-Test Results
 
 - **Date:** YYYY-MM-DD
-- **PR / Commit SHA:** PR #102 (`56fe85a`)
+- **PR / Commit SHA:** PR #102 (`b8d1f73`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
 - **Console helper:** `h7a-console.ps1` from `42f4bf9`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
-- **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `56fe85a`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
+- **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `b8d1f73`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
 
 ### Service and Desktop Gate Checks (PASS / FAIL / Not verified)
 
