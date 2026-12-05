@@ -169,9 +169,27 @@ struct SessionKey {
 // session, and not "none").
 inline bool runnable(const SessionKey& k) { return k.session != kNoSession && k.session != 0; }
 
+// What the console showed, and when the service had the answer: the time is
+// read after the query returns (review of #102 r8), so a proof that a slow
+// query gave only after the deadline is late, even if the query began in
+// time.
+struct ConsoleSeen {
+    SessionKey key;
+    bool noUser = false;   // Windows said nobody is signed in there
+    uint64_t atMs = 0;     // when the query returned
+};
+
+template <class Query, class Clock>
+ConsoleSeen seeConsole(Query&& query, Clock&& clock) {
+    ConsoleSeen s;
+    s.key = query(s.noUser);
+    s.atMs = clock();
+    return s;
+}
+
 // ---- Whether an exit with 0x40010004 was a sign-out
 
-// Review of #102 r6 (items 1 and 2) and r7 (items 1 and 2). The exit code
+// Review of #102 r6 (items 1 and 2), r7 (items 1 and 2) and r8. The exit code
 // alone proves nothing (anything may end a process with
 // DBG_TERMINATE_PROCESS), so after such an exit (begin) the service starts
 // no agent and waits, up to kSessionEndWaitMs, for proof. A proof counts
@@ -184,12 +202,13 @@ inline bool runnable(const SessionKey& k) { return k.session != kNoSession && k.
 //   - no_user: the console in that session, and Windows says nobody is
 //     signed in there (WTSQueryUserToken failed with ERROR_NO_TOKEN; a
 //     token it could not read for another reason is no proof); only for an
-//     agent that ran for a user; it happened when step() first saw it.
+//     agent that ran for a user; it happened when the first query that
+//     showed it returned (seeConsole), not when that query began.
 // Either is a sign-out (signedOut, SessionEnd). Apart from these:
 //   - new_logon: the console in that session with another user's logon
 //     (identityChanged, IdentityChanged): the old logon is gone, but that
 //     alone does not say why its agent ended, so it is not logged as a
-//     sign-out; also judged by when step() first saw it.
+//     sign-out; also judged by when that query returned.
 // After a sign-out or an identity change the logon that ended never gets
 // an agent again (Windows does not reuse a logon id while it runs), and
 // the agent's session is held, wherever the console was when it was
@@ -231,15 +250,17 @@ public:
         waitedMs_ = 0;
     }
 
-    // Each turn of the service's loop, with what the console shows now
-    // (`noUser`: Windows said nobody is signed in there). Gives the
-    // decision once (signedOut, identityChanged or notSignedOut), pending
-    // while it waits, none otherwise.
-    Outcome step(const SessionKey& console, bool noUser, uint64_t nowMs) {
-        const Outcome o = pending_ ? judge(console, noUser, nowMs) : Outcome::none;
+    // Each turn of the service's loop, with what the console shows
+    // (`noUser`: Windows said nobody is signed in there) and when the
+    // query that showed it returned (`seenMs`). Gives the decision once
+    // (signedOut, identityChanged or notSignedOut), pending while it waits,
+    // none otherwise.
+    Outcome step(const SessionKey& console, bool noUser, uint64_t seenMs) {
+        const Outcome o = pending_ ? judge(console, noUser, seenMs) : Outcome::none;
         release(console, noUser);
         return o;
     }
+    Outcome step(const ConsoleSeen& c) { return step(c.key, c.noUser, c.atMs); }
 
     // Whether an agent may start for what the console shows (after step()
     // in the same turn).
@@ -264,7 +285,7 @@ private:
         uint64_t tickMs;
     };
 
-    Outcome judge(const SessionKey& console, bool noUser, uint64_t nowMs) {
+    Outcome judge(const SessionKey& console, bool noUser, uint64_t seenMs) {
         const uint64_t until = deadline();
         // The first logoff of the agent's session heard since it started:
         // a proof when it was heard, whenever step() sees it.
@@ -273,12 +294,13 @@ private:
             if (l.session == key_.session && l.tickMs >= startedMs_ && (!logoffMs || l.tickMs < *logoffMs))
                 logoffMs = l.tickMs;
         if (logoffMs && *logoffMs < until) return decide(Why::logoff, *logoffMs);
-        // What the console shows: a proof now, if now is in time.
-        if (nowMs < until && console.session == key_.session && key_.logon != 0) {
-            if (console.logon == 0 && noUser) return decide(Why::no_user, nowMs);
-            if (console.logon != 0 && console.logon != key_.logon) return decide(Why::new_logon, nowMs);
+        // What the console shows: a proof when the query returned, if that
+        // is in time.
+        if (seenMs < until && console.session == key_.session && key_.logon != 0) {
+            if (console.logon == 0 && noUser) return decide(Why::no_user, seenMs);
+            if (console.logon != 0 && console.logon != key_.logon) return decide(Why::new_logon, seenMs);
         }
-        if (nowMs >= until) return decide(Why::not_confirmed, nowMs);
+        if (seenMs >= until) return decide(Why::not_confirmed, seenMs);
         return Outcome::pending;
     }
 

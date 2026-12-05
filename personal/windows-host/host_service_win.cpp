@@ -479,8 +479,12 @@ private:
         DWORD exitPid = 0;        // the agent whose 0x40010004 exit SignOutCheck decides
         for (;;) {
             const ULONGLONG now = GetTickCount64();
-            bool noUser = false;
-            const SessionKey key = consoleKey(noUser);
+            // Review of #102 r8: what the console shows is timed when the
+            // query returned, not before it (SignOutCheck's deadline).
+            const ConsoleSeen seen =
+                seeConsole([](bool& nu) { return consoleKey(nu); }, [] { return (uint64_t)GetTickCount64(); });
+            const SessionKey& key = seen.key;
+            const bool noUser = seen.noUser;
             for (const auto& l : takeLogoffs()) signOut.logoff(l.session, l.tickMs);
             if (agent.process.h) {
                 DWORD code = 0;
@@ -513,7 +517,7 @@ private:
                     nextStart = now;
                 }
             }
-            switch (signOut.step(key, noUser, now)) {
+            switch (signOut.step(seen)) {
             case SignOutCheck::Outcome::signedOut:
                 // A sign-out, not a crash: the backoff stays, and the logon
                 // that ended gets no agent again (hold(), below).

@@ -5926,6 +5926,53 @@ static void testServiceSignOutCheck() {
         CHECK(e.step(SessionKey{1, 0x3E7B2}, false, 92000) == O::notSignedOut);
     }
     {
+        // Review of #102 r8: a console query that begins before the
+        // deadline (92000) and returns after it gives its answer too late,
+        // timed when it returned (seeConsole): not_confirmed, a crash, for
+        // nobody signed in as for another logon. One that returns in time
+        // is a proof.
+        uint64_t t = 91990;
+        auto clock = [&] { return t; };
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        const ConsoleSeen late = seeConsole(
+            [&](bool& nu) {
+                t = 92010;
+                nu = true;
+                return none1;
+            },
+            clock);
+        CHECK(late.atMs == 92010);
+        CHECK(c.step(late) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.waitedMs() == 10010);
+        t = 91990;
+        SignOutCheck d;
+        d.begin(user, 5000, 82000);
+        const ConsoleSeen other = seeConsole(
+            [&](bool& nu) {
+                t = 92010;
+                nu = false;
+                return SessionKey{1, 0x3E7B2};
+            },
+            clock);
+        CHECK(d.step(other) == O::notSignedOut);
+        CHECK(d.why() == W::not_confirmed);
+        t = 91990;
+        SignOutCheck e;
+        e.begin(user, 5000, 82000);
+        const ConsoleSeen inTime = seeConsole(
+            [&](bool& nu) {
+                t = 91999;
+                nu = true;
+                return none1;
+            },
+            clock);
+        CHECK(e.step(inTime) == O::signedOut);
+        CHECK(e.why() == W::no_user);
+        CHECK(e.waitedMs() == 9999);
+    }
+    {
         // A logoff exactly when the agent started counts (heard after it
         // started, to the millisecond).
         SignOutCheck c;
