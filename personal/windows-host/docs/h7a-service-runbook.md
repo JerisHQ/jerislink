@@ -241,8 +241,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8f94ab9dcb5ddbf54222cf4bd40244d17074d182/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '7738d43207e282e111abed9443297d626a4f634a4aa86466abcabe4ffb83cc4d'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/e5593fbf4bc79578f1a5b10ff5d95d8df5fc3a21/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '1cb4cae35d936a21b40c9ebc7d5aed385c24834f15476c6161013b6bb03c21e6'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -251,10 +251,16 @@ Write-Host "helper SHA-256 ok: $got"
 
 & $H stage-check
 & $H prepare
-& $H status
+$St = @(& $H status)
+$St
+# The automatic sign-in as it is before the test, kept for Step 6.1 (none of this helper's own may be left)
+$Before = @($St | Where-Object { $_ -match '^h7a\.status autologon ' })
+if ($Before.Count -ne 1 -or $Before[0] -notmatch ' off_task=0 marker=0$' -or $Before[0] -match '=error') { throw "no clean h7a.status autologon line to keep for Step 6.1: $Before" }
+New-Item -ItemType Directory -Force -Path 'C:\h7a-evidence' | Out-Null
+Set-Content -LiteralPath 'C:\h7a-evidence\1.4-autologon-before.txt' -Value $Before[0] -Encoding UTF8
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `8f94ab9` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `e5593fb` into the same folder instead, and keep the SHA-256 check.)*
 
 **On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`4cd8b55`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
@@ -264,8 +270,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8f94ab9dcb5ddbf54222cf4bd40244d17074d182/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '7738d43207e282e111abed9443297d626a4f634a4aa86466abcabe4ffb83cc4d'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/e5593fbf4bc79578f1a5b10ff5d95d8df5fc3a21/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '1cb4cae35d936a21b40c9ebc7d5aed385c24834f15476c6161013b6bb03c21e6'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -289,7 +295,12 @@ Get-FileHash -LiteralPath (Join-Path $VStage 'Jerislink.exe') -Algorithm SHA256
 New-Item -ItemType Directory -Force -Path 'C:\h7a-evidence\viewer' | Out-Null
 & $H stage-check
 & $H prepare
-& $H status
+$St = @(& $H status)
+$St
+# The automatic sign-in as it is before the test, kept for Step 6.1 (none of this helper's own may be left)
+$Before = @($St | Where-Object { $_ -match '^h7a\.status autologon ' })
+if ($Before.Count -ne 1 -or $Before[0] -notmatch ' off_task=0 marker=0$' -or $Before[0] -match '=error') { throw "no clean h7a.status autologon line to keep for Step 6.1: $Before" }
+Set-Content -LiteralPath 'C:\h7a-evidence\viewer\1.4-autologon-before.txt' -Value $Before[0] -Encoding UTF8
 ```
 
 **What to look for:**
@@ -298,7 +309,7 @@ New-Item -ItemType Directory -Force -Path 'C:\h7a-evidence\viewer' | Out-Null
 - `h7a.stage-check ok dir=<staging folder> items=<n>` on both machines.
 - `h7a.prepare root=C:\ProgramData\JerisLinkH7aTest console_user=<user> sid=<sid>` on both machines (on `<test-host>`, the user is `<test-admin>`), then five `h7a.prepare acl path=...` lines, also on a machine where the helper never ran (`prepare` makes all five folders): one `owner=S-1-5-32-544 protected=1 aces=S-1-5-18:Allow:FullControl,S-1-5-32-544:Allow:FullControl` line for the root and each of `out`, `secret` and `runs`, where nobody else has any entry; and for `files` the same two entries plus `<sid>:Allow:ReadAndExecute+Synchronize`, the console user's (`sid=` above), who may read the test files `make-file` puts there in Step 4.5 but not change them.
 - `h7a.status console_session=<S> state=Active console_user=<user> logonui=0 consent=0` on both machines.
-- `h7a.status autologon ...`: record this line on both machines; Step 6.1 compares with it.
+- `h7a.status autologon auto_admin_logon=... default_user=... autologon_count=... default_password=... lsa_secret=... off_task=0 marker=0` on both machines. The block keeps it in `C:\h7a-evidence\1.4-autologon-before.txt` (`<test-host>`) or `C:\h7a-evidence\viewer\1.4-autologon-before.txt` (`<viewer-machine>`): Step 6.1 compares the automatic sign-in with it, field by field, before anything is deleted. On `<test-host>` it must show none (`auto_admin_logon=0` or `absent`, `autologon_count=absent`, `default_password=absent`, `lsa_secret=absent`): Step 3.5's `autologon` refuses to work over one. If the block stops with `no clean h7a.status autologon line`, a task or record of an earlier run of this helper is left (`off_task=1` or `marker=1`) or the stored password could not be read (`lsa_secret=error<n>`): stop, and clear the earlier run first (its Step 6.1).
 - On `<viewer-machine>`: `h7a.status udp38402_in_use=0`.
 - No `refusing to run` error (the helper's own check of its folder).
 
@@ -796,7 +807,7 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
 ### Step 3.5 — Sign-In of `<test-user>`, Then `<test-admin>`: Agent Replaced Each Time
 
-Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in; 5 minutes after the next start of Windows in case the sign-in does not happen; and at the `until=` time, 10 minutes after arming, in case Windows has not restarted by then because the restart was cancelled with `shutdown /a` or never started, then every minute until it reads back cleared, so a start Task Scheduler skipped while an earlier run was still waiting, or a clear that failed, is tried again), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again; `autologon-off` then prints `error=not_cleared` and exits with code 1). It writes the result to `out\autologon-off-<time>.txt` and keeps only the newest 10 of these files (a clear that keeps failing is tried every minute); a result file it cannot write does not stop it removing the record and itself once it reads back cleared (`error=record_not_written`). If the oldest result files cannot be removed, so 10 would still be there, it writes no result file for that run (`error=record_rotation_failed`) but clears all the same, and removes the record and itself once it reads back cleared. Two runs at the same time (one by hand while the task runs, say) cannot both take the last place: making room, counting and creating the file happen under one lock across processes, so 10 still holds; a run that does not get the lock within 10 seconds also writes no result file (`error=record_rotation_failed`) and clears all the same. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
+Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. It also refuses, and changes nothing, when an automatic sign-in it did not arm is already set up: `AutoAdminLogon=1`, a stored password, or an `AutoLogonCount` (one that was there before the test is never overwritten, so the `AutoLogonCount=1` it writes is the only count it later removes). Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in; 5 minutes after the next start of Windows in case the sign-in does not happen; and at the `until=` time, 10 minutes after arming, in case Windows has not restarted by then because the restart was cancelled with `shutdown /a` or never started, then every minute until it reads back cleared, so a start Task Scheduler skipped while an earlier run was still waiting, or a clear that failed, is tried again), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoLogonCount=1` and `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again; `autologon-off` then prints `error=not_cleared` and exits with code 1). It writes the result to `out\autologon-off-<time>.txt` and keeps only the newest 10 of these files (a clear that keeps failing is tried every minute); a result file it cannot write does not stop it removing the record and itself once it reads back cleared (`error=record_not_written`). If the oldest result files cannot be removed, so 10 would still be there, it writes no result file for that run (`error=record_rotation_failed`) but clears all the same, and removes the record and itself once it reads back cleared. Two runs at the same time (one by hand while the task runs, say) cannot both take the last place: making room, counting and creating the file happen under one lock across processes, so 10 still holds; a run that does not get the lock within 10 seconds also writes no result file (`error=record_rotation_failed`) and clears all the same. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
 
 *(A shell that cannot answer a prompt passes `-SecurePassword` with a `SecureString` it builds in memory from its own secret store. Never put the password in a file, on a command line, or in a log.)*
 
@@ -1719,7 +1730,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 - **Date:** YYYY-MM-DD
 - **PR / Commit SHA:** PR #102 (`4cd8b55`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `8f94ab9`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `e5593fb`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `4cd8b55`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
@@ -1770,7 +1781,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 
 | Step | Runner | Check | Result (`PASS`/`FAIL`) | Notes |
 | --- | --- | --- | --- | --- |
-| 6.1 | Bot (helper) | Helper tasks, files, password files, automatic sign-in (`autologon-check cleared=1`, else stop), viewer stage, and Step 3.7c/3.7d test objects removed (both machines) | | |
+| 6.1 | Bot (helper) | Helper tasks, files, password files, automatic sign-in (`autologon-check cleared=1` and the same as Step 1.4, `AutologonAsBefore : True`, else stop), viewer stage (only then), and Step 3.7c/3.7d test objects removed (both machines) | | |
 | 6.2 | Bot | Service uninstalled, event source removed & dev folder removed | | |
 | 6.3 | Bot | Test password, registry config, Send to shortcut & staging folder (only after `autologon-check cleared=1`) removed; audit setting restored | | |
 ```
@@ -1781,7 +1792,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 
 ### Step 6.1 — Remove the Helper's Tasks and Files and the Step 3.7 Test Objects (Both Machines)
 
-Only after Step 5.1 has copied the evidence. On `<test-host>` (`cleanup` clears an automatic sign-in the helper armed and keeps its task and record when that does not read back cleared; `autologon-check` then reads everything back without changing anything):
+Only after Step 5.1 has copied the evidence. On `<test-host>` (`cleanup` clears an automatic sign-in the helper armed and keeps its task and record when that does not read back cleared; `autologon-check` then reads everything back without changing anything, and `status` gives the automatic sign-in to compare with the line Step 1.4 kept):
 
 ```powershell
 # <test-host>
@@ -1792,6 +1803,31 @@ $Clean
 $Check = $null
 $Check = @(& $H autologon-check)
 $Check
+$BeforeFile = 'C:\h7a-evidence\1.4-autologon-before.txt'
+# The automatic sign-in now (status), field by field against the line Step 1.4 kept. Anything more than
+# then, an earlier value changed or gone, a value that could not be read, or the helper's task or record
+# left: $AutologonAsBefore is False and $AutologonDiff says what
+$St = @()
+$St = @(& $H status)
+$Now = @($St | Where-Object { $_ -match '^h7a\.status autologon ' })
+$Was = @(Get-Content -LiteralPath $BeforeFile -ErrorAction SilentlyContinue | Where-Object { $_ -match '^h7a\.status autologon ' })
+$Diff = @()
+if ($Now.Count -ne 1) { $Diff += 'line_missing=now' }
+if ($Was.Count -ne 1) { $Diff += 'line_missing=step_1.4' }
+if ($Diff.Count -eq 0) {
+    $n = @{}; foreach ($m in [regex]::Matches($Now[0], '(\w+)=(\S*)')) { $n[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $b = @{}; foreach ($m in [regex]::Matches($Was[0], '(\w+)=(\S*)')) { $b[$m.Groups[1].Value] = $m.Groups[2].Value }
+    foreach ($k in 'auto_admin_logon', 'autologon_count', 'default_password', 'lsa_secret') {
+        $x = $b[$k]; $y = $n[$k]
+        if ($null -eq $x -or $null -eq $y -or $x -match '^error' -or $y -match '^error') { $Diff += "$k=not_read(step_1.4:$x,now:$y)"; continue }
+        # Windows signs in by itself only with AutoAdminLogon=1 (clearing writes 0): on (1) or off
+        if ($k -eq 'auto_admin_logon') { $x = [int]($x -eq '1'); $y = [int]($y -eq '1') }
+        if ("$x" -ne "$y") { $Diff += "$k step_1.4=$x now=$y" }
+    }
+    foreach ($k in 'off_task', 'marker') { if ($n[$k] -ne '0') { $Diff += "$k=$($n[$k])" } }
+}
+$AutologonAsBefore = ($Diff.Count -eq 0)
+$AutologonDiff = $Diff -join '; '
 $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 
 # Step 3.7c/3.7d objects, in case those steps stopped half-way (links first, removed as links only)
@@ -1806,14 +1842,16 @@ foreach ($d in 'JerisLinkHostTestUnsafe', 'JerisLinkHostTestTarget') {
 $null = net.exe localgroup jlh7anobody /delete 2>&1
 
 [pscustomobject]@{
-    AutologonCleared = [bool]($Check -match '^h7a\.autologon-check cleared=1 ')
-    HelperTasks      = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
-    HelperRootExists = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
-    AutologonRecord  = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\JerisLinkH7aTest')
-    AutoAdminLogon   = $w.AutoAdminLogon
-    DefaultPassword  = [bool]$w.PSObject.Properties['DefaultPassword']
-    TestObjects      = (@(Get-ChildItem -LiteralPath $env:ProgramFiles -Force -Filter 'JerisLinkHostTest*').Name -join ', ')
-    TestGroupExists  = [bool](Get-LocalGroup -Name jlh7anobody -ErrorAction SilentlyContinue)
+    AutologonCleared  = [bool]($Check -match '^h7a\.autologon-check cleared=1 ')
+    AutologonAsBefore = $AutologonAsBefore
+    AutologonDiff     = $AutologonDiff
+    HelperTasks       = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
+    HelperRootExists  = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
+    AutologonRecord   = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\JerisLinkH7aTest')
+    AutoAdminLogon    = $w.AutoAdminLogon
+    DefaultPassword   = [bool]$w.PSObject.Properties['DefaultPassword']
+    TestObjects       = (@(Get-ChildItem -LiteralPath $env:ProgramFiles -Force -Filter 'JerisLinkHostTest*').Name -join ', ')
+    TestGroupExists   = [bool](Get-LocalGroup -Name jlh7anobody -ErrorAction SilentlyContinue)
 } | Format-List
 ```
 
@@ -1823,12 +1861,41 @@ On `<viewer-machine>` (`cleanup` also closes a viewer the helper started and put
 # <viewer-machine>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
-$Clean = @(& (Join-Path $VStage 'h7a-console.ps1') cleanup -All)
+$H = Join-Path $VStage 'h7a-console.ps1'
+$Clean = @(& $H cleanup -All)
 $Clean
-# Only when no automatic sign-in the helper armed is left: its task runs the helper from this folder
-if ($Clean -contains 'h7a.cleanup armed_autologon_left=0') { Remove-Item -LiteralPath $VStage -Recurse -Force }
-else { Write-Warning 'cleanup did not end with armed_autologon_left=0: the staging folder is kept; stop (see below)' }
+$BeforeFile = 'C:\h7a-evidence\viewer\1.4-autologon-before.txt'
+# The automatic sign-in now (status), field by field against the line Step 1.4 kept. Anything more than
+# then, an earlier value changed or gone, a value that could not be read, or the helper's task or record
+# left: $AutologonAsBefore is False and $AutologonDiff says what
+$St = @()
+$St = @(& $H status)
+$Now = @($St | Where-Object { $_ -match '^h7a\.status autologon ' })
+$Was = @(Get-Content -LiteralPath $BeforeFile -ErrorAction SilentlyContinue | Where-Object { $_ -match '^h7a\.status autologon ' })
+$Diff = @()
+if ($Now.Count -ne 1) { $Diff += 'line_missing=now' }
+if ($Was.Count -ne 1) { $Diff += 'line_missing=step_1.4' }
+if ($Diff.Count -eq 0) {
+    $n = @{}; foreach ($m in [regex]::Matches($Now[0], '(\w+)=(\S*)')) { $n[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $b = @{}; foreach ($m in [regex]::Matches($Was[0], '(\w+)=(\S*)')) { $b[$m.Groups[1].Value] = $m.Groups[2].Value }
+    foreach ($k in 'auto_admin_logon', 'autologon_count', 'default_password', 'lsa_secret') {
+        $x = $b[$k]; $y = $n[$k]
+        if ($null -eq $x -or $null -eq $y -or $x -match '^error' -or $y -match '^error') { $Diff += "$k=not_read(step_1.4:$x,now:$y)"; continue }
+        # Windows signs in by itself only with AutoAdminLogon=1 (clearing writes 0): on (1) or off
+        if ($k -eq 'auto_admin_logon') { $x = [int]($x -eq '1'); $y = [int]($y -eq '1') }
+        if ("$x" -ne "$y") { $Diff += "$k step_1.4=$x now=$y" }
+    }
+    foreach ($k in 'off_task', 'marker') { if ($n[$k] -ne '0') { $Diff += "$k=$($n[$k])" } }
+}
+$AutologonAsBefore = ($Diff.Count -eq 0)
+$AutologonDiff = $Diff -join '; '
+# Only when no automatic sign-in the helper armed is left (its task runs the helper from this folder)
+# and the automatic sign-in is the same as in Step 1.4: nothing left over, nothing unread
+if ($Clean -contains 'h7a.cleanup armed_autologon_left=0' -and $AutologonAsBefore) { Remove-Item -LiteralPath $VStage -Recurse -Force }
+else { Write-Warning "staging folder kept: cleanup did not end with armed_autologon_left=0, or the automatic sign-in differs from Step 1.4 ($AutologonDiff); stop (see below)" }
 [pscustomobject]@{
+    AutologonAsBefore = $AutologonAsBefore
+    AutologonDiff     = $AutologonDiff
     HelperTasks       = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
     HelperRootExists  = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
     ViewerStageExists = (Test-Path -LiteralPath $VStage)
@@ -1836,17 +1903,17 @@ else { Write-Warning 'cleanup did not end with armed_autologon_left=0: the stagi
 } | Format-List
 ```
 
-**Stop condition (before Step 6.2 and 6.3):** on `<test-host>`, `cleanup` must end with `h7a.cleanup armed_autologon_left=0` and `autologon-check` with `h7a.autologon-check cleared=1` (`AutologonCleared : True`); on `<viewer-machine>`, `cleanup` must end with `h7a.cleanup armed_autologon_left=0`. If `cleanup` prints `armed_autologon_left=1 error=not_cleared` (exit code 1), `autologon-check` prints `cleared=0` (exit code 1), or `AutologonRecord`, `AutoAdminLogon`, `DefaultPassword` or `HelperTasks` differ from the values below: **stop**. Do not run Step 6.2 or 6.3 and do not delete the staging folder: the task that clears the automatic sign-in runs the helper from there. That task is the only thing that tries again on its own: if it is gone while the record is left (removed by hand, for example), `autologon-check` adds `no_task_to_retry=1` and nothing clears it until `autologon-off` or `cleanup` does, from the record. Run `& $H autologon-off` (exit code 0 and `cleared=1` once it is cleared), then this block again. If it still does not read back cleared, record FAIL with the output and leave the machine as it is for its owner.
+**Stop condition (before Step 6.2 and 6.3):** on `<test-host>`, `cleanup` must end with `h7a.cleanup armed_autologon_left=0`, `autologon-check` with `h7a.autologon-check cleared=1` (`AutologonCleared : True`), and the automatic sign-in must be the same as in Step 1.4 (`AutologonAsBefore : True`); on `<viewer-machine>`, `cleanup` must end with `h7a.cleanup armed_autologon_left=0` and `AutologonAsBefore` must be `True` (only then does the block delete the staging folder). `armed_autologon_left=0` only says the helper's task and record are gone, not that the automatic sign-in is as it was, so each block also compares the `h7a.status autologon` line after `cleanup` with the one Step 1.4 kept, field by field: `auto_admin_logon` (on, `1`, or off, anything else: `absent`, `0`), `autologon_count`, `default_password` and `lsa_secret` must be the same, and `off_task` and `marker` must be `0`. `default_user` is not compared: Windows rewrites it at sign-ins. `AutologonDiff` lists each difference: `<field> step_1.4=<value> now=<value>` (something is left over that was not there before the test, or something that was there, such as an earlier `AutoLogonCount`, is changed or gone), `<field>=not_read(...)` (a value could not be read, for example `lsa_secret=error<n>`), `line_missing=now` or `line_missing=step_1.4` (`status` failed, or Step 1.4's file is missing or has no such line), `off_task=1` or `marker=1` (the helper's task or record is left). If `cleanup` prints `armed_autologon_left=1 error=not_cleared` (exit code 1), `autologon-check` prints `cleared=0` (exit code 1), `AutologonAsBefore` is `False`, or `AutologonRecord`, `AutoAdminLogon`, `DefaultPassword` or `HelperTasks` differ from the values below: **stop**. Do not run Step 6.2 or 6.3 and do not delete the staging folder: the task that clears the automatic sign-in runs the helper from there. That task is the only thing that tries again on its own: if it is gone while the record is left (removed by hand, for example), `autologon-check` adds `no_task_to_retry=1` and nothing clears it until `autologon-off` or `cleanup` does, from the record. Run `& $H autologon-off` (exit code 0 and `cleared=1` once it is cleared), then this block again. `autologon-off` clears only what the helper armed: with neither its record nor its task left it changes nothing (`h7a.autologon-off skipped=not_armed_by_this_helper`, plus `autologon_not_from_this_helper=1` when an automatic sign-in is set up), so a difference that is left with `off_task=0 marker=0`, or a value that cannot be read, is not the helper's to change. If it still does not read back cleared, or `AutologonAsBefore` stays `False`, record FAIL with the output and `AutologonDiff`, and leave the machine as it is for its owner.
 
 **What to look for:**
-- `h7a.cleanup password_stored=0 runs=0 root=0`, `h7a.cleanup autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0`, and `h7a.cleanup armed_autologon_left=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and any automatic sign-in are gone); on `<test-host>` also `h7a.autologon-check cleared=1 ...`.
-- `<test-host>`: `AutologonCleared : True`, `HelperTasks : 0`, `HelperRootExists : False`, `AutologonRecord : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
-- `<viewer-machine>`: `HelperTasks : 0`, `HelperRootExists : False`, `ViewerStageExists : False`, `Udp38402InUse : False`.
-- An automatic sign-in that was already set up before this test stays as it was and is not a FAIL. Compare with the `h7a.status autologon ...` line recorded in Step 1.4: if that line already showed one (for example a number in `autologon_count`, or `lsa_secret=present`, with `off_task=0 marker=0`), `cleanup` prints `h7a.cleanup autologon_not_from_this_helper=1 (left as it is)`, and the same values in `h7a.cleanup autologon ...` mean the helper left it alone, as it should: it never changes an automatic sign-in it did not arm. (`<test-host>` cannot have one: Step 3.5's `autologon` refuses to work over it.)
+- `h7a.cleanup password_stored=0 runs=0 root=0` and `h7a.cleanup armed_autologon_left=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and the helper's task and record are gone). `h7a.cleanup autologon ...` and the `h7a.status autologon ...` line after it show the same `auto_admin_logon` (on or off), `autologon_count`, `default_password` and `lsa_secret` as the Step 1.4 line, and `off_task=0 marker=0`. On `<test-host>` that is `auto_admin_logon=0 ... autologon_count=absent default_password=absent lsa_secret=absent off_task=0 marker=0`: the `AutoLogonCount=1` and the password Step 3.5's `autologon` wrote are gone. Also on `<test-host>`: `h7a.autologon-check cleared=1 ...`.
+- `<test-host>`: `AutologonCleared : True`, `AutologonAsBefore : True`, `AutologonDiff` empty, `HelperTasks : 0`, `HelperRootExists : False`, `AutologonRecord : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
+- `<viewer-machine>`: `AutologonAsBefore : True`, `AutologonDiff` empty, `HelperTasks : 0`, `HelperRootExists : False`, `ViewerStageExists : False`, `Udp38402InUse : False`.
+- An automatic sign-in or an `AutoLogonCount` that was already there before this test stays as it was and is not a FAIL: `cleanup` prints `h7a.cleanup autologon_not_from_this_helper=1 (left as it is)`, and `AutologonAsBefore : True` means it has the same values as in the Step 1.4 line (for example `autologon_count=3`, or `lsa_secret=present`, in both). The helper removes only the count it wrote: Step 3.5's `autologon` refuses to arm while `AutoAdminLogon=1`, a stored password or an `AutoLogonCount` is there, so the `AutoLogonCount=1` it writes on `<test-host>` is the only count `cleanup` or `autologon-off` removes. So `<test-host>` cannot have one before the test, and on `<viewer-machine>` `autologon_count` must still be its Step 1.4 value.
 
 **PASS / FAIL:**
 - **PASS:** All values as above on both machines.
-- **FAIL:** `cleanup` ends with `armed_autologon_left=1`, `AutologonCleared : False`, or a helper task, the helper folder, an automatic sign-in the helper armed or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`, where the Step 1.4 line did not already show them), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
+- **FAIL:** `cleanup` ends with `armed_autologon_left=1`, `AutologonCleared : False`, `AutologonAsBefore : False` on either machine (the automatic sign-in differs from Step 1.4: something left over, an `AutoLogonCount` or sign-in from before the test changed or removed, a value not read, or the task or record left; record `AutologonDiff`), or a helper task, the helper folder, an automatic sign-in the helper armed or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`, where the Step 1.4 line did not already show them), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
 
 ---
 
