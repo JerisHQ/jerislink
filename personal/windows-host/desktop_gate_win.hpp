@@ -25,24 +25,31 @@
 //     event, at every change of the input desktop's name, and when the last
 //     answer is older than kLockAskMs; a session that cannot be asked
 //     counts as locked;
+//   - review of #102 r3: with each answer the session's processes are
+//     listed (WTSEnumerateProcessesW), and while LogonUI.exe (the lock
+//     screen) runs in this session the gate stays closed, whatever the
+//     session answers and however late the lock event is; a list that
+//     cannot be had counts as the lock screen up;
 //   - after any change of the input desktop's name, "Default" has to hold
-//     kDesktopSettleMs before the gate opens again (a lock event that comes
-//     after the lock screen is back on "Default").
+//     kDesktopSettleMs before the gate opens again.
 // Capture asks the gate before and after each grab and again as the frame
-// is handed out, and DDA's staging copy is never handed out again once the
-// gate closed after it was made (frame_slot.hpp, gateHandOut and
-// stagedCopyUsable); input asks it before each SendInput (input_win.cpp).
+// is handed out (and puts it in the encoder's slot under the gate's lock,
+// review of #102 r3), and DDA's staging copy is never handed out again once
+// the gate closed after it was made (frame_slot.hpp, gateHandOut,
+// handOutUnder and stagedCopyUsable); input asks it before each SendInput
+// (input_win.cpp).
 //
 // Log lines: "desktop.lock events=on" (or "events=off err=<n>", and
 // "events=off ended=1 err=<n>" when the watch ends), then "desktop.lock
-// start locked=<0|1|unknown>"; "desktop.lock event=<n>" for each session
-// event (7 lock, 8 unlock); and "desktop.gate input_desktop=<name>
-// capture=<on|paused> input=<on|dropped> locked=<0|1|unknown> why=<...>
-// capture_total=<n> capture_last=<time|none>" at each change of the input
-// desktop, of why= or of locked=, starting from the user's own desktop,
-// unlocked and open: an agent that has only seen that writes no
-// desktop.gate line. capture_total counts the frames the capture thread
-// handed out since the agent started (also on each stats line), and
+// start locked=<0|1|unknown> lock_screen=<0|1|unknown>"; "desktop.lock
+// event=<n>" for each session event (7 lock, 8 unlock); and "desktop.gate
+// input_desktop=<name> capture=<on|paused> input=<on|dropped>
+// locked=<0|1|unknown> why=<...> capture_total=<n> capture_last=<time|none>
+// lock_screen=<0|1|unknown>" at each change of the input desktop, of why=,
+// of locked= or of lock_screen=, starting from the user's own desktop,
+// unlocked, no lock screen and open: an agent that has only seen that
+// writes no desktop.gate line. capture_total counts the frames the capture
+// thread handed out since the agent started (also on each stats line), and
 // capture_last is when the last of them was handed out (local time, as the
 // log's own, with a "T"), so the log shows that no frame went out from the
 // moment the gate closed.
@@ -97,6 +104,27 @@ inline service::SessionLock askSessionLock() {
     return out;
 }
 
+// Review of #102 r3: whether the lock screen (LogonUI.exe) runs in this
+// process's session. The agent runs as SYSTEM, which lists every session's
+// processes; unknown when the list or this session's id cannot be had.
+inline service::LockScreen askLockScreen() {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return service::LockScreen::unknown;
+    WTS_PROCESS_INFOW* list = nullptr;
+    DWORD n = 0;
+    if (!WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &list, &n) || !list)
+        return service::LockScreen::unknown;
+    service::LockScreen out = service::LockScreen::absent;
+    for (DWORD i = 0; i < n; ++i) {
+        if (service::lockScreenProcess(list[i].SessionId, list[i].pProcessName, session)) {
+            out = service::LockScreen::shown;
+            break;
+        }
+    }
+    WTSFreeMemory(list);
+    return out;
+}
+
 struct State {
     std::atomic<bool> on{false};
     std::mutex m;
@@ -107,6 +135,7 @@ struct State {
     std::wstring loggedDesktop = L"Default";
     service::GateWhy loggedWhy = service::GateWhy::open;
     service::SessionLock loggedLock = service::SessionLock::unlocked;
+    service::LockScreen loggedScreen = service::LockScreen::absent;
     std::function<void(const std::string&)> log;
     // Frames the capture thread handed out (handOut), and when the last one
     // went (FILETIME, UTC; 0: none yet). Counted with the gate off too.
@@ -137,8 +166,12 @@ inline std::string localTime(uint64_t ft) {
     return b;
 }
 
-// With s.m held: the session asked now, after every event recorded so far.
-inline void askLocked(State& s) { s.gate.answer(askSessionLock(), GetTickCount64()); }
+// With s.m held: the session and its lock screen asked now, after every
+// event recorded so far.
+inline void askLocked(State& s) {
+    const service::SessionLock l = askSessionLock();
+    s.gate.answer(l, askLockScreen(), GetTickCount64());
+}
 
 // WM_WTSSESSION_CHANGE for this session (lock-watch thread). A lock event
 // holds the gate closed by itself; after any other event the session is
@@ -183,7 +216,8 @@ inline void watchSessionEvents(std::shared_ptr<std::promise<void>> ready) {
                 askLocked(s);
                 if (s.log) {
                     s.log("desktop.lock events=on");
-                    s.log(std::string("desktop.lock start locked=") + service::sessionLockName(s.gate.shown()));
+                    s.log(std::string("desktop.lock start locked=") + service::sessionLockName(s.gate.shown()) +
+                          " lock_screen=" + service::lockScreenName(s.gate.screen()));
                 }
             } else {
                 s.gate.eventsOff();
@@ -238,11 +272,13 @@ inline bool openLocked(State& s, const std::wstring& name, uint64_t& closings) {
     if (s.gate.askDue(name != s.gate.desktop(), now)) askLocked(s);
     const service::GateWhy why = s.gate.check(name, now);
     const service::SessionLock shown = s.gate.shown();
+    const service::LockScreen screen = s.gate.screen();
     const bool ok = why == service::GateWhy::open;
-    if (name != s.loggedDesktop || why != s.loggedWhy || shown != s.loggedLock) {
+    if (name != s.loggedDesktop || why != s.loggedWhy || shown != s.loggedLock || screen != s.loggedScreen) {
         s.loggedDesktop = name;
         s.loggedWhy = why;
         s.loggedLock = shown;
+        s.loggedScreen = screen;
         if (s.log) {
             // The count first: countFrame() stores the time before it counts,
             // so capture_last is never older than the frame counted.
@@ -252,7 +288,8 @@ inline bool openLocked(State& s, const std::wstring& name, uint64_t& closings) {
             s.log("desktop.gate input_desktop=" + (n.empty() ? std::string("unknown") : n) +
                   (ok ? " capture=on input=on" : " capture=paused input=dropped") +
                   " locked=" + service::sessionLockName(shown) + " why=" + service::gateWhyName(why) +
-                  " capture_total=" + std::to_string(frames) + " capture_last=" + localTime(lastFt));
+                  " capture_total=" + std::to_string(frames) + " capture_last=" + localTime(lastFt) +
+                  " lock_screen=" + service::lockScreenName(screen));
         }
     }
     closings = s.gate.closings();
@@ -296,26 +333,29 @@ inline void countFrame(State& s) {
     s.frames.fetch_add(1);
 }
 
-// The capture thread is about to hand a frame out (host_main.cpp), from a
-// grab begun when the gate's count of closings was `closingsAtGrab`. True,
-// and the frame counted, when the gate is open now and has not closed since
-// (frame_slot.hpp, gateHandOut); false: drop the frame. The check and the
-// count are made under the gate's lock, so a desktop.gate line that says
-// capture=paused has counted every frame let out before it, and no frame is
-// let out after it until the gate opens again.
-inline bool handOut(uint64_t closingsAtGrab) {
+// The capture thread hands a frame out (host_main.cpp), from a grab begun
+// when the gate's count of closings was `closingsAtGrab`: when the gate is
+// open now and has not closed since (frame_slot.hpp, gateHandOut),
+// `publish()` puts it in the encoder's slot (true: it is there), and the
+// frame is counted once it is. True: published and counted; false: not
+// published (the gate closed, or a stale frame). Review of #102 r3: the
+// check, the publish and the count are one step under the gate's lock
+// (handOutUnder), so a lock event comes before the check (the frame is not
+// published) or after the count, never between: a desktop.gate line that
+// says capture=paused has counted every frame published before it, and no
+// frame is published after it until the gate opens again.
+template <class Publish>
+bool handOut(uint64_t closingsAtGrab, Publish&& publish) {
     State& s = state();
     if (!s.on.load(std::memory_order_relaxed)) {
+        if (!publish()) return false;
         countFrame(s);
         return true;
     }
     const std::wstring name = inputDesktopName();
-    std::lock_guard<std::mutex> g(s.m);
-    uint64_t closingsNow = 0;
-    const bool openNow = openLocked(s, name, closingsNow);
-    if (!gateHandOut(openNow, closingsAtGrab, closingsNow)) return false;
-    countFrame(s);
-    return true;
+    return handOutUnder(
+        s.m, closingsAtGrab, [&](uint64_t& closingsNow) { return openLocked(s, name, closingsNow); }, publish,
+        [&] { countFrame(s); });
 }
 
 inline uint64_t framesOut() { return state().frames.load(); }

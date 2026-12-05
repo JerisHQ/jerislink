@@ -2506,9 +2506,11 @@ private:
                 const auto t2 = Clock::now();
                 // H7a, review of #102 r2: the gate asked once more as the
                 // frame is handed out; closed now, or closed and open again
-                // since the grab began, and the frame is dropped. Counted
-                // (capture_total) under the gate's lock when it goes out.
-                if (jlh::desktopgate::handOut(closings)) {
+                // since the grab began, and the frame is dropped. Review of
+                // #102 r3: put in the slot under the gate's lock, and counted
+                // (capture_total) only once it is there (a stale frame is
+                // neither).
+                if (jlh::desktopgate::handOut(closings, [&] { return slot_.putCurrent(work, epoch); })) {
                     {
                         std::lock_guard<std::mutex> l(m_);
                         ++grabs_;
@@ -2516,7 +2518,6 @@ private:
                         copyMs_ += msBetween(t1, t2);
                         if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
                     }
-                    slot_.put(work, epoch);
                     repeat.put(epoch);
                 }
             }

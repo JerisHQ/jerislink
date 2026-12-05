@@ -199,6 +199,35 @@ inline const char* sessionLockName(SessionLock l) {
     return l == SessionLock::unlocked ? "0" : l == SessionLock::locked ? "1" : "unknown";
 }
 
+// Review of #102 r3: whether this session's lock screen is up, asked apart
+// from the session's lock state. LogonUI.exe shows the lock screen and the
+// sign-in screen: Windows starts it in the session at the lock and it ends
+// after the unlock (it does not run while the user works). A late lock
+// event and a session that still answers "unlocked" do not make it go
+// away, so while it runs the gate stays closed. Unknown (the processes
+// could not be listed) counts as up.
+enum class LockScreen { unknown, absent, shown };
+
+// For the log ("lock_screen=1").
+inline const char* lockScreenName(LockScreen l) {
+    return l == LockScreen::absent ? "0" : l == LockScreen::shown ? "1" : "unknown";
+}
+
+// Whether a process (its session and image name, from the list of all
+// processes) is the lock screen of session `session`: LogonUI.exe there,
+// the name compared without regard to case.
+inline bool lockScreenProcess(unsigned long processSession, const wchar_t* name, unsigned long session) {
+    if (processSession != session || !name) return false;
+    static const wchar_t kName[] = L"logonui.exe";
+    size_t i = 0;
+    for (; kName[i]; ++i) {
+        wchar_t c = name[i];
+        if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+        if (c != kName[i]) return false;
+    }
+    return name[i] == 0;
+}
+
 // WM_WTSSESSION_CHANGE codes (winuser.h) the gate acts on.
 constexpr unsigned long kWtsSessionLock = 7;    // WTS_SESSION_LOCK
 constexpr unsigned long kWtsSessionUnlock = 8;  // WTS_SESSION_UNLOCK
@@ -210,9 +239,11 @@ constexpr uint64_t kLockAskMs = 250;
 // the input desktop's name, the user's own desktop has to hold this long
 // before the gate opens again. On Windows 11 the lock shows "Winlogon" for
 // about 0.6 s and then "Default" again, still locked; the lock event came
-// about 0.1 s after the switch on a test host, so a lock event up to about
-// 1.6 s late still finds the gate closed. A UAC prompt that ends gives the
-// picture and input back this much later.
+// about 0.1 s after the switch on a test host. A UAC prompt that ends gives
+// the picture and input back this much later. Review of #102 r3: this wait
+// alone does not keep the gate closed for a lock event later than that
+// while the session still answers "unlocked"; the lock screen (LockScreen)
+// does.
 constexpr uint64_t kDesktopSettleMs = 1000;
 
 // Why the gate is closed (the log's why=), or open.
@@ -224,6 +255,8 @@ enum class GateWhy {
     not_asked,       // the session was not asked since the last event
     locked,          // the session says it is locked
     unknown,         // the session could not be asked or gave no answer
+    lock_screen,     // LogonUI.exe runs in this session (review of #102 r3)
+    lock_screen_unknown,  // the processes could not be listed
     desktop,         // another desktop takes the input (UAC prompt, sign-in screen, "")
     settle,          // the user's own desktop again, less than kDesktopSettleMs ago
 };
@@ -237,6 +270,8 @@ inline const char* gateWhyName(GateWhy w) {
     case GateWhy::not_asked: return "not_asked";
     case GateWhy::locked: return "locked";
     case GateWhy::unknown: return "unknown";
+    case GateWhy::lock_screen: return "lock_screen";
+    case GateWhy::lock_screen_unknown: return "lock_screen_unknown";
     case GateWhy::desktop: return "desktop";
     case GateWhy::settle: return "settle";
     }
@@ -255,8 +290,13 @@ inline const char* gateWhyName(GateWhy w) {
 //   - the session's last answer was asked after the last event and says
 //     unlocked (an answer from before an unlock event does not count, and
 //     neither does one that says locked or could not be had);
+//   - asked with it, the session's lock screen is not up (review of #102
+//     r3: LogonUI.exe does not run in the session; a lock whose event is
+//     late, with the session still answering "unlocked", keeps the gate
+//     closed for as long as the lock screen is up, not just for
+//     kDesktopSettleMs; a list that could not be had counts as up);
 //   - the user's own desktop takes the input, and has for kDesktopSettleMs
-//     when the input desktop changed (a lock event that comes late).
+//     when the input desktop changed.
 // Each time the gate goes from open to closed, and at each lock event and
 // eventsOff, closings() counts one: a frame captured before that count
 // moved is never handed out after it (capture.cpp, host_main.cpp).
@@ -290,10 +330,12 @@ public:
     bool askDue(bool desktopChanged, uint64_t nowMs) const {
         return !asked_ || answerSeq_ != seq_ || desktopChanged || nowMs - askedAtMs_ >= kLockAskMs;
     }
-    // The session's answer, asked after every event recorded so far (the
-    // caller holds the lock events are recorded under while it asks).
-    void answer(SessionLock l, uint64_t nowMs) {
+    // The session's answer and its lock screen, asked after every event
+    // recorded so far (the caller holds the lock events are recorded under
+    // while it asks).
+    void answer(SessionLock l, LockScreen screen, uint64_t nowMs) {
         answer_ = l;
+        screen_ = screen;
         answerSeq_ = seq_;
         asked_ = true;
         askedAtMs_ = nowMs;
@@ -319,6 +361,12 @@ public:
         if (!asked_ || answerSeq_ != seq_) return SessionLock::unknown;
         return answer_;
     }
+    // For the log's lock_screen=: the last answer's, if it counts, else
+    // unknown.
+    LockScreen screen() const {
+        if (!asked_ || answerSeq_ != seq_) return LockScreen::unknown;
+        return screen_;
+    }
     uint64_t closings() const { return closings_; }
     const std::wstring& desktop() const { return desktop_; }
 
@@ -330,6 +378,8 @@ private:
         if (!asked_ || answerSeq_ != seq_) return GateWhy::not_asked;
         if (answer_ == SessionLock::locked) return GateWhy::locked;
         if (answer_ != SessionLock::unlocked) return GateWhy::unknown;
+        if (screen_ == LockScreen::shown) return GateWhy::lock_screen;
+        if (screen_ != LockScreen::absent) return GateWhy::lock_screen_unknown;
         if (!normalDesktop(desktop_)) return GateWhy::desktop;
         if (settling_ && nowMs - changedAtMs_ < kDesktopSettleMs) return GateWhy::settle;
         return GateWhy::open;
@@ -342,6 +392,7 @@ private:
     bool asked_ = false;
     uint64_t askedAtMs_ = 0;
     SessionLock answer_ = SessionLock::unknown;
+    LockScreen screen_ = LockScreen::unknown;
     std::wstring desktop_ = L"Default";
     bool settling_ = false;
     uint64_t changedAtMs_ = 0;

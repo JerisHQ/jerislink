@@ -5787,12 +5787,29 @@ static void testServiceGateLock() {
     CHECK(std::string(gateWhyName(GateWhy::unknown)) == "unknown");
     CHECK(std::string(gateWhyName(GateWhy::desktop)) == "desktop");
     CHECK(std::string(gateWhyName(GateWhy::settle)) == "settle");
+    CHECK(std::string(gateWhyName(GateWhy::lock_screen)) == "lock_screen");
+    CHECK(std::string(gateWhyName(GateWhy::lock_screen_unknown)) == "lock_screen_unknown");
+    CHECK(std::string(lockScreenName(LockScreen::shown)) == "1");
+    CHECK(std::string(lockScreenName(LockScreen::absent)) == "0");
+    CHECK(std::string(lockScreenName(LockScreen::unknown)) == "unknown");
+    // The lock screen of a session: LogonUI.exe in that session, any case.
+    CHECK(lockScreenProcess(3, L"LogonUI.exe", 3));
+    CHECK(lockScreenProcess(3, L"LOGONUI.EXE", 3));
+    CHECK(lockScreenProcess(3, L"logonui.exe", 3));
+    CHECK(!lockScreenProcess(2, L"LogonUI.exe", 3));  // another session's
+    CHECK(!lockScreenProcess(3, L"LogonUI.ex", 3));
+    CHECK(!lockScreenProcess(3, L"LogonUI.exe2", 3));
+    CHECK(!lockScreenProcess(3, L"xLogonUI.exe", 3));
+    CHECK(!lockScreenProcess(3, L"consent.exe", 3));  // the UAC prompt
+    CHECK(!lockScreenProcess(3, L"LockApp.exe", 3));
+    CHECK(!lockScreenProcess(3, L"", 3));
+    CHECK(!lockScreenProcess(3, nullptr, 3));
 
     // A gate as the agent has it once the lock watch is registered and the
     // session said unlocked, on the user's own desktop.
     auto opened = [](LockGate& g, uint64_t now) {
         g.eventsOn();
-        g.answer(SessionLock::unlocked, now);
+        g.answer(SessionLock::unlocked, LockScreen::absent, now);
         return g.check(L"Default", now);
     };
 
@@ -5802,12 +5819,12 @@ static void testServiceGateLock() {
         CHECK(opened(g, 0) == GateWhy::open);
         CHECK(g.shown() == SessionLock::unlocked);
         CHECK(g.closings() == 0);
-        g.answer(SessionLock::locked, 10);  // the lock screen on "Default"
+        g.answer(SessionLock::locked, LockScreen::absent, 10);  // the lock screen on "Default"
         CHECK(g.check(L"Default", 10) == GateWhy::locked);
-        g.answer(SessionLock::unknown, 20);  // the session could not be asked
+        g.answer(SessionLock::unknown, LockScreen::absent, 20);  // the session could not be asked
         CHECK(g.check(L"Default", 20) == GateWhy::unknown);
         CHECK(g.shown() == SessionLock::unknown);
-        g.answer(SessionLock::unlocked, 30);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 30);
         CHECK(g.check(L"Default", 30) == GateWhy::open);
         CHECK(g.check(L"Winlogon", 40) == GateWhy::desktop);  // UAC prompt, sign-in screen
         CHECK(g.check(L"", 50) == GateWhy::desktop);          // could not be named
@@ -5823,15 +5840,15 @@ static void testServiceGateLock() {
     {
         LockGate g;
         CHECK(g.check(L"Default", 0) == GateWhy::events_pending);
-        g.answer(SessionLock::unlocked, 0);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
         CHECK(g.check(L"Default", 5000) == GateWhy::events_pending);
         g.eventsOff();
         CHECK(g.check(L"Default", 5000) == GateWhy::events_off);
         g.event(kWtsSessionUnlock);
-        g.answer(SessionLock::unlocked, 5100);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 5100);
         CHECK(g.check(L"Default", 60000) == GateWhy::events_off);
         g.eventsOn();  // too late: stays off
-        g.answer(SessionLock::unlocked, 60000);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 60000);
         CHECK(g.check(L"Default", 60000) == GateWhy::events_off);
     }
     // The watch's message loop ends: closed at once, and the count moves.
@@ -5841,18 +5858,18 @@ static void testServiceGateLock() {
         const uint64_t c = g.closings();
         g.eventsOff();
         CHECK(g.closings() > c);
-        g.answer(SessionLock::unlocked, 100);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 100);
         CHECK(g.check(L"Default", 100) == GateWhy::events_off);
     }
     // An answer from before the watch was registered does not count.
     {
         LockGate g;
-        g.answer(SessionLock::unlocked, 0);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
         g.eventsOn();
         CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
         CHECK(g.shown() == SessionLock::unknown);
         CHECK(g.askDue(false, 0));
-        g.answer(SessionLock::unlocked, 0);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
         CHECK(g.check(L"Default", 0) == GateWhy::open);
     }
 
@@ -5879,19 +5896,19 @@ static void testServiceGateLock() {
         CHECK(opened(g, 0) == GateWhy::open);
         const uint64_t c0 = g.closings();
         CHECK(g.askDue(true, 1000));
-        g.answer(SessionLock::unlocked, 1000);  // the query behind
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1000);  // the query behind
         CHECK(g.check(L"Winlogon", 1000) == GateWhy::desktop);
         CHECK(g.closings() == c0 + 1);
-        g.answer(SessionLock::unlocked, 1600);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1600);
         CHECK(g.check(L"Default", 1600) == GateWhy::settle);  // the lock screen, on "Default"
-        g.answer(SessionLock::unlocked, 2000);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2000);
         CHECK(g.check(L"Default", 2000) == GateWhy::settle);
         CHECK(g.check(L"Default", 2499) == GateWhy::settle);
         g.event(kWtsSessionLock);  // 2.5 s: the lock event, 1.5 s late
         CHECK(g.closings() > c0 + 1);
         CHECK(g.shown() == SessionLock::locked);
         CHECK(g.check(L"Default", 2500) == GateWhy::lock_event);
-        g.answer(SessionLock::unlocked, 2600);  // still behind: does not open it
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2600);  // still behind: does not open it
         CHECK(g.check(L"Default", 2600) == GateWhy::lock_event);
         CHECK(g.check(L"Default", 30000) == GateWhy::lock_event);
         CHECK(g.shown() == SessionLock::locked);
@@ -5901,14 +5918,85 @@ static void testServiceGateLock() {
         g.event(kWtsSessionUnlock);
         CHECK(g.shown() == SessionLock::unknown);
         CHECK(g.check(L"Default", 40600) == GateWhy::not_asked);  // the answer before the event
-        g.answer(SessionLock::locked, 40600);  // the query behind the other way
+        g.answer(SessionLock::locked, LockScreen::absent, 40600);  // the query behind the other way
         CHECK(g.check(L"Default", 40600) == GateWhy::locked);
         CHECK(g.askDue(false, 40600 + kLockAskMs));
-        g.answer(SessionLock::unlocked, 40850);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 40850);
         CHECK(g.check(L"Default", 40850) == GateWhy::settle);  // "Default" only since 40500
-        g.answer(SessionLock::unlocked, 41499);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 41499);
         CHECK(g.check(L"Default", 41499) == GateWhy::settle);
         CHECK(g.check(L"Default", 41500) == GateWhy::open);
+    }
+
+    // Review of #102 r3: the lock event comes after the settle window and
+    // the session still answers "unlocked" all the while. The lock screen
+    // (LogonUI.exe in the session) keeps the gate closed until the lock
+    // event, and after the unlock until it is gone. (r2 opened the gate at
+    // 2.6 s here: "Default" had held for kDesktopSettleMs.)
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        CHECK(g.screen() == LockScreen::absent);
+        const uint64_t c0 = g.closings();
+        // 1 s: the lock. "Winlogon", the query behind, LogonUI.exe up.
+        CHECK(g.askDue(true, 1000));
+        g.answer(SessionLock::unlocked, LockScreen::shown, 1000);
+        CHECK(g.check(L"Winlogon", 1000) == GateWhy::lock_screen);
+        CHECK(g.closings() == c0 + 1);
+        // 1.6 s: "Default" again, behind the lock screen.
+        CHECK(g.askDue(true, 1600));
+        g.answer(SessionLock::unlocked, LockScreen::shown, 1600);
+        CHECK(g.check(L"Default", 1600) == GateWhy::lock_screen);
+        // From 2.6 s ("Default" for kDesktopSettleMs) to 12 s: no lock event,
+        // the session asked every kLockAskMs and still saying "unlocked".
+        for (uint64_t t = 1600 + kDesktopSettleMs; t < 12000; t += kLockAskMs) {
+            CHECK(g.askDue(false, t));
+            g.answer(SessionLock::unlocked, LockScreen::shown, t);
+            CHECK(g.check(L"Default", t) == GateWhy::lock_screen);
+            CHECK(g.shown() == SessionLock::unlocked);  // as the log shows it: locked=0
+            CHECK(g.screen() == LockScreen::shown);     // lock_screen=1
+        }
+        CHECK(g.closings() == c0 + 1);  // closed all the while, never open in between
+        // 12 s: the lock event, 11 s late.
+        g.event(kWtsSessionLock);
+        CHECK(g.check(L"Default", 12000) == GateWhy::lock_event);
+        CHECK(g.screen() == LockScreen::unknown);  // the answer before the event
+        // Signing in: "Winlogon", "Default", the unlock event; LogonUI.exe
+        // still there at the first answer after it.
+        CHECK(g.check(L"Winlogon", 40000) == GateWhy::lock_event);
+        CHECK(g.check(L"Default", 40500) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::shown, 40600);
+        CHECK(g.check(L"Default", 40600) == GateWhy::lock_screen);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 40850);
+        CHECK(g.check(L"Default", 40850) == GateWhy::settle);  // "Default" only since 40500
+        CHECK(g.check(L"Default", 41500) == GateWhy::open);
+    }
+
+    // The lock screen while the gate is open (no event, the query behind):
+    // closed at once, the count moves. A list of processes that could not
+    // be had keeps it closed too.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c0 = g.closings();
+        g.answer(SessionLock::unlocked, LockScreen::shown, 300);
+        CHECK(g.check(L"Default", 300) == GateWhy::lock_screen);
+        CHECK(g.closings() == c0 + 1);
+        g.answer(SessionLock::unlocked, LockScreen::unknown, 600);
+        CHECK(g.check(L"Default", 600) == GateWhy::lock_screen_unknown);
+        CHECK(g.check(L"Default", 60000) == GateWhy::lock_screen_unknown);
+        CHECK(g.screen() == LockScreen::unknown);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 60000);
+        CHECK(g.check(L"Default", 60000) == GateWhy::open);
+        CHECK(g.closings() == c0 + 1);
+    }
+    // Never asked: the lock screen counts as up.
+    {
+        LockGate g;
+        g.eventsOn();
+        CHECK(g.screen() == LockScreen::unknown);
+        CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
     }
 
     // A lock event while the gate is open closes it at once, before the
@@ -5922,7 +6010,7 @@ static void testServiceGateLock() {
         CHECK(g.check(L"Default", 10) == GateWhy::lock_event);
         // The session is not asked after a lock event (desktop_gate_win.hpp);
         // asked anyway and still behind, it changes nothing.
-        g.answer(SessionLock::unlocked, 10);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 10);
         CHECK(g.check(L"Default", 2000) == GateWhy::lock_event);
     }
 
@@ -5935,15 +6023,15 @@ static void testServiceGateLock() {
             g.event(e);
             CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
             CHECK(g.shown() == SessionLock::unknown);
-            g.answer(SessionLock::unlocked, 0);
+            g.answer(SessionLock::unlocked, LockScreen::absent, 0);
             CHECK(g.check(L"Default", 0) == GateWhy::open);
         }
         // An unlock event with no lock before it does not open anything.
-        g.answer(SessionLock::locked, 100);
+        g.answer(SessionLock::locked, LockScreen::absent, 100);
         CHECK(g.check(L"Default", 100) == GateWhy::locked);
         g.event(kWtsSessionUnlock);
         CHECK(g.check(L"Default", 100) == GateWhy::not_asked);
-        g.answer(SessionLock::locked, 110);
+        g.answer(SessionLock::locked, LockScreen::absent, 110);
         CHECK(g.check(L"Default", 110) == GateWhy::locked);
     }
 
@@ -5983,7 +6071,7 @@ static void testGateHandOut() {
 
     LockGate g;
     g.eventsOn();
-    g.answer(SessionLock::unlocked, 0);
+    g.answer(SessionLock::unlocked, LockScreen::absent, 0);
     CHECK(g.check(L"Default", 0) == GateWhy::open);
     // The gate asked first, then its count read (as open(closings) does).
     auto openNow = [&](uint64_t now) { return g.check(L"Default", now) == GateWhy::open; };
@@ -6007,7 +6095,7 @@ static void testGateHandOut() {
     o = openNow(40);
     CHECK(!stagedCopyUsable(true, atCopy, o, g.closings()));
     g.event(kWtsSessionUnlock);
-    g.answer(SessionLock::unlocked, 5000);
+    g.answer(SessionLock::unlocked, LockScreen::absent, 5000);
     o = openNow(5000);
     CHECK(o);
     CHECK(!gateHandOut(o, atGrab, g.closings()));
@@ -6028,6 +6116,101 @@ static void testGateHandOut() {
     CHECK(o);
     CHECK(!gateHandOut(o, atGrab2, g.closings()));
     CHECK(!stagedCopyUsable(true, after, o, g.closings()));
+}
+
+// Review of #102 r3: the check, the publish into the slot and the count of
+// a frame are one step under the gate's lock (handOutUnder): a lock event
+// (recorded under that lock) comes before the check, and the frame is not
+// published, or after the publish and the count, never between them.
+static void testGateHandOutUnder() {
+    using namespace jlh::service;
+    using jlh::handOutUnder;
+
+    // putCurrent: true when the item went in (a replaced one included),
+    // false only when stale.
+    {
+        jlh::LatestSlot<int> slot;
+        int a = 1, b = 2, c = 3;
+        CHECK(slot.putCurrent(a, slot.epoch()));
+        CHECK(slot.putCurrent(b, slot.epoch()));  // replaces a: still in
+        const uint64_t old = slot.epoch();
+        slot.advanceEpoch();
+        CHECK(!slot.putCurrent(c, old));
+        CHECK(c == 3 && slot.stale() == 2 && slot.puts() == 3);
+        int got = 0;
+        CHECK(!slot.take(got, std::chrono::steady_clock::now()));  // the epoch dropped b
+    }
+
+    std::mutex m;  // the gate's lock (desktop_gate_win.hpp, State::m)
+    LockGate g;
+    jlh::LatestSlot<int> slot;
+    uint64_t counted = 0;  // capture_total
+    auto ask = [&](uint64_t& closingsNow) {
+        const bool o = g.check(L"Default", 0) == GateWhy::open;
+        closingsNow = g.closings();
+        return o;
+    };
+    auto count = [&] { ++counted; };
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    uint64_t epoch = slot.epoch();
+    int item = 1;
+
+    // Open: published, then counted.
+    const uint64_t at1 = g.closings();
+    CHECK(handOutUnder(m, at1, ask, [&] { return slot.putCurrent(item, epoch); }, count));
+    CHECK(counted == 1 && slot.puts() == 1);
+
+    // The lock event comes while the frame is being published: it waits
+    // for the hand-out, and then finds the frame published and counted.
+    item = 2;
+    const uint64_t at2 = g.closings();
+    std::future<std::pair<uint64_t, uint64_t>> lockSeen;
+    bool lockWaited = false;
+    CHECK(handOutUnder(
+        m, at2, ask,
+        [&] {
+            lockSeen = std::async(std::launch::async, [&] {
+                std::lock_guard<std::mutex> l(m);  // as onSessionEvent()
+                g.event(kWtsSessionLock);
+                return std::make_pair(slot.puts(), counted);
+            });
+            lockWaited = lockSeen.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+            return slot.putCurrent(item, epoch);
+        },
+        count));
+    CHECK(lockWaited);
+    const auto seen = lockSeen.get();
+    CHECK(seen.first == 2 && seen.second == 2);
+
+    // After the lock event: neither a grab begun before it nor one begun
+    // after it is published or counted.
+    bool published = false;
+    auto publishSeen = [&] {
+        published = true;
+        return slot.putCurrent(item, epoch);
+    };
+    CHECK(!handOutUnder(m, at2, ask, publishSeen, count));
+    CHECK(!handOutUnder(m, g.closings(), ask, publishSeen, count));
+    CHECK(!published && counted == 2 && slot.puts() == 2);
+
+    // Open again, but the grab is stale (a new viewer session): not in the
+    // slot, so not counted.
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    const uint64_t at3 = g.closings();
+    slot.advanceEpoch();
+    CHECK(!handOutUnder(m, at3, ask, [&] { return slot.putCurrent(item, epoch); }, count));
+    CHECK(counted == 2 && slot.stale() >= 1);
+    epoch = slot.epoch();
+    CHECK(handOutUnder(m, at3, ask, [&] { return slot.putCurrent(item, epoch); }, count));
+    CHECK(counted == 3);
 }
 
 static void testServiceQuoteArg() {
@@ -6287,6 +6470,7 @@ int main() {
     testServiceNormalDesktop();
     testServiceGateLock();
     testGateHandOut();
+    testGateHandOutUnder();
     testServiceQuoteArg();
     testServicePathTrust();
     testServiceParentFolders();

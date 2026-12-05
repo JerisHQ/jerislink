@@ -49,6 +49,22 @@ public:
         return putLocked(l, item);
     }
 
+    // As put(item, epoch), but true when `item` went into the slot (a
+    // replaced item included) and false only when it was stale and not put
+    // (review of #102 r3: the gate counts a frame only once it is in the
+    // slot).
+    bool putCurrent(T& item, uint64_t epoch) {
+        std::unique_lock<std::mutex> l(m_);
+        if (epoch != epoch_) {
+            ++puts_;
+            ++stale_;
+            ++dropped_;
+            return false;
+        }
+        putLocked(l, item);
+        return true;
+    }
+
     // The current epoch. The producer reads it before it starts a grab and
     // passes it to put().
     uint64_t epoch() const { std::lock_guard<std::mutex> g(m_); return epoch_; }
@@ -189,6 +205,26 @@ private:
 // (a lock and an unlock, a UAC prompt) is dropped, not handed out late.
 inline bool gateHandOut(bool gateOpenNow, uint64_t closingsAtGrab, uint64_t closingsNow) {
     return gateOpenNow && closingsAtGrab == closingsNow;
+}
+
+// Review of #102 r3: the hand-out itself, under the gate's lock `m` (the
+// lock session events are recorded under). `ask(closingsNow)` asks the
+// gate (true: open) and sets its count of closings; when gateHandOut lets
+// the frame go, `publish()` puts it where the encoder takes it (true: it is
+// there) and only then `count()` counts it. All three run before `m` is
+// let go, so a lock event (which takes `m`) comes either before the check,
+// and the frame is not published, or after the frame is published and
+// counted: never between them. Lock order: `m`, then whatever publish()
+// takes (the slot's own lock); nothing takes them the other way round.
+template <class Mutex, class Ask, class Publish, class Count>
+bool handOutUnder(Mutex& m, uint64_t closingsAtGrab, Ask&& ask, Publish&& publish, Count&& count) {
+    std::lock_guard<Mutex> g(m);
+    uint64_t closingsNow = 0;
+    const bool openNow = ask(closingsNow);
+    if (!gateHandOut(openNow, closingsAtGrab, closingsNow)) return false;
+    if (!publish()) return false;
+    count();
+    return true;
 }
 
 // The same for DDA's staging copy (capture.cpp, repeat()): it holds the
