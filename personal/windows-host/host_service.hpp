@@ -24,13 +24,17 @@
 //     a session's processes with it when the user signs out, about a
 //     second before the service hears of the logoff; but anything may end
 //     a process with that code, so the code alone proves nothing): no new
-//     agent while the service waits up to 10 s for proof of a sign-out
-//     (SignOutCheck): a logoff of that session heard after the agent
-//     started, or the console session now showing another user or, as
-//     Windows says, nobody. With proof it is a sign-out, not a crash, and
-//     the logon that ended never gets an agent again; the next one starts
-//     for what the console shows (another session, another user, or the
-//     sign-in screen). Without proof after 10 s it is a crash: logged as
+//     agent while the service waits up to 10 s for proof (SignOutCheck),
+//     judged by when the proof happened, not by when the service looked: a
+//     logoff of that session heard after the agent started, or Windows
+//     saying nobody is signed in to that session now. Either is a
+//     sign-out, not a crash. Another user's logon in that session is
+//     logged apart, as an identity change: the old logon is gone, but that
+//     alone does not say why its agent ended. After either, the logon that
+//     ended never gets an agent again, and in that session a user the
+//     service cannot read gets none until Windows says nobody is signed in
+//     there or shows a new logon there; the next agent starts for what the
+//     console shows. Without proof within 10 s it is a crash: logged as
 //     one, counted and backed off.
 // The agent is the host itself (host_main.cpp): it needs a password before
 // it listens, as always. Its file work runs as the console session's user
@@ -72,8 +76,9 @@ constexpr uint32_t kServiceFailed = 4;        // the service's own setup (job ob
 constexpr int kNotFromScm = 64;
 
 // MaybeSignOut: 0x40010004, decided by SignOutCheck as SessionEnd (a
-// sign-out) or Crash. exitKind() never gives SessionEnd.
-enum class ExitKind { Config, Crash, MaybeSignOut, SessionEnd };
+// sign-out), IdentityChanged (another logon in that session) or Crash.
+// exitKind() never gives SessionEnd or IdentityChanged.
+enum class ExitKind { Config, Crash, MaybeSignOut, SessionEnd, IdentityChanged };
 
 inline ExitKind exitKind(uint32_t code) {
     if (code == kHostBadOptions || code == kHostNotElevated || code == kHostNotConfigured) return ExitKind::Config;
@@ -85,6 +90,7 @@ inline const char* exitKindName(ExitKind k) {
     switch (k) {
     case ExitKind::Config: return "config";
     case ExitKind::MaybeSignOut: return "pending";
+    case ExitKind::IdentityChanged: return "identity_changed";
     case ExitKind::SessionEnd: return "session_end";
     case ExitKind::Crash: break;
     }
@@ -165,24 +171,32 @@ inline bool runnable(const SessionKey& k) { return k.session != kNoSession && k.
 
 // ---- Whether an exit with 0x40010004 was a sign-out
 
-// Review of #102 r6 (items 1 and 2). The exit code alone proves nothing
-// (anything may end a process with DBG_TERMINATE_PROCESS), so after such
-// an exit (begin) the service starts no agent and waits, up to
-// kSessionEndWaitMs, for proof that the user signed out:
+// Review of #102 r6 (items 1 and 2) and r7 (items 1 and 2). The exit code
+// alone proves nothing (anything may end a process with
+// DBG_TERMINATE_PROCESS), so after such an exit (begin) the service starts
+// no agent and waits, up to kSessionEndWaitMs, for proof. A proof counts
+// only if it happened before the deadline, judged by when it happened, not
+// by when step() runs (the loop may look late):
 //   - logoff: a WTS_SESSION_LOGOFF for the agent's session, heard after
 //     the agent started (not one from before, of an earlier session with
-//     the same number);
-//   - new_logon: the console still in that session, with another user's
-//     logon now;
-//   - no_user: the console still in that session, and Windows says nobody
-//     is signed in there (WTSQueryUserToken failed with ERROR_NO_TOKEN; a
-//     token it could not read for another reason is no proof); only for
-//     an agent that ran for a user.
-// With proof it is a sign-out (SessionEnd): the logon that ended never
-// gets an agent again (Windows does not reuse a logon id while it runs),
-// and while the console stays in that session an agent starts there only
-// for another user, or for nobody as Windows says (not for a user it
-// could not read). Without proof by the deadline it is a crash.
+//     the same number); it happened when the service control handler heard
+//     it (its tick);
+//   - no_user: the console in that session, and Windows says nobody is
+//     signed in there (WTSQueryUserToken failed with ERROR_NO_TOKEN; a
+//     token it could not read for another reason is no proof); only for an
+//     agent that ran for a user; it happened when step() first saw it.
+// Either is a sign-out (signedOut, SessionEnd). Apart from these:
+//   - new_logon: the console in that session with another user's logon
+//     (identityChanged, IdentityChanged): the old logon is gone, but that
+//     alone does not say why its agent ended, so it is not logged as a
+//     sign-out; also judged by when step() first saw it.
+// After a sign-out or an identity change the logon that ended never gets
+// an agent again (Windows does not reuse a logon id while it runs), and
+// the agent's session is held, wherever the console was when it was
+// decided and however often it leaves and comes back: there a user the
+// service could not read gets no agent until the console shows that
+// session with nobody signed in, as Windows says, or with a new logon
+// (release). No proof by the deadline: a crash (notSignedOut).
 // The capture and input gate (LockGate) is not changed by any of this:
 // whatever agent runs, it still shows and drives only an unlocked user
 // desktop.
@@ -192,11 +206,11 @@ public:
     static constexpr size_t kKeepLogoffs = 16;
     static constexpr size_t kKeepEnded = 64;
 
-    enum class Outcome { none, pending, signedOut, notSignedOut };
+    enum class Outcome { none, pending, signedOut, identityChanged, notSignedOut };
     enum class Why { none, logoff, new_logon, no_user, not_confirmed };
     // Why no agent may start now: waiting for proof; the console shows the
-    // logon that signed out; the session that signed out shows a user the
-    // service could not read.
+    // logon that ended; a held session shows a user the service could not
+    // read.
     enum class Hold { none, pending, signed_out, user_unknown };
 
     // A WTS_SESSION_LOGOFF for `session`, heard at `tickMs` (the service
@@ -219,41 +233,27 @@ public:
 
     // Each turn of the service's loop, with what the console shows now
     // (`noUser`: Windows said nobody is signed in there). Gives the
-    // decision once (signedOut or notSignedOut), pending while it waits,
-    // none otherwise.
+    // decision once (signedOut, identityChanged or notSignedOut), pending
+    // while it waits, none otherwise.
     Outcome step(const SessionKey& console, bool noUser, uint64_t nowMs) {
-        if (ending_ && console.session != *ending_) ending_.reset();
-        if (!pending_) return Outcome::none;
-        const Why w = proof(console, noUser);
-        if (w != Why::none) {
-            decide(w, nowMs);
-            if (key_.logon) {
-                ended_.push_back(key_.logon);
-                if (ended_.size() > kKeepEnded) ended_.erase(ended_.begin());
-            }
-            if (console.session == key_.session) ending_ = key_.session;
-            return Outcome::signedOut;
-        }
-        if (nowMs - noticedMs_ >= kWaitMs) {
-            decide(Why::not_confirmed, nowMs);
-            return Outcome::notSignedOut;
-        }
-        return Outcome::pending;
+        const Outcome o = pending_ ? judge(console, noUser, nowMs) : Outcome::none;
+        release(console, noUser);
+        return o;
     }
 
     // Whether an agent may start for what the console shows (after step()
     // in the same turn).
     Hold hold(const SessionKey& console, bool noUser) const {
         if (pending_) return Hold::pending;
-        if (console.logon && std::find(ended_.begin(), ended_.end(), console.logon) != ended_.end())
-            return Hold::signed_out;
-        if (ending_ && console.session == *ending_ && console.logon == 0 && !noUser) return Hold::user_unknown;
+        if (console.logon && hasEnded(console.logon)) return Hold::signed_out;
+        if (console.logon == 0 && !noUser && isHeld(console.session)) return Hold::user_unknown;
         return Hold::none;
     }
 
     bool pending() const { return pending_; }
     uint64_t deadline() const { return noticedMs_ + kWaitMs; }
-    // The last decision's reason, and how long after the exit it came.
+    // The last decision's reason, and how long after the exit its proof
+    // happened (for a crash: how long after the exit it was decided).
     Why why() const { return why_; }
     uint64_t waitedMs() const { return waitedMs_; }
     const SessionKey& key() const { return key_; }
@@ -264,20 +264,46 @@ private:
         uint64_t tickMs;
     };
 
-    Why proof(const SessionKey& console, bool noUser) const {
+    Outcome judge(const SessionKey& console, bool noUser, uint64_t nowMs) {
+        const uint64_t until = deadline();
+        // The first logoff of the agent's session heard since it started:
+        // a proof when it was heard, whenever step() sees it.
+        std::optional<uint64_t> logoffMs;
         for (const auto& l : logoffs_)
-            if (l.session == key_.session && l.tickMs >= startedMs_) return Why::logoff;
-        if (console.session != key_.session || key_.logon == 0) return Why::none;
-        if (console.logon != 0 && console.logon != key_.logon) return Why::new_logon;
-        if (console.logon == 0 && noUser) return Why::no_user;
-        return Why::none;
+            if (l.session == key_.session && l.tickMs >= startedMs_ && (!logoffMs || l.tickMs < *logoffMs))
+                logoffMs = l.tickMs;
+        if (logoffMs && *logoffMs < until) return decide(Why::logoff, *logoffMs);
+        // What the console shows: a proof now, if now is in time.
+        if (nowMs < until && console.session == key_.session && key_.logon != 0) {
+            if (console.logon == 0 && noUser) return decide(Why::no_user, nowMs);
+            if (console.logon != 0 && console.logon != key_.logon) return decide(Why::new_logon, nowMs);
+        }
+        if (nowMs >= until) return decide(Why::not_confirmed, nowMs);
+        return Outcome::pending;
     }
 
-    void decide(Why w, uint64_t nowMs) {
+    Outcome decide(Why w, uint64_t atMs) {
         pending_ = false;
         why_ = w;
-        waitedMs_ = nowMs - noticedMs_;
+        waitedMs_ = atMs > noticedMs_ ? atMs - noticedMs_ : 0;
+        if (w == Why::not_confirmed) return Outcome::notSignedOut;
+        if (key_.logon) {
+            ended_.push_back(key_.logon);
+            if (ended_.size() > kKeepEnded) ended_.erase(ended_.begin());
+        }
+        if (!isHeld(key_.session)) held_.push_back(key_.session);
+        return w == Why::new_logon ? Outcome::identityChanged : Outcome::signedOut;
     }
+
+    // The console in a held session with nobody signed in, as Windows
+    // says, or with a logon that did not end: no longer held.
+    void release(const SessionKey& console, bool noUser) {
+        if (console.logon == 0 ? !noUser : hasEnded(console.logon)) return;
+        held_.erase(std::remove(held_.begin(), held_.end(), console.session), held_.end());
+    }
+
+    bool hasEnded(uint64_t logon) const { return std::find(ended_.begin(), ended_.end(), logon) != ended_.end(); }
+    bool isHeld(uint32_t session) const { return std::find(held_.begin(), held_.end(), session) != held_.end(); }
 
     bool pending_ = false;
     SessionKey key_;
@@ -285,8 +311,8 @@ private:
     Why why_ = Why::none;
     uint64_t waitedMs_ = 0;
     std::vector<Logoff> logoffs_;
-    std::vector<uint64_t> ended_;        // logon ids that signed out
-    std::optional<uint32_t> ending_;     // the session that signed out, while the console is in it
+    std::vector<uint64_t> ended_;    // logon ids that ended
+    std::vector<uint32_t> held_;     // sessions held, each once; only release() frees one
 };
 
 inline const char* signOutWhyName(SignOutCheck::Why w) {

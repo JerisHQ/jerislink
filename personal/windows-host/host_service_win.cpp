@@ -523,6 +523,19 @@ private:
                      signOut.key().logon ? "user" : "none", (unsigned long long)signOut.waitedMs());
                 nextStart = now;
                 break;
+            case SignOutCheck::Outcome::identityChanged:
+                // Review of #102 r7 (item 1): another logon in that session.
+                // The old logon is gone (no agent for it again, hold()), but
+                // that alone does not say why its agent ended: logged apart
+                // from a sign-out. Another user: a fresh backoff, as for any
+                // session change.
+                slog("agent.exit_decided pid=%lu code=%lu kind=%s why=%s session=%lu logon=%s waited_ms=%llu",
+                     (unsigned long)exitPid, (unsigned long)kSessionEnded, exitKindName(ExitKind::IdentityChanged),
+                     signOutWhyName(signOut.why()), (unsigned long)signOut.key().session,
+                     signOut.key().logon ? "user" : "none", (unsigned long long)signOut.waitedMs());
+                sup.sessionChanged();
+                nextStart = now;
+                break;
             case SignOutCheck::Outcome::notSignedOut: {
                 // No proof: a crash, logged, counted and backed off as one.
                 const uint64_t delay = sup.notSignedOut();
@@ -551,10 +564,10 @@ private:
                     waitingLogged = true;
                     heldLogged = false;
                 } else if (hold != SignOutCheck::Hold::none) {
-                    // Review of #102 r6 (item 2): no agent while the exit is
-                    // not decided, none for the logon that signed out, and
-                    // in the session that signed out none for a user the
-                    // service could not read.
+                    // Review of #102 r6 (item 2) and r7 (item 2): no agent
+                    // while the exit is not decided, none for the logon that
+                    // ended, and in a session held since then none for a
+                    // user the service could not read.
                     if (hold != SignOutCheck::Hold::pending && (!heldLogged || heldKey != key))
                         slog("service.held session=%lu logon=%s why=%s", (unsigned long)key.session,
                              key.logon ? "user" : "none", signOutHoldName(hold));

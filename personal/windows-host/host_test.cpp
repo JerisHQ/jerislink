@@ -5652,12 +5652,15 @@ static void testServiceExitKind() {
     // sign-out by the code alone; SignOutCheck decides (never exitKind).
     CHECK(exitKind(0x40010004u) == ExitKind::MaybeSignOut);
     CHECK(exitKind(1073807364u) == ExitKind::MaybeSignOut);
-    for (uint32_t c : {0u, 1u, 2u, 64u, 77u, 78u, 0xC0000005u, 0x40010004u, 0xFFFFFFFFu})
+    for (uint32_t c : {0u, 1u, 2u, 64u, 77u, 78u, 0xC0000005u, 0x40010004u, 0xFFFFFFFFu}) {
         CHECK(exitKind(c) != ExitKind::SessionEnd);
+        CHECK(exitKind(c) != ExitKind::IdentityChanged);
+    }
     CHECK(std::string(exitKindName(ExitKind::Config)) == "config");
     CHECK(std::string(exitKindName(ExitKind::Crash)) == "crash");
     CHECK(std::string(exitKindName(ExitKind::MaybeSignOut)) == "pending");
     CHECK(std::string(exitKindName(ExitKind::SessionEnd)) == "session_end");
+    CHECK(std::string(exitKindName(ExitKind::IdentityChanged)) == "identity_changed");
 }
 
 static void testServiceSupervisor() {
@@ -5788,12 +5791,14 @@ static void testServiceSessionKey() {
     CHECK((SessionKey{1, 0} != SessionKey{1, 5}));   // a logon at the sign-in screen
 }
 
-// Review of #102 r6 (items 1 and 2): an exit with 0x40010004 is a sign-out
-// only with proof (a logoff of that session heard after the agent started,
-// or that session now with another user or, as Windows says, nobody); else
-// a crash at the deadline. After a sign-out the logon that ended gets no
-// agent again, and the session that signed out none for a user the service
-// could not read.
+// Review of #102 r6 (items 1 and 2) and r7 (items 1 and 2): an exit with
+// 0x40010004 is a sign-out only with proof that happened within 10 s (a
+// logoff of that session heard after the agent started, or that session
+// now with nobody, as Windows says); another logon in that session is an
+// identity change, logged apart; else a crash at the deadline. After
+// either, the logon that ended gets no agent again, and its session none
+// for a user the service could not read until that session shows nobody,
+// as Windows says, or a new logon.
 static void testServiceSignOutCheck() {
     using namespace jlh::service;
     using O = SignOutCheck::Outcome;
@@ -5827,7 +5832,7 @@ static void testServiceSignOutCheck() {
         c.logoff(1, 83010);
         CHECK(c.step(user, false, 83011) == O::signedOut);
         CHECK(c.why() == W::logoff);
-        CHECK(c.waitedMs() == 1011);
+        CHECK(c.waitedMs() == 1010);   // up to the logoff, not to the step
         CHECK(!c.pending());
         // Decided once.
         CHECK(c.step(user, false, 83012) == O::none);
@@ -5840,15 +5845,18 @@ static void testServiceSignOutCheck() {
         CHECK(c.hold(none1, true) == H::none);
         // Another user in session 1.
         CHECK(c.hold(SessionKey{1, 0x3E7B2}, false) == H::none);
-        // The console leaves session 1: the user it could not read there is
-        // no longer held; the logon that ended still is, anywhere.
+        // The console leaves session 1: the logon that ended is held
+        // anywhere, and session 1 stays held (r7 item 2) ...
         CHECK(c.step(gone, false, 84000) == O::none);
         CHECK(c.step(none2, true, 85000) == O::none);
         CHECK(c.hold(none2, true) == H::none);
         CHECK(c.hold(none2, false) == H::none);
         CHECK(c.hold(SessionKey{2, 0x3E7A1}, false) == H::signed_out);
         CHECK(c.step(none1, false, 86000) == O::none);
-        CHECK(c.hold(none1, false) == H::none);   // a later session 1 again
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        // ... until it shows nobody there, as Windows says.
+        CHECK(c.step(none1, true, 87000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);
     }
     {
         // The logoff came before the service saw the exit: it counts.
@@ -5877,6 +5885,47 @@ static void testServiceSignOutCheck() {
         CHECK(c.hold(none1, false) == H::none);
     }
     {
+        // Review of #102 r7 (item 1): judged by when the proof happened,
+        // not by when step() runs. A logoff heard at the deadline is no
+        // proof, even when step() first runs after it: a crash, nothing
+        // held ...
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 85000) == O::pending);
+        c.logoff(1, 92000);
+        CHECK(c.step(user, false, 92001) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.waitedMs() == 10001);
+        CHECK(c.hold(user, false) == H::none);
+        // ... and one heard just before it is, even when step() first runs
+        // long after: waited up to the logoff, below 10 s.
+        SignOutCheck d;
+        d.begin(user, 5000, 82000);
+        CHECK(d.step(user, false, 85000) == O::pending);
+        d.logoff(1, 91999);
+        CHECK(d.step(user, false, 95000) == O::signedOut);
+        CHECK(d.why() == W::logoff);
+        CHECK(d.waitedMs() == 9999);
+    }
+    {
+        // Review of #102 r7 (item 1): what the console shows happened, as
+        // far as the service can tell, when step() saw it: at the deadline
+        // that is too late (a crash), just before it in time.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(none1, true, 92000) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.hold(none1, false) == H::none);
+        SignOutCheck d;
+        d.begin(user, 5000, 82000);
+        CHECK(d.step(none1, true, 91999) == O::signedOut);
+        CHECK(d.why() == W::no_user);
+        CHECK(d.waitedMs() == 9999);
+        SignOutCheck e;
+        e.begin(user, 5000, 82000);
+        CHECK(e.step(SessionKey{1, 0x3E7B2}, false, 92000) == O::notSignedOut);
+    }
+    {
         // A logoff exactly when the agent started counts (heard after it
         // started, to the millisecond).
         SignOutCheck c;
@@ -5885,13 +5934,18 @@ static void testServiceSignOutCheck() {
         CHECK(c.step(user, false, 6000) == O::signedOut);
     }
     {
-        // Another user's logon now in session 1: proof (new_logon).
+        // Review of #102 r7 (item 1): another user's logon now in session 1
+        // is an identity change, not a sign-out (it does not say why the
+        // agent ended). The old logon still gets no agent again; the new
+        // one may start, and as a new logon it frees session 1.
         SignOutCheck c;
         c.begin(user, 5000, 82000);
-        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 83000) == O::signedOut);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 83000) == O::identityChanged);
         CHECK(c.why() == W::new_logon);
+        CHECK(c.waitedMs() == 1000);
         CHECK(c.hold(SessionKey{1, 0x3E7B2}, false) == H::none);
         CHECK(c.hold(user, false) == H::signed_out);
+        CHECK(c.hold(none1, false) == H::none);
     }
     {
         // Nobody signed in to session 1, as Windows says: proof (no_user).
@@ -5902,8 +5956,12 @@ static void testServiceSignOutCheck() {
         CHECK(c.hold(none1, false) == H::pending);
         CHECK(c.step(none1, true, 83000) == O::signedOut);
         CHECK(c.why() == W::no_user);
+        CHECK(c.waitedMs() == 1000);
         CHECK(c.hold(none1, true) == H::none);
-        CHECK(c.hold(none1, false) == H::user_unknown);
+        // Nobody there, as Windows says, is what frees session 1 (r7 item
+        // 2): a user it cannot read there later is a new one.
+        CHECK(c.hold(none1, false) == H::none);
+        CHECK(c.hold(user, false) == H::signed_out);
     }
     {
         // The console in another session (a user switch, a remote session):
@@ -5925,21 +5983,52 @@ static void testServiceSignOutCheck() {
         CHECK(c.step(none1, true, 83000) == O::pending);
         CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 84000) == O::pending);
         c.logoff(1, 85000);
-        CHECK(c.step(none1, true, 85001) == O::signedOut);
+        CHECK(c.step(none1, false, 85001) == O::signedOut);
         CHECK(c.why() == W::logoff);
-        // No logon ended; session 1 with nobody as Windows says may start.
+        // No logon ended; session 1 with nobody as Windows says may start,
+        // with a user the service cannot read not (held).
         CHECK(c.hold(none1, true) == H::none);
         CHECK(c.hold(none1, false) == H::user_unknown);
     }
     {
-        // Decided after the console already left the session: nothing
-        // held there later, the logon that ended still held.
+        // Review of #102 r7 (item 2): decided while the console is away
+        // from session 1 (no session, then the sign-in screen in session
+        // 2). Back in session 1 with a token the service cannot read, as
+        // often as it comes back: still held. The logon that ended does not
+        // free it, nobody in session 2 does not; nobody there, as Windows
+        // says, does.
         SignOutCheck c;
         c.begin(user, 5000, 82000);
         c.logoff(1, 83000);
         CHECK(c.step(gone, false, 83001) == O::signedOut);
-        CHECK(c.hold(none1, false) == H::none);
         CHECK(c.hold(user, false) == H::signed_out);
+        CHECK(c.step(none2, true, 84000) == O::none);
+        CHECK(c.hold(none2, true) == H::none);
+        CHECK(c.step(none1, false, 85000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(gone, false, 86000) == O::none);
+        CHECK(c.step(none1, false, 87000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(user, false, 88000) == O::none);
+        CHECK(c.hold(user, false) == H::signed_out);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(none1, true, 89000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // ... and a new logon in session 1 frees it too.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        c.logoff(1, 83000);
+        CHECK(c.step(none2, true, 83001) == O::signedOut);
+        CHECK(c.step(none1, false, 85000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(SessionKey{2, 0x3E7B2}, false, 86000) == O::none);   // in session 2: not
+        CHECK(c.step(none1, false, 87000) == O::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 88000) == O::none);
+        CHECK(c.step(none1, false, 89000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);
     }
     {
         // A second exit after a sign-out: a logoff from before the new
