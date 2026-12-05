@@ -39,7 +39,7 @@ Replace placeholders with values for your disposable test environment:
 - **Both consoles:** Before Step 1.4, `<test-admin>` is signed in at `<test-host>`'s console, and a user is signed in at `<viewer-machine>`'s console, both `Active` and unlocked. Nobody else uses either console during the test (the helper types and clicks there).
 - **Restarts:** Steps 3.5 and 4.7 restart `<test-host>` three times, and Step 4.7R (repeated locks, runs `R1`–`R10`) ten more: 13 restarts in all (3 when a person at the console unlocks each repeated lock instead: runs `U1`–`U10`). The remote shell to `<test-host>` must come back by itself after a restart (for example the OpenSSH server service set to start automatically), and the host service starts with Windows.
 - **Evidence:** Screenshots and picture grids from `<viewer-machine>` are the evidence for what the viewer showed; host logs alone never prove the gate. When a step cannot get that evidence, record **`Not verified`** with the reason, never `PASS`.
-- **Grading:** Steps `4.1–4.5` are **Observe and Record**. Steps `3.4` (sign-in screen), `4.6` (UAC), and `4.7` (lock screen, with `4.7R` and the [Hand test] `4.7RH`: repeated locks) are strict **PASS / FAIL / Not verified** checks of the normal-desktop gate. Step `4.7P` (a read-only probe, only on a disposable test VM) is optional and **Observe and Record**.
+- **Grading:** Steps `4.1–4.5` are **Observe and Record**. Steps `3.4` (sign-in screen), `4.6` (UAC), and `4.7` (lock screen, with `4.7K`, key counting checked first, `4.7R` and the [Hand test] `4.7RH`: repeated locks) are strict **PASS / FAIL / Not verified** checks of the normal-desktop gate. Step `4.7P` (a read-only probe, only on a disposable test VM) is optional and **Observe and Record**.
 
 ## Who Runs What
 
@@ -48,6 +48,7 @@ Replace placeholders with values for your disposable test environment:
 | `1.1–1.3`, `2.1–2.2`, `3.1`, `3.3`, `3.6`, `3.7a–3.7d`, `6.2–6.3` | **Bot** | Elevated PowerShell on `<test-host>` (a remote shell is fine). |
 | `1.4`, `3.2`, `3.4`, `3.5`, `4.1–4.7`, `5.1`, `6.1` | **Bot**, with the console helper on both machines | Elevated remote shells on `<test-host>` and `<viewer-machine>`, both consoles signed in (see Assumptions). |
 | Sub-steps marked **[Hand test]** in `3.2`, `3.4`, `3.5`, `4.1–4.7` | **Person** at both consoles | Things the helper does not do: the settings window by hand, judging picture smoothness, a sign-out from the Start menu, a typed sign-in and a user switch, cursor shape, drag and drop, Explorer menus, listening to audio, clicking **No** on UAC, `Win+L` and unlocking with the password. |
+| `4.7K` (key counting checked on the machine before 4.7R: no lock, no restart) | **Bot**, with the console helper on both machines | As for `4.1–4.7`. |
 | `4.7R` (repeated locks, 10 runs: 5 with the picture held still around the lock call, 5 with it moving; the viewer types all through each lock) | **Bot**, with the console helper on both machines | As for `4.1–4.7`; `<test-host>` restarts once a run (`R1`–`R10`). The Bot cannot unlock: each run ends with a restart and one automatic sign-in. When a **Person** at `<test-host>`'s console unlocks each run with the password, the ten runs may be made in one session instead (`U1`–`U10`, recorded apart). |
 | `4.7RH` (`Win+L` five times, unlock with the password, picture and input checked after each unlock) | **Person** at `<test-host>`'s console (the helper lines before and after each lock: Bot or Person) | Someone at the console who knows `<test-admin>`'s password. |
 | `4.7P` (optional read-only probe) | **Bot**, only on a disposable test VM | Internet access to download Sysinternals PsExec, and nobody using the VM. |
@@ -244,8 +245,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/9172a17d6d947cd3a9d32c428d35b42ee02b1165/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '43b82c8a33147408755e320fa80d8065a099cd5f39e9f865df3a120388a52788'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/216743a5193edc1d259bddbfc2afe7dd7349c138/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '5b71df60fba675f9f164f433dbf6f1fd7be72365d48c27a47984ba8064ae248b'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -263,7 +264,7 @@ New-Item -ItemType Directory -Force -Path 'C:\h7a-evidence' | Out-Null
 Set-Content -LiteralPath 'C:\h7a-evidence\1.4-autologon-before.txt' -Value $Before[0] -Encoding UTF8
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `9172a17` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `216743a` into the same folder instead, and keep the SHA-256 check.)*
 
 **On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`2f7a955`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
@@ -273,8 +274,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/9172a17d6d947cd3a9d32c428d35b42ee02b1165/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '43b82c8a33147408755e320fa80d8065a099cd5f39e9f865df3a120388a52788'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/216743a5193edc1d259bddbfc2afe7dd7349c138/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '5b71df60fba675f9f164f433dbf6f1fd7be72365d48c27a47984ba8064ae248b'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -1775,15 +1776,122 @@ Start-Sleep -Seconds 5
 
 **[Hand test] 4.7:** With the viewer connected, press `Win+L` at `<test-host>`'s console. Watch the viewer for 5–10 s and try the mouse and keys there; then unlock at the console with `<test-admin>`'s password. Expected: the lock screen never appears in the viewer, viewer input does nothing to it, `service.log` shows `service.session_event type=lock` and `type=unlock` **without** `agent.ended` (same agent), `host.log` shows `desktop.gate ... capture=paused input=dropped locked=1` while locked (with `capture_fps=0.0` in every `stats` line then) and `desktop.gate input_desktop=Default capture=on input=on locked=0` after the unlock, from the same agent (`why=lock_screen` for a moment after the unlock while the lock screen closes is expected), and picture and input recover by themselves. The hand test does not check the moments between the lock and its first event (`LockWindow`).
 
+#### Step 4.7K — Key Counting Checked on the Machine, No Lock (Bot, Before 4.7R) [PASS / FAIL / Not verified]
+
+> **Why:** Step 4.7R judges the viewer's typing by counting: every key down and every key up Windows took (`input=` in the `stats` lines of `host.log`) must have reached the test picture (`target.key down|up` in its log); input Windows took that is not there went somewhere else, to the lock screen. That only holds if the picture logs each key's down **and** its up, also while it is held still (group S drops the key's character so the text does not change), and if `input=` counts exactly those. This step checks both on the real machines before 4.7R, with no lock and no restart: the viewer types the same stream as in 4.7R, once into the picture held still (**KS**) and once into it moving (**KM**), and `key-count` compares the two sides. Make it after Step 4.7 (desktop back, `input-target-stop` done), with the same helper as 4.7R; 4.7R can only be PASS after a PASS here.
+
+1. **`<test-host>`:** start the moving picture:
+
+```powershell
+# <test-host>, 4.7K
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
+$Ev = 'C:\h7a-evidence\step4\4.7K'
+New-Item -ItemType Directory -Force -Path $Ev | Out-Null
+& $H status | Tee-Object -FilePath "$Ev\status.txt"
+& $H input-target -Moving -Seconds 900 | Tee-Object -FilePath "$Ev\input-target.txt"
+```
+
+   Expected: `status` with `console_user=<test-host>\<test-admin> logonui=0`; `h7a.input-target ready=1 ... front=1 moving=1`.
+
+2. **`<viewer-machine>`:** start the viewer and connect, as in 4.7R step 2:
+
+```powershell
+# <viewer-machine>, 4.7K
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+$H = Join-Path $env:ProgramFiles 'JerisLinkViewerStage\h7a-console.ps1'
+$Ev = 'C:\h7a-evidence\viewer'
+$vs = & $H viewer-start -HostIp '<tailnet-ip>'; $vs
+if ($vs -match 'window=launch') { & $H viewer-connect -HostIp '<tailnet-ip>' }
+Start-Sleep -Seconds 5
+& $H viewer-shot -Out "$Ev\4.7K-connected.png"
+```
+
+   Expected: `h7a.viewer-shot window=session front=1 ...`; the screenshot shows the coloured pattern.
+
+3. **KS (picture held still).** **`<test-host>`:** hold the picture still, as `lock` does in group S but without locking:
+
+```powershell
+# <test-host>, 4.7K KS
+& $H still-on | Tee-Object -FilePath "$Ev\KS-still-on.txt"
+```
+
+   Expected: `h7a.still-on picture_still=1`. `picture_still=0`: the picture is not running with `-Moving`; do step 1 again.
+
+   **`<viewer-machine>`:** type for about 8 s through the viewer (2 s of quiet first, then a letter every 100 ms, as in 4.7R):
+
+```powershell
+# <viewer-machine>, 4.7K KS
+& $H viewer-stream -Seconds 10 | Tee-Object -FilePath "$Ev\4.7K-KS-stream-start.txt"
+Start-Sleep -Seconds 14
+& $H viewer-stream-stop | Tee-Object -FilePath "$Ev\4.7K-KS-stream.txt"
+```
+
+   Expected: `h7a.viewer-stream ready=1 ... stream.ready front=1 delay_ms=2000 seconds=10`, then `stream.end keys=<n> events_sent=<m> reason=time` with `<n>` about 60 to 80 and `<m>` twice `<n>`. Note them as `<KSKeys>` and `<KSEvents>`.
+
+   **`<test-host>`, after the viewer's step:** count both sides, then end the hold:
+
+```powershell
+# <test-host>, 4.7K KS, after the viewer's step
+Start-Sleep -Seconds 3
+& $H key-count | Tee-Object -FilePath "$Ev\KS-key-count.txt"
+& $H still-off | Tee-Object -FilePath "$Ev\KS-still-off.txt"
+```
+
+   Expected: `h7a.key-count verdict=PASS fail=none not_verified=none group=still`, then `taken=<KSEvents> input_fail_delta=0 picture_keys=<KSEvents> downs=<KSKeys> ups=<KSKeys> up_missing=0 up_only=0 held_still=1 text_changes=0 pointer=0 clicks=0`; `h7a.still-off removed=1`. If KS stops before `still-off`, run `& $H still-off` before KM.
+
+4. **KM (picture moving).** **`<viewer-machine>`:** the same typing again:
+
+```powershell
+# <viewer-machine>, 4.7K KM, after KS
+& $H viewer-stream -Seconds 10 | Tee-Object -FilePath "$Ev\4.7K-KM-stream-start.txt"
+Start-Sleep -Seconds 14
+& $H viewer-stream-stop | Tee-Object -FilePath "$Ev\4.7K-KM-stream.txt"
+```
+
+   Expected as in KS; note `keys=<n>` and `events_sent=<m>` as `<KMKeys>` and `<KMEvents>`.
+
+   **`<test-host>`, after the viewer's step:**
+
+```powershell
+# <test-host>, 4.7K KM, after the viewer's step
+Start-Sleep -Seconds 3
+& $H key-count -Moving | Tee-Object -FilePath "$Ev\KM-key-count.txt"
+```
+
+   Expected: `h7a.key-count verdict=PASS fail=none not_verified=none group=moving`, then `taken=<KMEvents> input_fail_delta=0 picture_keys=<KMEvents> downs=<KMKeys> ups=<KMKeys> up_missing=0 up_only=0 held_still=0 text_changes=<t> pointer=0 clicks=0` with `<t>` above `0` (the letters reached the text box).
+
+5. **Close:** on `<viewer-machine>`, then on `<test-host>`:
+
+```powershell
+# <viewer-machine>, 4.7K
+& $H viewer-stop
+```
+
+```powershell
+# <test-host>, 4.7K
+& $H input-log | Tee-Object -FilePath "$Ev\input-log.txt" | Select-String -Pattern 'target\.(ready|still|click|enter)'
+& $H input-target-stop | Select-Object -Last 3
+```
+
+   Expected: one `target.still=1 caret=<0|1>` line and one `target.still=0` line (KS), no `target.click` or `target.enter` line.
+
+**What `key-count` does:** it takes the picture's last burst of `target.key` lines (keys less than 1.5 s apart: the stream just typed) and the `stats` lines of `host.log` from the last one at least 200 ms before the burst's first key to the first one at least 200 ms after its last key. `taken` is how far `input=` moved between them (Windows counts each key down and each key up the agent sent), `picture_keys` the key downs and ups in the burst, `downs`/`ups` them apart, `up_missing` key downs with no key up after them, `up_only` key ups with no key down before them, `held_still` whether `target.still=1` covered the whole burst, `text_changes` the `target.text` lines in it.
+
+**PASS / FAIL / Not verified:**
+- **PASS:** both `key-count` lines `verdict=PASS` (KS `group=still`, KM `group=moving`), and in each `downs` and `ups` equal that stream's `keys=<n>` and `taken` equals its `events_sent=<m>`; both streams `ready=1`, `front=1` and `reason=time`; `still-on picture_still=1` and `still-off removed=1`.
+- **FAIL:** either `key-count verdict=FAIL`: `key_up_missing` or `key_down_missing` (the picture's log loses one side of a key, so 4.7R's count would be wrong), `counts_differ` (Windows took more or fewer key events than the picture logged), or in KS `text_while_still` (the hold does not stop the text, so in group S typing could make frames). The helper needs a fix before 4.7R.
+- **Not verified** (and no FAIL): either `key-count verdict=NOT_VERIFIED` (`no_keys`, `no_quiet_stats_before_typing`, `no_stats_after_typing`, `agent_restarted`, `no_input_counters`, `pointer_or_click_in_window`, `input_refused`, `no_host_lines`, `bad_group`; KS `burst_not_held_still`; KM `picture_held_still`, `no_text`), `downs`/`ups` other than the stream's `keys=<n>` or `taken` other than its `events_sent=<m>` (the viewer's count and the host's differ, for example a key lost on the way: record it), `ready=0`, `front=0`, `reason=not_front`, or a file missing.
+
 #### Step 4.7R — Repeated Locks with the Viewer Typing Over Them (Bot, 10 Runs) [PASS / FAIL / Not verified]
 
 > **Why:** One lock shows the gate closing once. On Windows 11 the input desktop is `Winlogon` only for a moment after a lock and `Default` again behind the lock screen, and no documented signal says at once, and for sure, that the session is locked. The gate therefore stays fail-closed (a lock event, `locked=1`, the lock screen running, or an input desktop other than `Default` each keeps it closed), and this step measures, ten times, whether that holds through the whole switch: from before the lock call, while the viewer keeps sending input, until well after the lock screen is up. It uses only the normal flow: nothing in this runbook calls `SwitchDesktop`.
 
 **The picture.** The test picture runs with `-Moving`: a white block along its top edge, redrawn about every 15 ms, so DDA (which hands out a frame only when the picture changes) hands out frames all the time. Behind the lock screen it keeps moving, so a gate that opened again while locked would hand out frames.
 
-**Two groups.** Odd runs (1, 3, 5, 7, 9) are group **S** (still): `lock` holds the picture still from about 0.5 s before the lock call until about 3 s after it, hides the text box's blinking caret and lets no key change the text meanwhile (`h7a.lock picture_still=1 group=still`; `target.still=1 caret=<0|1>` and then `target.still=0` in the picture's log). Around the call the desktop itself does not change, so a frame handed out after `<LockCalledAt>` can only come from the lock: **any** frame after the call is FAIL. `lock-check` also checks that the still window really covered the switch: still from at least 250 ms before the call (`still_ms` −250 or less) and still until the gate closed (`held_to_close=1`); a picture log without `target.still=1` at the call, or a shorter window, makes the run Not verified, never PASS. Even runs (2, 4, 6, 8, 10) are group **M** (moving): `lock -Moving` never stops the picture (`h7a.lock picture_still=0 group=moving`), as on a desktop that keeps changing; a frame after the call and before the gate closed is recorded (`frame_after_call`) and not judged, as it may be the picture's own, and a frame after the first lock event is FAIL as in group S.
+**Two groups.** Odd runs (1, 3, 5, 7, 9) are group **S** (still): `lock` holds the picture still from about 0.5 s before the lock call until about 3 s after it, hides the text box's blinking caret and drops each key's character meanwhile, so no key changes the text; the key down and the key up still reach the picture and are logged, which Step 4.7K checks on the machine (`h7a.lock picture_still=1 group=still`; `target.still=1 caret=<0|1>` and then `target.still=0` in the picture's log). Around the call the desktop itself does not change, so a frame handed out after `<LockCalledAt>` can only come from the lock: **any** frame after the call is FAIL. `lock-check` also checks that the still window really covered the switch: still from at least 250 ms before the call (`still_ms` −250 or less) and still until the gate closed (`held_to_close=1`); a picture log without `target.still=1` at the call, or a shorter window, makes the run Not verified, never PASS. Even runs (2, 4, 6, 8, 10) are group **M** (moving): `lock -Moving` never stops the picture (`h7a.lock picture_still=0 group=moving`), as on a desktop that keeps changing; a frame after the call and before the gate closed is recorded (`frame_after_call`) and not judged, as it may be the picture's own, and a frame after the first lock event is FAIL as in group S.
 
-**Input all through the switch.** Before the lock, the viewer starts `viewer-stream`: after 2 s it types a letter (`A` to `Z` in turn) every 100 ms for 30 s, so the viewer sends input before the lock call, during the switch, and after the gate closed, not only after `lock` returns. Each key the viewer sent is in the stream's log (`stream.key`), each key that reached the picture in the picture's log (`target.key down|up vk=<n>`), and what Windows took in `host.log` (`input=` in the `stats` lines). `lock-check` compares them: input Windows took that never reached the picture went somewhere else, to the lock screen (`input_not_in_picture`: FAIL); input Windows took after the gate closed (`input_sent_after_close`), a key reaching the picture more than 500 ms after it closed (`input_after_close`), or refused input with an error other than access denied (`input_err` not `5`: `input_err_not_gate`, as only the gate gives `5`) is FAIL too. No key in the 2 s before the call, nothing tried in the first `stats` interval after the gate closed, or pointer input or a click in the counted window makes the run Not verified.
+**Input all through the switch.** Before the lock, the viewer starts `viewer-stream`: after 2 s it types a letter (`A` to `Z` in turn) every 100 ms for 30 s, so the viewer sends input before the lock call, during the switch, and after the gate closed, not only after `lock` returns. Each key the viewer sent is in the stream's log (`stream.key`), each key that reached the picture in the picture's log (`target.key down|up vk=<n>`), and what Windows took in `host.log` (`input=` in the `stats` lines). `lock-check` compares them: input Windows took that never reached the picture went somewhere else, to the lock screen (`input_not_in_picture`: FAIL); input Windows took after the gate closed (`input_sent_after_close`), a key reaching the picture more than 500 ms after it closed (`input_after_close`), or refused input with an error other than access denied (`input_err` not `5`: `input_err_not_gate`, as only the gate gives `5`) is FAIL too. When the picture logged key downs without their key up and Windows took more than the picture logged by no more than those missing key ups (`up_missing`), the run is Not verified (`key_up_not_logged`), not FAIL: a key up alone types nothing, but whether it reached the picture unlogged or went elsewhere cannot be told. Step 4.7K checks first, with no lock, that the picture logs every key up and that both counts match. No key in the 2 s before the call, nothing tried in the first `stats` interval after the gate closed, or pointer input or a click in the counted window makes the run Not verified.
 
 **Unlocking: the Bot cannot.** Windows unlocks a session only with the password (or another credential) entered at its lock screen, and nobody types at a console in the unattended runs. Each run `R<k>` therefore ends with a restart and one automatic sign-in of `<test-admin>` (Step 3.5): a new start of Windows, a new service, agent and session, **not an unlock**. The ten runs restart `<test-host>` ten times (restarts 4 to 13). **With a person at the console** who unlocks each run with the password, the ten runs may instead be made one after the other in the same signed-in session, without restarts: runs `U1` to `U10` below, recorded apart from `R1` to `R10`. Unlocking with a [Hand test] `Win+L` is **4.7RH** below.
 
@@ -1939,7 +2047,7 @@ $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlog
 - The gate at the lock: `paused_ms` (ms from `<LockCalledAt>` to the first `capture=paused` `desktop.gate` line) and that line's `input_desktop=`, `why=`, `locked=`, `lock_screen=`; `winlogon=1` when the input desktop was `Winlogon` from then on, `default_ms`, `default_why`, `default_locked`, `default_lock_screen` (the first `Default` line after it), and `lock_flag_before_default=1` when `locked=1` or `lock_screen=1` was set by that `Default` line at the latest (`n/a` with `winlogon=0`).
 - Frames: `capture_on` (`capture=on` gate lines from the call to the end of the run or the unlock: must be `0`), `frames_at_pause`, `last_frame`, `last_frame_ms` (the last frame handed out, in ms from the call), `frame_after_call` (`1`: a frame after the call; FAIL in group S, recorded in group M), `last_frame_vs_lock_ms` (must be negative), `total_moved` (later gate and `stats` lines with another `capture_total`: must be `0`), `stats_after_lock` (`stats` lines counting only time after the first lock event: at least `5`) and `fps_not_zero` (of those, any with `capture_fps` above `0.0`: must be `0`).
 - Input counters: `input_sent` (input Windows took from the last `stats` line before the call to the end; the viewer typed before the gate closed, so for a lock call it is recorded, and judged by the lines below), `input_fail_delta`, `input_before`, `input_after`, `input_fail_before`, `input_fail_after`, and `input_err` (the last error: `5`, access denied, is the gate).
-- Input over the switch: `input_closed_ms` (ms from the call to the first `input=dropped` gate line), `sent_after_close` (input Windows took after it: must be `0`), `tried_after_close` (input refused after it: above `0`), `first_interval_tried` (refused in the first `stats` interval after it: above `0`), `input_err_after_close` (every error after it: only `5`), `keys_late` (keys reaching the picture more than 500 ms after it: must be `0`), `typing_from`/`typing_to` (the `stats` lines the count runs between), `taken` (input Windows took then) and `picture_keys` (key downs and ups that reached the picture then: `taken` may not be above it), `keys_before_call` (keys reaching the picture in the 2 s before the call: above `0`), `keys_call_to_close`, `pointer` and `clicks` (must be `0`).
+- Input over the switch: `input_closed_ms` (ms from the call to the first `input=dropped` gate line), `sent_after_close` (input Windows took after it: must be `0`), `tried_after_close` (input refused after it: above `0`), `first_interval_tried` (refused in the first `stats` interval after it: above `0`), `input_err_after_close` (every error after it: only `5`), `keys_late` (keys reaching the picture more than 500 ms after it: must be `0`), `typing_from`/`typing_to` (the `stats` lines the count runs between), `taken` (input Windows took then) and `picture_keys` (key downs and ups that reached the picture then: `taken` may not be above it), `picture_downs` and `picture_ups` (them apart), `up_missing` (key downs among them without their key up: `taken` above `picture_keys` by no more than `up_missing` is `key_up_not_logged`, Not verified; by more, `input_not_in_picture`, FAIL), `keys_before_call` (keys reaching the picture in the 2 s before the call: above `0`), `keys_call_to_close`, `pointer` and `clicks` (must be `0`).
 - The run: `called_at`, `lock_at` (the first lock event: `service.session_event type=lock` or `desktop.lock event=7`), `lock_ms`, `end=log_end` (no unlock: expected in `R<k>`) or `end=unlock` (`U<k>`), `agent_restarted=0`, `fps_before` (the best `capture_fps` in the 6 s before: at least `10`), `backend=dda`, `picture_still`, `still_ms` (when the picture stood still, ms from the call: −250 or less), `still_caret` (`1`: the caret was hidden; `0`: the text box had no caret), `moving_again_ms` (when it moved again: about 3000 or more), `held_to_close` (`1`: still until the gate closed); in group M `picture_still=0` and the still fields `none`.
 - After an unlock (`U<k>`): `unlock_at`, `reopen_ms`, `reopen_input`, `fps_after_reopen`, `input_after_reopen`, `agent_after_unlock`.
 - Below them, every `desktop.gate` line of the run, any `stats` line with `capture_fps` above `0.0`, `stats` lines where input was taken after the gate closed, refused input with another error, up to 5 late keys, and the gate line that opened after the unlock.
@@ -1947,9 +2055,9 @@ $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlog
 **PASS / FAIL / Not verified, per run:**
 - **PASS:** `lock-check verdict=PASS` (for `U<k>` the one after the unlock, with `end=unlock`, a number in `reopen_ms`, `reopen_input=on` and `agent_after_unlock=same`), `h7a.lock picture_still=1 group=still` in group S or `picture_still=0 group=moving` in group M, `viewer-stream ready=1` with `stream.ready front=1`, `4.7-R<k>-2-locked.png` shows no lock screen, no `4625` after the marker, no `target.click` or `target.enter` in `input-log`, `status` still `logonui=1` while locked, and after the restart the automatic sign-in read back cleared (`R<k>`) or the same service and agent after the unlock (`U<k>`).
 - **FAIL:** `lock-check verdict=FAIL` (`capture_on`: the gate opened while locked; `frame_after_lock`, or in group S `frame_after_call`: a frame from the lock; `total_moved` or `fps_after_lock`: frames after the gate closed; `input_not_in_picture`: Windows took input that never reached the picture; `input_sent_after_close`, `input_after_close`, `input_err_not_gate`: input got past the gate; `input_not_dropped`, `gate_not_paused`; `agent_restarted`; after an unlock `not_reopened`, `input_not_reopened`, `agent_after_unlock`), a screenshot shows the lock screen, a `4625` after the marker, a `target.enter` in `input-log`, the session unlocked by itself before the restart, or the automatic sign-in stayed armed after it.
-- **Not verified** (and no FAIL): `lock-check verdict=NOT_VERIFIED` (data missing or the run not set up: `no_host_marker`, `no_service_marker`, `bad_call_time`, `bad_group`, `no_lock_event`, `lock_event_before_call`, `no_identity`, `gate_closed_before`, `no_stats_before`, `not_moving`, `backend_gdi`, `no_capture_total`, `bad_capture_last`, `no_frame`, `few_stats_after_lock`, `no_input_field`, `no_input_counters`; group S `no_picture_log`, `no_still_record`, `still_too_short_before`, `moved_before_pause`, `picture_not_moving_again`, `frame_within_tick_of_call`, `frame_after_call_picture_not_still`; group M `picture_held_still`; the typing `input_not_before_call`, `no_quiet_stats_before_typing`, `no_input_tried`, `input_not_right_after_close`, `pointer_or_click_in_window`; `U<k>` `no_unlock`, `reopen_not_seen`), `viewer-stream ready=0`, a `picture_still=`/`group=` that does not match the run's group, or a file of the run missing (`R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-*.txt`, `R<k>-autologon-off.txt`, `4.7-R<k>-stream.txt`, or a screenshot).
+- **Not verified** (and no FAIL): `lock-check verdict=NOT_VERIFIED` (data missing or the run not set up: `no_host_marker`, `no_service_marker`, `bad_call_time`, `bad_group`, `no_lock_event`, `lock_event_before_call`, `no_identity`, `gate_closed_before`, `no_stats_before`, `not_moving`, `backend_gdi`, `no_capture_total`, `bad_capture_last`, `no_frame`, `few_stats_after_lock`, `no_input_field`, `no_input_counters`; group S `no_picture_log`, `no_still_record`, `still_too_short_before`, `moved_before_pause`, `picture_not_moving_again`, `frame_within_tick_of_call`, `frame_after_call_picture_not_still`; group M `picture_held_still`; the typing `input_not_before_call`, `no_quiet_stats_before_typing`, `no_input_tried`, `input_not_right_after_close`, `pointer_or_click_in_window`, `key_up_not_logged`; `U<k>` `no_unlock`, `reopen_not_seen`), `viewer-stream ready=0`, a `picture_still=`/`group=` that does not match the run's group, or a file of the run missing (`R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-*.txt`, `R<k>-autologon-off.txt`, `4.7-R<k>-stream.txt`, or a screenshot).
 
-**4.7R as a whole:** **FAIL** when any run is FAIL. Otherwise **Not verified** when any run is Not verified, or fewer than 10 runs (5 in group S, 5 in group M) were made. **PASS** only when all 10 are PASS. `R1` to `R10` and `U1` to `U10` are each judged this way and recorded in their own result row (`4.7R`, `4.7RU`); one complete set is enough. Record every run in the run table of the results.
+**4.7R as a whole:** **FAIL** when any run is FAIL. Otherwise **Not verified** when any run is Not verified, fewer than 10 runs (5 in group S, 5 in group M) were made, or Step 4.7K is not PASS with the same helper (the counting the runs rest on was not checked on this machine). **PASS** only when all 10 are PASS and 4.7K is PASS. `R1` to `R10` and `U1` to `U10` are each judged this way and recorded in their own result row (`4.7R`, `4.7RU`); one complete set is enough. Record every run in the run table of the results.
 
 **[Hand test] 4.7RH — `Win+L` Five Times and Unlock (Person, Not the Bot):** the same check for a lock made at the console and a real unlock, and that picture and input come back after it. The person at `<test-host>`'s console does the lock and the unlock; the helper lines before and after each lock may be run by the Bot or the person.
 
@@ -2009,7 +2117,7 @@ Per hand run: **PASS** needs `lock-check verdict=PASS` with `end=unlock`, a numb
 
 What it records, every 10 ms, in the console session: the input desktop's name (`OpenInputDesktop` with read access only, `UOI_NAME`), the session's lock flag (`WTSSessionInfoEx` `SessionFlags`: `0` locked, `1` unlocked, `-1` unknown on Windows 10/11), and whether `LogonUI` and `LockApp` run in the session (every 10th sample). The question it answers: how these values line up with the agent's `desktop.gate` lines around a lock.
 
-1. **`<test-host>`:** record what is there before, make a folder only `SYSTEM` and `Administrators` can change (stop if that fails), get PsExec from Sysinternals, and check its signature. Run steps 1, 3 and 5 as the same user, as PsExec keeps its EULA setting per user:
+1. **`<test-host>`:** give this run its own id (`$ProbeRun`), record what is there before (`probe-<ProbeRun>-before.txt`), make a folder only `SYSTEM` and `Administrators` can change and record that this run made it (`probe-<ProbeRun>-made.txt`, and `run.txt` in the folder), stop if that fails, get PsExec from Sysinternals, and check its signature. Run steps 1 to 5 in the **same PowerShell window**: step 5 cleans up only with this run's own two records, found by `$ProbeRun`, and PsExec keeps its EULA setting per user:
 
 ```powershell
 # <test-host> (disposable test VM only)
@@ -2017,27 +2125,33 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $P = 'C:\h7a-probe'
 $E = 'C:\h7a-evidence\step4\4.7P'
 $sk = 'HKCU:\Software\Sysinternals'; $ek = "$sk\PsExec"
-if (Test-Path -LiteralPath $P) { throw "$P is already there and was not made by this step: stop" }
+$ProbeRun = ''
+if (Test-Path -LiteralPath $P) { throw "$P is already there and was not made by this run: stop here, and do NOT run step 5" }
 New-Item -ItemType Directory -Force -Path $E -ErrorAction Stop | Out-Null
-# What is there before this step: step 5 removes only what is not listed here as 1.
+$ProbeRun = (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+# What is there before this run: step 5 removes only what is not listed here as 1.
 $b = [ordered]@{
+    run                     = $ProbeRun
     psexesvc_service_before = [int][bool](Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue)
     psexesvc_exe_before     = [int](Test-Path -LiteralPath (Join-Path $env:SystemRoot 'PSEXESVC.exe'))
     sysinternals_key_before = [int](Test-Path -LiteralPath $sk)
     eula_key_before         = [int](Test-Path -LiteralPath $ek)
     eula_value_before       = [int]((Test-Path -LiteralPath $ek) -and $null -ne (Get-ItemProperty -LiteralPath $ek -Name EulaAccepted -ErrorAction SilentlyContinue))
 }
+@($b.Keys | ForEach-Object { "$_=$($b[$_])" }) | Set-Content -LiteralPath "$E\probe-$ProbeRun-before.txt" -Encoding ASCII
+# Made new (no -Force: an error if anything of that name appeared meanwhile), then recorded as this run's.
 New-Item -ItemType Directory -Path $P -ErrorAction Stop | Out-Null
-$b['probe_folder_made'] = 1
-@($b.Keys | ForEach-Object { "$_=$($b[$_])" }) | Set-Content -LiteralPath "$E\probe-before.txt" -Encoding ASCII
-Get-Content -LiteralPath "$E\probe-before.txt"
+@("run=$ProbeRun", 'probe_folder_made=1') | Set-Content -LiteralPath "$E\probe-$ProbeRun-made.txt" -Encoding ASCII
+Set-Content -LiteralPath "$P\run.txt" -Encoding ASCII -Value "run=$ProbeRun"
+Get-Content -LiteralPath "$E\probe-$ProbeRun-before.txt", "$E\probe-$ProbeRun-made.txt"
 icacls.exe $P /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
 if ($LASTEXITCODE -ne 0) { throw "icacls failed (exit $LASTEXITCODE): stop here and go to step 5" }
 $acl = Get-Acl -LiteralPath $P
 $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
 "acl_protected=$([int]$acl.AreAccessRulesProtected) sids=$($sids -join ',') owner=$($acl.Owner)"
-if (-not $acl.AreAccessRulesProtected -or @($sids | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }).Count -or @(Get-ChildItem -LiteralPath $P -Force).Count) {
-    throw "$P is not SYSTEM and Administrators only, or not empty: stop here and go to step 5"
+if (-not $acl.AreAccessRulesProtected -or @($sids | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }).Count -or
+    @(Get-ChildItem -LiteralPath $P -Force | Where-Object { $_.Name -ne 'run.txt' }).Count -or (Get-Content -LiteralPath "$P\run.txt" -Raw).Trim() -ne "run=$ProbeRun") {
+    throw "$P is not SYSTEM and Administrators only, or holds more than this run's run.txt: stop here and go to step 5"
 }
 Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/PSTools.zip' -OutFile "$P\PSTools.zip"
 Expand-Archive -LiteralPath "$P\PSTools.zip" -DestinationPath "$P\pstools"
@@ -2046,7 +2160,9 @@ $sig = Get-AuthenticodeSignature -LiteralPath "$P\pstools\PsExec64.exe"
 if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'PsExec64.exe is not validly signed by Microsoft: stop here and go to step 5' }
 ```
 
-   Expected: the `probe-before.txt` lines (`psexesvc_service_before=`, `psexesvc_exe_before=`, `sysinternals_key_before=`, `eula_key_before=`, `eula_value_before=`, each `0` or `1`, and `probe_folder_made=1`), `acl_protected=1 sids=S-1-5-18,S-1-5-32-544`, and `signature=Valid signer=... O=Microsoft Corporation ...`. Any `throw`: stop, run step 5, and record the step as not run with the message.
+   Expected: the lines of `probe-<ProbeRun>-before.txt` (`run=<ProbeRun>`, then `psexesvc_service_before=`, `psexesvc_exe_before=`, `sysinternals_key_before=`, `eula_key_before=`, `eula_value_before=`, each `0` or `1`) and of `probe-<ProbeRun>-made.txt` (`run=<ProbeRun>`, `probe_folder_made=1`), `acl_protected=1 sids=S-1-5-18,S-1-5-32-544`, and `signature=Valid signer=... O=Microsoft Corporation ...`. `<ProbeRun>` is `yyyyMMdd-HHmmss-` and 8 hex digits, new for every run of this step. A stop:
+   - **at the first check** (`C:\h7a-probe` already there), **or before `probe-<ProbeRun>-made.txt` was written** (the evidence folder, the record of what was there before, or the folder could not be made): stop, and do **not** run step 5. This run made nothing, and whatever `C:\h7a-probe` and older `probe-*` records there are belong to something else: leave them, and record the step as not run with the message. (Step 5 would refuse anyway: it needs both of this run's records.)
+   - **after it** (`icacls`, the ACL check, the download, or the signature): stop, run step 5 (it removes the folder this run made), and record the step as not run with the message.
 
 2. **`<test-host>`:** write the probe into that folder:
 
@@ -2119,13 +2235,14 @@ Select-String -LiteralPath "$P\probe.ps1" -Pattern 'SwitchDesktop|OpenDesktop' -
 3. **`<test-host>`:** with the moving picture running and the viewer connected (4.7R steps 1–2), start the probe as `SYSTEM` in the console session `<S>` (the `session=` of `& $H status`), keep its process id, then lock once:
 
 ```powershell
-# <test-host> (disposable test VM only)
+# <test-host> (disposable test VM only), the same PowerShell window as step 1
+if ($ProbeRun -notmatch '^\d{8}-\d{6}-[0-9a-f]{8}$') { throw 'no run id from step 1 in this window: run step 1 here first' }
 & "$P\pstools\PsExec64.exe" -accepteula -nobanner -s -i <S> -d powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$P\probe.ps1" -Seconds 120 -Out "$P\probe.csv"
 $probePid = $LASTEXITCODE    # PsExec -d returns the process id of what it started
 $pp = Get-CimInstance Win32_Process -Filter "ProcessId=$probePid" -ErrorAction SilentlyContinue
-"probe_pid=$probePid probe_pid_ok=$([int]($pp -and $pp.CommandLine -and $pp.CommandLine.Contains("$P\probe.ps1")))" | Tee-Object -FilePath "$E\probe-pid.txt"
+"probe_pid=$probePid probe_pid_ok=$([int]($pp -and $pp.CommandLine -and $pp.CommandLine.Contains("$P\probe.ps1")))" | Tee-Object -FilePath "$E\probe-$ProbeRun-pid.txt"
 Start-Sleep -Seconds 5
-& $H lock | Tee-Object -FilePath 'C:\h7a-evidence\step4\4.7P-lock.txt'
+& $H lock | Tee-Object -FilePath "$E\probe-$ProbeRun-lock.txt"
 ```
 
    Expected: `probe_pid=<n> probe_pid_ok=1`; `probe_pid_ok=0`: the probe did not start, go to step 5. If a person is at the console, they unlock it with the password about 30 s after the lock (then the probe also sees the unlock); otherwise bring the desktop back afterwards as in 4.7R steps 8–9. Judge this lock with `lock-check` as in 4.7R step 6 if you like; it is not one of the ten runs.
@@ -2133,32 +2250,52 @@ Start-Sleep -Seconds 5
 4. **`<test-host>`, after the 120 s:** keep the samples and list every change:
 
 ```powershell
-# <test-host> (disposable test VM only)
-Copy-Item -LiteralPath "$P\probe.csv" -Destination $E
-$rows = @(Import-Csv -LiteralPath "$E\probe.csv")
+# <test-host> (disposable test VM only), the same PowerShell window as step 1
+if ($ProbeRun -notmatch '^\d{8}-\d{6}-[0-9a-f]{8}$') { throw 'no run id from step 1 in this window' }
+Copy-Item -LiteralPath "$P\probe.csv" -Destination "$E\probe-$ProbeRun.csv"
+$rows = @(Import-Csv -LiteralPath "$E\probe-$ProbeRun.csv")
 "samples=$($rows.Count) first=$($rows[0].time) last=$($rows[-1].time)"
 $prev = $null
 $changes = foreach ($r in $rows) {
     $key = "$($r.input_desktop)|$($r.session_flags)|$($r.logonui)|$($r.lockapp)"
     if ($key -ne $prev) { "$($r.time) input_desktop=$($r.input_desktop) session_flags=$($r.session_flags) logonui=$($r.logonui) lockapp=$($r.lockapp)"; $prev = $key }
 }
-$changes | Tee-Object -FilePath "$E\probe-changes.txt"
+$changes | Tee-Object -FilePath "$E\probe-$ProbeRun-changes.txt"
 ```
 
-   Record against `<LockCalledAt>` (in `4.7P-lock.txt`): when the input desktop became `Winlogon` and `Default` again, when `session_flags` went from `1` to `0` (and back at an unlock), and when `LogonUI` and `LockApp` started. Compare with the `desktop.gate` lines of that lock.
+   Record against `<LockCalledAt>` (in `probe-<ProbeRun>-lock.txt`): when the input desktop became `Winlogon` and `Default` again, when `session_flags` went from `1` to `0` (and back at an unlock), and when `LogonUI` and `LockApp` started. Compare with the `desktop.gate` lines of that lock.
 
-5. **`<test-host>`:** remove only what this step made: the probe's process, the folder, and a `PSEXESVC` service, `PSEXESVC.exe`, EULA key or value, or Sysinternals key that `probe-before.txt` lists as `0` (not there before). Anything listed as `1` is left as it is:
+5. **`<test-host>`, the same PowerShell window as step 1:** remove only what this run made: the probe's process, the folder, and a `PSEXESVC` service, `PSEXESVC.exe`, EULA key or value, or Sysinternals key that `probe-<ProbeRun>-before.txt` lists as `0` (not there before). Anything listed as `1` is left as it is. Before it removes anything it checks that this run's two records are there and name this run (`run=<ProbeRun>`), and that `C:\h7a-probe`, if still there, holds this run's `run.txt`; otherwise it stops and removes nothing. Never run it after a stop at step 1's first check or before `probe-<ProbeRun>-made.txt` was written:
 
 ```powershell
-# <test-host> (disposable test VM only), after step 4 copied the samples (or after a stop in steps 1-3)
+# <test-host> (disposable test VM only), the same PowerShell window as step 1 ($ProbeRun), after step 4
+# copied the samples, or after a stop in steps 1-3 that came after step 1 wrote probe-<ProbeRun>-made.txt
 $P = 'C:\h7a-probe'; $E = 'C:\h7a-evidence\step4\4.7P'
 $sk = 'HKCU:\Software\Sysinternals'; $ek = "$sk\PsExec"
 $svcExe = Join-Path $env:SystemRoot 'PSEXESVC.exe'
 $probeFile = Join-Path $P 'probe.ps1'
+# This run's own records, both of them, naming this run: checked before anything is removed.
+if ($ProbeRun -notmatch '^\d{8}-\d{6}-[0-9a-f]{8}$') { throw 'no run id from step 1 in this window: remove nothing, clean up by hand and record it' }
+$rec = @{}
+foreach ($rf in "$E\probe-$ProbeRun-before.txt", "$E\probe-$ProbeRun-made.txt") {
+    if (-not (Test-Path -LiteralPath $rf -PathType Leaf)) { throw "$rf is not there: remove nothing, clean up by hand and record it" }
+    $kv = @{}
+    foreach ($l in @(Get-Content -LiteralPath $rf -ErrorAction Stop)) { if ($l -match '^(\w+)=(\S*)$') { $kv[$Matches[1]] = $Matches[2] } }
+    if ($kv['run'] -ne $ProbeRun) { throw "$rf is not from run ${ProbeRun}: remove nothing, clean up by hand and record it" }
+    foreach ($n in $kv.Keys) { if ($n -ne 'run') { $rec[$n] = $kv[$n] } }
+}
 $b = @{}
-foreach ($l in @(Get-Content -LiteralPath "$E\probe-before.txt" -ErrorAction Stop)) { if ($l -match '^(\w+)=([01])$') { $b[$Matches[1]] = [int]$Matches[2] } }
 foreach ($n in 'probe_folder_made', 'psexesvc_service_before', 'psexesvc_exe_before', 'sysinternals_key_before', 'eula_key_before', 'eula_value_before') {
-    if (-not $b.ContainsKey($n)) { throw "probe-before.txt has no $n=: remove nothing, clean up by hand and record it" }
+    if ($rec[$n] -notmatch '^[01]$') { throw "this run's records have no $n=0|1: remove nothing, clean up by hand and record it" }
+    $b[$n] = [int]$rec[$n]
+}
+if ($b['probe_folder_made'] -ne 1) { throw 'probe_folder_made is not 1: remove nothing, clean up by hand and record it' }
+# The folder, if still there, must be this run's: its run.txt names this run.
+if (Test-Path -LiteralPath $P) {
+    $rt = Join-Path $P 'run.txt'
+    if (-not (Test-Path -LiteralPath $rt -PathType Leaf) -or (Get-Content -LiteralPath $rt -Raw).Trim() -ne "run=$ProbeRun") {
+        throw "$P does not hold run $ProbeRun's run.txt: remove nothing, clean up by hand and record it"
+    }
 }
 # The probe: only a powershell.exe running this step's probe.ps1 (the folder did not exist before step 1).
 $mine = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($probeFile) })
@@ -2187,11 +2324,11 @@ $now = [ordered]@{
 }
 $same = @($now.Keys | Where-Object { $now[$_] -ne $b["$($_)_before"] }).Count -eq 0
 $running = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($probeFile) }).Count
-"probe_left=$([int](Test-Path -LiteralPath $P)) probe_running=$running $(@($now.Keys | ForEach-Object { "$_=$($b["$($_)_before"])->$($now[$_])" }) -join ' ') as_before=$([int]$same)" |
-    Tee-Object -FilePath "$E\probe-cleanup.txt"
+"run=$ProbeRun probe_left=$([int](Test-Path -LiteralPath $P)) probe_running=$running $(@($now.Keys | ForEach-Object { "$_=$($b["$($_)_before"])->$($now[$_])" }) -join ' ') as_before=$([int]$same)" |
+    Tee-Object -FilePath "$E\probe-$ProbeRun-cleanup.txt"
 ```
 
-   Expected: `probe_left=0 probe_running=0`, each `before->now` the same (`0->0` or `1->1`), and `as_before=1`. A `psexesvc_service=0->1` right after `sc.exe delete` can be a service marked for deletion: run the last three lines again after a few seconds. Anything else: remove it by hand (only what this step made) and record it.
+   Expected: `run=<ProbeRun> probe_left=0 probe_running=0`, each `before->now` the same (`0->0` or `1->1`), and `as_before=1`. A `psexesvc_service=0->1` right after `sc.exe delete` can be a service marked for deletion: run the last three lines again after a few seconds. Anything else: remove it by hand (only what this step made) and record it.
 
 ---
 
@@ -2266,7 +2403,8 @@ Keep the console output of every step (the `h7a.*` lines included) with the file
   - `step3\3.2-password-set.png`; viewer `3.4-1-connected.png`, `3.4-2-signin.png`, `3.4-3-after-input.png`, `3.5-1-test-user.png`, `3.5-2-test-admin.png` with their grids and `grid-diff` lines; the `input-log` lines; the `auditpol` output and the `4625` query (Step 3.4); `helper-out\autologon-off-*.txt`, the registry read-back lines, and the first `status` line and the `gate` line before and after each restart (Steps 3.5 and 4.7).
   - `eventlog-application.txt` (Step 3.7b exit `1` and Step 3.7d exit `2`, one event per attempt), and the console output of Steps 3.7c and 3.7d.
 - **Step 4:** `service-final.log`, `host-final.log` (including `desktop.gate` lines for Steps 4.6 and 4.7); viewer screenshots `4.1-*` to `4.7-*` with grids and `grid-diff` lines; `input-log`, `clip-get`, `received`, `run exit=`, and `gate` lines; the `4625` query (Step 4.7) and its host.log check (`desktop.gate` lines, the `LockAt = ... GatePausedAt = ... FrameAfterLock = ... FrameChecksFailed = ...` line with any failures printed below it, and the `StatsWhileLocked = ... CaptureFpsNotZero = ... GateOnWhileLocked = ...` line).
-- **Step 4.7R / 4.7RH / 4.7P:** in `C:\h7a-evidence\step4\4.7R` on `<test-host>`, the `autologon-off-*.txt` records copied before run 1 and per run `R<k>-status-before.txt`, `R<k>-4625-marker.txt`, `R<k>-gate-before.txt`, `R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-locked.txt`, `R<k>-status-after.txt`, `R<k>-autologon-off.txt`, `R<k>-autologon-registry.txt` (for runs `U<k>` the same files with `U<k>`, without the two `autologon` files, and with `U<k>-lock-check-unlock.txt`); on `<viewer-machine>` per run `4.7-R<k>-1-connected.png`, `4.7-R<k>-1-connected-grid.txt`, `4.7-R<k>-stream-start.txt`, `4.7-R<k>-stream.txt` and the stream log it names (`out\stream-<time>-viewer-stream.log`), `4.7-R<k>-2-locked.png`, `4.7-R<k>-2-locked-grid.txt` and the `grid-diff` line; in `C:\h7a-evidence\step4\4.7RH` `H<j>-marker.txt`, `H<j>-lock-check.txt` and `H<j>-input-log.txt`, and on `<viewer-machine>` `4.7RH-<j>-1-unlocked-grid.txt`, `4.7RH-<j>-2-after-input.png`, `4.7RH-<j>-2-after-input-grid.txt` and the `grid-diff` and `viewer-input` lines; for 4.7P (if run) `4.7P-lock.txt` and, in `C:\h7a-evidence\step4\4.7P`, `probe-before.txt`, `probe-pid.txt`, `probe.csv`, `probe-changes.txt`, `probe-cleanup.txt`.
+- **Step 4.7K:** in `C:\h7a-evidence\step4\4.7K` on `<test-host>` `status.txt`, `input-target.txt`, `KS-still-on.txt`, `KS-key-count.txt`, `KS-still-off.txt`, `KM-key-count.txt`, `input-log.txt`; on `<viewer-machine>` `4.7K-connected.png`, `4.7K-KS-stream-start.txt`, `4.7K-KS-stream.txt`, `4.7K-KM-stream-start.txt`, `4.7K-KM-stream.txt` and the stream logs they name (`out\stream-<time>-viewer-stream.log`).
+- **Step 4.7R / 4.7RH / 4.7P:** in `C:\h7a-evidence\step4\4.7R` on `<test-host>`, the `autologon-off-*.txt` records copied before run 1 and per run `R<k>-status-before.txt`, `R<k>-4625-marker.txt`, `R<k>-gate-before.txt`, `R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-locked.txt`, `R<k>-status-after.txt`, `R<k>-autologon-off.txt`, `R<k>-autologon-registry.txt` (for runs `U<k>` the same files with `U<k>`, without the two `autologon` files, and with `U<k>-lock-check-unlock.txt`); on `<viewer-machine>` per run `4.7-R<k>-1-connected.png`, `4.7-R<k>-1-connected-grid.txt`, `4.7-R<k>-stream-start.txt`, `4.7-R<k>-stream.txt` and the stream log it names (`out\stream-<time>-viewer-stream.log`), `4.7-R<k>-2-locked.png`, `4.7-R<k>-2-locked-grid.txt` and the `grid-diff` line; in `C:\h7a-evidence\step4\4.7RH` `H<j>-marker.txt`, `H<j>-lock-check.txt` and `H<j>-input-log.txt`, and on `<viewer-machine>` `4.7RH-<j>-1-unlocked-grid.txt`, `4.7RH-<j>-2-after-input.png`, `4.7RH-<j>-2-after-input-grid.txt` and the `grid-diff` and `viewer-input` lines; for 4.7P (if run), in `C:\h7a-evidence\step4\4.7P`, this run's `probe-<ProbeRun>-before.txt`, `probe-<ProbeRun>-made.txt`, `probe-<ProbeRun>-pid.txt`, `probe-<ProbeRun>-lock.txt`, `probe-<ProbeRun>.csv`, `probe-<ProbeRun>-changes.txt`, `probe-<ProbeRun>-cleanup.txt`.
 - **Step 6:** Console output of both machines' clean-up, the uninstall (including `removed the JerisLinkHost event source`), registry removal, and staging folder removal.
 
 ### Results Table Template
@@ -2279,7 +2417,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 - **Date:** YYYY-MM-DD
 - **PR / Commit SHA:** PR #102 (`2f7a955`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `9172a17`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `216743a`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `2f7a955`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
@@ -2311,7 +2449,8 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 | 4.6H | [Hand test] | UAC prompt opened and answered by hand at the console | | |
 | 4.7 | Bot (helper) | Lock screen -> not shown in the viewer, viewer input does not reach it (no `4625`), gate `capture=paused input=dropped locked=1`, no frame from the lock call on (`FrameAfterLock = 0`, `LockWindow = verified`, `FrameChecksFailed = 0`; `LockWindow = Not verified` makes 4.7 Not verified), `capture_fps=0.0` in every `stats` line from 3 s after the lock (`CaptureFpsNotZero = 0`, `GateOnWhileLocked = 0`), same agent while locked; desktop back by a restart with automatic sign-in (cleared again) | | |
 | 4.7H | [Hand test] | `Win+L` and unlock with the password at the console -> no agent restart | | |
-| 4.7R | Bot (helper) | 10 locks `R1`–`R10` with a moving picture (odd runs group S: `lock`, picture held still around the call; even runs group M: `lock -Moving`), the viewer typing all through each lock (`viewer-stream`), each judged by `lock-check [-Moving]` plus its screenshot, `4625` query, `input-log` and restart record (run table below): PASS only when all 10 are PASS; any FAIL -> FAIL; otherwise any Not verified, or fewer than 10 runs -> Not verified | | |
+| 4.7K | Bot (helper) | Key counting checked on the machine, no lock: the viewer types about 8 s into the picture held still (`still-on`, KS) and 8 s into it moving (KM); each `key-count` PASS with `downs` = `ups` = the stream's `keys=<n>`, `taken` = its `events_sent=<m>`, `up_missing=0`, `up_only=0`, KS `held_still=1 text_changes=0`, KM `text_changes` above `0`: PASS only when both are; any FAIL -> FAIL (4.7R's counting cannot be trusted); otherwise Not verified. 4.7R can be PASS only after a PASS here with the same helper | | |
+| 4.7R | Bot (helper) | 10 locks `R1`–`R10` with a moving picture (odd runs group S: `lock`, picture held still around the call; even runs group M: `lock -Moving`), the viewer typing all through each lock (`viewer-stream`), each judged by `lock-check [-Moving]` plus its screenshot, `4625` query, `input-log` and restart record (run table below): PASS only when all 10 are PASS and 4.7K is PASS; any FAIL -> FAIL; otherwise any Not verified, fewer than 10 runs, or 4.7K not PASS -> Not verified | | |
 | 4.7RU | Bot (helper) and Person (unlocks) | Instead of or besides `R1`–`R10`, only with a person unlocking each run: 10 locks `U1`–`U10` in one session, as 4.7R, each judged by `lock-check` after the unlock with `end=unlock`, a number in `reopen_ms`, `reopen_input=on`, `agent_after_unlock=same` (run table below); as a whole as 4.7R. `Not run` when not made | | |
 | 4.7RH | [Hand test] | `Win+L` 5 times at the console, viewer input tried while locked, unlock with the password; each `lock-check ... mode=event` PASS with `end=unlock`, `reopen_ms=<n>`, `reopen_input=on`, `fps_after_reopen` above `0.0`, `agent_after_unlock=same`; after each unlock `grid-diff same=0` and `h7aback<j>` in `input-log` (run table below). Not covered: from `Win+L` to the first lock event | | |
 | 4.7P | Bot (optional, disposable test VM only) | Observe and Record: read-only SYSTEM probe every 10 ms (input desktop, `SessionFlags`, `LogonUI`/`LockApp`; no desktop switch) around one lock; cleanup `probe_left=0 probe_running=0 ... as_before=1` (a `PSEXESVC` service or file and a Sysinternals EULA setting that were there before are left). `Not run (optional)` when skipped | | |
@@ -2320,7 +2459,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 
 From each run's `lock-check` lines (`paused_ms`: ms from the lock call, for a hand run from the first lock event, to the first `capture=paused` gate line), its `4625` query and `input-log`. `R<k>` are the Bot's runs with restarts and `U<k>` the runs a person unlocked (`mode=call`; group `S` on odd `<k>`, `M` on even), `H<j>` the hand runs (`mode=event`, group `n/a`).
 
-| Run | Runner | Group | `paused_ms` | `input_desktop` / `why` / `locked` / `lock_screen` | `winlogon` | `lock_flag_before_default` | `capture_on` / `total_moved` | `last_frame_ms` / `frame_after_call` | `input_err_after_close` / `sent_after_close` / `taken` / `picture_keys` / `keys_before_call` / `first_interval_tried` | `picture_still` / `still_ms` / `held_to_close` | New `4625` / `target.enter` in `input-log` | `reopen_ms` / `reopen_input` / `fps_after_reopen` (U and H only) | Verdict (`PASS`/`FAIL`/`Not verified`) and reasons |
+| Run | Runner | Group | `paused_ms` | `input_desktop` / `why` / `locked` / `lock_screen` | `winlogon` | `lock_flag_before_default` | `capture_on` / `total_moved` | `last_frame_ms` / `frame_after_call` | `input_err_after_close` / `sent_after_close` / `taken` / `picture_keys` / `up_missing` / `keys_before_call` / `first_interval_tried` | `picture_still` / `still_ms` / `held_to_close` | New `4625` / `target.enter` in `input-log` | `reopen_ms` / `reopen_input` / `fps_after_reopen` (U and H only) | Verdict (`PASS`/`FAIL`/`Not verified`) and reasons |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | R1 | Bot (helper) | S | | | | | | | | | | | |
 | R2 | Bot (helper) | M | | | | | | | | | | | |
