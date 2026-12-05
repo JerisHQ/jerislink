@@ -1728,6 +1728,33 @@ function Get-KeyPairs([object[]]$List) {
     [pscustomobject]@{ downs = $downs; ups = $ups; upMissing = $missing; upOnly = $upOnly }
 }
 
+# The keys Windows took (input_keys=) and refused (input_keys_fail=) from stats line $From to stats
+# line $To, as the agent counted them. Review of #104 r11 (item 3): the one key-counter check, for
+# lock-check (a lock call and a lock at the console alike) and key-count. A line that is there but
+# lacks either counter (a host before these counters) adds no_key_counters to $Nv (once), so such a
+# host is never PASS. $null when a line or a counter is missing; else taken and fail.
+function Get-KeyCounters([object]$From, [object]$To, [Collections.Generic.List[string]]$Nv) {
+    $Read = {
+        param($s, $k)
+        if ($null -ne $s -and [string]$s.m -match "(^|\s)$k=(\S+)") { $w = $Matches[2]; if ($w -match '^\d+$') { return [int64]$w } }
+        $null
+    }
+    $lacking = $false; $v = @{}
+    foreach ($p in @(@('from', $From), @('to', $To))) {
+        foreach ($k in 'input_keys', 'input_keys_fail') {
+            $x = & $Read $p[1] $k
+            if ($null -eq $x -and $null -ne $p[1]) { $lacking = $true }
+            $v["$($p[0]).$k"] = $x
+        }
+    }
+    if ($lacking -and -not $Nv.Contains('no_key_counters')) { $Nv.Add('no_key_counters') }
+    foreach ($x in $v.Values) { if ($null -eq $x) { return $null } }
+    [pscustomobject]@{
+        taken = $v['to.input_keys'] - $v['from.input_keys']
+        fail = $v['to.input_keys_fail'] - $v['from.input_keys_fail']
+    }
+}
+
 # One lock, judged from the logs (Steps 4.7R and 4.7RH): lock-check. $HostFrom and $SvcFrom are
 # the lines host.log and service.log had before the lock (the marker `lock` prints); $CallText is
 # the at= time `lock` printed (the lock call), or '' for a lock made at the console (Win+L): then it
@@ -1749,15 +1776,16 @@ function Get-KeyPairs([object[]]$List) {
 #    agent in the run, or after the unlock. Input: input= (input Windows took) moving between two
 #    stats lines after the gate closed; a key reaching the picture more than 500 ms after it closed;
 #    input_fail moving after it closed with an input_err other than 5 (ERROR_ACCESS_DENIED, what the
-#    gate gives: another error means SendInput was called, so the gate let the input through); for
-#    a lock call, more keys taken by Windows than keys that reached the picture, from the last
-#    stats line before the viewer's typing to the last stats line of the run (input that went
-#    somewhere else: to the lock screen), by more than the key downs without their key up in the
-#    picture's log (Get-KeyPairs), counting as keys taken input_keys= (the viewer's key downs and
-#    key ups Windows took, as the agent counted them; review of #104 r10, item 4: no longer input=
-#    less pointer_udp, which counts refused moves too and is read apart from input= and
-#    input_fail); for a lock at the console, input= moving from the last stats line before the
-#    marker. After an unlock: no capture=on line before the next lock once
+#    gate gives: another error means SendInput was called, so the gate let the input through); more
+#    keys taken by Windows than keys that reached the picture, from the last stats line before the
+#    viewer's typing (a lock call) or before the marker (a lock at the console; review of #104
+#    r11, item 3: one check, Get-KeyCounters, for both, and for key-count) to the last stats line
+#    of the run (input that went somewhere else: to the lock screen), by more than the key downs
+#    without their key up in the picture's log (Get-KeyPairs), counting as keys taken input_keys=
+#    (the viewer's key downs and key ups Windows took, as the agent counted them; review of #104
+#    r10, item 4: no longer input= less pointer_udp, which counts refused moves too and is read
+#    apart from input= and input_fail); for a lock at the console, input= moving from the last
+#    stats line before the marker too. After an unlock: no capture=on line before the next lock once
 #    5 stats lines came after the unlock, or a capture=on line whose input= is not on.
 #  NOT_VERIFIED (whatever else passed): no marker, no lock event, no agent.identity line before the
 #    run, the gate already closed at the call, no live DDA stream with a moving picture before the
@@ -1768,9 +1796,10 @@ function Get-KeyPairs([object[]]$List) {
 #    gate closed or not at all, the last frame within one 16 ms tick of the call, a frame after the
 #    call while the picture was not held still. Group moving: the picture held still. A lock call:
 #    no key reaching the picture in the 2 s before the call, no quiet stats line before the typing,
-#    nothing tried in the first stats interval after the gate closed, no input_keys= /
-#    input_keys_fail= in the stats lines (no_key_counters: a host before these counters), more
-#    keys taken than reached the picture by more than the key downs without their key up while a
+#    nothing tried in the first stats interval after the gate closed. Both kinds of lock (review of
+#    #104 r11, item 3): no input_keys= / input_keys_fail= in a stats line the key check reads
+#    (no_key_counters: a host before these counters; never PASS), more keys taken than reached the
+#    picture by more than the key downs without their key up while a
 #    POINTER_SYNC (pointer_sync) or a click came in the counted window (pointer_or_click_in_window:
 #    a click can move the focus off the picture), more keys taken than reached the picture but by
 #    no more than the key downs without their key up (key_up_not_logged: a key up that went to the
@@ -2023,12 +2052,16 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
             foreach ($k in @($late | Select-Object -First 5)) { $evidence.Add("h7a.lock-check picture_key $($k.t.ToString('HH:mm:ss.fff', $inv)) $($k.dir) vk=$($k.vk)") }
         }
     }
-    # A lock call: the viewer typed over the call (viewer-stream). Every key Windows took from the
-    # last quiet stats line before that typing to the last stats line of the run must have reached
-    # the picture.
+    # Every key Windows took from the start of the key window to the last stats line of the run
+    # must have reached the picture. A lock call: the viewer typed over the call (viewer-stream);
+    # the window starts at the last quiet stats line before that typing. Review of #104 r11 (item
+    # 3): a lock at the console gets the same check (Get-KeyCounters, as key-count too), from the
+    # last stats line before the marker; a key the viewer types while it is locked must reach
+    # neither Windows nor the picture.
     $typingFrom = $null; $typingTo = $null; $taken = 'n/a'; $seen = 'n/a'; $keysBefore = 'n/a'; $keysToClose = 'n/a'; $clk = 'n/a'
     $moves = 'n/a'; $syncs = 'n/a'; $keysTaken = 'n/a'; $keysFail = 'n/a'
     $pDowns = 'n/a'; $pUps = 'n/a'; $upMissing = 'n/a'
+    $sa = $null
     if ($mode -eq 'call') {
         $kc = @($keys | Where-Object { $_.t -le $callAt })
         $keysBefore = @($kc | Where-Object { $_.t -ge $callAt.AddSeconds(-2) }).Count
@@ -2041,34 +2074,36 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
             $k0 = $kc[$j]; $kPrev = if ($j -gt 0) { $kc[$j - 1] } else { $null }
             $sa = @($stats | Where-Object { $_.t -le $k0.t.AddMilliseconds(-200) -and ($null -eq $kPrev -or $_.t -ge $kPrev.t.AddMilliseconds(200)) }) | Select-Object -Last 1
             if (-not $sa) { $nv.Add('no_quiet_stats_before_typing') }
-            elseif ($statLast) {
-                $typingFrom = $sa.t; $typingTo = $statLast.t
-                # For the record only: input= (every event), the pointer counters.
-                $x = & $Num $statLast.m 'input'; $y = & $Num $sa.m 'input'; if ($null -ne $x -and $null -ne $y) { $taken = $x - $y }
-                $x = & $Num $statLast.m 'pointer_udp'; $y = & $Num $sa.m 'pointer_udp'; if ($null -ne $x -and $null -ne $y) { $moves = $x - $y }
-                $x = & $Num $statLast.m 'pointer_sync'; $y = & $Num $sa.m 'pointer_sync'; if ($null -ne $x -and $null -ne $y) { $syncs = $x - $y }
-                # Review of #104 r10 (item 4): the keys Windows took, as the agent counted them
-                # (input_keys=), against the keys that reached the picture.
-                $k0n = & $Num $sa.m 'input_keys'; $k1n = & $Num $statLast.m 'input_keys'; $kf0 = & $Num $sa.m 'input_keys_fail'; $kf1 = & $Num $statLast.m 'input_keys_fail'
-                $inWin = @($keys | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) })
-                $seen = $inWin.Count
-                $kp = Get-KeyPairs $inWin
-                $pDowns = $kp.downs; $pUps = $kp.ups; $upMissing = $kp.upMissing
-                $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
-                if ($null -eq $k0n -or $null -eq $k1n -or $null -eq $kf0 -or $null -eq $kf1) { & $Once $nv 'no_key_counters' }
-                else {
-                    $keysTaken = $k1n - $k0n; $keysFail = $kf1 - $kf0
-                    # Up to one key up per key down without one in the picture's log may be missing
-                    # from it, not from the picture: not judged. More than that is input that went
-                    # somewhere else, unless a click (or a POINTER_SYNC, which can carry one) may
-                    # have moved the focus.
-                    if ($keysTaken - $seen -gt $kp.upMissing) {
-                        if ((($syncs -is [int64]) -and $syncs -gt 0) -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
-                        else { $fail.Add('input_not_in_picture') }
-                    } elseif ($keysTaken -gt $seen) { $nv.Add('key_up_not_logged') }
-                }
-            }
         }
+    } else { $sa = $statBefore }
+    if ($sa -and $statLast) {
+        $typingFrom = $sa.t; $typingTo = $statLast.t
+        # For the record only: input= (every event), the pointer counters.
+        $x = & $Num $statLast.m 'input'; $y = & $Num $sa.m 'input'; if ($null -ne $x -and $null -ne $y) { $taken = $x - $y }
+        $x = & $Num $statLast.m 'pointer_udp'; $y = & $Num $sa.m 'pointer_udp'; if ($null -ne $x -and $null -ne $y) { $moves = $x - $y }
+        $x = & $Num $statLast.m 'pointer_sync'; $y = & $Num $sa.m 'pointer_sync'; if ($null -ne $x -and $null -ne $y) { $syncs = $x - $y }
+        $inWin = @($keys | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) })
+        $seen = $inWin.Count
+        $kp = Get-KeyPairs $inWin
+        $pDowns = $kp.downs; $pUps = $kp.ups; $upMissing = $kp.upMissing
+        $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
+        # Review of #104 r10 (item 4): the keys Windows took, as the agent counted them
+        # (input_keys=), against the keys that reached the picture.
+        $kn = Get-KeyCounters $sa $statLast $nv
+        if ($null -ne $kn) {
+            $keysTaken = $kn.taken; $keysFail = $kn.fail
+            # Up to one key up per key down without one in the picture's log may be missing
+            # from it, not from the picture: not judged. More than that is input that went
+            # somewhere else, unless a click (or a POINTER_SYNC, which can carry one) may
+            # have moved the focus.
+            if ($keysTaken - $seen -gt $kp.upMissing) {
+                if ((($syncs -is [int64]) -and $syncs -gt 0) -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+                else { $fail.Add('input_not_in_picture') }
+            } elseif ($keysTaken -gt $seen) { $nv.Add('key_up_not_logged') }
+        }
+    } else {
+        # No key window (other reasons say why): a stats line that is there still needs the counters.
+        $null = Get-KeyCounters $sa $statLast $nv
     }
     # After an unlock (a lock at the console; a lock call that a person unlocked): the same agent
     # opens the gate again (capture=on, input=on) before the next lock.
@@ -2135,9 +2170,10 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
 #    key was refused (below); group still: the text changing during the burst (text_while_still).
 #  NOT_VERIFIED (whatever else passed): no key in the picture's log, no stats line before or after
 #    the burst as above, no input_keys= / input_keys_fail= in them (no_key_counters: a host before
-#    these counters), a new agent in between, input_keys_fail moving (input_refused: a key
-#    Windows refused, and a key up it refused is sent again later outside input_keys=), keys_taken
-#    not the picture's count while a click or a POINTER_SYNC came in between
+#    these counters; the same check as lock-check's, Get-KeyCounters), a new agent in between,
+#    input_keys_fail moving (input_refused: a key Windows refused, and a key up it refused is sent
+#    again later outside input_keys=), keys_taken not the picture's count while a click or a
+#    POINTER_SYNC came in between
 #    (pointer_or_click_in_window: a click can move the focus off the picture's text box); group
 #    still: no target.still=1 before the first key, or target.still=0 before the last one; group
 #    moving: the picture held still in the burst, or no text change.
@@ -2200,17 +2236,20 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
         $x = & $Num $sb.m 'pointer_udp'; $y = & $Num $sa.m 'pointer_udp'; if ($null -ne $x -and $null -ne $y) { $moves = $x - $y }
         $x = & $Num $sb.m 'pointer_sync'; $y = & $Num $sa.m 'pointer_sync'; if ($null -ne $x -and $null -ne $y) { $syncs = $x - $y }
         $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and $_.t -le $sb.t }).Count
-        # Review of #104 r10 (item 4): the keys Windows took, as the agent counted them.
-        $k0n = & $Num $sa.m 'input_keys'; $k1n = & $Num $sb.m 'input_keys'; $kf0 = & $Num $sa.m 'input_keys_fail'; $kf1 = & $Num $sb.m 'input_keys_fail'
-        if ($null -eq $k0n -or $null -eq $k1n -or $null -eq $kf0 -or $null -eq $kf1) { $nv.Add('no_key_counters') }
-        else {
-            $keysTaken = $k1n - $k0n; $keysFail = $kf1 - $kf0
+        # Review of #104 r10 (item 4): the keys Windows took, as the agent counted them; r11 (item
+        # 3): the same check as lock-check's (Get-KeyCounters).
+        $kn = Get-KeyCounters $sa $sb $nv
+        if ($null -ne $kn) {
+            $keysTaken = $kn.taken; $keysFail = $kn.fail
             if ($keysFail -gt 0) { $nv.Add('input_refused') }
             elseif ($keysTaken -ne $burst.Count) {
                 if ((($syncs -is [int64]) -and $syncs -gt 0) -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
                 else { $fail.Add('counts_differ') }
             }
         }
+    } else {
+        # No window (other reasons say why): a stats line that is there still needs the counters.
+        $null = Get-KeyCounters $sa $sb $nv
     }
     # Held still: the last target.still line at or before the first key says 1, and no
     # target.still=0 until 200 ms after the last key.
