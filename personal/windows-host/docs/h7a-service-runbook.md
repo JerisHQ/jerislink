@@ -2117,7 +2117,7 @@ Per hand run: **PASS** needs `lock-check verdict=PASS` with `end=unlock`, a numb
 
 What it records, every 10 ms, in the console session: the input desktop's name (`OpenInputDesktop` with read access only, `UOI_NAME`), the session's lock flag (`WTSSessionInfoEx` `SessionFlags`: `0` locked, `1` unlocked, `-1` unknown on Windows 10/11), and whether `LogonUI` and `LockApp` run in the session (every 10th sample). The question it answers: how these values line up with the agent's `desktop.gate` lines around a lock.
 
-1. **`<test-host>`:** give this run its own id (`$ProbeRun`), record what is there before (`probe-<ProbeRun>-before.txt`), make a folder only `SYSTEM` and `Administrators` can change and record that this run made it (`probe-<ProbeRun>-made.txt`, and `run.txt` in the folder), stop if that fails, get PsExec from Sysinternals, and check its signature. Run steps 1 to 5 in the **same PowerShell window**: step 5 cleans up only with this run's own two records, found by `$ProbeRun`, and PsExec keeps its EULA setting per user:
+1. **`<test-host>`:** give this run its own id (`$ProbeRun`), record what is there before (`probe-<ProbeRun>-before.txt`), make a folder only `SYSTEM` and `Administrators` can change and record that this run made it (`probe-<ProbeRun>-made.txt`, and `run.txt` in the folder), stop if that fails, get PsExec from Sysinternals, and check its signature. Run steps 1 to 5 in the **same PowerShell window**: step 5 cleans up only with this run's own two records, found by `$ProbeRun`, and only once, and PsExec keeps its EULA setting per user:
 
 ```powershell
 # <test-host> (disposable test VM only)
@@ -2125,7 +2125,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $P = 'C:\h7a-probe'
 $E = 'C:\h7a-evidence\step4\4.7P'
 $sk = 'HKCU:\Software\Sysinternals'; $ek = "$sk\PsExec"
-$ProbeRun = ''
+$ProbeRun = ''; $ProbeDone = ''
 if (Test-Path -LiteralPath $P) { throw "$P is already there and was not made by this run: stop here, and do NOT run step 5" }
 New-Item -ItemType Directory -Force -Path $E -ErrorAction Stop | Out-Null
 $ProbeRun = (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -2265,7 +2265,7 @@ $changes | Tee-Object -FilePath "$E\probe-$ProbeRun-changes.txt"
 
    Record against `<LockCalledAt>` (in `probe-<ProbeRun>-lock.txt`): when the input desktop became `Winlogon` and `Default` again, when `session_flags` went from `1` to `0` (and back at an unlock), and when `LogonUI` and `LockApp` started. Compare with the `desktop.gate` lines of that lock.
 
-5. **`<test-host>`, the same PowerShell window as step 1:** remove only what this run made: the probe's process, the folder, and a `PSEXESVC` service, `PSEXESVC.exe`, EULA key or value, or Sysinternals key that `probe-<ProbeRun>-before.txt` lists as `0` (not there before). Anything listed as `1` is left as it is. Before it removes anything it checks that this run's two records are there and name this run (`run=<ProbeRun>`), and that `C:\h7a-probe`, if still there, holds this run's `run.txt`; otherwise it stops and removes nothing. Never run it after a stop at step 1's first check or before `probe-<ProbeRun>-made.txt` was written:
+5. **`<test-host>`, the same PowerShell window as step 1:** remove only what this run made: the probe's process, the folder, and a `PSEXESVC` service, `PSEXESVC.exe`, EULA key or value, or Sysinternals key that `probe-<ProbeRun>-before.txt` lists as `0` (not there before). Anything listed as `1` is left as it is. Before it removes anything it checks that this run's two records are there and name this run (`run=<ProbeRun>`); otherwise it stops and removes nothing. It removes only **once** per run, and only while `C:\h7a-probe` is still there and holds this run's `run.txt`: just before the first removal it writes `probe-<ProbeRun>-done.txt` and clears `$ProbeRun` (the id moves to `$ProbeDone`). Run again after that, or with this run's folder gone, it only looks: it prints what is there against the record (`review_only=1`) and removes nothing, so a `PSEXESVC` service or file that appeared after the cleanup is never touched. Never run it after a stop at step 1's first check or before `probe-<ProbeRun>-made.txt` was written:
 
 ```powershell
 # <test-host> (disposable test VM only), the same PowerShell window as step 1 ($ProbeRun), after step 4
@@ -2274,14 +2274,17 @@ $P = 'C:\h7a-probe'; $E = 'C:\h7a-evidence\step4\4.7P'
 $sk = 'HKCU:\Software\Sysinternals'; $ek = "$sk\PsExec"
 $svcExe = Join-Path $env:SystemRoot 'PSEXESVC.exe'
 $probeFile = Join-Path $P 'probe.ps1'
+# The run to clean up. After a cleanup in this window $ProbeRun is empty and $ProbeDone holds its id: only look.
+$probeId = $ProbeRun; $review = ''
+if ($probeId -notmatch '^\d{8}-\d{6}-[0-9a-f]{8}$' -and $ProbeDone -match '^\d{8}-\d{6}-[0-9a-f]{8}$') { $probeId = $ProbeDone; $review = 'cleanup_already_done' }
 # This run's own records, both of them, naming this run: checked before anything is removed.
-if ($ProbeRun -notmatch '^\d{8}-\d{6}-[0-9a-f]{8}$') { throw 'no run id from step 1 in this window: remove nothing, clean up by hand and record it' }
+if ($probeId -notmatch '^\d{8}-\d{6}-[0-9a-f]{8}$') { throw 'no run id from step 1 in this window: remove nothing, clean up by hand and record it' }
 $rec = @{}
-foreach ($rf in "$E\probe-$ProbeRun-before.txt", "$E\probe-$ProbeRun-made.txt") {
+foreach ($rf in "$E\probe-$probeId-before.txt", "$E\probe-$probeId-made.txt") {
     if (-not (Test-Path -LiteralPath $rf -PathType Leaf)) { throw "$rf is not there: remove nothing, clean up by hand and record it" }
     $kv = @{}
     foreach ($l in @(Get-Content -LiteralPath $rf -ErrorAction Stop)) { if ($l -match '^(\w+)=(\S*)$') { $kv[$Matches[1]] = $Matches[2] } }
-    if ($kv['run'] -ne $ProbeRun) { throw "$rf is not from run ${ProbeRun}: remove nothing, clean up by hand and record it" }
+    if ($kv['run'] -ne $probeId) { throw "$rf is not from run ${probeId}: remove nothing, clean up by hand and record it" }
     foreach ($n in $kv.Keys) { if ($n -ne 'run') { $rec[$n] = $kv[$n] } }
 }
 $b = @{}
@@ -2290,31 +2293,44 @@ foreach ($n in 'probe_folder_made', 'psexesvc_service_before', 'psexesvc_exe_bef
     $b[$n] = [int]$rec[$n]
 }
 if ($b['probe_folder_made'] -ne 1) { throw 'probe_folder_made is not 1: remove nothing, clean up by hand and record it' }
-# The folder, if still there, must be this run's: its run.txt names this run.
-if (Test-Path -LiteralPath $P) {
-    $rt = Join-Path $P 'run.txt'
-    if (-not (Test-Path -LiteralPath $rt -PathType Leaf) -or (Get-Content -LiteralPath $rt -Raw).Trim() -ne "run=$ProbeRun") {
-        throw "$P does not hold run $ProbeRun's run.txt: remove nothing, clean up by hand and record it"
+# Once per run: this run's done record means its cleanup has already run.
+$done = "$E\probe-$probeId-done.txt"
+if (-not $review -and (Test-Path -LiteralPath $done)) { $review = 'cleanup_already_done' }
+# The folder must still be there and be this run's (its run.txt names this run). Gone: only look,
+# since the record of what was there before cannot tell this run's PSEXESVC from a later one.
+if (-not $review) {
+    if (-not (Test-Path -LiteralPath $P)) { $review = 'no_probe_folder' }
+    else {
+        $rt = Join-Path $P 'run.txt'
+        if (-not (Test-Path -LiteralPath $rt -PathType Leaf) -or (Get-Content -LiteralPath $rt -Raw).Trim() -ne "run=$probeId") {
+            throw "$P does not hold run $probeId's run.txt: remove nothing, clean up by hand and record it"
+        }
     }
 }
-# The probe: only a powershell.exe running this step's probe.ps1 (the folder did not exist before step 1).
-$mine = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($probeFile) })
-foreach ($proc in $mine) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue; "stopped probe pid=$($proc.ProcessId)" }
-# PSEXESVC: only when there was no such service or file before step 1.
-if ($b['psexesvc_service_before'] -eq 0 -and (Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue)) {
-    sc.exe stop PSEXESVC | Out-Null; Start-Sleep -Seconds 2; sc.exe delete PSEXESVC | Out-Null; Start-Sleep -Seconds 2
+if (-not $review) {
+    # Used up now, before anything is removed: from here on this step only looks for this run.
+    try { @("run=$probeId", 'cleanup_used=1') | Set-Content -LiteralPath $done -Encoding ASCII -ErrorAction Stop }
+    catch { throw "could not write $done ($($_.Exception.Message)): remove nothing, clean up by hand and record it" }
+    $ProbeDone = $probeId; $ProbeRun = ''
+    # The probe: only a powershell.exe running this step's probe.ps1 (the folder did not exist before step 1).
+    $mine = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($probeFile) })
+    foreach ($proc in $mine) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue; "stopped probe pid=$($proc.ProcessId)" }
+    # PSEXESVC: only when there was no such service or file before step 1.
+    if ($b['psexesvc_service_before'] -eq 0 -and (Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue)) {
+        sc.exe stop PSEXESVC | Out-Null; Start-Sleep -Seconds 2; sc.exe delete PSEXESVC | Out-Null; Start-Sleep -Seconds 2
+    }
+    if ($b['psexesvc_exe_before'] -eq 0 -and (Test-Path -LiteralPath $svcExe)) { Remove-Item -LiteralPath $svcExe -Force }
+    # The EULA setting: the key when it was not there before; otherwise only the value when it was not.
+    if ($b['eula_key_before'] -eq 0) {
+        if (Test-Path -LiteralPath $ek) { Remove-Item -LiteralPath $ek -Recurse -Force }
+    } elseif ($b['eula_value_before'] -eq 0) {
+        Remove-ItemProperty -LiteralPath $ek -Name EulaAccepted -ErrorAction SilentlyContinue
+    }
+    if ($b['sysinternals_key_before'] -eq 0 -and (Test-Path -LiteralPath $sk) -and -not @(Get-ChildItem -LiteralPath $sk).Count -and -not @((Get-Item -LiteralPath $sk).Property).Count) {
+        Remove-Item -LiteralPath $sk -Force
+    }
+    if ($b['probe_folder_made'] -eq 1 -and (Test-Path -LiteralPath $P)) { Remove-Item -LiteralPath $P -Recurse -Force }
 }
-if ($b['psexesvc_exe_before'] -eq 0 -and (Test-Path -LiteralPath $svcExe)) { Remove-Item -LiteralPath $svcExe -Force }
-# The EULA setting: the key when it was not there before; otherwise only the value when it was not.
-if ($b['eula_key_before'] -eq 0) {
-    if (Test-Path -LiteralPath $ek) { Remove-Item -LiteralPath $ek -Recurse -Force }
-} elseif ($b['eula_value_before'] -eq 0) {
-    Remove-ItemProperty -LiteralPath $ek -Name EulaAccepted -ErrorAction SilentlyContinue
-}
-if ($b['sysinternals_key_before'] -eq 0 -and (Test-Path -LiteralPath $sk) -and -not @(Get-ChildItem -LiteralPath $sk).Count -and -not @((Get-Item -LiteralPath $sk).Property).Count) {
-    Remove-Item -LiteralPath $sk -Force
-}
-if ($b['probe_folder_made'] -eq 1 -and (Test-Path -LiteralPath $P)) { Remove-Item -LiteralPath $P -Recurse -Force }
 $now = [ordered]@{
     psexesvc_service = [int][bool](Get-Service -Name PSEXESVC -ErrorAction SilentlyContinue)
     psexesvc_exe     = [int](Test-Path -LiteralPath $svcExe)
@@ -2324,11 +2340,12 @@ $now = [ordered]@{
 }
 $same = @($now.Keys | Where-Object { $now[$_] -ne $b["$($_)_before"] }).Count -eq 0
 $running = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($probeFile) }).Count
-"run=$ProbeRun probe_left=$([int](Test-Path -LiteralPath $P)) probe_running=$running $(@($now.Keys | ForEach-Object { "$_=$($b["$($_)_before"])->$($now[$_])" }) -join ' ') as_before=$([int]$same)" |
-    Tee-Object -FilePath "$E\probe-$ProbeRun-cleanup.txt"
+$state = "probe_left=$([int](Test-Path -LiteralPath $P)) probe_running=$running $(@($now.Keys | ForEach-Object { "$_=$($b["$($_)_before"])->$($now[$_])" }) -join ' ') as_before=$([int]$same)"
+if ($review) { "run=$probeId review_only=1 why=$review removed=none $state" | Tee-Object -FilePath "$E\probe-$probeId-review.txt" -Append }
+else { "run=$probeId $state" | Tee-Object -FilePath "$E\probe-$probeId-cleanup.txt" }
 ```
 
-   Expected: `run=<ProbeRun> probe_left=0 probe_running=0`, each `before->now` the same (`0->0` or `1->1`), and `as_before=1`. A `psexesvc_service=0->1` right after `sc.exe delete` can be a service marked for deletion: run the last three lines again after a few seconds. Anything else: remove it by hand (only what this step made) and record it.
+   Expected: `run=<ProbeRun> probe_left=0 probe_running=0`, each `before->now` the same (`0->0` or `1->1`), and `as_before=1`; `probe-<ProbeRun>-done.txt` is there and `$ProbeRun` is empty. A `psexesvc_service=0->1` right after `sc.exe delete` can be a service marked for deletion: run step 5 again after a few seconds; it only looks (`review_only=1 why=cleanup_already_done removed=none`) and prints `before->now` again. A line with `review_only=1` removes nothing: `why=cleanup_already_done` (this run's cleanup has run; a later `PSEXESVC` shows as `0->1` and is left), `why=no_probe_folder` (`C:\h7a-probe` is gone but this run did not clean up: something else removed it, and what the record lists as `0` may now be someone else's). Anything left over: remove it by hand (only what this step made) and record it.
 
 ---
 
@@ -2404,7 +2421,7 @@ Keep the console output of every step (the `h7a.*` lines included) with the file
   - `eventlog-application.txt` (Step 3.7b exit `1` and Step 3.7d exit `2`, one event per attempt), and the console output of Steps 3.7c and 3.7d.
 - **Step 4:** `service-final.log`, `host-final.log` (including `desktop.gate` lines for Steps 4.6 and 4.7); viewer screenshots `4.1-*` to `4.7-*` with grids and `grid-diff` lines; `input-log`, `clip-get`, `received`, `run exit=`, and `gate` lines; the `4625` query (Step 4.7) and its host.log check (`desktop.gate` lines, the `LockAt = ... GatePausedAt = ... FrameAfterLock = ... FrameChecksFailed = ...` line with any failures printed below it, and the `StatsWhileLocked = ... CaptureFpsNotZero = ... GateOnWhileLocked = ...` line).
 - **Step 4.7K:** in `C:\h7a-evidence\step4\4.7K` on `<test-host>` `status.txt`, `input-target.txt`, `KS-still-on.txt`, `KS-key-count.txt`, `KS-still-off.txt`, `KM-key-count.txt`, `input-log.txt`; on `<viewer-machine>` `4.7K-connected.png`, `4.7K-KS-stream-start.txt`, `4.7K-KS-stream.txt`, `4.7K-KM-stream-start.txt`, `4.7K-KM-stream.txt` and the stream logs they name (`out\stream-<time>-viewer-stream.log`).
-- **Step 4.7R / 4.7RH / 4.7P:** in `C:\h7a-evidence\step4\4.7R` on `<test-host>`, the `autologon-off-*.txt` records copied before run 1 and per run `R<k>-status-before.txt`, `R<k>-4625-marker.txt`, `R<k>-gate-before.txt`, `R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-locked.txt`, `R<k>-status-after.txt`, `R<k>-autologon-off.txt`, `R<k>-autologon-registry.txt` (for runs `U<k>` the same files with `U<k>`, without the two `autologon` files, and with `U<k>-lock-check-unlock.txt`); on `<viewer-machine>` per run `4.7-R<k>-1-connected.png`, `4.7-R<k>-1-connected-grid.txt`, `4.7-R<k>-stream-start.txt`, `4.7-R<k>-stream.txt` and the stream log it names (`out\stream-<time>-viewer-stream.log`), `4.7-R<k>-2-locked.png`, `4.7-R<k>-2-locked-grid.txt` and the `grid-diff` line; in `C:\h7a-evidence\step4\4.7RH` `H<j>-marker.txt`, `H<j>-lock-check.txt` and `H<j>-input-log.txt`, and on `<viewer-machine>` `4.7RH-<j>-1-unlocked-grid.txt`, `4.7RH-<j>-2-after-input.png`, `4.7RH-<j>-2-after-input-grid.txt` and the `grid-diff` and `viewer-input` lines; for 4.7P (if run), in `C:\h7a-evidence\step4\4.7P`, this run's `probe-<ProbeRun>-before.txt`, `probe-<ProbeRun>-made.txt`, `probe-<ProbeRun>-pid.txt`, `probe-<ProbeRun>-lock.txt`, `probe-<ProbeRun>.csv`, `probe-<ProbeRun>-changes.txt`, `probe-<ProbeRun>-cleanup.txt`.
+- **Step 4.7R / 4.7RH / 4.7P:** in `C:\h7a-evidence\step4\4.7R` on `<test-host>`, the `autologon-off-*.txt` records copied before run 1 and per run `R<k>-status-before.txt`, `R<k>-4625-marker.txt`, `R<k>-gate-before.txt`, `R<k>-lock.txt`, `R<k>-lock-check.txt`, `R<k>-input-log.txt`, `R<k>-4625.txt`, `R<k>-status-locked.txt`, `R<k>-status-after.txt`, `R<k>-autologon-off.txt`, `R<k>-autologon-registry.txt` (for runs `U<k>` the same files with `U<k>`, without the two `autologon` files, and with `U<k>-lock-check-unlock.txt`); on `<viewer-machine>` per run `4.7-R<k>-1-connected.png`, `4.7-R<k>-1-connected-grid.txt`, `4.7-R<k>-stream-start.txt`, `4.7-R<k>-stream.txt` and the stream log it names (`out\stream-<time>-viewer-stream.log`), `4.7-R<k>-2-locked.png`, `4.7-R<k>-2-locked-grid.txt` and the `grid-diff` line; in `C:\h7a-evidence\step4\4.7RH` `H<j>-marker.txt`, `H<j>-lock-check.txt` and `H<j>-input-log.txt`, and on `<viewer-machine>` `4.7RH-<j>-1-unlocked-grid.txt`, `4.7RH-<j>-2-after-input.png`, `4.7RH-<j>-2-after-input-grid.txt` and the `grid-diff` and `viewer-input` lines; for 4.7P (if run), in `C:\h7a-evidence\step4\4.7P`, this run's `probe-<ProbeRun>-before.txt`, `probe-<ProbeRun>-made.txt`, `probe-<ProbeRun>-pid.txt`, `probe-<ProbeRun>-lock.txt`, `probe-<ProbeRun>.csv`, `probe-<ProbeRun>-changes.txt`, `probe-<ProbeRun>-done.txt`, `probe-<ProbeRun>-cleanup.txt` (and `probe-<ProbeRun>-review.txt` if step 5 was run again).
 - **Step 6:** Console output of both machines' clean-up, the uninstall (including `removed the JerisLinkHost event source`), registry removal, and staging folder removal.
 
 ### Results Table Template
