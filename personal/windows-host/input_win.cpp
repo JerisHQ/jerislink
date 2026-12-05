@@ -191,13 +191,20 @@ bool InputInjector::key(uint16_t semantic, bool down, HeldInput::Owner owner, He
     const uint16_t v = semanticToVk(semantic);
     if (!v) { ++ignored_; return false; }
     // Caps Lock comes as a tap (down, up); it toggles, nothing stays held.
-    if (!down) return countUp(held.releaseKey(v, owner, [this](uint16_t x) { return sendKeyVk(x, false); }));
+    if (!down) {
+        const HeldInput::Up r = held.releaseKey(v, owner, [this](uint16_t x) { return sendKeyVk(x, false); });
+        if (r == HeldInput::Up::Sent) ++keysIn_;
+        else if (r == HeldInput::Up::Failed) ++keysFailed_;
+        return countUp(r);
+    }
     if (!sendKeyVk(v, true)) {
         ++failed_;
+        ++keysFailed_;
         return false;
     }
     held.pressKey(v, owner);
     ++injected_;
+    ++keysIn_;
     return true;
 }
 

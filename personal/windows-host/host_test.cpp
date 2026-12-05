@@ -5647,11 +5647,16 @@ static void testServiceExitKind() {
     for (uint32_t c : {0u, 1u, 2u, 3u, 63u, 65u, 76u, 79u, 0xC0000005u, 0x4A4C0001u, 0xFFFFFFFFu, 0x40010003u,
                        0x40010005u, 0xC0010004u})
         CHECK(exitKind(c) == ExitKind::Crash);
-    // A sign-out: Windows ends the session's processes with DBG_TERMINATE_PROCESS.
-    CHECK(exitKind(0x40010004u) == ExitKind::SessionEnd);
-    CHECK(exitKind(1073807364u) == ExitKind::SessionEnd);
+    // DBG_TERMINATE_PROCESS: Windows ends a signed-out session's processes
+    // with it, but so may anything else. Review of #102 r6 (item 1): not a
+    // sign-out by the code alone; SignOutCheck decides (never exitKind).
+    CHECK(exitKind(0x40010004u) == ExitKind::MaybeSignOut);
+    CHECK(exitKind(1073807364u) == ExitKind::MaybeSignOut);
+    for (uint32_t c : {0u, 1u, 2u, 64u, 77u, 78u, 0xC0000005u, 0x40010004u, 0xFFFFFFFFu})
+        CHECK(exitKind(c) != ExitKind::SessionEnd);
     CHECK(std::string(exitKindName(ExitKind::Config)) == "config");
     CHECK(std::string(exitKindName(ExitKind::Crash)) == "crash");
+    CHECK(std::string(exitKindName(ExitKind::MaybeSignOut)) == "pending");
     CHECK(std::string(exitKindName(ExitKind::SessionEnd)) == "session_end");
 }
 
@@ -5697,28 +5702,48 @@ static void testServiceSupervisor() {
         CHECK(s.exited(2, 0) == 1000);
     }
     {
-        // A sign-out ended the agent: no restart within 1 s for the session
-        // that is ending; 10 s at most, and it is not a crash.
+        // An exit with 0x40010004: the 10 s SignOutCheck waits for proof,
+        // and the backoff waits for its decision (not counted yet).
         Supervisor s;
         CHECK(s.exited(0x40010004u, 82047) == 10000);
         CHECK(s.crashes() == 0);
-        CHECK(s.exited(0x40010004u, 0) == 10000);
         CHECK(s.exited(0x40010004u, 0) == 10000);
         CHECK(s.crashes() == 0);
         CHECK(s.exited(2, 0) == 1000);
     }
     {
-        // ... and leaves an earlier crash backoff where it was.
+        // Proof of a sign-out leaves an earlier crash backoff where it was
+        // (nothing more is called).
         Supervisor s;
         s.exited(2, 0);
         s.exited(2, 0);
         CHECK(s.exited(0x40010004u, 0) == 10000);
         CHECK(s.crashes() == 2);
         CHECK(s.exited(2, 0) == 4000);
-        // An agent that ran 60 s before the sign-out still resets it.
+        // An agent that ran 60 s before such an exit still resets it.
         CHECK(s.exited(0x40010004u, 60000) == 10000);
         CHECK(s.crashes() == 0);
         CHECK(s.exited(2, 0) == 1000);
+    }
+    {
+        // Review of #102 r6 (item 1): no proof by the deadline: a crash,
+        // counted and backed off like any other (1, 2, 4 ... 60 s).
+        Supervisor s;
+        const uint64_t want[] = {1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000};
+        for (uint64_t w : want) {
+            CHECK(s.exited(0x40010004u, 0) == 10000);
+            CHECK(s.notSignedOut() == w);
+        }
+        CHECK(s.crashes() == 8);
+        // ... and it shares the backoff with the other crashes.
+        CHECK(s.exited(0xC0000005u, 0) == 60000);
+        s.sessionChanged();
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.notSignedOut() == 1000);
+        CHECK(s.exited(2, 0) == 2000);
+        // An agent that ran 60 s, then such an exit without proof: from 1 s.
+        CHECK(s.exited(0x40010004u, 60000) == 10000);
+        CHECK(s.notSignedOut() == 1000);
     }
 }
 
@@ -5741,7 +5766,8 @@ static void testServiceLogExit() {
     CHECK(s.logExit(0xC0000005u, 634000));
     CHECK(s.logExit(78, 635000));
     CHECK(!s.logExit(78, 636000));
-    // A sign-out is always logged, and counts as a break like a crash.
+    // An exit with 0x40010004 (a sign-out or not, decided later) is always
+    // logged, and counts as a break like a crash.
     CHECK(s.logExit(0x40010004u, 637000));
     CHECK(s.logExit(0x40010004u, 637001));
     CHECK(s.logExit(78, 638000));
@@ -5760,6 +5786,194 @@ static void testServiceSessionKey() {
     CHECK((SessionKey{1, 5} != SessionKey{1, 6}));   // another user (or logon) in the same session
     CHECK((SessionKey{1, 5} != SessionKey{2, 5}));
     CHECK((SessionKey{1, 0} != SessionKey{1, 5}));   // a logon at the sign-in screen
+}
+
+// Review of #102 r6 (items 1 and 2): an exit with 0x40010004 is a sign-out
+// only with proof (a logoff of that session heard after the agent started,
+// or that session now with another user or, as Windows says, nobody); else
+// a crash at the deadline. After a sign-out the logon that ended gets no
+// agent again, and the session that signed out none for a user the service
+// could not read.
+static void testServiceSignOutCheck() {
+    using namespace jlh::service;
+    using O = SignOutCheck::Outcome;
+    using W = SignOutCheck::Why;
+    using H = SignOutCheck::Hold;
+    const SessionKey user{1, 0x3E7A1};      // the user's logon in session 1
+    const SessionKey none1{1, 0};           // session 1, no user read
+    const SessionKey gone{kNoSession, 0};   // no console session
+    const SessionKey none2{2, 0};           // the new sign-in screen
+    CHECK(SignOutCheck::kWaitMs == 10000);
+    {
+        // Nothing to decide: none, and nothing held.
+        SignOutCheck c;
+        CHECK(c.step(user, false, 1000) == O::none);
+        CHECK(c.hold(user, false) == H::none);
+        CHECK(!c.pending());
+    }
+    {
+        // Step 3.4 as a test host logged it: the agent (started at 5000)
+        // ends at 82000; the logoff comes 1 s later while the user's token
+        // can still be read; the console then has no session, then session
+        // 2 with nobody signed in.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.pending());
+        CHECK(c.deadline() == 92000);
+        CHECK(c.step(user, false, 82000) == O::pending);
+        CHECK(c.hold(user, false) == H::pending);
+        CHECK(c.hold(none2, true) == H::pending);   // nothing starts while it waits
+        CHECK(c.step(user, false, 82900) == O::pending);
+        c.logoff(1, 83010);
+        CHECK(c.step(user, false, 83011) == O::signedOut);
+        CHECK(c.why() == W::logoff);
+        CHECK(c.waitedMs() == 1011);
+        CHECK(!c.pending());
+        // Decided once.
+        CHECK(c.step(user, false, 83012) == O::none);
+        CHECK(c.step(user, false, 99000) == O::none);
+        // The logon that ended: never again, also past the deadline.
+        CHECK(c.hold(user, false) == H::signed_out);
+        // Session 1 with a user the service could not read: not a new user.
+        CHECK(c.hold(none1, false) == H::user_unknown);
+        // Session 1 with nobody, as Windows says: the sign-in screen.
+        CHECK(c.hold(none1, true) == H::none);
+        // Another user in session 1.
+        CHECK(c.hold(SessionKey{1, 0x3E7B2}, false) == H::none);
+        // The console leaves session 1: the user it could not read there is
+        // no longer held; the logon that ended still is, anywhere.
+        CHECK(c.step(gone, false, 84000) == O::none);
+        CHECK(c.step(none2, true, 85000) == O::none);
+        CHECK(c.hold(none2, true) == H::none);
+        CHECK(c.hold(none2, false) == H::none);
+        CHECK(c.hold(SessionKey{2, 0x3E7A1}, false) == H::signed_out);
+        CHECK(c.step(none1, false, 86000) == O::none);
+        CHECK(c.hold(none1, false) == H::none);   // a later session 1 again
+    }
+    {
+        // The logoff came before the service saw the exit: it counts.
+        SignOutCheck c;
+        c.logoff(1, 81990);
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 82000) == O::signedOut);
+        CHECK(c.why() == W::logoff);
+        CHECK(c.waitedMs() == 0);
+    }
+    {
+        // A logoff of an earlier session 1, heard before this agent started,
+        // and a logoff of another session: no proof. 10 s later, a crash,
+        // and nothing held: the agent starts again for the same user.
+        SignOutCheck c;
+        c.logoff(1, 4999);
+        c.logoff(2, 82500);
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 82000) == O::pending);
+        CHECK(c.step(user, false, 91999) == O::pending);
+        CHECK(c.step(user, false, 92000) == O::notSignedOut);
+        CHECK(c.why() == W::not_confirmed);
+        CHECK(c.waitedMs() == 10000);
+        CHECK(c.step(user, false, 92001) == O::none);
+        CHECK(c.hold(user, false) == H::none);
+        CHECK(c.hold(none1, false) == H::none);
+    }
+    {
+        // A logoff exactly when the agent started counts (heard after it
+        // started, to the millisecond).
+        SignOutCheck c;
+        c.logoff(1, 5000);
+        c.begin(user, 5000, 6000);
+        CHECK(c.step(user, false, 6000) == O::signedOut);
+    }
+    {
+        // Another user's logon now in session 1: proof (new_logon).
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 83000) == O::signedOut);
+        CHECK(c.why() == W::new_logon);
+        CHECK(c.hold(SessionKey{1, 0x3E7B2}, false) == H::none);
+        CHECK(c.hold(user, false) == H::signed_out);
+    }
+    {
+        // Nobody signed in to session 1, as Windows says: proof (no_user).
+        // A token that could not be read for another reason is not.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(none1, false, 82500) == O::pending);
+        CHECK(c.hold(none1, false) == H::pending);
+        CHECK(c.step(none1, true, 83000) == O::signedOut);
+        CHECK(c.why() == W::no_user);
+        CHECK(c.hold(none1, true) == H::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+    }
+    {
+        // The console in another session (a user switch, a remote session):
+        // no proof, whoever is there.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(none2, true, 83000) == O::pending);
+        CHECK(c.step(SessionKey{2, 0x3E7B2}, false, 84000) == O::pending);
+        CHECK(c.step(gone, false, 85000) == O::pending);
+        CHECK(c.step(SessionKey{2, 0x3E7B2}, false, 92000) == O::notSignedOut);
+        CHECK(c.hold(SessionKey{2, 0x3E7B2}, false) == H::none);
+        CHECK(c.hold(user, false) == H::none);
+    }
+    {
+        // An agent that ran for nobody (the sign-in screen): only a logoff
+        // proves it; nobody or another user in that session does not.
+        SignOutCheck c;
+        c.begin(none1, 5000, 82000);
+        CHECK(c.step(none1, true, 83000) == O::pending);
+        CHECK(c.step(SessionKey{1, 0x3E7B2}, false, 84000) == O::pending);
+        c.logoff(1, 85000);
+        CHECK(c.step(none1, true, 85001) == O::signedOut);
+        CHECK(c.why() == W::logoff);
+        // No logon ended; session 1 with nobody as Windows says may start.
+        CHECK(c.hold(none1, true) == H::none);
+        CHECK(c.hold(none1, false) == H::user_unknown);
+    }
+    {
+        // Decided after the console already left the session: nothing
+        // held there later, the logon that ended still held.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        c.logoff(1, 83000);
+        CHECK(c.step(gone, false, 83001) == O::signedOut);
+        CHECK(c.hold(none1, false) == H::none);
+        CHECK(c.hold(user, false) == H::signed_out);
+    }
+    {
+        // A second exit after a sign-out: a logoff from before the new
+        // agent started is no proof for it.
+        SignOutCheck c;
+        c.begin(user, 5000, 82000);
+        c.logoff(1, 83000);
+        CHECK(c.step(none1, true, 83001) == O::signedOut);
+        c.begin(none1, 84000, 90000);   // the sign-in-screen agent, started in session 1
+        CHECK(c.step(none1, true, 90000) == O::pending);
+        CHECK(c.step(none1, true, 100000) == O::notSignedOut);
+        // The first sign-out's hold stays.
+        CHECK(c.hold(user, false) == H::signed_out);
+    }
+    {
+        // The logoffs kept are bounded; the newest count.
+        SignOutCheck c;
+        for (uint32_t i = 0; i < 40; ++i) c.logoff(100 + i, 1000 + i);
+        c.logoff(1, 83000);
+        c.begin(user, 5000, 82000);
+        CHECK(c.step(user, false, 83001) == O::signedOut);
+        SignOutCheck d;
+        d.logoff(1, 83000);
+        for (uint32_t i = 0; i < SignOutCheck::kKeepLogoffs; ++i) d.logoff(100 + i, 84000 + i);
+        d.begin(user, 5000, 82000);
+        CHECK(d.step(user, false, 85000) == O::pending);   // pushed out
+    }
+    CHECK(std::string(signOutWhyName(W::logoff)) == "logoff");
+    CHECK(std::string(signOutWhyName(W::new_logon)) == "new_logon");
+    CHECK(std::string(signOutWhyName(W::no_user)) == "no_user");
+    CHECK(std::string(signOutWhyName(W::not_confirmed)) == "not_confirmed");
+    CHECK(std::string(signOutHoldName(H::signed_out)) == "signed_out");
+    CHECK(std::string(signOutHoldName(H::user_unknown)) == "user_unknown");
+    CHECK(std::string(signOutHoldName(H::pending)) == "pending");
 }
 
 static void testServiceOptionRefusal() {
@@ -6574,6 +6788,7 @@ int main() {
     testServiceSupervisor();
     testServiceLogExit();
     testServiceSessionKey();
+    testServiceSignOutCheck();
     testServiceOptionRefusal();
     testServiceNormalDesktop();
     testServiceGateLock();

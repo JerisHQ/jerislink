@@ -89,13 +89,17 @@ uint64_t logonId(HANDLE token) {
     return (uint64_t(uint32_t(st.AuthenticationId.HighPart)) << 32) | st.AuthenticationId.LowPart;
 }
 
-// The console session and the logon of the user there (0: nobody).
-SessionKey consoleKey() {
+// The console session and the logon of the user there (0: nobody, or a
+// user whose token could not be read). `noUser`: Windows said nobody is
+// signed in there (ERROR_NO_TOKEN), as SignOutCheck needs for proof.
+SessionKey consoleKey(bool& noUser) {
     SessionKey k;
+    noUser = false;
     k.session = WTSGetActiveConsoleSessionId();
     if (runnable(k)) {
         Owned t;
         if (WTSQueryUserToken(k.session, &t.h)) k.logon = logonId(t.h);
+        else noUser = GetLastError() == ERROR_NO_TOKEN;
     }
     return k;
 }
@@ -252,6 +256,21 @@ private:
     DWORD checkpoint_ = 0;
     Owned stop_, wake_;
     std::wstring exe_, dir_;
+    // WTS_SESSION_LOGOFF notifications (session, GetTickCount64 when heard)
+    // the loop has not taken yet.
+    struct Logoff {
+        uint32_t session;
+        uint64_t tickMs;
+    };
+    std::mutex logoffMutex_;
+    std::vector<Logoff> logoffs_;
+
+    std::vector<Logoff> takeLogoffs() {
+        std::lock_guard<std::mutex> g(logoffMutex_);
+        std::vector<Logoff> out;
+        out.swap(logoffs_);
+        return out;
+    }
 
     void report(DWORD state, uint32_t specific = 0, DWORD waitHint = 0) {
         std::lock_guard<std::mutex> g(statusMutex_);
@@ -279,6 +298,12 @@ private:
             const auto* n = static_cast<const WTSSESSION_NOTIFICATION*>(data);
             slog("service.session_event type=%s session=%lu", sessionEventName(type),
                  n ? (unsigned long)n->dwSessionId : 0xFFFFFFFFul);
+            if (type == WTS_SESSION_LOGOFF && n) {
+                // For the loop's SignOutCheck (proof of a sign-out).
+                std::lock_guard<std::mutex> g(s->logoffMutex_);
+                s->logoffs_.push_back({uint32_t(n->dwSessionId), GetTickCount64()});
+                if (s->logoffs_.size() > SignOutCheck::kKeepLogoffs) s->logoffs_.erase(s->logoffs_.begin());
+            }
             SetEvent(s->wake_.h);
             return NO_ERROR;
         }
@@ -444,23 +469,38 @@ private:
 
     void loop() {
         Supervisor sup;
+        SignOutCheck signOut;
         Agent agent;
         ULONGLONG nextStart = 0;
         SessionKey lastStarted;   // the key the last agent ran for
         bool waitingLogged = false;
+        bool heldLogged = false;
+        SessionKey heldKey;
+        DWORD exitPid = 0;        // the agent whose 0x40010004 exit SignOutCheck decides
         for (;;) {
             const ULONGLONG now = GetTickCount64();
-            const SessionKey key = consoleKey();
+            bool noUser = false;
+            const SessionKey key = consoleKey(noUser);
+            for (const auto& l : takeLogoffs()) signOut.logoff(l.session, l.tickMs);
             if (agent.process.h) {
                 DWORD code = 0;
                 if (WaitForSingleObject(agent.process.h, 0) == WAIT_OBJECT_0) {
                     GetExitCodeProcess(agent.process.h, &code);
                     const uint64_t ran = now - agent.started;
                     const uint64_t delay = sup.exited(code, ran);
-                    if (sup.logExit(code, now))
+                    if (exitKind(code) == ExitKind::MaybeSignOut) {
+                        // Review of #102 r6 (item 1): not a sign-out until
+                        // SignOutCheck has proof; no agent until it decides.
+                        slog("agent.exit pid=%lu code=%lu kind=%s ran_ms=%llu wait_ms=%llu", (unsigned long)agent.pid,
+                             (unsigned long)code, exitKindName(ExitKind::MaybeSignOut), (unsigned long long)ran,
+                             (unsigned long long)delay);
+                        signOut.begin(agent.key, agent.started, now);
+                        exitPid = agent.pid;
+                    } else if (sup.logExit(code, now)) {
                         slog("agent.exit pid=%lu code=%lu kind=%s ran_ms=%llu next_ms=%llu", (unsigned long)agent.pid,
                              (unsigned long)code, exitKindName(exitKind(code)), (unsigned long long)ran,
                              (unsigned long long)delay);
+                    }
                     agent.process.reset();
                     agent.job.reset();  // ends anything it left running
                     agent.pid = 0;
@@ -473,24 +513,66 @@ private:
                     nextStart = now;
                 }
             }
+            switch (signOut.step(key, noUser, now)) {
+            case SignOutCheck::Outcome::signedOut:
+                // A sign-out, not a crash: the backoff stays, and the logon
+                // that ended gets no agent again (hold(), below).
+                slog("agent.exit_decided pid=%lu code=%lu kind=%s why=%s session=%lu logon=%s waited_ms=%llu",
+                     (unsigned long)exitPid, (unsigned long)kSessionEnded, exitKindName(ExitKind::SessionEnd),
+                     signOutWhyName(signOut.why()), (unsigned long)signOut.key().session,
+                     signOut.key().logon ? "user" : "none", (unsigned long long)signOut.waitedMs());
+                nextStart = now;
+                break;
+            case SignOutCheck::Outcome::notSignedOut: {
+                // No proof: a crash, logged, counted and backed off as one.
+                const uint64_t delay = sup.notSignedOut();
+                slog("agent.exit_decided pid=%lu code=%lu kind=%s why=%s session=%lu logon=%s waited_ms=%llu "
+                     "next_ms=%llu",
+                     (unsigned long)exitPid, (unsigned long)kSessionEnded, exitKindName(ExitKind::Crash),
+                     signOutWhyName(signOut.why()),
+                     (unsigned long)signOut.key().session, signOut.key().logon ? "user" : "none",
+                     (unsigned long long)signOut.waitedMs(), (unsigned long long)delay);
+                nextStart = now + delay;
+                break;
+            }
+            default:
+                break;
+            }
             if (!agent.process.h) {
-                if (key != lastStarted && nextStart > now) {
-                    // A new session or user while waiting to restart (after
-                    // a sign-out ended the agent, the logoff): now.
+                if (!signOut.pending() && key != lastStarted && nextStart > now) {
+                    // A new session or user while waiting to restart: now,
+                    // with a fresh backoff (not while SignOutCheck waits).
                     sup.sessionChanged();
                     nextStart = now;
                 }
+                const SignOutCheck::Hold hold = signOut.hold(key, noUser);
                 if (!runnable(key)) {
                     if (!waitingLogged) slog("service.waiting no console session (%lu)", (unsigned long)key.session);
                     waitingLogged = true;
+                    heldLogged = false;
+                } else if (hold != SignOutCheck::Hold::none) {
+                    // Review of #102 r6 (item 2): no agent while the exit is
+                    // not decided, none for the logon that signed out, and
+                    // in the session that signed out none for a user the
+                    // service could not read.
+                    if (hold != SignOutCheck::Hold::pending && (!heldLogged || heldKey != key))
+                        slog("service.held session=%lu logon=%s why=%s", (unsigned long)key.session,
+                             key.logon ? "user" : "none", signOutHoldName(hold));
+                    if (hold != SignOutCheck::Hold::pending) {
+                        heldLogged = true;
+                        heldKey = key;
+                    }
                 } else if (now >= nextStart) {
                     waitingLogged = false;
+                    heldLogged = false;
                     lastStarted = key;
                     if (!start(agent, key)) nextStart = now + sup.exited(kStartFailed, 0);
                 }
             }
             DWORD timeout = kPollMs;
-            if (!agent.process.h && runnable(key) && nextStart > now)
+            if (!agent.process.h && signOut.pending())
+                timeout = DWORD(std::min<ULONGLONG>(kPollMs, signOut.deadline() > now ? signOut.deadline() - now : 0));
+            else if (!agent.process.h && runnable(key) && nextStart > now)
                 timeout = DWORD(std::min<ULONGLONG>(kPollMs, nextStart - now));
             HANDLE waits[3] = {stop_.h, wake_.h, agent.process.h};
             const DWORD w = WaitForMultipleObjects(agent.process.h ? 3 : 2, waits, FALSE, timeout);
