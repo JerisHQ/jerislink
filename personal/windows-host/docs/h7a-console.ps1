@@ -84,7 +84,8 @@
                                 user name the sign-in screen showed). Windows signs u in at the next
                                 start only, not after a sign-out (-Restart: restart in 10 s; without
                                 it, restart before until=). It refuses when an automatic sign-in it
-                                did not arm is set up
+                                did not arm is set up: AutoAdminLogon=1, a stored password, or an
+                                AutoLogonCount (one that was there before is never overwritten)
     autologon-off               clear it now: delete the stored password (LSA secret and registry
                                 value), AutoAdminLogon=0, remove AutoLogonCount, read it all back;
                                 only when it reads back cleared, remove the task and the marker
@@ -93,7 +94,10 @@
                                 keeps only the newest 10; a record it cannot write does not keep
                                 the task (error=record_not_written). When the oldest cannot be
                                 removed, or another run keeps the record lock over 10 seconds,
-                                it writes none and still clears (record_rotation_failed)
+                                it writes none and still clears (record_rotation_failed). With
+                                neither the marker nor the task (nothing this helper armed) it
+                                changes nothing: skipped=not_armed_by_this_helper, and
+                                autologon_not_from_this_helper=1 when one is set up (left as it is)
     autologon-check             read it back, change nothing: cleared=1 (exit code 0) only when
                                 no password is stored (LSA secret or registry value),
                                 AutoAdminLogon is not 1, and the task and the marker are gone;
@@ -107,7 +111,9 @@
                                 removes %ProgramData%\JerisLinkH7aTest (copy "out" first). When
                                 that automatic sign-in is not cleared (its task or marker left):
                                 armed_autologon_left=1 and exit code 1; then keep this script's
-                                folder (the task runs it). Otherwise armed_autologon_left=0
+                                folder (the task runs it). Otherwise armed_autologon_left=0. An
+                                automatic sign-in or AutoLogonCount it did not arm is left as it is
+                                (autologon_not_from_this_helper=1)
 
   <test-host> only:
     password-set [-Exe e]       open JerisLinkHost.exe --connection-settings (elevated, in the
@@ -737,7 +743,17 @@ function Test-AutologonCleared($f) {
         -not $f.off_task -and -not $f.marker
 }
 
-# Delete the stored password (LSA secret and registry value), AutoAdminLogon=0, no count.
+# Something of an automatic sign-in is on this PC: AutoAdminLogon=1, a stored password (LSA secret or
+# registry value, or one that cannot be read), or an AutoLogonCount. Without this helper's marker or
+# task it is not this helper's: autologon refuses to arm over it, and autologon-off and cleanup leave
+# it as it is, so a count that was there before the test is never overwritten or removed.
+function Test-AutologonSetUp($f) {
+    $f.auto_admin_logon -eq '1' -or $f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent' -or $f.autologon_count -ne 'absent'
+}
+
+# Delete the stored password (LSA secret and registry value), AutoAdminLogon=0, no count. Called only
+# for what this helper armed (its marker or task is there, or arming is being rolled back), and it
+# arms only when no AutoLogonCount is there, so the count removed here is the one it wrote.
 function Clear-Autologon {
     Initialize-Lsa
     $rc = [H7aLsa]::Delete('DefaultPassword')
@@ -1556,8 +1572,8 @@ switch ($Action) {
         $sid = Get-Sid "$dom\$nm"
         $f = Get-AutologonFacts
         if ($f.marker -or $f.off_task) { throw "an automatic sign-in armed by this helper is still set up ($(Get-AutologonState)): run autologon-off first" }
-        if ($f.auto_admin_logon -eq '1' -or $f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent') {
-            throw "an automatic sign-in this helper did not arm is set up on this PC ($(Get-AutologonState)); refusing to change it"
+        if (Test-AutologonSetUp $f) {
+            throw "an automatic sign-in this helper did not arm is set up on this PC (AutoAdminLogon=1, a stored password or an AutoLogonCount: $(Get-AutologonState)); refusing to change it"
         }
         # Asked here, once, unless the caller passes it: in memory only, never printed or on disk.
         $pw = $SecurePassword
@@ -1689,6 +1705,18 @@ switch ($Action) {
                     exit 0
                 }
             }
+        } elseif (-not (Get-AutologonMarker) -and -not (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
+            # By hand, with neither the marker nor the task: nothing here is this helper's, so nothing is
+            # changed (an automatic sign-in or AutoLogonCount from before the test stays as it is).
+            # The exit code is the one autologon-check gives: 1 while a password is stored or AutoAdminLogon=1.
+            $f = Get-AutologonFacts
+            $line = "h7a.autologon-off skipped=not_armed_by_this_helper by=$by at=$(Get-Date -Format s)"
+            if (Test-AutologonSetUp $f) { $line += ' autologon_not_from_this_helper=1 (left as it is)' }
+            if (-not (Write-AutologonRecord $record $line)) { $line += " error=$(Get-AutologonRecordError)" }
+            Say $line
+            Say "h7a.autologon-off now $(Get-AutologonState)"
+            if (-not (Test-AutologonCleared $f)) { exit 1 }
+            exit 0
         }
         $c = Get-Console
         Say (Undo-Autologon "h7a.autologon-off why=$why console_user=$(if ($c.User) { $c.User } else { 'none' }) by=$by at=$(Get-Date -Format s)" $record)
@@ -1842,10 +1870,7 @@ switch ($Action) {
         if ((Get-AutologonMarker) -or (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
             Say (Undo-Autologon 'h7a.cleanup autologon')
         } else {
-            $f = Get-AutologonFacts
-            if ($f.auto_admin_logon -eq '1' -or $f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent') {
-                Say 'h7a.cleanup autologon_not_from_this_helper=1 (left as it is)'
-            }
+            if (Test-AutologonSetUp (Get-AutologonFacts)) { Say 'h7a.cleanup autologon_not_from_this_helper=1 (left as it is)' }
         }
         $v = Join-Path (Split-Path -Parent $Self) 'Jerislink.exe'
         if (Test-Path -LiteralPath $v) {
