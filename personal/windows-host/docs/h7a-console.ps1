@@ -89,7 +89,8 @@
                                 is tried again). Each run writes out\autologon-off-<time>.txt and
                                 keeps only the newest 10; a record it cannot write does not keep
                                 the task (error=record_not_written). When the oldest cannot be
-                                removed it writes none and still clears (record_rotation_failed)
+                                removed, or another run keeps the record lock over 10 seconds,
+                                it writes none and still clears (record_rotation_failed)
     autologon-check             read it back, change nothing: cleared=1 (exit code 0) only when
                                 no password is stored (LSA secret or registry value),
                                 AutoAdminLogon is not 1, and the task and the marker are gone;
@@ -209,8 +210,13 @@ $AutoOffRetryMinutes = 1
 # Each autologon-off run writes its result to its own out\autologon-off-<time>.txt; only the newest
 # this many are kept, so a clear that keeps failing, tried again every minute, cannot fill the disk.
 $AutoOffRecordsKept = 10
-# Set by New-AutologonRecord when it could not make room under $AutoOffRecordsKept: no result file is
-# written then (error=record_rotation_failed); the clear and the task removal go on all the same.
+# A run by hand and the task's run can overlap: making room, counting and creating the result file
+# happen under this lock across processes, so two runs cannot both take the last place.
+$AutoOffRecordLock = 'Global\JerisLinkH7aAutoOffRecord'
+$AutoOffRecordLockSeconds = 10
+# Set by New-AutologonRecord when it could not make room under $AutoOffRecordsKept, or did not get
+# the lock in time: no result file is written then (error=record_rotation_failed); the clear and the
+# task removal go on all the same.
 $script:AutoOffRecordFull = $false
 # Set before anything else of an automatic sign-in, removed last: what this helper armed.
 $MarkerKey = 'HKLM:\SOFTWARE\JerisLinkH7aTest'
@@ -738,10 +744,17 @@ function Clear-Autologon {
 
 # Write a result line to a record file; $false when it could not. Never throws: a record is evidence
 # only, and a failed write must not stop the clear or keep the task (which would run every minute).
+# It writes only into the file New-AutologonRecord created under the lock: one that is gone by then
+# (another run made room, say) is not made again, so no file is ever added outside the lock.
 function Write-AutologonRecord([string]$Record, [string]$Line) {
     if (-not $Record) { return $true }
     if ($script:AutoOffRecordFull) { return $false }
-    try { [IO.File]::WriteAllText($Record, $Line); return $true } catch { return $false }
+    try {
+        $b = (New-Object Text.UTF8Encoding($false)).GetBytes($Line)
+        $s = [IO.File]::Open($Record, 'Truncate', 'Write')
+        try { $s.Write($b, 0, $b.Length) } finally { $s.Dispose() }
+        return $true
+    } catch { return $false }
 }
 
 # Why a result line has no record file: no room (the oldest could not be removed) or a failed write.
@@ -754,25 +767,60 @@ function Get-AutologonRecordFiles {
         Where-Object { $_.Name -match '^autologon-off-\d{8}-\d{6}\.txt$' } | Sort-Object Name)
 }
 
+# The lock for the result files. SYSTEM (the task's run) and Administrators (a run by hand) can both
+# open it, whichever of them made it.
+function New-AutologonRecordLock {
+    $sec = New-Object Security.AccessControl.MutexSecurity
+    foreach ($t in [Security.Principal.WellKnownSidType]::LocalSystemSid, [Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid) {
+        $sec.AddAccessRule((New-Object Security.AccessControl.MutexAccessRule(
+            [Security.Principal.SecurityIdentifier]::new($t, $null), [Security.AccessControl.MutexRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
+    }
+    $made = $false
+    # Windows PowerShell 5.1 takes the access list in the constructor, PowerShell 7 through MutexAcl.
+    if ('Threading.MutexAcl' -as [type]) { return [Threading.MutexAcl]::Create($false, $AutoOffRecordLock, [ref]$made, $sec) }
+    [Threading.Mutex]::new($false, $AutoOffRecordLock, [ref]$made, $sec)
+}
+
 # The record file for this autologon-off run (out\autologon-off-<time>.txt), or $null without out\.
 # The oldest records go first so at most $AutoOffRecordsKept stay with this one: a clear that keeps
 # failing is tried every minute and each try writes one. The folder is read again after that, and
-# only when fewer than $AutoOffRecordsKept are left is this run's file written; otherwise (the
-# oldest could not be removed, or the folder cannot be read) $script:AutoOffRecordFull is set and
-# no record is written, so the count never grows past the cap. The clear itself does not depend on it.
+# only when fewer than $AutoOffRecordsKept are left is this run's file created, still under the
+# lock, so a run at the same time counts it; otherwise (the oldest could not be removed, the folder
+# cannot be read, or the lock was not free within $AutoOffRecordLockSeconds) $script:AutoOffRecordFull
+# is set and no record is written, so the count never grows past the cap. The clear itself does not
+# depend on it.
 function New-AutologonRecord {
     if (-not (Test-Path -LiteralPath $OutDir)) { return $null }
     $script:AutoOffRecordFull = $true
+    $next = { Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss')) }
+    $path = $null; $lock = $null; $held = $false
     try {
-        $old = @(Get-AutologonRecordFiles)
-        if ($old.Count -ge $AutoOffRecordsKept) {
-            foreach ($o in ($old | Select-Object -First ($old.Count - $AutoOffRecordsKept + 1))) {
-                try { Remove-Item -LiteralPath $o.FullName -Force -ErrorAction Stop } catch { }
+        $lock = New-AutologonRecordLock
+        # A run that ended while holding it leaves it abandoned: the wait still gets it.
+        try { $held = $lock.WaitOne($AutoOffRecordLockSeconds * 1000) }
+        catch { $e = $_.Exception; while ($e -and -not $held) { $held = $e -is [Threading.AbandonedMutexException]; $e = $e.InnerException } }
+        if ($held) {
+            $old = @(Get-AutologonRecordFiles)
+            if ($old.Count -ge $AutoOffRecordsKept) {
+                foreach ($o in ($old | Select-Object -First ($old.Count - $AutoOffRecordsKept + 1))) {
+                    try { Remove-Item -LiteralPath $o.FullName -Force -ErrorAction Stop } catch { }
+                }
+            }
+            $script:AutoOffRecordFull = (@(Get-AutologonRecordFiles).Count -ge $AutoOffRecordsKept)
+            if (-not $script:AutoOffRecordFull) {
+                # A name another run took this second: the next second's. A file that cannot be
+                # created now cannot be written later either (error=record_not_written).
+                $path = & $next
+                while (Test-Path -LiteralPath $path) { Start-Sleep -Milliseconds 250; $path = & $next }
+                try { [IO.File]::Open($path, 'CreateNew', 'Write').Dispose() } catch { }
             }
         }
-        $script:AutoOffRecordFull = (@(Get-AutologonRecordFiles).Count -ge $AutoOffRecordsKept)
-    } catch { }
-    return (Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
+    } catch { $script:AutoOffRecordFull = $true } finally {
+        if ($held) { try { $lock.ReleaseMutex() } catch { } }
+        if ($lock) { $lock.Dispose() }
+    }
+    if (-not $path) { $path = & $next }
+    return $path
 }
 
 # Clear the automatic sign-in this helper armed and read it back. Only when it reads back cleared
