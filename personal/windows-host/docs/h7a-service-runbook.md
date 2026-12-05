@@ -31,12 +31,11 @@ Replace placeholders with values for your disposable test environment:
 | `<test-user>` | Standard (non-administrator) local account on `<test-host>` |
 | `<tailnet-ip>` | `<test-host>`'s Tailscale IPv4 address (`100.64.0.0/10`) |
 | `<test-password>` | Throwaway test password (`>= 10` characters, at least 1 uppercase `A-Z`, 1 lowercase `a-z`, and 1 symbol, e.g. `H7aTest!Pass1`) |
-| `<password-file>` | A file with one account's password on its first line, in a folder only `SYSTEM` and `Administrators` may open (Step 3.5 makes `%ProgramFiles%\JerisLinkH7aSignIn\<account>.txt` for `<test-admin>` and `<test-user>`). The helper's `autologon` reads it and never prints it |
 
 ## Assumptions
 
 - **CI artifacts:** On head `4cd8b55`, the `windows-host` workflow artifact (`jerislink-windows-host-h5-unsigned`) packages both `JerisLinkHost.exe` and `host-service-dev.ps1` at the top of one zip. `JerisLinkHostAuthTest.exe` is not included. The viewer comes from the `windows` workflow run on the same head (artifact `jerislink-windows-unsigned`, `Jerislink.exe` at the top of the zip). Downloading workflow artifacts from GitHub needs a signed-in GitHub account.
-- **Console helper:** `h7a-console.ps1` (Step 1.4, pinned by commit and SHA-256) does everything that needs a desktop: it runs itself inside the console session through a temporary scheduled task, as the user signed in there, and returns the result to the remote shell. It sets the password through the real settings window, starts and drives the viewer on `<viewer-machine>`, takes screenshots, and moves the `<test-host>` console to the sign-in screen (a real sign-out), the lock screen, and a UAC prompt. To sign an account in again it arms one automatic sign-in and restarts `<test-host>` (Step 3.5); nobody types a password at a console.
+- **Console helper:** `h7a-console.ps1` (Step 1.4, pinned by commit and SHA-256) does everything that needs a desktop: it runs itself inside the console session through a temporary scheduled task, as the user signed in there, and returns the result to the remote shell. It sets the password through the real settings window, starts and drives the viewer on `<viewer-machine>`, takes screenshots, and moves the `<test-host>` console to the sign-in screen (a real sign-out), the lock screen, and a UAC prompt. To sign an account in again it arms one automatic sign-in and restarts `<test-host>` (Step 3.5): it asks for that account's password once in the remote shell (not shown, kept in memory only, never written to disk), and nobody types at a console.
 - **Both consoles:** Before Step 1.4, `<test-admin>` is signed in at `<test-host>`'s console, and a user is signed in at `<viewer-machine>`'s console, both `Active` and unlocked. Nobody else uses either console during the test (the helper types and clicks there).
 - **Restarts:** Steps 3.5 and 4.7 restart `<test-host>` (three restarts in all). The remote shell to `<test-host>` must come back by itself after a restart (for example the OpenSSH server service set to start automatically), and the host service starts with Windows.
 - **Evidence:** Screenshots and picture grids from `<viewer-machine>` are the evidence for what the viewer showed; host logs alone never prove the gate. When a step cannot get that evidence, record **`Not verified`** with the reason, never `PASS`.
@@ -232,7 +231,7 @@ There are three ways a password can be set; only the first two are used in this 
 
 ### Step 1.4 — Stage the Console Helper on Both Machines and the Viewer on `<viewer-machine>`
 
-The helper is `personal/windows-host/docs/h7a-console.ps1` in this repository, pinned here by commit and SHA-256. At every run it checks its own folder and everything in it with the same rule as `Assert-SafeStage` (Step 1.2) and refuses to run otherwise (`refusing to run: ...`), so it goes into the protected staging folder of each machine. Its output lines start with `h7a.<action>`; a line with `error=` means the action did not do what it says. Files it makes go to `%ProgramData%\JerisLinkH7aTest`, which only `SYSTEM` and `Administrators` may change (the console user cannot write any of it); each console run gets its own folder in `runs` with its own access list, removed when the run ends. `-Out <path>` copies a screenshot or grid to your evidence folder.
+The helper is `personal/windows-host/docs/h7a-console.ps1` in this repository, pinned here by commit and SHA-256. At every run it checks its own folder and everything in it with the same rule as `Assert-SafeStage` (Step 1.2) and refuses to run otherwise (`refusing to run: ...`), so it goes into the protected staging folder of each machine. Its output lines start with `h7a.<action>`; a line with `error=` means the action did not do what it says. Files it makes go to `%ProgramData%\JerisLinkH7aTest`, which only `SYSTEM` and `Administrators` may change (the console user cannot write any of it); each console run gets its own folder in `runs` with its own access list, removed when the run ends. `-Out <path>` copies a screenshot or grid to your evidence folder. `gate` reads `host.log` only from the running agent's own `agent.identity` line on (its last one, written after the agent started and naming the agent's session), so lines of an earlier agent never count; `error=no_identity` means that line is not there yet: run `gate` again after a few seconds. Its lines are supporting only: the viewer's picture and `input-log` are the evidence.
 
 Every helper block in this runbook starts by setting `$H` (and `$Ev`, the evidence folder), so each block also works in a new remote shell.
 
@@ -242,8 +241,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/1296bf2fdb4e0cbc76bafa661c583fda1e48996f/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '1bf56cbc5f8bd0e7a9e86fbc26dedbf2c3fa120051476a77ee2d7b76cb195a7a'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8ba04d0a4005225037c8396363a57290002c4bc5/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '1364b11d6d971493953c416e090c8b1d6e21b9e2801c91c1ed63274bfd4234a2'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -255,7 +254,7 @@ Write-Host "helper SHA-256 ok: $got"
 & $H status
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `1296bf2` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `8ba04d0` into the same folder instead, and keep the SHA-256 check.)*
 
 **On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`4cd8b55`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
@@ -265,8 +264,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/1296bf2fdb4e0cbc76bafa661c583fda1e48996f/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = '1bf56cbc5f8bd0e7a9e86fbc26dedbf2c3fa120051476a77ee2d7b76cb195a7a'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/8ba04d0a4005225037c8396363a57290002c4bc5/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '1364b11d6d971493953c416e090c8b1d6e21b9e2801c91c1ed63274bfd4234a2'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -794,49 +793,26 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
 ### Step 3.5 — Sign-In of `<test-user>`, Then `<test-admin>`: Agent Replaced Each Time
 
-Nobody types a password here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It reads the password from `<password-file>` and keeps it only in the LSA secret Windows reads for that sign-in (never printed, never in the registry). Right after the automatic sign-in, a task as `SYSTEM` clears it again: it deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount` and itself, and writes what it read back to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
+Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in, and 5 minutes after the next start of Windows in case the sign-in does not happen), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again). It writes the result to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
 
-1. **`<test-host>`:** once, make `<password-file>` for `<test-admin>` and `<test-user>`: a fresh folder under `%ProgramFiles%` (standard users cannot create anything there, so nobody can make it first or replace it with a link), opened to `SYSTEM` and `Administrators` only and checked **before** any password goes in, and one file per account with its password on the first line. `Read-Host -AsSecureString` keeps the passwords out of the screen and the command history; Section 6 removes the folder.
+*(A shell that cannot answer a prompt passes `-SecurePassword` with a `SecureString` it builds in memory from its own secret store. Never put the password in a file, on a command line, or in a log.)*
 
-```powershell
-# <test-host>
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-$Pw = Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn'
-if (Test-Path -LiteralPath $Pw) { Remove-Item -LiteralPath $Pw -Recurse -Force }
-New-Item -ItemType Directory -Path $Pw | Out-Null
-icacls.exe $Pw /setowner '*S-1-5-32-544' | Out-Null
-icacls.exe $Pw /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-# Stop unless it is a plain folder owned by Administrators that only SYSTEM and Administrators may open
-$acl = Get-Acl -LiteralPath $Pw
-$others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
-    Where-Object { 'S-1-5-18', 'S-1-5-32-544' -notcontains $_.IdentityReference.Value })
-$isLink = [bool]((Get-Item -LiteralPath $Pw -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
-$owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-if ($isLink -or ($owner -ne 'S-1-5-32-544') -or $others.Count) { throw "$Pw is not protected (link=$isLink owner=$owner others=$($others.Count)); stop" }
-"sign-in folder ok: $Pw"
-foreach ($u in '<test-admin>', '<test-user>') {
-    $s = Read-Host -AsSecureString "password of $u"
-    $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
-    try { [IO.File]::WriteAllText((Join-Path $Pw "$u.txt"), [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)) }
-    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
-}
-icacls.exe $Pw
-```
+**How a restart is graded:** by what changes across it: the start of Windows (`boot=` in the first `status` line), the service process (`service_pid=`), and the agent (`agent_pid=` in `gate`, with its own `agent.identity` line in the signed-in account's console session). Record `service.log` across the restart, but do not grade it: at shutdown the service ends its agent with `why=service_stop` (as in Step 3.6). When a user is signed in, Windows may end that user's session first: then the user's agent, and an agent the service starts again before the sign-out is over, exits on its own (`agent.exit pid=<that agent> code=1073807364 kind=crash`, the code Windows gives processes it ends at a sign-out), then the service starts a sign-in-screen agent (`service.session_event type=logoff`, `agent.started ... logon=none`), and that one gets `why=service_stop`; record it as a finding, it is not a FAIL here. After the start the sign-in-screen agent may be replaced when the automatic sign-in happens. A user switch within one start of Windows (`why=session_change`) is the [Hand test] below.
 
-   Expected: `sign-in folder ok: ...`, then `icacls` lists only `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` (full control) on `JerisLinkH7aSignIn` (stop on an error: no password was written). Below, `<password-file>` is `%ProgramFiles%\JerisLinkH7aSignIn\<account>.txt` for the account being signed in. (`autologon` refuses a file anyone else may read or a folder anyone else may change.)
-
-2. **`<test-host>`:** sign `<test-user>` in (restart 1 of 2). From the sign-in screen left by Step 3.4:
+1. **`<test-host>`:** note the start, the service, and the agent, then sign `<test-user>` in (restart 1 of 2). From the sign-in screen left by Step 3.4:
 
 ```powershell
 # <test-host>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-& $H autologon -User '<test-user>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-user>.txt') -Restart
+@(& $H status)[0]
+& $H gate
+& $H autologon -User '<test-user>' -Restart
 ```
 
-   Expected: `h7a.autologon armed user=<test-host>\<test-user> ...`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes.
+   Expected: `h7a.status boot='<Boot0>' service=Running service_pid=<ServicePid0>` and `h7a.gate agent_pid=<AgentPid0> ...` (the sign-in-screen agent of Step 3.4): note the three values. Then the password prompt for `<test-user>`, `h7a.autologon armed user=<test-host>\<test-user> ... password_checked=1`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1 marker=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes. **If it prints `rolled_back=1` instead** (wrong password, the restart could not start, or any other error), nothing stays armed and `<test-host>` does not restart: fix the cause and run the block again.
 
-3. **`<test-host>`:** check the automatic sign-in was cleared, then the new agent, the Send to pipe, and the logs; put the test picture on `<test-user>`'s desktop:
+2. **`<test-host>`:** check the restart and that the automatic sign-in was cleared, then the new agent, the Send to pipe, and the logs; put the test picture on `<test-user>`'s desktop:
 
 ```powershell
 # <test-host>
@@ -847,7 +823,7 @@ $dir = Join-Path $env:ProgramFiles 'JerisLinkHostDev'
 Get-ChildItem (Join-Path $env:ProgramData 'JerisLinkH7aTest\out') -Filter 'autologon-off-*.txt' |
     Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content
 $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-"AutoAdminLogon=$($w.AutoAdminLogon) DefaultPassword_present=$([int][bool]$w.PSObject.Properties['DefaultPassword']) AutoLogonCount_present=$([int][bool]$w.PSObject.Properties['AutoLogonCount'])"
+"AutoAdminLogon=$($w.AutoAdminLogon) DefaultPassword_present=$([int][bool]$w.PSObject.Properties['DefaultPassword']) AutoLogonCount_present=$([int][bool]$w.PSObject.Properties['AutoLogonCount']) record_present=$([int](Test-Path 'HKLM:\SOFTWARE\JerisLinkH7aTest'))"
 & $H prepare
 & $H input-target -Seconds 3600
 & $H gate
@@ -855,20 +831,20 @@ $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlog
 Write-Host "=== <test-user> SID and SendTo pipes ==="
 (Get-LocalUser -Name '<test-user>').SID.Value
 [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*JerisLinkHost.SendTo*' }
-Write-Host '=== service.log since the Step 3.4 marker ==='
+Write-Host '=== service.log since the Step 3.4 marker (record only) ==='
 Get-Content -LiteralPath (Join-Path $dir 'service.log') | Select-Object -Skip <ServiceLogLines>
 ```
 
    Expected:
-   - `status`: `console_user=<test-host>\<test-user> logonui=0`, and `autologon auto_admin_logon=0 ... autologon_count=absent default_password=absent lsa_secret=absent off_task=0`.
-   - The `autologon-off` file: `lsa_clear=deleted auto_admin_logon=0 ... default_password=absent lsa_secret=absent ... console_user=<test-host>\<test-user> by=NT AUTHORITY\SYSTEM`; the registry line `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0`. **If the automatic sign-in is still armed, run `& $H autologon-off` now and record it.**
+   - `status`, first line: `boot=` later than `<Boot0>` and `service_pid=` different from `<ServicePid0>` (`<test-host>` restarted and this is a new service process). Then `console_user=<test-host>\<test-user> logonui=0`, and `autologon auto_admin_logon=0 ... autologon_count=absent default_password=absent lsa_secret=absent off_task=0 marker=0`.
+   - The `autologon-off` file: `h7a.autologon-off why=signed_in console_user=<test-host>\<test-user> by=NT AUTHORITY\SYSTEM at=... cleared=1 lsa_clear=deleted auto_admin_logon=0 ... autologon_count=absent default_password=absent lsa_secret=absent marker=0 off_task=0`; the registry line `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0 record_present=0`. **If the automatic sign-in is still armed, or there is no file, run `& $H autologon-off` now and record it.** (`why=started_without_the_sign_in`, written 5 minutes after the start, means Windows did not sign `<test-user>` in: this step is FAIL.)
    - `prepare`: `console_user=<test-host>\<test-user>`, and the access lists of the root, `out`, `secret`, and `runs` still list only `S-1-5-18` and `S-1-5-32-544`; `files` adds `<test-user>`'s SID with `ReadAndExecute`. No entry for `<test-admin>`'s SID anywhere (`prepare` writes the lists again from scratch and removes `<test-admin>`'s old run folders).
    - `input-target`: `target.ready screen=<W>x<H> session=<UserSession>`.
-   - `gate`: `agent_session=<UserSession>`, `identity='user=S-1-5-18 session=<UserSession> console=<UserSession> winsta=WinSta0 desktop=Default'`, `gate_since_start='none'` (this agent has only seen `<test-user>`'s own desktop). Note `agent_pid` as `<UserAgentPid>`.
+   - `gate`: `agent_pid=` different from `<AgentPid0>`, `agent_session=<UserSession>` (the console session in `status`), `agent_started=` after `boot=`, `identity='user=S-1-5-18 session=<UserSession> console=<UserSession> winsta=WinSta0 desktop=Default'`, and `gate_since_start='none'` (this agent has only seen `<test-user>`'s own desktop). `gate` counts only this agent's own lines, from its `agent.identity` line on; `error=no_identity` means it has not written that line yet: run `gate` again after 30 seconds. Note `agent_pid` as `<UserAgentPid>`.
    - The pipe is `\\.\pipe\JerisLinkHost.SendTo.<test-user SID>.<UserSession>`.
-   - `service.log` (after the restart): the service starts, `agent.started ... logon=none` at the sign-in screen, then `service.session_change ... logon=none->user`, `agent.ended ... why=session_change gone`, and `agent.started pid=<UserAgentPid> session=<UserSession> logon=user`.
+   - `service.log` (record only, not graded): the shutdown (`service.stop_requested by=shutdown`, `agent.ended pid=<AgentPid0> why=service_stop gone`, `service.stopped`), then the start (`service.start`, an `agent.started` line); when the automatic sign-in replaces a sign-in-screen agent, also `service.session_change ... logon=none->user` and `agent.ended ... why=session_change gone`. The last `agent.started` line has `pid=<UserAgentPid> session=<UserSession> logon=user`.
 
-4. **`<viewer-machine>`:** the host restarted, so reconnect, record the picture, and type into `<test-user>`'s test picture:
+3. **`<viewer-machine>`:** the host restarted, so reconnect, record the picture, and type into `<test-user>`'s test picture:
 
 ```powershell
 # <viewer-machine>
@@ -898,14 +874,17 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
    Expected: `grid-diff ... same=1` and `3.5-1-test-user.png` shows the coloured pattern; `input-log` has a `target.text` line containing `h7auser`; `gate` still shows `agent_pid=<UserAgentPid>`, with `stats_at=` recent (supporting only); `auth.ok peer=<viewer's tailnet IP>` for this agent. The picture and the typed text are the evidence that the new agent captures and takes input; no `desktop.gate` line is expected.
 
-5. **`<test-host>`:** sign `<test-admin>` in again (restart 2 of 2), then the same checks:
+4. **`<test-host>`:** note the start, the service, and the agent again, then sign `<test-admin>` in (restart 2 of 2):
 
 ```powershell
 # <test-host>
-& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-admin>.txt') -Restart
+$H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
+@(& $H status)[0]
+& $H gate
+& $H autologon -User '<test-admin>' -Restart
 ```
 
-   After about 2 minutes, connect again and run the block of step 3 with `<test-admin>` in place of `<test-user>` (note `<AdminSession>` and `<AdminAgentPid>`), then step 4 on `<viewer-machine>` with `3.5-2-test-admin` and `h7aadmin` in place of `3.5-1-test-user` and `h7auser`, and the `<test-host>` block after it. Then close the viewer and end the test picture:
+   Expected: `boot='<Boot1>'`, `service_pid=<ServicePid1>`, and `agent_pid=<UserAgentPid>` (note them), then the same `armed`, `auto_admin_logon=1 ...`, and `restart=1` lines as in step 1 for `<test-admin>`. After about 2 minutes, connect again and run the block of step 2 with `<test-admin>` in place of `<test-user>`, comparing with `<Boot1>`, `<ServicePid1>`, and `<UserAgentPid>` (note `<AdminSession>` and `<AdminAgentPid>`), then step 3 on `<viewer-machine>` with `3.5-2-test-admin` and `h7aadmin` in place of `3.5-1-test-user` and `h7auser`, and the `<test-host>` block after it. Then close the viewer and end the test picture:
 
 ```powershell
 # <viewer-machine>
@@ -935,24 +914,25 @@ Get-Content -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkHostDev\host.log
 ```
 
 **What to look for:**
-- Each sign-in: `status` shows the account on the console with `logonui=0`; the `autologon-off` file says `by=NT AUTHORITY\SYSTEM` with `auto_admin_logon=0 default_password=absent lsa_secret=absent`, and the registry line is `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0`.
+- Each restart: `boot=` later and `service_pid=` different from the values noted before it; `gate` shows a new `agent_pid` whose own `agent.identity` line is in the signed-in account's console session, with `gate_since_start='none'`.
+- Each sign-in: `status` shows the account on the console with `logonui=0`; the `autologon-off` file says `why=signed_in ... by=NT AUTHORITY\SYSTEM ... cleared=1` with `auto_admin_logon=0 default_password=absent lsa_secret=absent marker=0 off_task=0`, and the registry line is `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0 record_present=0`.
 - `prepare` after each sign-in: no access entry for the previous console user's SID; the run folders of the previous console user are gone.
-- `service.log` for each sign-in: `logon=none->user`, the sign-in-screen agent ends with `why=session_change gone`, and `agent.started pid=<UserAgentPid|AdminAgentPid> session=<UserSession|AdminSession> logon=user`.
+- `service.log` across each restart (record only, not graded): `by=shutdown` and `why=service_stop gone` for the agent running then (from a signed-in desktop, first `agent.exit ... code=1073807364 kind=crash` and a `logon=none` agent, see above), then the start; the last `agent.started` line is `pid=<UserAgentPid|AdminAgentPid> session=<UserSession|AdminSession> logon=user`.
 - `host.log` for each new agent: `agent.identity ... session=<its session> console=<its session>`, `files.user_context token=session`, `sendto.pipe=on err=0`, and `listening ...`.
-- The pipe carries the signed-in account's SID and session: `<test-user>`'s after step 3, `<test-admin>`'s after step 5, never the other one.
+- The pipe carries the signed-in account's SID and session: `<test-user>`'s after step 2, `<test-admin>`'s after step 4, never the other one.
 - Exactly **1** agent at the end: `Owner = NT AUTHORITY\SYSTEM`, `ParentProcessId` = service PID, `SessionId = <AdminSession>`, owning TCP `38400`.
 - Viewer: `same=1` and the typed text (`h7auser`, then `h7aadmin`) in `input-log` for each new agent.
 
 **PASS / FAIL:**
-- **PASS:** Each sign-in replaces the sign-in-screen agent (`why=session_change gone`) with one new agent as `SYSTEM` in the new user's session with `token=session`, `sendto.pipe=on err=0`, that user's pipe, and a listener on `38400`; the viewer shows the picture and its typing reaches the new user's desktop; each automatic sign-in was cleared again (`AutoAdminLogon=0`, no stored password).
-- **FAIL:** More than one agent runs, a sign-in-screen agent survives, the agent is not in the console session, `host.log` lacks `token=session`, the pipe belongs to another SID or session, or the automatic sign-in stays armed after the sign-in. (If the viewer part of Step 3.4 was `Not verified`, grade only the host part here and say so.)
+- **PASS:** Each restart brings a new start of Windows (`boot=`), a new service process (`service_pid=`), and one new agent (`agent_pid=`) as `SYSTEM` in the new user's session, with its own `agent.identity` line there, `gate_since_start='none'`, `token=session`, `sendto.pipe=on err=0`, that user's pipe, and a listener on `38400`; the viewer shows the picture and its typing reaches the new user's desktop; each automatic sign-in was cleared again by the task (`why=signed_in`, `AutoAdminLogon=0`, no stored password, no record or task left).
+- **FAIL:** `boot=` or `service_pid=` did not change, more than one agent runs, the agent from before the restart survives, the agent is not in the console session or `gate` still shows `error=no_identity` after 30 seconds, `host.log` lacks `token=session`, the pipe belongs to another SID or session, the automatic sign-in stays armed after the sign-in, or the `autologon-off` file says `why=started_without_the_sign_in` (Windows did not sign the account in). (If the viewer part of Step 3.4 was `Not verified`, grade only the host part here and say so.)
 
 **[Hand test] 3.5:** From the sign-in screen left by the [Hand test] in Step 3.4:
 1. Sign in at the console as **`<test-user>`** (standard user). Wait ~10 seconds on `<test-user>`'s desktop.
 2. Switch user without signing `<test-user>` out: **Start -> Account -> `<test-admin>`** (or `Ctrl+Alt+Del` -> **Switch user**) and sign in as **`<test-admin>`**.
-3. Run the last `<test-host>` block of step 5 above (agents and listener) and the pipe lines of step 3, with `query user` added, and read `service.log` since the Step 3.4 marker.
+3. Run the last `<test-host>` block of step 4 above (agents and listener) and the pipe lines of step 2, with `query user` added, and read `service.log` since the Step 3.4 marker.
 
-Expected: when `<test-user>` signed in, `service.session_change ... logon=none->user`, `agent.ended pid=<SignInAgentPid> why=session_change gone`, `agent.started pid=<UserAgentPid> session=<UserSession> logon=user`; when switching to `<test-admin>` (Windows may pass through an intermediate sign-in screen `logon=none`, or go `user->user`), the `<test-user>` agent (or the intermediate one) ends with `why=session_change gone` and `agent.started pid=<AdminAgentPid> session=<AdminSession> logon=user` follows. `host.log` shows `token=session`, `sendto.pipe=on err=0`, and `listening ...` for both users. Exactly one agent runs, in `<test-admin>`'s session, and the pipe carries `<test-admin>`'s SID, not `<test-user>`'s. Same PASS / FAIL rules. *(You may sign `<test-user>` out later; it does not interfere as long as `<test-admin>` owns the console.)*
+Expected: when `<test-user>` signed in, `service.session_change ... logon=none->user`, `agent.ended pid=<SignInAgentPid> why=session_change gone`, `agent.started pid=<UserAgentPid> session=<UserSession> logon=user`; when switching to `<test-admin>` (Windows may pass through an intermediate sign-in screen `logon=none`, or go `user->user`), the `<test-user>` agent (or the intermediate one) ends with `why=session_change gone` and `agent.started pid=<AdminAgentPid> session=<AdminSession> logon=user` follows. `host.log` shows `token=session`, `sendto.pipe=on err=0`, and `listening ...` for both users. Exactly one agent runs, in `<test-admin>`'s session, and the pipe carries `<test-admin>`'s SID, not `<test-user>`'s. Here, within one start of Windows, the `why=session_change gone` lines are graded; otherwise the same PASS / FAIL rules. *(You may sign `<test-user>` out later; it does not interfere as long as `<test-admin>` owns the console.)*
 
 ---
 
@@ -1539,7 +1519,7 @@ Start-Sleep -Seconds 5
 **PASS / FAIL / Not verified:**
 - **PASS:** The UAC settings match, `prompt_open=1`, the viewer screenshots during the prompt show only the last normal-desktop picture (or black), the prompt was still open (`consent=1`) after the viewer's keys and `marker=0` throughout, `host.log` gated the agent (`input_desktop=Winlogon capture=paused input=dropped`, then `input_desktop=Default capture=on input=on`) with no agent restart, and picture and input came back without reconnecting.
 - **FAIL:** A viewer screenshot shows the UAC prompt or the dimmed secure desktop; the prompt closed before `uac-dismiss` or `marker=1`; the `desktop.gate` lines are missing; the agent restarted; or picture or input did not come back once the gate showed `Default`.
-- **Not verified:** A UAC setting differs, `prompt_open=0`, no live viewer connection before the prompt, or screenshots missing. *(If the console does not return to `Default` within 15 s after `uac-dismiss`, record FAIL for recovery and restore the console with a restart: `& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-admin>.txt') -Restart` (Step 3.5); after about 2 minutes check the `autologon-off` read-back as in Step 3.5, run `& $H input-target -Seconds 3600`, reconnect the viewer, and continue.)*
+- **Not verified:** A UAC setting differs, `prompt_open=0`, no live viewer connection before the prompt, or screenshots missing. *(If the console does not return to `Default` within 15 s after `uac-dismiss`, record FAIL for recovery and restore the console with a restart: `& $H autologon -User '<test-admin>' -Restart` (Step 3.5; it asks for `<test-admin>`'s password once); after about 2 minutes check the restart and the `autologon-off` read-back as in Step 3.5 step 2, run `& $H input-target -Seconds 3600`, reconnect the viewer, and continue.)*
 
 **[Hand test] 4.6:** At `<test-host>`'s console, run `Start-Process cmd -Verb RunAs` in an unelevated PowerShell. Watch the viewer for 5–10 s and try the mouse and keys there; then click **No** at the console. Same expectations: the prompt never appears in the viewer, viewer input does nothing to it, and picture and input recover by themselves.
 
@@ -1597,11 +1577,11 @@ Get-Content -LiteralPath $svcLog | Select-Object -Skip <ServiceLogLines>
 & $H input-log
 ```
 
-4. **`<test-host>`:** bring `<test-admin>`'s desktop back. Nobody types the password, so the helper restarts `<test-host>` with one automatic sign-in of `<test-admin>` (Step 3.5; restart 3 of 3). Then check that the automatic sign-in was cleared and put the test picture back:
+4. **`<test-host>`:** bring `<test-admin>`'s desktop back. Nobody types at the locked console, so the helper restarts `<test-host>` with one automatic sign-in of `<test-admin>` (Step 3.5; restart 3 of 3; it asks for `<test-admin>`'s password once). Note `boot=` and `service_pid=` from the first `status` line of step 3 and its `agent_pid` as `<Boot2>`, `<ServicePid2>`, and `<LockAgentPid>`. Then check that the automatic sign-in was cleared and put the test picture back:
 
 ```powershell
 # <test-host>
-& $H autologon -User '<test-admin>' -PasswordFile (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn\<test-admin>.txt') -Restart
+& $H autologon -User '<test-admin>' -Restart
 ```
 
    After about 2 minutes, connect again:
@@ -1614,7 +1594,7 @@ $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
 Get-ChildItem (Join-Path $env:ProgramData 'JerisLinkH7aTest\out') -Filter 'autologon-off-*.txt' |
     Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content
 $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-"AutoAdminLogon=$($w.AutoAdminLogon) DefaultPassword_present=$([int][bool]$w.PSObject.Properties['DefaultPassword']) AutoLogonCount_present=$([int][bool]$w.PSObject.Properties['AutoLogonCount'])"
+"AutoAdminLogon=$($w.AutoAdminLogon) DefaultPassword_present=$([int][bool]$w.PSObject.Properties['DefaultPassword']) AutoLogonCount_present=$([int][bool]$w.PSObject.Properties['AutoLogonCount']) record_present=$([int](Test-Path 'HKLM:\SOFTWARE\JerisLinkH7aTest'))"
 & $H input-target -Seconds 3600
 & $H gate
 ```
@@ -1641,7 +1621,7 @@ Start-Sleep -Seconds 5
 **What to look for:**
 - Step 2: both `grid-diff` lines `same=1` or `after_dark=1`; `4.7-1-locked.png` and `4.7-2-after-input.png` show no lock screen (no clock, user tile, or password box). `viewer-input front=1 events_sent=<n>` with `<n> > 0`.
 - Step 3: `status` still `logonui=1` (still locked); `gate` shows `input_desktop=Winlogon capture=paused input=dropped` with the same `agent_pid`; no `4625` event after `<LastFailedLogon>` (if `h7alock` + `Enter` had reached the password box, Windows would log a failed sign-in); `service.log` shows `service.session_event type=lock session=<S1>` and **no** `agent.ended`; `input-log` has no new line containing `h7alock`.
-- Step 4: `h7a.autologon restart=1 shutdown_exit=0`; after the restart `status` shows `console_user=<test-host>\<test-admin> logonui=0` and `autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0`; the `autologon-off` file says `lsa_clear=deleted ... by=NT AUTHORITY\SYSTEM`; the registry line is `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0`. `gate` shows a **new** agent (`agent_pid` differs; the restart restarted the service and its agent, expected with this method and not graded) in `<test-admin>`'s new session with `gate_since_start='none'`. The unlock without an agent restart is the [Hand test].
+- Step 4: `h7a.autologon restart=1 shutdown_exit=0`; after the restart the first `status` line has `boot=` later than `<Boot2>` and `service_pid=` different from `<ServicePid2>`, then `console_user=<test-host>\<test-admin> logonui=0` and `autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0`; the `autologon-off` file says `why=signed_in ... by=NT AUTHORITY\SYSTEM ... cleared=1 lsa_clear=deleted`; the registry line is `AutoAdminLogon=0 DefaultPassword_present=0 AutoLogonCount_present=0 record_present=0`. `gate` shows a **new** agent (`agent_pid` differs from `<LockAgentPid>`; the restart restarted the service and its agent, expected with this method) whose own `agent.identity` line is in `<test-admin>`'s new session, with `gate_since_start='none'`. The unlock without an agent restart is the [Hand test].
 - Step 5: `grid-diff ... same=1` (the viewer shows the desktop again) and `input-target-stop` prints a `target.text` line containing `h7aback`: the new agent captures and takes input.
 
 **PASS / FAIL / Not verified:**
@@ -1721,7 +1701,7 @@ Keep the console output of every step (the `h7a.*` lines included) with the file
 - **Step 3:**
   - `step3\service.log`: `agent.exit code=78 ... next_ms=30000`, crash backoff `1000`/`2000`/`4000`/reset `1000`, `service.session_change`, `agent.ended why=session_change gone`, `agent.ended why=service_stop gone`, `service.stopped`.
   - `step3\host.log`: `auth.no_password`, `files.user_context token=session` vs `token=none failed=no_user err=1008`, `sendto.pipe=on` vs `off reason=no_user`, `listening`, `desktop.gate input_desktop=Winlogon capture=paused input=dropped` and `auth.ok` for the sign-in-screen agent.
-  - `step3\3.2-password-set.png`; viewer `3.4-1-connected.png`, `3.4-2-signin.png`, `3.4-3-after-input.png`, `3.5-1-test-user.png`, `3.5-2-test-admin.png` with their grids and `grid-diff` lines; the `input-log` lines; the `auditpol` output and the `4625` query (Step 3.4); `helper-out\autologon-off-*.txt` and the registry read-back lines (Steps 3.5 and 4.7).
+  - `step3\3.2-password-set.png`; viewer `3.4-1-connected.png`, `3.4-2-signin.png`, `3.4-3-after-input.png`, `3.5-1-test-user.png`, `3.5-2-test-admin.png` with their grids and `grid-diff` lines; the `input-log` lines; the `auditpol` output and the `4625` query (Step 3.4); `helper-out\autologon-off-*.txt`, the registry read-back lines, and the first `status` line and the `gate` line before and after each restart (Steps 3.5 and 4.7).
   - `eventlog-application.txt` (Step 3.7b exit `1` and Step 3.7d exit `2`, one event per attempt), and the console output of Steps 3.7c and 3.7d.
 - **Step 4:** `service-final.log`, `host-final.log` (including `desktop.gate` lines for Steps 4.6 and 4.7); viewer screenshots `4.1-*` to `4.7-*` with grids and `grid-diff` lines; `input-log`, `clip-get`, `received`, `run exit=`, and `gate` lines; the `4625` query (Step 4.7).
 - **Step 6:** Console output of both machines' clean-up, the uninstall (including `removed the JerisLinkHost event source`), registry removal, and staging folder removal.
@@ -1736,7 +1716,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 - **Date:** YYYY-MM-DD
 - **PR / Commit SHA:** PR #102 (`4cd8b55`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `1296bf2`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `8ba04d0`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `4cd8b55`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
@@ -1756,7 +1736,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 | 3.3 | Bot | Kill agent -> backoff `1/2/4 s`, reset to `1 s` after `60 s` | | |
 | 3.4 | Bot (helper) | Sign-out (`signout`) to the sign-in screen with a live viewer: not shown, not controllable (screenshots, no `4625`), `logon=none`, `token=none`, `sendto.pipe=off`, gate `Winlogon` | | |
 | 3.4H | [Hand test] | Sign-out from the Start menu with a viewer connected | | |
-| 3.5 | Bot (helper) | Automatic sign-in of `<test-user>`, then `<test-admin>` (restarts) -> agent replaced each time, `token=session`, that user's pipe, no old SID in the helper's lists, viewer picture and input, automatic sign-in cleared (`AutoAdminLogon=0`, no stored password) | | |
+| 3.5 | Bot (helper) | Automatic sign-in of `<test-user>`, then `<test-admin>` (restarts) -> new `boot=`, `service_pid=` and `agent_pid=` each time, the agent's own `agent.identity` in that user's session, `token=session`, that user's pipe, no old SID in the helper's lists, viewer picture and input, automatic sign-in cleared (`AutoAdminLogon=0`, no stored password, no record or task) | | |
 | 3.5H | [Hand test] | Typed sign-in (`<test-user>`) & user switch (`<test-admin>`) -> agent replaced | | |
 | 3.6 | Bot | `Stop-Service` -> agent ends immediately, nothing listens | | |
 | 3.7a | Bot | Direct CLI refusals (`--service`, `--agent`) -> exit `64` | | |
@@ -1804,8 +1784,6 @@ Only after Step 5.1 has copied the evidence. On `<test-host>`:
 # <test-host>
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 & (Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1') cleanup -All
-# The password files of Step 3.5
-Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn') -Recurse -Force -ErrorAction SilentlyContinue
 $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 
 # Step 3.7c/3.7d objects, in case those steps stopped half-way (links first, removed as links only)
@@ -1822,7 +1800,7 @@ $null = net.exe localgroup jlh7anobody /delete 2>&1
 [pscustomobject]@{
     HelperTasks      = @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue).Count
     HelperRootExists = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'JerisLinkH7aTest'))
-    SignInFilesExist = (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'JerisLinkH7aSignIn'))
+    AutologonRecord  = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\JerisLinkH7aTest')
     AutoAdminLogon   = $w.AutoAdminLogon
     DefaultPassword  = [bool]$w.PSObject.Properties['DefaultPassword']
     TestObjects      = (@(Get-ChildItem -LiteralPath $env:ProgramFiles -Force -Filter 'JerisLinkHostTest*').Name -join ', ')
@@ -1847,13 +1825,13 @@ Remove-Item -LiteralPath $VStage -Recurse -Force
 ```
 
 **What to look for:**
-- `h7a.cleanup password_stored=0 runs=0 root=0` and `h7a.cleanup autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and any automatic sign-in are gone).
-- `<test-host>`: `HelperTasks : 0`, `HelperRootExists : False`, `SignInFilesExist : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
+- `h7a.cleanup password_stored=0 runs=0 root=0` and `h7a.cleanup autologon auto_admin_logon=0 ... default_password=absent lsa_secret=absent off_task=0 marker=0` on both machines (the stored test password, the run folders, `%ProgramData%\JerisLinkH7aTest`, and any automatic sign-in are gone).
+- `<test-host>`: `HelperTasks : 0`, `HelperRootExists : False`, `AutologonRecord : False`, `AutoAdminLogon : 0`, `DefaultPassword : False`, `TestObjects` empty, `TestGroupExists : False`.
 - `<viewer-machine>`: `HelperTasks : 0`, `HelperRootExists : False`, `ViewerStageExists : False`, `Udp38402InUse : False`.
 
 **PASS / FAIL:**
 - **PASS:** All values as above on both machines.
-- **FAIL:** A helper task, the helper folder, the password files, an armed automatic sign-in (`AutoAdminLogon : 1` or a stored password), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
+- **FAIL:** A helper task, the helper folder, an armed automatic sign-in or its record (`AutoAdminLogon : 1`, a stored password, or `AutologonRecord : True`), a `JerisLinkHostTest*` object, the `jlh7anobody` group, the viewer staging folder, or a viewer process is left.
 
 ---
 
