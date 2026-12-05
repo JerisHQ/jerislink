@@ -29,6 +29,11 @@
   runs, run folders of another console user and finished runs are removed, and
   the folders' access lists are written again from scratch, so no entry for an
   earlier console user stays. -Out copies a result to your own path.
+  make-file's test files go to "%ProgramData%\JerisLinkH7aFiles" instead:
+  SYSTEM and Administrators may change it, the console user may only read it.
+  It is outside "JerisLinkH7aTest" because the host reads a file to send with
+  the console user's own unelevated rights, and those must be able to open
+  every folder from the drive down to the file.
 
   Every action prints "h7a.<action> key=value ..." lines. A line with
   "error=" means the action did not do what it says; the runbook says what to
@@ -41,8 +46,8 @@
     stage-check                 check this script's folder and everything in it (the staged builds
                                 too): no links, and nobody but SYSTEM, Administrators and
                                 TrustedInstaller may change any of it. Every action checks this first
-    prepare                     make %ProgramData%\JerisLinkH7aTest for the console user and print
-                                the access lists of its folders
+    prepare                     make %ProgramData%\JerisLinkH7aTest and JerisLinkH7aFiles for the
+                                console user and print the access lists of their folders
     password-store [-SecurePassword s]
                                 keep the throwaway test password (DPAPI, this machine only;
                                 never printed). Without -SecurePassword it asks once (not
@@ -60,8 +65,8 @@
                                 run a program in the console session (working folder: the run's
                                 folder), return its exit code; after -TimeoutSec (default 60) it is
                                 ended with what it started (error=timeout)
-    make-file -Name n           a small test file the console user may read (prints its path and
-                                SHA-256)
+    make-file -Name n           a small test file the console user may read, in
+                                %ProgramData%\JerisLinkH7aFiles (prints its path and SHA-256)
     received -Name n [-Delete]  a file JerisLink received for the console user (Downloads\JerisLink):
                                 size, owner, SHA-256; -Delete removes it afterwards
     signout                     sign the console user out: ExitWindowsEx(EWX_LOGOFF), called in that
@@ -107,8 +112,9 @@
                                 autologon-off or cleanup (no_task_to_retry=1)
     cleanup [-All]              stop and remove the H7aConsole-* tasks and the run folders, the
                                 viewer this helper started (its saved address put back), the test
-                                files and the stored password; clear an automatic sign-in this
-                                helper armed (task or marker left), as autologon-off. -All also
+                                files (%ProgramData%\JerisLinkH7aFiles, files=0 once gone) and the
+                                stored password; clear an automatic sign-in this helper armed
+                                (task or marker left), as autologon-off. -All also
                                 removes %ProgramData%\JerisLinkH7aTest (copy "out" first). When
                                 that automatic sign-in is not cleared (its task or marker left):
                                 armed_autologon_left=1 and exit code 1; then keep this script's
@@ -121,7 +127,8 @@
                                 console session), type the stored password into both boxes,
                                 press the set button, screenshot, close the window
     input-target -Seconds n     full-screen test picture with a text box that logs clicks and
-                                typing; input-log prints the log so far, input-target-stop ends it
+                                typing (target.ready ... front=1: it is in front, input reaches
+                                it); input-log prints the log so far, input-target-stop ends it
                                 and prints the log (saved in out\target-<time>-input-target.log)
     uac                         ask for elevation from the console user's own desktop: a UAC
                                 prompt on the secure desktop. Approval would write
@@ -200,7 +207,7 @@ $Root = Join-Path $env:ProgramData 'JerisLinkH7aTest'
 $OutDir = Join-Path $Root 'out'
 $SecretDir = Join-Path $Root 'secret'
 $RunsDir = Join-Path $Root 'runs'
-$FilesDir = Join-Path $Root 'files'
+$FilesDir = Join-Path $env:ProgramData 'JerisLinkH7aFiles'
 $SecretFile = Join-Path $SecretDir 'test-password.bin'
 $SavedAddr = Join-Path $Root 'viewer-saved-address.txt'
 $SavedRx = '^(present=0|present=1 value=[0-9A-Za-z.:\-]*)$'
@@ -492,18 +499,39 @@ function Initialize-RootDir {
     return $true
 }
 
+# make-file's folder, for the console user to read only. It is not in $Root: the host reads a
+# file to send with the console user's unelevated rights, which cannot open $Root (SYSTEM and
+# Administrators only), and every folder from the drive down must open for them. Every user
+# may make folders in %ProgramData%, so one of this name that is a link or a file, or owned by
+# anyone but SYSTEM or Administrators, stops the helper until it is deleted. Links and folders
+# inside are removed (never followed); the access list is written again from scratch.
+function Initialize-FilesDir([string]$UserSid) {
+    if (Test-Path -LiteralPath $FilesDir) {
+        $i = Get-Item -LiteralPath $FilesDir -Force
+        if ((Test-Link $i) -or -not $i.PSIsContainer) { throw "$FilesDir is a link or a file; delete it, then run prepare again" }
+        $owner = (Get-Acl -LiteralPath $FilesDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($AdminSids -notcontains $owner) { throw "$FilesDir exists and is owned by $owner; delete it, then run prepare again" }
+        foreach ($c in @(Get-ChildItem -LiteralPath $FilesDir -Force)) {
+            if ($c.PSIsContainer -or (Test-Link $c)) { Remove-Tree $c.FullName }
+        }
+    } else {
+        New-Item -ItemType Directory -Path $FilesDir | Out-Null
+    }
+    Set-DirAcl $FilesDir $UserSid 'ReadAndExecute'
+}
+
 # The helper's folders for the current console user. Links and folders that do not belong
 # are removed first (never followed); then every access list is written again from scratch.
 function Initialize-Root {
     $c = Get-ConsoleUser
     $sid = Get-Sid $c.User
     [void](Initialize-RootDir)
-    foreach ($d in $OutDir, $SecretDir, $RunsDir, $FilesDir) {
+    foreach ($d in $OutDir, $SecretDir, $RunsDir) {
         $i = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
         if ($i -and ((Test-Link $i) -or -not $i.PSIsContainer)) { Remove-Tree $d }
     }
-    # Left by earlier versions of this helper.
-    foreach ($n in 'viewer', 'disconnected-session.txt', 'uac-result.txt') { Remove-Tree (Join-Path $Root $n) }
+    # Left by earlier versions of this helper ("files": make-file's folder was here).
+    foreach ($n in 'viewer', 'disconnected-session.txt', 'uac-result.txt', 'files') { Remove-Tree (Join-Path $Root $n) }
     foreach ($d in $OutDir, $SecretDir) {
         if (-not (Test-Path -LiteralPath $d)) { continue }
         foreach ($i in @(Get-ChildItem -LiteralPath $d -Force)) {
@@ -528,8 +556,7 @@ function Initialize-Root {
         }
     }
     # make-file's folder, made here too so that prepare lists the same five folders every time.
-    if (-not (Test-Path -LiteralPath $FilesDir)) { New-Item -ItemType Directory -Path $FilesDir | Out-Null }
-    Set-DirAcl $FilesDir $sid 'ReadAndExecute'
+    Initialize-FilesDir $sid
     Clear-StaleRuns $sid
     return [pscustomobject]@{ User = $c.User; Sid = $sid; Session = $c.Id }
 }
@@ -1166,7 +1193,9 @@ function Invoke-Inner($d) {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $t = New-Object System.Windows.Forms.Timer; $t.Interval = 500
             $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or -not [IO.File]::Exists($keep)) { $t.Stop(); $f.Close() } })
-            $f.Add_Shown({ $t.Start(); $f.Activate(); TL "target.ready screen=$($scr.Width)x$($scr.Height) session=$((Get-Process -Id $PID).SessionId)" })
+            # front=1: the picture took the foreground, so input the viewer sends goes to it. A
+            # window Windows keeps above it (a first sign-in's privacy settings page, say) gives 0.
+            $f.Add_Shown({ $t.Start(); $f.Activate(); TL "target.ready screen=$($scr.Width)x$($scr.Height) session=$((Get-Process -Id $PID).SessionId) front=$([int][H7aUi]::Front($f.Handle))" })
             [System.Windows.Forms.Application]::Run($f)
             TL 'target.end'
             Say 'h7a.input-target ended'
@@ -1303,10 +1332,10 @@ function Invoke-Inner($d) {
                 $n += [H7aUi]::Button($true); Start-Sleep -Milliseconds 300
             }
             foreach ($ch in ([string]$d.text).ToCharArray()) {
-                $vk = if ($ch -ge 'a' -and $ch -le 'z') { [int][char]::ToUpper($ch) } elseif ($ch -ge '0' -and $ch -le '9') { [int]$ch } elseif ($ch -eq '-') { 0xBD } else { 0 }
-                if (-not $vk) { continue }
-                $n += [H7aUi]::Key([uint16]$vk, $false); Start-Sleep -Milliseconds 40
-                $n += [H7aUi]::Key([uint16]$vk, $true); Start-Sleep -Milliseconds 60
+                $code = if ($ch -ge 'a' -and $ch -le 'z') { [int][char]::ToUpper($ch) } elseif ($ch -ge '0' -and $ch -le '9') { [int]$ch } elseif ($ch -eq '-') { 0xBD } else { 0 }
+                if (-not $code) { continue }
+                $n += [H7aUi]::Key([uint16]$code, $false); Start-Sleep -Milliseconds 40
+                $n += [H7aUi]::Key([uint16]$code, $true); Start-Sleep -Milliseconds 60
             }
             foreach ($k in @($d.keys)) {
                 if (-not $k) { continue }
@@ -1540,8 +1569,7 @@ switch ($Action) {
         $u = Initialize-Root
         $n = if ($Name) { $Name } else { 'h7a-test-{0}.txt' -f (Get-Date -Format 'HHmmss') }
         if ($n -match '[\\/:*?"<>|]' -or $n -match '^\.+$') { throw "-Name must be a plain file name" }
-        if (-not (Test-Path -LiteralPath $FilesDir)) { New-Item -ItemType Directory -Path $FilesDir | Out-Null }
-        Set-DirAcl $FilesDir $u.Sid 'ReadAndExecute'
+        # Initialize-Root made $FilesDir (owner and access list checked, links removed).
         $f = Join-Path $FilesDir $n
         Remove-Tree $f
         [IO.File]::WriteAllText($f, "JerisLink H7a test file $n $(Get-Date -Format s)`r`n")
@@ -1883,9 +1911,10 @@ switch ($Action) {
         if (Test-Path -LiteralPath $SavedAddr) { try { Restore-ViewerAddress 'h7a.cleanup' } catch { Say "h7a.cleanup error='$($_.Exception.Message)' address_not_restored" } }
         # Not the automatic sign-in task: it is removed above, and only once that is cleared.
         foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -ne $AutoOffTask })) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
-        foreach ($d in $RunsDir, $FilesDir, $SecretFile) { Remove-Tree $d }
+        # (Join-Path $Root 'files'): make-file's folder in earlier versions of this helper.
+        foreach ($d in $RunsDir, $FilesDir, (Join-Path $Root 'files'), $SecretFile) { Remove-Tree $d }
         if ($All) { Remove-Tree $Root }
-        Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) runs=$([int](Test-Path -LiteralPath $RunsDir)) root=$([int](Test-Path -LiteralPath $Root))"
+        Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) runs=$([int](Test-Path -LiteralPath $RunsDir)) root=$([int](Test-Path -LiteralPath $Root)) files=$([int](Test-Path -LiteralPath $FilesDir))"
         Say "h7a.cleanup autologon $(Get-AutologonState)"
         # Not cleared while its task or marker is left (Undo-Autologon keeps both until it reads back
         # cleared): exit 1, and this script's folder must stay, since the task runs this script.
