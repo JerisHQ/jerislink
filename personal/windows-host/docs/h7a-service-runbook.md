@@ -241,8 +241,8 @@ Every helper block in this runbook starts by setting `$H` (and `$Ev`, the eviden
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/e1403fb922e2fb25f1343c9d2860d37412ac8b19/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = 'dae0f6ccaaf1768bdbef96e41290ca6d1eeffb515cf841d100b40533bc11322a'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/531307fa8642d279f2b22ae049634d5844c31680/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '13a926685799185c883a51f0fa519ea477fd7235ce558b32edf4721a60abf8f3'
 
 Invoke-WebRequest -UseBasicParsing -Uri $HelperUrl -OutFile $H
 $got = (Get-FileHash -LiteralPath $H -Algorithm SHA256).Hash
@@ -254,7 +254,7 @@ Write-Host "helper SHA-256 ok: $got"
 & $H status
 ```
 
-*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `e1403fb` into the same folder instead, and keep the SHA-256 check.)*
+*(No internet on the machine: copy `h7a-console.ps1` from a checkout of commit `531307f` into the same folder instead, and keep the SHA-256 check.)*
 
 **On `<viewer-machine>`:** download the `jerislink-windows-unsigned` artifact of the `windows` workflow run for the same PR `#102` head (`4cd8b55`), then make a fresh protected staging folder, put the helper and the viewer in it, and record the viewer's SHA-256. First paste the `function Assert-SafeStage { ... }` part of the Step 1.2 block into this shell: the block below stops if it is missing, and runs it on the empty folder, before unpacking and after unpacking, like Step 1.2.
 
@@ -264,8 +264,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ZipDownload = Join-Path $env:USERPROFILE 'Downloads\jerislink-windows-unsigned.zip'   # where you saved the artifact
 $VStage = Join-Path $env:ProgramFiles 'JerisLinkViewerStage'
 $H = Join-Path $VStage 'h7a-console.ps1'
-$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/e1403fb922e2fb25f1343c9d2860d37412ac8b19/personal/windows-host/docs/h7a-console.ps1'
-$HelperSha = 'dae0f6ccaaf1768bdbef96e41290ca6d1eeffb515cf841d100b40533bc11322a'
+$HelperUrl = 'https://raw.githubusercontent.com/JerisHQ/jerislink/531307fa8642d279f2b22ae049634d5844c31680/personal/windows-host/docs/h7a-console.ps1'
+$HelperSha = '13a926685799185c883a51f0fa519ea477fd7235ce558b32edf4721a60abf8f3'
 if (-not (Get-Command Assert-SafeStage -ErrorAction SilentlyContinue)) { throw 'paste the Assert-SafeStage function from Step 1.2 first' }
 
 # A fresh folder under %ProgramFiles%: only SYSTEM, Administrators and TrustedInstaller may write
@@ -793,7 +793,7 @@ Get-Content -LiteralPath (Join-Path $dir 'host.log') | Select-Object -Skip <Host
 
 ### Step 3.5 — Sign-In of `<test-user>`, Then `<test-admin>`: Agent Replaced Each Time
 
-Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in; 5 minutes after the next start of Windows in case the sign-in does not happen; and at the `until=` time, 10 minutes after arming, in case Windows has not restarted by then because the restart was cancelled with `shutdown /a` or never started), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again; `autologon-off` then prints `error=not_cleared` and exits with code 1). It writes the result to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
+Nobody types at a console here: the helper's `autologon` arms **one** automatic sign-in of an account and restarts `<test-host>` (Windows signs an account in automatically only at a start, not after a sign-out, see References). It asks once for that account's password in the remote shell (`Read-Host -AsSecureString`: not shown, kept in memory only, never written to a file, the command history, or a log) and first tries it with a test sign-in: a wrong password changes nothing. Then, in this order, it records what it arms (`HKLM\SOFTWARE\JerisLinkH7aTest`, value `AutologonArmed`), registers the task that clears it again (as `SYSTEM`: at that account's sign-in; 5 minutes after the next start of Windows in case the sign-in does not happen; and at the `until=` time, 10 minutes after arming, in case Windows has not restarted by then because the restart was cancelled with `shutdown /a` or never started, then every minute until it reads back cleared, so a start Task Scheduler skipped while an earlier run was still waiting, or a clear that failed, is tried again), and only then keeps the password in the LSA secret Windows reads for that sign-in (never printed, never in the registry) and sets `AutoAdminLogon=1`. If any step fails, the restart included, or the command is interrupted, it clears all of it again before it ends (`h7a.autologon rolled_back=1 cleared=1 ...`). The task deletes the stored password, sets `AutoAdminLogon` back to `0`, removes `AutoLogonCount`, and reads that back; only when it reads back cleared does it remove the record and then itself (otherwise both stay, and the next start or `autologon-off` tries again; `autologon-off` then prints `error=not_cleared` and exits with code 1). It writes the result to `out\autologon-off-<time>.txt`. The service starts with Windows (`Automatic`), and `service.log` and `host.log` are appended to, so the markers from Step 3.4 stay valid. Each sign-in takes about 2 minutes; this step restarts `<test-host>` twice.
 
 *(A shell that cannot answer a prompt passes `-SecurePassword` with a `SecureString` it builds in memory from its own secret store. Never put the password in a file, on a command line, or in a log.)*
 
@@ -810,7 +810,7 @@ $H = Join-Path $env:ProgramFiles 'JerisLinkHostStage\h7a-console.ps1'
 & $H autologon -User '<test-user>' -Restart
 ```
 
-   Expected: `h7a.status boot='<Boot0>' service=Running service_pid=<ServicePid0>` and `h7a.gate agent_pid=<AgentPid0> ...` (the sign-in-screen agent of Step 3.4): note the three values. Then the password prompt for `<test-user>`, `h7a.autologon armed user=<test-host>\<test-user> boot=... until=<time> ... password_checked=1 clear_by='<time>'`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1 marker=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes. **If it prints `rolled_back=1` instead** (wrong password, the restart could not start, or any other error), nothing stays armed and `<test-host>` does not restart: fix the cause and run the block again. **If the restart does not happen** (cancelled with `shutdown /a`, or the remote shell still answers after 2 minutes), do not arm again: run `& $H autologon-off`, which must end with exit code 0 and `cleared=1`. If it prints `error=not_cleared` (exit code 1), the task clears it at the `until=` time in this start (`why=no_restart_by_until`); after that time `& $H autologon-check` must print `h7a.autologon-check cleared=1`. If it still does not, stop the run and go to the stop condition of Step 6.1.
+   Expected: `h7a.status boot='<Boot0>' service=Running service_pid=<ServicePid0>` and `h7a.gate agent_pid=<AgentPid0> ...` (the sign-in-screen agent of Step 3.4): note the three values. Then the password prompt for `<test-user>`, `h7a.autologon armed user=<test-host>\<test-user> boot=... until=<time> ... password_checked=1 clear_by='<time>' retry_every=PT1M`, `h7a.autologon auto_admin_logon=1 ... autologon_count=1 default_password=absent lsa_secret=present off_task=1 marker=1`, and `h7a.autologon restart=1 shutdown_exit=0 in_seconds=10`. The remote shell drops with the restart; connect again after about 2 minutes. **If it prints `rolled_back=1` instead** (wrong password, the restart could not start, or any other error), nothing stays armed and `<test-host>` does not restart: fix the cause and run the block again. **If the restart does not happen** (cancelled with `shutdown /a`, or the remote shell still answers after 2 minutes), do not arm again: run `& $H autologon-off`, which must end with exit code 0 and `cleared=1`. If it prints `error=not_cleared` (exit code 1), the task clears it at the `until=` time in this start (`why=no_restart_by_until`) and tries again every minute until it reads back cleared; a minute after that time `& $H autologon-check` must print `h7a.autologon-check cleared=1`. If it still does not, stop the run and go to the stop condition of Step 6.1.
 
 2. **`<test-host>`:** check the restart and that the automatic sign-in was cleared, then the new agent, the Send to pipe, and the logs; put the test picture on `<test-user>`'s desktop:
 
@@ -1716,7 +1716,7 @@ Copy and fill out this table when reporting test results. **Runner** is `Bot` (e
 - **Date:** YYYY-MM-DD
 - **PR / Commit SHA:** PR #102 (`4cd8b55`)
 - **`JerisLinkHost.exe` SHA-256:** `<sha256>`
-- **Console helper:** `h7a-console.ps1` from `e1403fb`, SHA-256 `<sha256>`
+- **Console helper:** `h7a-console.ps1` from `531307f`, SHA-256 `<sha256>`
 - **Test host OS / build:** Windows 10/11 x64, Build `<build>` (VM / physical: `<type>`, GPU/display: `<gpu-or-headless>`)
 - **Accounts tested:** `<test-admin>` (non-built-in local admin), `<test-user>` (standard user)
 - **Viewer build:** `jerislink-windows-unsigned` from the `windows` workflow run `<run-id>` of `4cd8b55`, `Jerislink.exe` SHA-256 `<sha256>`, on `<viewer-machine>` (Windows build `<build>`)
