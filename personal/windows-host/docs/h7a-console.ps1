@@ -31,6 +31,9 @@
   earlier console user stays. -Out copies a result to your own path.
   make-file's test files go to "%ProgramData%\JerisLinkH7aFiles" instead:
   SYSTEM and Administrators may change it, the console user may only read it.
+  It is made with that access list in one step; one that is there already is
+  reused or removed only when it is no link, is owned by SYSTEM or
+  Administrators, has a protected access list and nobody else may change it.
   It is outside "JerisLinkH7aTest" because the host reads a file to send with
   the console user's own unelevated rights, and those must be able to open
   every folder from the drive down to the file.
@@ -276,6 +279,28 @@ public static class H7aWts {
 }
 '@ }
 
+# A folder made with its access list in the same call (CreateDirectoryW with a security
+# descriptor), so that it never has the one it would inherit from %ProgramData% first.
+if (-not ('H7aDir' -as [type])) { Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class H7aDir {
+    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Length; public IntPtr Descriptor; public int Inherit; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateDirectoryW(string path, ref SecurityAttributes sa);
+    // 0, or the Win32 error (183: something of that name is there already; nothing is changed then).
+    public static int Create(string path, byte[] descriptor) {
+        GCHandle h = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            SecurityAttributes sa = new SecurityAttributes();
+            sa.Length = Marshal.SizeOf(typeof(SecurityAttributes));
+            sa.Descriptor = h.AddrOfPinnedObject();
+            sa.Inherit = 0;
+            return CreateDirectoryW(path, ref sa) ? 0 : Marshal.GetLastWin32Error();
+        } finally { h.Free(); }
+    }
+}
+'@ }
+
 function Say([string]$line) { Write-Output $line }
 
 function Get-Sessions {
@@ -333,8 +358,14 @@ function Get-StageProblem([string]$Dir) {
         if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$p is a link (reparse point)" }
         if (Split-Path -Parent $p) { $bad = Get-PathProblem $p; if ($bad) { return $bad } }
     }
+    return Get-TreeProblem $full
+}
+# A folder and everything in it (counted in $script:StageItems): every folder and file passes
+# Get-PathProblem, so nobody but SYSTEM, Administrators and TrustedInstaller can change any of
+# it, and nothing in it can turn into a link while it is read or removed.
+function Get-TreeProblem([string]$Dir) {
     $todo = New-Object 'Collections.Generic.Queue[string]'
-    $todo.Enqueue($full); $script:StageItems = 0
+    $todo.Enqueue([IO.Path]::GetFullPath($Dir)); $script:StageItems = 0
     while ($todo.Count) {
         $x = $todo.Dequeue(); $script:StageItems++
         $bad = Get-PathProblem $x
@@ -390,7 +421,7 @@ function Remove-Tree([string]$Path) {
 
 # A folder's whole access list, written from scratch (nothing inherited, no other entries):
 # owner Administrators, full control for SYSTEM and Administrators, and optionally one user.
-function Set-DirAcl([string]$Path, [string]$UserSid = '', [string]$UserRights = 'Modify') {
+function New-DirSecurity([string]$UserSid = '', [string]$UserRights = 'Modify') {
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]$SidAdmins)
@@ -402,7 +433,73 @@ function Set-DirAcl([string]$Path, [string]$UserSid = '', [string]$UserRights = 
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
             [Security.Principal.SecurityIdentifier]$s[0], [Security.AccessControl.FileSystemRights]$s[1], $inh, $none, 'Allow')))
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    return $acl
+}
+function Set-DirAcl([string]$Path, [string]$UserSid = '', [string]$UserRights = 'Modify') {
+    Set-Acl -LiteralPath $Path -AclObject (New-DirSecurity $UserSid $UserRights)
+}
+
+# Makes the folder $Path with that access list in one step: it never has the access list of
+# %ProgramData% (where every user may add files and folders), not even for a moment. $true: made
+# now; $false: something of that name was there already, and nothing was changed.
+function New-ProtectedDir([string]$Path, [string]$UserSid = '', [string]$UserRights = 'Modify') {
+    [byte[]]$sd = (New-DirSecurity $UserSid $UserRights).GetSecurityDescriptorBinaryForm()
+    $err = [H7aDir]::Create($Path, $sd)
+    if ($err -eq 0) { return $true }
+    if ($err -eq 183) { return $false }
+    throw "could not make $Path (Win32 error $err)"
+}
+
+# A folder of this helper in %ProgramData%, as the helper leaves it: a folder and no link, owner
+# SYSTEM, Administrators or TrustedInstaller, its access list protected (nothing inherited from
+# %ProgramData%), and no entry that lets anyone else add, change or delete anything in it
+# (Get-PathProblem). $null, or what is wrong. Only then may the helper reuse it, look inside or
+# remove what is in it: a folder of that name made by anyone else, or one another user may still
+# change, is left alone.
+function Get-ManagedDirProblem([string]$Path) {
+    $bad = Get-PathProblem $Path
+    if ($bad) { return $bad }
+    if (-not (Get-Item -LiteralPath $Path -Force).PSIsContainer) { return "$Path is a file" }
+    $acl = Get-Acl -LiteralPath $Path
+    if (-not $acl.AreAccessRulesProtected) { return "$Path takes entries from its parent folder (access list not protected)" }
+    foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($a.IsInherited) { return "$Path has an inherited entry for $($a.IdentityReference.Value)" }
+    }
+    return $null
+}
+
+# Empties a folder Get-ManagedDirProblem passed, never following a link: a link is removed
+# itself; a folder only when it and everything in it pass Get-TreeProblem (else this throws and
+# leaves it); a file is removed, and with -KeepFiles only when someone else owns it or may
+# change it, or it has another name (hard link). Removing a file removes only that name.
+function Clear-ManagedDir([string]$Dir, [switch]$KeepFiles) {
+    foreach ($c in @(Get-ChildItem -LiteralPath $Dir -Force)) {
+        if (Test-Link $c) {
+            if ($c.PSIsContainer) { [IO.Directory]::Delete($c.FullName, $false) } else { [IO.File]::Delete($c.FullName) }
+        } elseif ($c.PSIsContainer) {
+            $bad = Get-TreeProblem $c.FullName
+            if ($bad) { throw "$bad; delete $($c.FullName) by hand" }
+            Remove-Tree $c.FullName
+        } elseif (-not $KeepFiles -or (Get-PathProblem $c.FullName) -or ($c.PSObject.Properties['LinkType'] -and $c.LinkType)) {
+            Remove-Tree $c.FullName
+        }
+    }
+}
+
+# Removes a folder of this helper in %ProgramData% (cleanup): a link or a file of that name is
+# removed itself, never what a link points to; a folder only when Get-ManagedDirProblem passes,
+# emptied by Clear-ManagedDir. '' when it is gone, else why it was left.
+function Remove-ManagedDir([string]$Path) {
+    $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $i) { return '' }
+    if ((Test-Link $i) -or -not $i.PSIsContainer) { Remove-Tree $Path; return '' }
+    $bad = Get-ManagedDirProblem $Path
+    if ($bad) { return $bad }
+    try {
+        Clear-ManagedDir $Path
+        [IO.Directory]::Delete($Path, $false)
+    } catch { return $_.Exception.Message }
+    return ''
 }
 
 function Get-AclText([string]$Path) {
@@ -486,38 +583,34 @@ function Clear-StaleRuns([string]$Sid) {
     }
 }
 
+# The helper's own folder: made with its access list in one step, or one that passes
+# Get-ManagedDirProblem (made by this helper and nobody else may change it) before anything in
+# it is read or removed.
 function Initialize-RootDir {
-    if (Test-Path -LiteralPath $Root) {
-        $i = Get-Item -LiteralPath $Root -Force
-        if ((Test-Link $i) -or -not $i.PSIsContainer) { throw "$Root is a link or a file; delete it, then run prepare again" }
-        $owner = (Get-Acl -LiteralPath $Root).GetOwner([Security.Principal.SecurityIdentifier]).Value
-        if ($AdminSids -notcontains $owner) { throw "$Root exists and is owned by $owner; delete it, then run prepare again" }
-        return $false
-    }
-    New-Item -ItemType Directory -Path $Root | Out-Null
-    Set-DirAcl $Root
-    return $true
+    if (New-ProtectedDir $Root) { return $true }
+    $bad = Get-ManagedDirProblem $Root
+    if ($bad) { throw "$bad; delete $Root, then run prepare again" }
+    return $false
 }
 
 # make-file's folder, for the console user to read only. It is not in $Root: the host reads a
 # file to send with the console user's unelevated rights, which cannot open $Root (SYSTEM and
 # Administrators only), and every folder from the drive down must open for them. Every user
-# may make folders in %ProgramData%, so one of this name that is a link or a file, or owned by
-# anyone but SYSTEM or Administrators, stops the helper until it is deleted. Links and folders
-# inside are removed (never followed); the access list is written again from scratch.
+# may make folders in %ProgramData%, so the folder is made with its access list in one step
+# (New-ProtectedDir). One that is there already is reused only when it passes
+# Get-ManagedDirProblem (no link, owner SYSTEM or Administrators, protected access list, nobody
+# else may change it), checked before anything in it is read or removed; otherwise the helper
+# stops until it is deleted. Inside, links and other folders are removed (never followed), and
+# files someone else could change; then the access list is written again for this console user.
 function Initialize-FilesDir([string]$UserSid) {
-    if (Test-Path -LiteralPath $FilesDir) {
-        $i = Get-Item -LiteralPath $FilesDir -Force
-        if ((Test-Link $i) -or -not $i.PSIsContainer) { throw "$FilesDir is a link or a file; delete it, then run prepare again" }
-        $owner = (Get-Acl -LiteralPath $FilesDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
-        if ($AdminSids -notcontains $owner) { throw "$FilesDir exists and is owned by $owner; delete it, then run prepare again" }
-        foreach ($c in @(Get-ChildItem -LiteralPath $FilesDir -Force)) {
-            if ($c.PSIsContainer -or (Test-Link $c)) { Remove-Tree $c.FullName }
-        }
-    } else {
-        New-Item -ItemType Directory -Path $FilesDir | Out-Null
+    if (-not (New-ProtectedDir $FilesDir $UserSid 'ReadAndExecute')) {
+        $bad = Get-ManagedDirProblem $FilesDir
+        if ($bad) { throw "$bad; delete it, then run prepare again" }
+        Clear-ManagedDir $FilesDir -KeepFiles
+        Set-DirAcl $FilesDir $UserSid 'ReadAndExecute'
     }
-    Set-DirAcl $FilesDir $UserSid 'ReadAndExecute'
+    $bad = Get-ManagedDirProblem $FilesDir
+    if ($bad) { throw "$bad; delete it, then run prepare again" }
 }
 
 # The helper's folders for the current console user. Links and folders that do not belong
@@ -1912,7 +2005,11 @@ switch ($Action) {
         # Not the automatic sign-in task: it is removed above, and only once that is cleared.
         foreach ($t in @(Get-ScheduledTask -TaskName 'H7aConsole-*' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -ne $AutoOffTask })) { Remove-Task $t.TaskName; Say "h7a.cleanup removed_task=$($t.TaskName)" }
         # (Join-Path $Root 'files'): make-file's folder in earlier versions of this helper.
-        foreach ($d in $RunsDir, $FilesDir, (Join-Path $Root 'files'), $SecretFile) { Remove-Tree $d }
+        foreach ($d in $RunsDir, (Join-Path $Root 'files'), $SecretFile) { Remove-Tree $d }
+        # make-file's folder is in %ProgramData%, where every user may make folders: removed only
+        # when this helper made it and nobody else may change it (a link of that name: the link).
+        $filesBad = Remove-ManagedDir $FilesDir
+        if ($filesBad) { Say "h7a.cleanup files_left=1 error='$filesBad' (left as it is: record it, then delete it by hand)" }
         if ($All) { Remove-Tree $Root }
         Say "h7a.cleanup password_stored=$([int](Test-Path -LiteralPath $SecretFile)) runs=$([int](Test-Path -LiteralPath $RunsDir)) root=$([int](Test-Path -LiteralPath $Root)) files=$([int](Test-Path -LiteralPath $FilesDir))"
         Say "h7a.cleanup autologon $(Get-AutologonState)"
