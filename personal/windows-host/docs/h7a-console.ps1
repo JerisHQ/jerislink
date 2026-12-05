@@ -88,7 +88,8 @@
                                 (otherwise error=not_cleared and exit code 1, and both stay so it
                                 is tried again). Each run writes out\autologon-off-<time>.txt and
                                 keeps only the newest 10; a record it cannot write does not keep
-                                the task (error=record_not_written)
+                                the task (error=record_not_written). When the oldest cannot be
+                                removed it writes none and still clears (record_rotation_failed)
     autologon-check             read it back, change nothing: cleared=1 (exit code 0) only when
                                 no password is stored (LSA secret or registry value),
                                 AutoAdminLogon is not 1, and the task and the marker are gone;
@@ -208,6 +209,9 @@ $AutoOffRetryMinutes = 1
 # Each autologon-off run writes its result to its own out\autologon-off-<time>.txt; only the newest
 # this many are kept, so a clear that keeps failing, tried again every minute, cannot fill the disk.
 $AutoOffRecordsKept = 10
+# Set by New-AutologonRecord when it could not make room under $AutoOffRecordsKept: no result file is
+# written then (error=record_rotation_failed); the clear and the task removal go on all the same.
+$script:AutoOffRecordFull = $false
 # Set before anything else of an automatic sign-in, removed last: what this helper armed.
 $MarkerKey = 'HKLM:\SOFTWARE\JerisLinkH7aTest'
 $MarkerName = 'AutologonArmed'
@@ -736,20 +740,37 @@ function Clear-Autologon {
 # only, and a failed write must not stop the clear or keep the task (which would run every minute).
 function Write-AutologonRecord([string]$Record, [string]$Line) {
     if (-not $Record) { return $true }
+    if ($script:AutoOffRecordFull) { return $false }
     try { [IO.File]::WriteAllText($Record, $Line); return $true } catch { return $false }
+}
+
+# Why a result line has no record file: no room (the oldest could not be removed) or a failed write.
+function Get-AutologonRecordError { if ($script:AutoOffRecordFull) { 'record_rotation_failed' } else { 'record_not_written' } }
+
+# Call it as @(Get-AutologonRecordFiles): a function's output is unrolled, so with 0 or 1 files it is
+# not an array, and .Count on that fails under Set-StrictMode.
+function Get-AutologonRecordFiles {
+    @(Get-ChildItem -LiteralPath $OutDir -Filter 'autologon-off-*.txt' -File -Force -ErrorAction Stop |
+        Where-Object { $_.Name -match '^autologon-off-\d{8}-\d{6}\.txt$' } | Sort-Object Name)
 }
 
 # The record file for this autologon-off run (out\autologon-off-<time>.txt), or $null without out\.
 # The oldest records go first so at most $AutoOffRecordsKept stay with this one: a clear that keeps
-# failing is tried every minute and each try writes one. If that fails, only more files stay.
+# failing is tried every minute and each try writes one. The folder is read again after that, and
+# only when fewer than $AutoOffRecordsKept are left is this run's file written; otherwise (the
+# oldest could not be removed, or the folder cannot be read) $script:AutoOffRecordFull is set and
+# no record is written, so the count never grows past the cap. The clear itself does not depend on it.
 function New-AutologonRecord {
     if (-not (Test-Path -LiteralPath $OutDir)) { return $null }
+    $script:AutoOffRecordFull = $true
     try {
-        $old = @(Get-ChildItem -LiteralPath $OutDir -Filter 'autologon-off-*.txt' -File -Force |
-            Where-Object { $_.Name -match '^autologon-off-\d{8}-\d{6}\.txt$' } | Sort-Object Name)
+        $old = @(Get-AutologonRecordFiles)
         if ($old.Count -ge $AutoOffRecordsKept) {
-            $old | Select-Object -First ($old.Count - $AutoOffRecordsKept + 1) | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+            foreach ($o in ($old | Select-Object -First ($old.Count - $AutoOffRecordsKept + 1))) {
+                try { Remove-Item -LiteralPath $o.FullName -Force -ErrorAction Stop } catch { }
+            }
         }
+        $script:AutoOffRecordFull = (@(Get-AutologonRecordFiles).Count -ge $AutoOffRecordsKept)
     } catch { }
     return (Join-Path $OutDir ('autologon-off-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
 }
@@ -758,7 +779,8 @@ function New-AutologonRecord {
 # are the marker and then the task removed (the task last: it may be the one running this, and
 # while it and the marker stay, the next start or cleanup tries again). -Record: a file that gets
 # the result line before the task is removed, and again after; when it cannot be written, the line
-# gets error=record_not_written and the task is removed all the same. Returns the result line.
+# gets error=record_not_written (error=record_rotation_failed when there was no room for it) and the
+# task is removed all the same. Returns the result line.
 function Undo-Autologon([string]$Prefix, [string]$Record) {
     $lsa = 'error'
     try { $lsa = Clear-Autologon } catch { $lsa = "error'$($_.Exception.Message)'" }
@@ -766,7 +788,7 @@ function Undo-Autologon([string]$Prefix, [string]$Record) {
     $state = "auto_admin_logon=$($f.auto_admin_logon) default_user=$($f.default_user) autologon_count=$($f.autologon_count) default_password=$($f.default_password) lsa_secret=$($f.lsa_secret)"
     if ($f.lsa_secret -ne 'absent' -or $f.default_password -ne 'absent' -or $f.auto_admin_logon -ne '0' -or $f.autologon_count -ne 'absent') {
         $line = "$Prefix error=not_cleared lsa_clear=$lsa $state off_task=$($f.off_task) marker=$($f.marker) (task and marker kept: run autologon-off again)"
-        if (-not (Write-AutologonRecord $Record $line)) { $line += ' error=record_not_written' }
+        if (-not (Write-AutologonRecord $Record $line)) { $line += " error=$(Get-AutologonRecordError)" }
         return $line
     }
     Remove-Item -Path $MarkerKey -Recurse -Force -ErrorAction SilentlyContinue
@@ -784,7 +806,7 @@ function Undo-Autologon([string]$Prefix, [string]$Record) {
         }
     }
     $line += " off_task=$([int][bool](Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue))"
-    if (-not $written) { $line += ' error=record_not_written' }
+    if (-not $written) { $line += " error=$(Get-AutologonRecordError)" }
     elseif (-not (Write-AutologonRecord $Record $line)) { $line += ' error=record_not_updated' }
     return $line
 }
