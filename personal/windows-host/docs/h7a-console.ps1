@@ -155,7 +155,8 @@
                                 at=<local time just before the call, yyyy-MM-ddTHH:mm:ss.fff>.
                                 With input-target running, its picture stands still from about
                                 0.5 s before the call until about 3 s after it (picture_still=1;
-                                keys reaching it do not change the text then), so the desktop
+                                keys reaching it do not change the text then, but their key down
+                                and key up are still logged), so the desktop
                                 itself does not change then and a frame handed out after the
                                 call can only come from the lock. -Moving: the picture is not
                                 held still (group=moving, picture_still=0)
@@ -180,6 +181,20 @@
                                 the gate must open again (capture=on, input=on). Prints
                                 h7a.lock-check verdict=<PASS|FAIL|NOT_VERIFIED> fail=<..> not_verified=<..>
                                 and the details; changes nothing
+    still-on                    hold the running test picture still, as `lock` does but without
+                                locking: h7a.still-on picture_still=<0|1> (1: the hold is in
+                                place; it lasts until still-off, or until `lock` ends it). Only a
+                                picture started with -Moving logs it (target.still=1)
+    still-off                   end that hold: h7a.still-off removed=<0|1>
+    key-count [-Moving]         the last burst of typing (keys less than 1.5 s apart) in the test
+                                picture's log, against the input Windows took meanwhile (the
+                                host.log stats lines from just before the first key to just after
+                                the last): every key down must have its key up, Windows' input=
+                                must move by key downs plus key ups, and the text must not change
+                                while the picture is held still (-Moving: the picture is not held
+                                still and the text must change). Prints
+                                h7a.key-count verdict=<PASS|FAIL|NOT_VERIFIED> fail=<..> not_verified=<..>
+                                and the counts; changes nothing
     tone -Seconds n             a quiet test tone on the default output
     gate                        the running agent (pid, session, start) and what it wrote to host.log,
                                 counted from its own agent.identity line (the last one, in its
@@ -221,7 +236,8 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet('status', 'stage-check', 'prepare', 'password-store', 'password-forget', 'password-set', 'shot',
         'screen-grid', 'grid-diff', 'clip-set', 'clip-get', 'run', 'make-file', 'signout', 'autologon',
-        'autologon-off', 'autologon-check', 'input-target', 'input-target-stop', 'uac', 'uac-dismiss', 'lock', 'lock-check', 'tone', 'gate',
+        'autologon-off', 'autologon-check', 'input-target', 'input-target-stop', 'uac', 'uac-dismiss', 'lock', 'lock-check',
+        'still-on', 'still-off', 'key-count', 'tone', 'gate',
         'viewer-start', 'viewer-connect', 'viewer-state', 'viewer-shot', 'viewer-grid', 'viewer-input',
         'viewer-stream', 'viewer-stream-stop', 'viewer-stop', 'input-log', 'received', 'cleanup', 'in-session')]
     [string]$Action,
@@ -576,6 +592,25 @@ function Get-RunFile([string]$Path) {
     if (-not $i -or $i.PSIsContainer -or (Test-Link $i)) { return $null }
     if ($i.PSObject.Properties['LinkType'] -and $i.LinkType) { return $null }
     return $i
+}
+
+# The test picture (input-target) stands still while input-target.still is in its run folder:
+# made new (CreateNew: never through a name that is already there), only in a run folder that is
+# no link and only while the picture runs (its .keep file), and removed as a file. 1: the hold is
+# in place (made now, or already there); 0: no picture to hold.
+function Set-PictureStill {
+    $trun = Join-Path $RunsDir 'target'
+    $sf = Join-Path $trun 'input-target.still'
+    $ti = Get-Item -LiteralPath $trun -Force -ErrorAction SilentlyContinue
+    if (-not ($ti -and $ti.PSIsContainer -and -not (Test-Link $ti) -and (Get-RunFile (Join-Path $trun 'input-target.keep')))) { return 0 }
+    if (Get-RunFile $sf) { return 1 }
+    try { ([IO.File]::Open($sf, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)).Dispose(); return 1 } catch { return 0 }
+}
+
+function Clear-PictureStill {
+    $g = Get-RunFile (Join-Path (Join-Path $RunsDir 'target') 'input-target.still')
+    if ($g) { [IO.File]::Delete($g.FullName); return 1 }
+    return 0
 }
 
 function Remove-Task([string]$TaskName) {
@@ -1334,8 +1369,8 @@ function Invoke-Inner($d) {
             # While `lock` (run elevated) keeps input-target.still in this run's folder, the block
             # stands still where it is (target.still=1 in the log, target.still=0 when it moves
             # again), the text box's blinking caret is hidden (a blink is a change, and a frame,
-            # too) and a key does not change the text: around the lock call the desktop itself
-            # does not change.
+            # too) and a key does not change the text (its key down and key up are still logged):
+            # around the lock call the desktop itself does not change.
             $stillFile = Join-Path $d.run 'input-target.still'
             $st = @{ still = $false; bx = -10000 }
             $f.Add_Paint({ param($s, $e)
@@ -1364,11 +1399,15 @@ function Invoke-Inner($d) {
             $tb.Add_TextChanged({ TL "target.text value='$(TV)'" })
             $tb.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Return') { TL "target.enter value='$(TV)'" } })
             # Every key that reaches the picture (the form sees it before the text box: KeyPreview):
-            # target.key down|up vk=<n>. Step 4.7R counts them against the input Windows took. While
-            # the picture is held still the key goes no further (no new text, so no frame from it).
+            # target.key down|up vk=<n>. Step 4.7R counts them against the input Windows took, and
+            # key-count (Step 4.7K) checks on the machine that both sides match. Neither handler marks
+            # the key handled or suppressed, so each key down should be followed by its key up in
+            # the log (key-count checks that too). While the picture is held still only the key's character is dropped (the text
+            # box's KeyPress, WM_CHAR): no new text, so no frame from it.
             $f.KeyPreview = $true
-            $f.Add_KeyDown({ param($s, $e) TL "target.key down vk=$([int]$e.KeyCode)"; if ($st.still) { $e.SuppressKeyPress = $true } })
+            $f.Add_KeyDown({ param($s, $e) TL "target.key down vk=$([int]$e.KeyCode)" })
             $f.Add_KeyUp({ param($s, $e) TL "target.key up vk=$([int]$e.KeyCode)" })
+            $tb.Add_KeyPress({ param($s, $e) if ($st.still) { $e.Handled = $true } })
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $t = New-Object System.Windows.Forms.Timer; $t.Interval = 500
             $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or -not [IO.File]::Exists($keep)) { $t.Stop(); $mt.Stop(); $f.Close() } })
@@ -1675,6 +1714,20 @@ function Get-Gate {
     Format-Gate $lines $agents
 }
 
+# The test picture's key lines (objects with dir 'down'|'up' and vk), in order: key downs, key ups,
+# key downs still without their key up at the end (upMissing) and key ups without a key down
+# before them (upOnly), per key (vk).
+function Get-KeyPairs([object[]]$List) {
+    $pend = @{}; $downs = 0; $ups = 0; $upOnly = 0
+    foreach ($k in @($List)) {
+        if ($null -eq $k) { continue }
+        if ($k.dir -eq 'down') { $downs++; if ($pend.ContainsKey($k.vk)) { $pend[$k.vk]++ } else { $pend[$k.vk] = 1 } }
+        else { $ups++; if ($pend.ContainsKey($k.vk) -and $pend[$k.vk] -gt 0) { $pend[$k.vk]-- } else { $upOnly++ } }
+    }
+    $missing = 0; foreach ($v in $pend.Values) { $missing += $v }
+    [pscustomobject]@{ downs = $downs; ups = $ups; upMissing = $missing; upOnly = $upOnly }
+}
+
 # One lock, judged from the logs (Steps 4.7R and 4.7RH): lock-check. $HostFrom and $SvcFrom are
 # the lines host.log and service.log had before the lock (the marker `lock` prints); $CallText is
 # the at= time `lock` printed (the lock call), or '' for a lock made at the console (Win+L): then it
@@ -1699,7 +1752,8 @@ function Get-Gate {
 #    gate gives: another error means SendInput was called, so the gate let the input through); for
 #    a lock call, more input taken by Windows than keys that reached the picture, from the last
 #    stats line before the viewer's typing to the last stats line of the run (input that went
-#    somewhere else: to the lock screen); for a lock at the console, input= moving from the last
+#    somewhere else: to the lock screen), by more than the key downs without their key up in the
+#    picture's log (Get-KeyPairs); for a lock at the console, input= moving from the last
 #    stats line before the marker. After an unlock: no capture=on line before the next lock once 5
 #    stats lines came after the unlock, or a capture=on line whose input= is not on.
 #  NOT_VERIFIED (whatever else passed): no marker, no lock event, no agent.identity line before the
@@ -1712,7 +1766,11 @@ function Get-Gate {
 #    call while the picture was not held still. Group moving: the picture held still. A lock call:
 #    no key reaching the picture in the 2 s before the call, no quiet stats line before the typing,
 #    nothing tried in the first stats interval after the gate closed, pointer input or a click in
-#    the counted window (input= counts them, the picture's keys do not). A lock at the console: no
+#    the counted window (input= counts them, the picture's keys do not), more input taken than keys
+#    that reached the picture but by no more than the key downs without their key up
+#    (key_up_not_logged: a key up that went to the lock screen and a key up whose line is missing
+#    from the picture's log look the same; the picture logs every key up, and Step 4.7K checks
+#    that on the machine). A lock at the console: no
 #    unlock, or the gate not seen opening after it yet (fewer than 5 stats lines after the unlock).
 function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFrom, [int]$SvcFrom, [string]$CallText, [string[]]$TargetLines = @(), [string]$Group = 'still') {
     if (-not $HostLines) { $HostLines = @() }
@@ -1963,6 +2021,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     # last quiet stats line before that typing to the last stats line of the run must have reached
     # the picture.
     $typingFrom = $null; $typingTo = $null; $taken = 'n/a'; $seen = 'n/a'; $keysBefore = 'n/a'; $keysToClose = 'n/a'; $ptr = 'n/a'; $clk = 'n/a'
+    $pDowns = 'n/a'; $pUps = 'n/a'; $upMissing = 'n/a'
     if ($mode -eq 'call') {
         $kc = @($keys | Where-Object { $_.t -le $callAt })
         $keysBefore = @($kc | Where-Object { $_.t -ge $callAt.AddSeconds(-2) }).Count
@@ -1981,12 +2040,19 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
                 if ($null -eq $i0 -or $null -eq $i1) { & $Once $nv 'no_input_counters' }
                 else {
                     $taken = $i1 - $i0
-                    $seen = @($keys | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
+                    $inWin = @($keys | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) })
+                    $seen = $inWin.Count
+                    $kp = Get-KeyPairs $inWin
+                    $pDowns = $kp.downs; $pUps = $kp.ups; $upMissing = $kp.upMissing
                     $ptr = 0
                     foreach ($k in 'pointer_udp', 'pointer_sync') { $x = & $Num $statLast.m $k; $y = & $Num $sa.m $k; if ($null -ne $x -and $null -ne $y) { $ptr += $x - $y } }
                     $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
                     if ($ptr -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
-                    elseif ($taken -gt $seen) { $fail.Add('input_not_in_picture') }
+                    elseif ($taken -gt $seen) {
+                        # Up to one key up per key down without one in the picture's log may be
+                        # missing from it, not from the picture: not judged.
+                        if ($taken - $seen -le $kp.upMissing) { $nv.Add('key_up_not_logged') } else { $fail.Add('input_not_in_picture') }
+                    }
                 }
             }
         }
@@ -2032,9 +2098,108 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         "h7a.lock-check paused_ms=$pausedMs input_desktop=$pDesk why=$pWhy locked=$pLocked lock_screen=$pScreen winlogon=$winlogon default_ms=$defMs default_why=$defWhy default_locked=$defLocked default_lock_screen=$defScreen lock_flag_before_default=$flagBeforeDefault",
         "h7a.lock-check capture_on=$($on.Count) frames_at_pause=$framesAtPause last_frame=$lastFrame last_frame_ms=$lastMs frame_after_call=$frameAfterCall last_frame_vs_lock_ms=$lastVsLockMs total_moved=$moved stats_after_lock=$afterLock fps_not_zero=$fpsNotZero",
         "h7a.lock-check input_sent=$inSent input_fail_delta=$failDelta input_before=$inBefore input_after=$inAfter input_fail_before=$failBefore input_fail_after=$failAfter input_err=$errAfter",
-        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken picture_keys=$seen keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer=$ptr clicks=$clk",
+        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer=$ptr clicks=$clk",
         "h7a.lock-check called_at=$(& $Fmt $callAt) lock_at=$(& $Fmt $lockAt) lock_ms=$(if ($mode -eq 'call') { & $Ms $lockAt $callAt } else { 'n/a' }) end=$(if ($null -ne $endAt) { 'unlock' } else { 'log_end' }) identity_at=$(& $Fmt $id.t) agent_restarted=$restarts fps_before=$fpsBefore backend=$backend picture_still=$still still_ms=$stillMs still_caret=$stillCaret moving_again_ms=$movingAgainMs held_to_close=$heldToClose$extra"
     ) + @($evidence)
+}
+
+# One burst of typing into the test picture, counted on both sides (Step 4.7K): key-count. The
+# burst: the last target.key lines of $TargetLines (input-target.log, "HH:mm:ss.fff target...."
+# lines, on the date of the last host.log line) that come less than 1.5 s apart. Windows' side:
+# input= (each key down and each key up the agent sent) from the last stats line at least 200 ms
+# before the burst's first key (and 200 ms after the key before it) to the first stats line at
+# least 200 ms after its last key. $Group 'still': the picture was held still (still-on) all
+# through the burst; 'moving': it was not. Pure (lines in, lines out). Rules:
+#  FAIL: a key down without its key up (key_up_missing) or a key up without its key down
+#    (key_down_missing) in the picture's log; input= moving by more or less than the picture's key
+#    downs and key ups together (counts_differ); group still: the text changing during the burst
+#    (text_while_still).
+#  NOT_VERIFIED (whatever else passed): no key in the picture's log, no stats line before or after
+#    the burst as above, no input counters, a new agent in between, pointer input or a click in
+#    between (input= counts them), input_fail moving (input refused); group still: no
+#    target.still=1 before the first key, or target.still=0 before the last one; group moving: the
+#    picture held still in the burst, or no text change.
+function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]$Group = 'still') {
+    if (-not $HostLines) { $HostLines = @() }
+    if (-not $TargetLines) { $TargetLines = @() }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $fail = New-Object 'Collections.Generic.List[string]'
+    $nv = New-Object 'Collections.Generic.List[string]'
+    $Head = { "h7a.key-count verdict=$(if ($fail.Count) { 'FAIL' } elseif ($nv.Count) { 'NOT_VERIFIED' } else { 'PASS' }) fail=$(if ($fail.Count) { $fail -join ',' } else { 'none' }) not_verified=$(if ($nv.Count) { $nv -join ',' } else { 'none' }) group=$Group" }
+    if (@('still', 'moving') -notcontains $Group) { $nv.Add('bad_group'); return @(& $Head) }
+    $rows = New-Object 'Collections.Generic.List[object]'
+    for ($i = 0; $i -lt $HostLines.Count; $i++) {
+        $l = [string]$HostLines[$i]; $t = [datetime]::MinValue
+        if ($l.Length -ge 24 -and [datetime]::TryParseExact($l.Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) {
+            $rows.Add([pscustomobject]@{ i = $i; t = $t; l = $l; m = $l.Substring(24) })
+        }
+    }
+    if (-not $rows.Count) { $nv.Add('no_host_lines'); return @(& $Head) }
+    $Kv = { param($line, $k) if ($line -match "(^|\s)$k=(\S+)") { $Matches[2] } else { '?' } }
+    $Num = { param($line, $k) $v = & $Kv $line $k; if ($v -match '^\d+$') { [int64]$v } else { $null } }
+    $Fmt = { param($t) if ($null -eq $t) { 'none' } else { $t.ToString('yyyy-MM-dd HH:mm:ss.fff', $inv) } }
+    $hostEnd = $rows[$rows.Count - 1].t
+    $marks = New-Object 'Collections.Generic.List[object]'
+    $ks = New-Object 'Collections.Generic.List[object]'
+    $clicks = New-Object 'Collections.Generic.List[object]'
+    $texts = New-Object 'Collections.Generic.List[object]'
+    foreach ($l in $TargetLines) {
+        if ([string]$l -notmatch '^(\d\d:\d\d:\d\d\.\d{3}) (target\.\S+)(.*)$') { continue }
+        $tt = $Matches[1]; $what = $Matches[2]; $rest = $Matches[3]; $ts = [TimeSpan]::Zero
+        if (-not [TimeSpan]::TryParseExact($tt, 'hh\:mm\:ss\.fff', $inv, [ref]$ts)) { continue }
+        # On the date of the last host.log line; a time later than an hour after it is the day before.
+        $t = $hostEnd.Date + $ts
+        if ($t -gt $hostEnd.AddHours(1)) { $t = $t.AddDays(-1) }
+        if ($what -match '^target\.still=([01])$') { $marks.Add([pscustomobject]@{ t = $t; v = $Matches[1] }) }
+        elseif ($what -eq 'target.key' -and $rest -match '^ (down|up) vk=(\d+)\s*$') { $ks.Add([pscustomobject]@{ t = $t; dir = $Matches[1]; vk = $Matches[2] }) }
+        elseif ($what -eq 'target.click') { $clicks.Add([pscustomobject]@{ t = $t }) }
+        elseif ($what -eq 'target.text') { $texts.Add([pscustomobject]@{ t = $t }) }
+    }
+    if (-not $ks.Count) { $nv.Add('no_keys'); return @(& $Head) }
+    # Back from the last key while the keys come less than 1.5 s apart.
+    $j = $ks.Count - 1
+    while ($j -gt 0 -and ($ks[$j].t - $ks[$j - 1].t).TotalMilliseconds -lt 1500) { $j-- }
+    $k0 = $ks[$j]; $k1 = $ks[$ks.Count - 1]; $kPrev = if ($j -gt 0) { $ks[$j - 1] } else { $null }
+    $burst = @($ks | Select-Object -Skip $j)
+    $kp = Get-KeyPairs $burst
+    if ($kp.upMissing) { $fail.Add('key_up_missing') }
+    if ($kp.upOnly) { $fail.Add('key_down_missing') }
+    $stats = @($rows | Where-Object { $_.m -match '^stats size=' })
+    $sa = @($stats | Where-Object { $_.t -le $k0.t.AddMilliseconds(-200) -and ($null -eq $kPrev -or $_.t -ge $kPrev.t.AddMilliseconds(200)) }) | Select-Object -Last 1
+    $sb = @($stats | Where-Object { $_.t -ge $k1.t.AddMilliseconds(200) }) | Select-Object -First 1
+    $taken = 'n/a'; $failDelta = 'n/a'; $ptr = 'n/a'; $clk = 'n/a'
+    if (-not $sa) { $nv.Add('no_quiet_stats_before_typing') }
+    if (-not $sb) { $nv.Add('no_stats_after_typing') }
+    if ($sa -and $sb) {
+        if (@($rows | Where-Object { $_.i -gt $sa.i -and $_.i -le $sb.i -and $_.m -match '^agent\.identity ' }).Count) { $nv.Add('agent_restarted') }
+        $i0 = & $Num $sa.m 'input'; $i1 = & $Num $sb.m 'input'; $f0 = & $Num $sa.m 'input_fail'; $f1 = & $Num $sb.m 'input_fail'
+        if ($null -eq $i0 -or $null -eq $i1 -or $null -eq $f0 -or $null -eq $f1) { $nv.Add('no_input_counters') }
+        else {
+            $taken = $i1 - $i0; $failDelta = $f1 - $f0
+            $ptr = 0
+            foreach ($k in 'pointer_udp', 'pointer_sync') { $x = & $Num $sb.m $k; $y = & $Num $sa.m $k; if ($null -ne $x -and $null -ne $y) { $ptr += $x - $y } }
+            $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and $_.t -le $sb.t }).Count
+            if ($ptr -gt 0 -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+            elseif ($failDelta -gt 0) { $nv.Add('input_refused') }
+            elseif ($taken -ne $burst.Count) { $fail.Add('counts_differ') }
+        }
+    }
+    # Held still: the last target.still line at or before the first key says 1, and no
+    # target.still=0 until 200 ms after the last key.
+    $to = $k1.t.AddMilliseconds(200)
+    $m0 = @($marks | Where-Object { $_.t -le $k0.t }) | Select-Object -Last 1
+    $stillAtStart = $null -ne $m0 -and $m0.v -eq '1'
+    $held = [int]($stillAtStart -and -not @($marks | Where-Object { $_.t -gt $k0.t -and $_.t -le $to -and $_.v -eq '0' }).Count)
+    $anyStill = $stillAtStart -or [bool]@($marks | Where-Object { $_.t -gt $k0.t -and $_.t -le $to -and $_.v -eq '1' }).Count
+    $tw = @($texts | Where-Object { $_.t -ge $k0.t -and $_.t -le $to }).Count
+    if ($Group -eq 'still') {
+        if (-not $held) { $nv.Add('burst_not_held_still') }
+        elseif ($tw) { $fail.Add('text_while_still') }
+    } elseif ($anyStill) { $nv.Add('picture_held_still') }
+    elseif (-not $tw) { $nv.Add('no_text') }
+    @(& $Head) + @(
+        "h7a.key-count typing_from=$(& $Fmt $k0.t) typing_to=$(& $Fmt $k1.t) stats_before=$(& $Fmt $(if ($sa) { $sa.t })) stats_after=$(& $Fmt $(if ($sb) { $sb.t })) taken=$taken input_fail_delta=$failDelta picture_keys=$($burst.Count) downs=$($kp.downs) ups=$($kp.ups) up_missing=$($kp.upMissing) up_only=$($kp.upOnly) held_still=$held text_changes=$tw pointer=$ptr clicks=$clk"
+    )
 }
 
 # The newest saved copy of a run's log in out (Remove-Run -Save): the test picture's by default.
@@ -2431,22 +2596,14 @@ switch ($Action) {
         $sn = if (Test-Path -LiteralPath $SvcLog) { @(Get-Content -LiteralPath $SvcLog).Count } else { -1 }
         Say "h7a.lock marker host_log_lines=$hn service_log_lines=$sn"
         # The test picture (input-target) stands still from about 0.5 s before the call until
-        # 3 s after it: input-target.still in its run folder, made new (CreateNew: never through
-        # a name that is already there) in a folder that is no link, and removed as a file.
+        # 3 s after it (Set-PictureStill, Clear-PictureStill).
         # -Moving (Step 4.7R, group moving): the picture is not held still.
         $still = 0
-        $trun = Join-Path $RunsDir 'target'
-        $sf = Join-Path $trun 'input-target.still'
-        $ti = Get-Item -LiteralPath $trun -Force -ErrorAction SilentlyContinue
-        if (-not $Moving -and $ti -and $ti.PSIsContainer -and -not (Test-Link $ti) -and (Get-RunFile (Join-Path $trun 'input-target.keep'))) {
-            if (Get-RunFile $sf) { $still = 1 }
-            else { try { ([IO.File]::Open($sf, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)).Dispose(); $still = 1 } catch { $still = 0 } }
-            if ($still) { Start-Sleep -Milliseconds 500 }
-        }
+        if (-not $Moving) { $still = Set-PictureStill; if ($still) { Start-Sleep -Milliseconds 500 } }
         Say "h7a.lock picture_still=$still group=$(if ($Moving) { 'moving' } else { 'still' })"
         Say (Invoke-InSession -Inner 'lock')
         Start-Sleep -Seconds 3
-        if ($still) { $g = Get-RunFile $sf; if ($g) { [IO.File]::Delete($g.FullName) } }
+        if ($still) { [void](Clear-PictureStill) }
         Show-Console 'h7a.lock now'
         Say (Get-Gate)
     }
@@ -2461,6 +2618,21 @@ switch ($Action) {
         $tl = if ($g) { @(Get-Content -LiteralPath $g.FullName) } else { @() }
         $group = if ($Moving) { 'moving' } else { 'still' }
         foreach ($l in @(Measure-LockRun $hl $sl $HostLogLines $ServiceLogLines $LockCalledAt $tl $group)) { Say $l }
+    }
+    'still-on' {
+        $still = Set-PictureStill
+        if ($still) { Start-Sleep -Milliseconds 500 }
+        Say "h7a.still-on picture_still=$still"
+    }
+    'still-off' { Say "h7a.still-off removed=$(Clear-PictureStill)" }
+    'key-count' {
+        if (-not (Test-Path -LiteralPath $HostLog)) { Say 'h7a.key-count error=no_host_log'; break }
+        $hl = @(Get-Content -LiteralPath $HostLog)
+        $g = Get-RunFile (Join-Path $RunsDir 'target\input-target.log')
+        if (-not $g) { $g = Get-SavedLog }
+        $tl = if ($g) { @(Get-Content -LiteralPath $g.FullName) } else { @() }
+        $group = if ($Moving) { 'moving' } else { 'still' }
+        foreach ($l in @(Measure-KeyCount $hl $tl $group)) { Say $l }
     }
     'viewer-start' {
         if (-not $HostIp) { throw '-HostIp is required' }
