@@ -5,24 +5,47 @@
 // only while the session is unlocked. While another desktop takes the
 // input (the UAC prompt and the sign-in screen: "Winlogon"; a screen
 // saver), or while the session is locked, capture hands out no new picture
-// and no input goes to Windows (host_service.hpp, gateOpen). The lock
-// screen cannot be told by the desktop's name: on Windows 11 it holds
-// "Winlogon" only for a moment after the lock, then the input desktop is
-// "Default" again, showing the lock screen, until the user signs in
-// again. So the session's own lock state is asked as well:
-//   - WTSQuerySessionInformationW(WTSSessionInfoEx) when the gate is turned
-//     on, at every change of the input desktop's name, at every session
-//     event and when the last answer is older than kLockAskMs;
+// and no input goes to Windows. The lock screen cannot be told by the
+// desktop's name: on Windows 11 it holds "Winlogon" only for a moment after
+// the lock, then the input desktop is "Default" again, showing the lock
+// screen, until the user signs in again. So the session's lock state is
+// followed as well.
+//
+// Review of #102 r2: the gate fails closed (host_service.hpp, LockGate,
+// has the rules and host_test drives them):
 //   - WM_WTSSESSION_CHANGE (WTSRegisterSessionNotification, a hidden window
-//     on a thread of its own): WTS_SESSION_LOCK closes the gate at once;
-//     WTS_SESSION_UNLOCK and every other event only make it ask again.
-// A session that cannot be asked counts as locked.
-// Log lines: "desktop.lock start locked=<0|1|unknown>" when the gate is
-// turned on, "desktop.lock events=on" (or "events=off err=<n>"), and
-// "desktop.gate input_desktop=<name> capture=<on|paused> input=<on|dropped>
-// locked=<0|1|unknown>" at each change from what was logged last, starting
-// from the user's own desktop, unlocked: an agent that has only seen that
-// writes no desktop.gate line.
+//     on a thread of its own, registered before the session is first
+//     asked): until it is registered the gate is closed, and if registering
+//     fails or the window's message loop ends it stays closed;
+//   - WTS_SESSION_LOCK holds the gate closed until WTS_SESSION_UNLOCK comes
+//     and the session, asked after that, says it is unlocked: an answer
+//     that is old, or says unlocked while the lock event holds, does not
+//     open it;
+//   - WTSQuerySessionInformationW(WTSSessionInfoEx) is asked after every
+//     event, at every change of the input desktop's name, and when the last
+//     answer is older than kLockAskMs; a session that cannot be asked
+//     counts as locked;
+//   - after any change of the input desktop's name, "Default" has to hold
+//     kDesktopSettleMs before the gate opens again (a lock event that comes
+//     after the lock screen is back on "Default").
+// Capture asks the gate before and after each grab and again as the frame
+// is handed out, and DDA's staging copy is never handed out again once the
+// gate closed after it was made (frame_slot.hpp, gateHandOut and
+// stagedCopyUsable); input asks it before each SendInput (input_win.cpp).
+//
+// Log lines: "desktop.lock events=on" (or "events=off err=<n>", and
+// "events=off ended=1 err=<n>" when the watch ends), then "desktop.lock
+// start locked=<0|1|unknown>"; "desktop.lock event=<n>" for each session
+// event (7 lock, 8 unlock); and "desktop.gate input_desktop=<name>
+// capture=<on|paused> input=<on|dropped> locked=<0|1|unknown> why=<...>
+// capture_total=<n> capture_last=<time|none>" at each change of the input
+// desktop, of why= or of locked=, starting from the user's own desktop,
+// unlocked and open: an agent that has only seen that writes no
+// desktop.gate line. capture_total counts the frames the capture thread
+// handed out since the agent started (also on each stats line), and
+// capture_last is when the last of them was handed out (local time, as the
+// log's own, with a "T"), so the log shows that no frame went out from the
+// moment the gate closed.
 // The host started any other way (not --agent) runs as a user, who cannot
 // open those desktops anyway: the gate stays off and nothing changes.
 
@@ -30,13 +53,17 @@
 #include <wtsapi32.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
+#include "frame_slot.hpp"
 #include "host_service.hpp"
 
 namespace jlh::desktopgate {
@@ -73,14 +100,18 @@ inline service::SessionLock askSessionLock() {
 struct State {
     std::atomic<bool> on{false};
     std::mutex m;
-    std::wstring last = L"Default";
-    service::SessionLock lock = service::SessionLock::unknown;
+    service::LockGate gate;
     // What the last desktop.gate line said (at first: the user's own
-    // desktop, unlocked, so that nothing is logged while that holds).
+    // desktop, unlocked and open, so that nothing is logged while that
+    // holds).
+    std::wstring loggedDesktop = L"Default";
+    service::GateWhy loggedWhy = service::GateWhy::open;
     service::SessionLock loggedLock = service::SessionLock::unlocked;
-    bool asked = false;
-    uint64_t askedAt = 0;
     std::function<void(const std::string&)> log;
+    // Frames the capture thread handed out (handOut), and when the last one
+    // went (FILETIME, UTC; 0: none yet). Counted with the gate off too.
+    std::atomic<uint64_t> frames{0};
+    std::atomic<uint64_t> lastFrameFt{0};
 };
 
 inline State& state() {
@@ -94,19 +125,30 @@ inline std::string ascii(const std::wstring& w) {
     return n;
 }
 
-// With s.m held: the session asked again now.
-inline void askLocked(State& s) {
-    s.lock = askSessionLock();
-    s.asked = true;
-    s.askedAt = GetTickCount64();
+// "2026-01-02T03:04:05.678" in local time, as the log's own clock; "none".
+inline std::string localTime(uint64_t ft) {
+    if (!ft) return "none";
+    FILETIME utc{DWORD(ft & 0xFFFFFFFFu), DWORD(ft >> 32)}, local{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&utc, &local) || !FileTimeToSystemTime(&local, &st)) return "unknown";
+    char b[40];
+    std::snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03d", st.wYear, st.wMonth, st.wDay, st.wHour,
+                  st.wMinute, st.wSecond, st.wMilliseconds);
+    return b;
 }
 
-// WM_WTSSESSION_CHANGE for this session (lock-watch thread).
+// With s.m held: the session asked now, after every event recorded so far.
+inline void askLocked(State& s) { s.gate.answer(askSessionLock(), GetTickCount64()); }
+
+// WM_WTSSESSION_CHANGE for this session (lock-watch thread). A lock event
+// holds the gate closed by itself; after any other event the session is
+// asked again at once.
 inline void onSessionEvent(unsigned long event) {
     State& s = state();
     std::lock_guard<std::mutex> g(s.m);
-    s.lock = service::sessionLockAfter(s.lock, event);
-    if (service::lockAskAgain(event)) askLocked(s);
+    s.gate.event(event);
+    if (event != service::kWtsSessionLock) askLocked(s);
+    if (s.log) s.log("desktop.lock event=" + std::to_string(event));
 }
 
 inline LRESULT CALLBACK lockWatchProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
@@ -118,10 +160,12 @@ inline LRESULT CALLBACK lockWatchProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // A hidden window on a thread of its own gets this session's events for
-// the life of the process. If it cannot, the gate still asks the session
-// (at each desktop change and every kLockAskMs); it says so in the log.
-inline void watchSessionEvents() {
-    std::thread([] {
+// the life of the process. Registered first, then the session is asked:
+// a lock or unlock after the answer comes as an event. `ready` is set once
+// that is done or failed. If it cannot register, or its message loop ends,
+// the gate stays closed (LockGate::eventsOff) and the log says so.
+inline void watchSessionEvents(std::shared_ptr<std::promise<void>> ready) {
+    std::thread([ready] {
         WNDCLASSW wc{};
         wc.lpfnWndProc = lockWatchProc;
         wc.hInstance = GetModuleHandleW(nullptr);
@@ -134,59 +178,146 @@ inline void watchSessionEvents() {
         {
             State& s = state();
             std::lock_guard<std::mutex> g(s.m);
-            if (s.log)
-                s.log(on ? std::string("desktop.lock events=on")
-                         : "desktop.lock events=off err=" + std::to_string(err));
+            if (on) {
+                s.gate.eventsOn();
+                askLocked(s);
+                if (s.log) {
+                    s.log("desktop.lock events=on");
+                    s.log(std::string("desktop.lock start locked=") + service::sessionLockName(s.gate.shown()));
+                }
+            } else {
+                s.gate.eventsOff();
+                if (s.log) s.log("desktop.lock events=off err=" + std::to_string(err));
+            }
         }
+        ready->set_value();
         if (!on) {
             if (w) DestroyWindow(w);
             return;
         }
         MSG m;
-        while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
+        BOOL got;
+        while ((got = GetMessageW(&m, nullptr, 0, 0)) > 0) DispatchMessageW(&m);
+        const DWORD endErr = got < 0 ? GetLastError() : 0;
+        {
+            State& s = state();
+            std::lock_guard<std::mutex> g(s.m);
+            s.gate.eventsOff();
+            if (s.log) s.log("desktop.lock events=off ended=1 err=" + std::to_string(endErr));
+        }
         WTSUnRegisterSessionNotification(w);
         DestroyWindow(w);
     }).detach();
 }
 
-// The agent turns the gate on before it captures or injects; `log` gets one
-// line now (the session's lock state), one when the lock events are on or
-// off, and one at each change of the input desktop or of the lock state
-// seen by open().
+// The agent turns the gate on before it captures or injects. Closed until
+// the lock-watch window is registered and the session was asked; this
+// waits up to 5 s for that (the log says "events=pending" if it took
+// longer: the gate opens once it is done).
 inline void enable(std::function<void(const std::string&)> log) {
     State& s = state();
     {
         std::lock_guard<std::mutex> g(s.m);
         s.log = std::move(log);
-        askLocked(s);
-        if (s.log) s.log(std::string("desktop.lock start locked=") + service::sessionLockName(s.lock));
     }
     s.on.store(true);
-    watchSessionEvents();
+    auto ready = std::make_shared<std::promise<void>>();
+    std::future<void> done = ready->get_future();
+    watchSessionEvents(ready);
+    if (done.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        std::lock_guard<std::mutex> g(s.m);
+        if (s.log) s.log("desktop.lock events=pending");
+    }
 }
 
-// True when capture may hand out a picture and input may go to Windows now:
-// the gate is off, or the session is unlocked and the input desktop is the
-// user's own.
-inline bool open() {
-    State& s = state();
-    if (!s.on.load(std::memory_order_relaxed)) return true;
-    const std::wstring name = inputDesktopName();
-    std::lock_guard<std::mutex> g(s.m);
-    const bool changed = name != s.last;
-    if (service::lockAskDue(changed, s.asked, s.askedAt, GetTickCount64())) askLocked(s);
-    const bool ok = service::gateOpen(s.lock, name);
-    if (changed || s.lock != s.loggedLock) {
-        s.last = name;
-        s.loggedLock = s.lock;
+// With s.m held, the gate on and `name` the input desktop now: asks the
+// session if due, checks the gate and logs a change. `closings` gets the
+// gate's count of closings as of this answer.
+inline bool openLocked(State& s, const std::wstring& name, uint64_t& closings) {
+    const uint64_t now = GetTickCount64();
+    if (s.gate.askDue(name != s.gate.desktop(), now)) askLocked(s);
+    const service::GateWhy why = s.gate.check(name, now);
+    const service::SessionLock shown = s.gate.shown();
+    const bool ok = why == service::GateWhy::open;
+    if (name != s.loggedDesktop || why != s.loggedWhy || shown != s.loggedLock) {
+        s.loggedDesktop = name;
+        s.loggedWhy = why;
+        s.loggedLock = shown;
         if (s.log) {
+            // The count first: countFrame() stores the time before it counts,
+            // so capture_last is never older than the frame counted.
+            const uint64_t frames = s.frames.load();
+            const uint64_t lastFt = s.lastFrameFt.load();
             const std::string n = ascii(name);
             s.log("desktop.gate input_desktop=" + (n.empty() ? std::string("unknown") : n) +
                   (ok ? " capture=on input=on" : " capture=paused input=dropped") +
-                  " locked=" + service::sessionLockName(s.lock));
+                  " locked=" + service::sessionLockName(shown) + " why=" + service::gateWhyName(why) +
+                  " capture_total=" + std::to_string(frames) + " capture_last=" + localTime(lastFt));
         }
     }
+    closings = s.gate.closings();
     return ok;
 }
+
+// True when capture may hand out a picture and input may go to Windows now:
+// the gate is off, or LockGate opens it. `closings` gets the gate's count
+// of closings as of this answer (0 with the gate off).
+inline bool open(uint64_t& closings) {
+    State& s = state();
+    if (!s.on.load(std::memory_order_relaxed)) {
+        closings = 0;
+        return true;
+    }
+    const std::wstring name = inputDesktopName();
+    std::lock_guard<std::mutex> g(s.m);
+    return openLocked(s, name, closings);
+}
+
+inline bool open() {
+    uint64_t closings = 0;
+    return open(closings);
+}
+
+// The gate's count of closings now, without asking anything (0 with the
+// gate off): taken before a grab begins (host_main.cpp).
+inline uint64_t closings() {
+    State& s = state();
+    if (!s.on.load(std::memory_order_relaxed)) return 0;
+    std::lock_guard<std::mutex> g(s.m);
+    return s.gate.closings();
+}
+
+// Counts a frame handed out, and when. The time is stored before the count
+// (open()'s log reads them the other way round).
+inline void countFrame(State& s) {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    s.lastFrameFt.store((uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+    s.frames.fetch_add(1);
+}
+
+// The capture thread is about to hand a frame out (host_main.cpp), from a
+// grab begun when the gate's count of closings was `closingsAtGrab`. True,
+// and the frame counted, when the gate is open now and has not closed since
+// (frame_slot.hpp, gateHandOut); false: drop the frame. The check and the
+// count are made under the gate's lock, so a desktop.gate line that says
+// capture=paused has counted every frame let out before it, and no frame is
+// let out after it until the gate opens again.
+inline bool handOut(uint64_t closingsAtGrab) {
+    State& s = state();
+    if (!s.on.load(std::memory_order_relaxed)) {
+        countFrame(s);
+        return true;
+    }
+    const std::wstring name = inputDesktopName();
+    std::lock_guard<std::mutex> g(s.m);
+    uint64_t closingsNow = 0;
+    const bool openNow = openLocked(s, name, closingsNow);
+    if (!gateHandOut(openNow, closingsAtGrab, closingsNow)) return false;
+    countFrame(s);
+    return true;
+}
+
+inline uint64_t framesOut() { return state().frames.load(); }
 
 }  // namespace jlh::desktopgate

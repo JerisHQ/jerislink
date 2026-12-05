@@ -30,7 +30,10 @@ namespace {
 bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
     // H7a, review of #102 (item 4): nothing goes to a secure desktop (the
     // UAC prompt, the lock or sign-in screen) while the agent's gate is on;
-    // the event counts as one Windows did not take.
+    // the event counts as one Windows did not take. Review of #102 r2: asked
+    // right before each SendInput, and it fails closed (lock event, lock
+    // watch not registered or ended, an answer older than the last event,
+    // the user's desktop back for less than kDesktopSettleMs).
     if (!desktopgate::open()) {
         lastError = ERROR_ACCESS_DENIED;
         return false;

@@ -237,6 +237,10 @@ struct ScreenCapture::Impl {
     bool frameHeld = false;
     bool mapped = false;
     bool staged = false;  // staging holds the frame acquire() last returned 1 for (repeat())
+    // H7a, review of #102 r2: the desktop gate's count of closings when the
+    // staging copy was made (desktop_gate_win.hpp; 0 with the gate off).
+    // repeat() hands the copy out only while the count is the same.
+    uint64_t stagedClosings = 0;
     const uint8_t* mappedBits = nullptr;
     size_t mappedPitch = 0;
     // #99: the output's rotation, the scan-out size and the turned picture
@@ -470,17 +474,39 @@ bool ScreenCapture::open(CaptureMode mode, std::string& error) {
     return true;
 }
 
+// H7a, review of #102 r2: the gate is closed, which is not "no new frame":
+// DDA's staging copy is dropped (it is never handed out again, not even
+// after the gate opens: only a frame acquired after that is), and the
+// caller is told (gated) so that it does not ask repeat() for it.
+static int gateClosed(ID3D11DeviceContext* ctx, ID3D11Texture2D* staging, bool& mapped, bool& staged,
+                      bool& turnedValid, CapturedFrame& out) {
+    if (mapped) {
+        ctx->Unmap(staging, 0);
+        mapped = false;
+    }
+    staged = false;
+    turnedValid = false;
+    out.gated = true;
+    return 0;
+}
+
 int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error) {
     if (!impl_) { error = "capture.not_open"; return -1; }
     Impl& m = *impl_;
+    out.gated = false;
     if (m.backend == CaptureMode::Gdi) {
         // GDI has no change signal: every call is a new frame; the caller paces.
         (void)timeoutMs;
         // H7a, review of #102 (item 4): nothing from a secure desktop (the
         // UAC prompt, the lock or sign-in screen) while the agent's gate is
         // on: no new frame. Asked before the copy and again after it, so a
-        // copy made while the desktop switched is dropped too.
-        if (!desktopgate::open()) return 0;
+        // copy made while the desktop switched is dropped too (review of
+        // #102 r2: also when the gate closed and opened again in between).
+        uint64_t closings = 0;
+        if (!desktopgate::open(closings)) {
+            out.gated = true;
+            return 0;
+        }
         // Auto fell back here after DDA had worked: now and then the caller
         // opens again so DDA is tried first (review of #100).
         if (ddaRecovery_.probeDue(std::chrono::steady_clock::now())) {
@@ -512,7 +538,12 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
                 return -1;
             }
         }
-        if (!desktopgate::open()) return 0;
+        uint64_t closingsAfter = 0;
+        const bool openAfter = desktopgate::open(closingsAfter);
+        if (!gateHandOut(openAfter, closings, closingsAfter)) {
+            out.gated = true;
+            return 0;
+        }
         out.bgra = static_cast<const uint8_t*>(m.bits);
         out.width = m.w;
         out.height = m.h;
@@ -523,19 +554,25 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     }
     if (m.mapped) { m.ctx->Unmap(m.staging, 0); m.mapped = false; }
     if (m.frameHeld) { m.dup->ReleaseFrame(); m.frameHeld = false; }
-    // Every exit below with 0 leaves the staging copy as it was (repeat()).
+    // Every exit below with 0 leaves the staging copy as it was (repeat()),
+    // except a closed gate (gateClosed).
     // H7a, review of #102 (item 4): as for GDI, no frame from a secure
-    // desktop, asked before the acquire and again before the copy.
-    if (!desktopgate::open()) return 0;
+    // desktop, asked before the acquire, again before the copy, and (review
+    // of #102 r2) in repeat() as the frame is handed out; the count of
+    // closings must not move in between.
+    uint64_t closings = 0;
+    if (!desktopgate::open(closings)) return gateClosed(m.ctx, m.staging, m.mapped, m.staged, m.turnedValid, out);
     DXGI_OUTDUPL_FRAME_INFO fi{};
     IDXGIResource* res = nullptr;
     HRESULT h = m.dup->AcquireNextFrame(UINT(timeoutMs), &fi, &res);
     if (h == DXGI_ERROR_WAIT_TIMEOUT) return 0;
     if (FAILED(h)) { error = hr("dda.acquire", h); return -1; }
     m.frameHeld = true;
-    if (!desktopgate::open()) {
+    uint64_t closingsAfter = 0;
+    const bool openAfter = desktopgate::open(closingsAfter);
+    if (!gateHandOut(openAfter, closings, closingsAfter)) {
         release(res);
-        return 0;
+        return gateClosed(m.ctx, m.staging, m.mapped, m.staged, m.turnedValid, out);
     }
     if (fi.LastPresentTime.QuadPart == 0) {  // pointer-only update: no new pixels
         release(res);
@@ -582,6 +619,7 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
     m.ctx->Flush();  // submit the copy now: repeat() polls for it instead of waiting in Map
     release(tex);
     m.staged = true;
+    m.stagedClosings = closings;
     m.turnedValid = false;
     // LastPresentTime is a QueryPerformanceCounter value: when this
     // picture was put on the screen.
@@ -594,6 +632,12 @@ int ScreenCapture::acquire(int timeoutMs, CapturedFrame& out, std::string& error
 int ScreenCapture::repeat(CapturedFrame& out, std::string& error) {
     if (!impl_ || impl_->backend != CaptureMode::Dda || !impl_->staged) return 0;
     Impl& m = *impl_;
+    // H7a, review of #102 r2: the copy goes out only while the gate is open
+    // and has not closed since the copy was made; else it is dropped.
+    uint64_t closings = 0;
+    const bool gateOpenNow = desktopgate::open(closings);
+    if (!stagedCopyUsable(m.staged, m.stagedClosings, gateOpenNow, closings))
+        return gateClosed(m.ctx, m.staging, m.mapped, m.staged, m.turnedValid, out);
     if (!m.mapped) {
         // 2026-11-29 (review of #86): DO_NOT_WAIT, tried again until the
         // copy is done or the capture thread stops, never a blocking Map.

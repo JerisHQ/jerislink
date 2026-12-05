@@ -2468,6 +2468,9 @@ private:
         while (!stop_.stopped()) {
             if (stop_.waitUntil(next)) break;  // at once when behind; ends at stop()
             const uint64_t epoch = slot_.epoch();  // before the grab begins: a session that starts during it drops it
+            // H7a, review of #102 r2: the desktop gate's count of closings
+            // before the grab begins (0 with the gate off).
+            const uint64_t closings = jlh::desktopgate::closings();
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
             // A rotated DDA frame is turned straight into the grab (review of
@@ -2476,8 +2479,9 @@ private:
             int r = cap.acquire(waitMs, f, err);
             // DDA, nothing changed since the last frame, and none put under
             // this epoch (a new session on a still desktop): that frame is
-            // the desktop now.
-            if (r == 0 && dda && repeat.wanted(epoch)) r = cap.repeat(f, err);
+            // the desktop now. Not when the gate closed (review of #102 r2):
+            // that is no picture, not an unchanged one.
+            if (r == 0 && dda && !f.gated && repeat.wanted(epoch)) r = cap.repeat(f, err);
             const auto t1 = Clock::now();
             if (r < 0) {
                 std::lock_guard<std::mutex> l(m_);
@@ -2500,15 +2504,21 @@ private:
                 work.desktop = cap.desktopRect();
                 work.captureUs = f.captureUs;
                 const auto t2 = Clock::now();
-                {
-                    std::lock_guard<std::mutex> l(m_);
-                    ++grabs_;
-                    grabMs_ += msBetween(t0, t1);
-                    copyMs_ += msBetween(t1, t2);
-                    if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
+                // H7a, review of #102 r2: the gate asked once more as the
+                // frame is handed out; closed now, or closed and open again
+                // since the grab began, and the frame is dropped. Counted
+                // (capture_total) under the gate's lock when it goes out.
+                if (jlh::desktopgate::handOut(closings)) {
+                    {
+                        std::lock_guard<std::mutex> l(m_);
+                        ++grabs_;
+                        grabMs_ += msBetween(t0, t1);
+                        copyMs_ += msBetween(t1, t2);
+                        if (keepSamples_) grabSamples_.push_back(msBetween(t0, t1));
+                    }
+                    slot_.put(work, epoch);
+                    repeat.put(epoch);
                 }
-                slot_.put(work, epoch);
-                repeat.put(epoch);
             }
             next += interval_;
             const auto now = Clock::now();
@@ -3096,6 +3106,10 @@ void videoLoop(State& st) {
             // the fields before it read as they did. capture_ms is the BitBlt
             // (GDI) or the acquire, its wait for a new frame included (DDA);
             // copy_ms is the copy out of the DIB section or staging texture.
+            // H7a, review of #102 r2: capture_total, last, is every frame the
+            // capture thread handed out since the host started (as on the
+            // desktop.gate lines), so a frame handed out while the gate is
+            // closed shows as a count that moved.
             const auto c = pipe->takeCounters();
             const uint64_t nCaptured = c.grabs, capDropped = c.dropped;
             const double capMs = c.grabs ? c.grabMs / double(c.grabs) : 0.0;
@@ -3115,7 +3129,7 @@ void videoLoop(State& st) {
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
-                 "capture_to_send_ms_avg=%.1f",
+                 "capture_to_send_ms_avg=%.1f capture_total=%llu",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -3148,7 +3162,8 @@ void videoLoop(State& st) {
                  "threaded", capMs, copyMs, nConverted ? nv12MsSum / double(nConverted) : 0.0,
                  nEncoded ? sendMsSum / double(nEncoded) : 0.0, gapP50, gapP90, gapMax,
                  (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
-                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0);
+                 nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
+                 (unsigned long long)jlh::desktopgate::framesOut());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();

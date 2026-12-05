@@ -166,7 +166,7 @@ S quoteArg(const S& a) {
 // secure desktops ("Winlogon": the UAC prompt, the sign-in screen, the lock
 // screen for a moment). H7a captures and injects only while the user's own
 // desktop ("Default") takes the input and the session is unlocked
-// (gateOpen, below); any other name, or "" (the input desktop could not be
+// (LockGate, below); any other name, or "" (the input desktop could not be
 // opened), means no picture and no input. H7b and H7c decide the secure
 // desktops.
 inline bool normalDesktop(const std::wstring& inputDesktop) {
@@ -199,30 +199,155 @@ inline const char* sessionLockName(SessionLock l) {
     return l == SessionLock::unlocked ? "0" : l == SessionLock::locked ? "1" : "unknown";
 }
 
-// A WM_WTSSESSION_CHANGE (`event`, the WTS_* code) for the agent's own
-// session: WTS_SESSION_LOCK (7) locks at once. Every other event, unlock
-// (8) included, only makes the session be asked again (sessionLockAfter
-// returns `now` and lockAskAgain true): an event never opens the gate by
-// itself.
-inline SessionLock sessionLockAfter(SessionLock now, unsigned long event) {
-    return event == 7 ? SessionLock::locked : now;
-}
-inline bool lockAskAgain(unsigned long event) { return event != 7; }
+// WM_WTSSESSION_CHANGE codes (winuser.h) the gate acts on.
+constexpr unsigned long kWtsSessionLock = 7;    // WTS_SESSION_LOCK
+constexpr unsigned long kWtsSessionUnlock = 8;  // WTS_SESSION_UNLOCK
 
-// How old the last answer may be before the gate asks the session again
-// (also asked at every change of the input desktop's name and at every
-// session event).
+// How old the last answer may be before the gate asks the session again.
 constexpr uint64_t kLockAskMs = 250;
-inline bool lockAskDue(bool desktopChanged, bool asked, uint64_t askedAtMs, uint64_t nowMs) {
-    return desktopChanged || !asked || nowMs - askedAtMs >= kLockAskMs;
+
+// Review of #102 r2 (fail-open on a late lock notice): after any change of
+// the input desktop's name, the user's own desktop has to hold this long
+// before the gate opens again. On Windows 11 the lock shows "Winlogon" for
+// about 0.6 s and then "Default" again, still locked; the lock event came
+// about 0.1 s after the switch on a test host, so a lock event up to about
+// 1.6 s late still finds the gate closed. A UAC prompt that ends gives the
+// picture and input back this much later.
+constexpr uint64_t kDesktopSettleMs = 1000;
+
+// Why the gate is closed (the log's why=), or open.
+enum class GateWhy {
+    open,
+    events_pending,  // the lock-watch window is not registered yet
+    events_off,      // registering failed, or the watch ended: closed for good
+    lock_event,      // WTS_SESSION_LOCK came, and no WTS_SESSION_UNLOCK since
+    not_asked,       // the session was not asked since the last event
+    locked,          // the session says it is locked
+    unknown,         // the session could not be asked or gave no answer
+    desktop,         // another desktop takes the input (UAC prompt, sign-in screen, "")
+    settle,          // the user's own desktop again, less than kDesktopSettleMs ago
+};
+
+inline const char* gateWhyName(GateWhy w) {
+    switch (w) {
+    case GateWhy::open: return "open";
+    case GateWhy::events_pending: return "events_pending";
+    case GateWhy::events_off: return "events_off";
+    case GateWhy::lock_event: return "lock_event";
+    case GateWhy::not_asked: return "not_asked";
+    case GateWhy::locked: return "locked";
+    case GateWhy::unknown: return "unknown";
+    case GateWhy::desktop: return "desktop";
+    case GateWhy::settle: return "settle";
+    }
+    return "unknown";
 }
 
-// The gate (desktop_gate_win.hpp): a picture and input only while the
-// session is known to be unlocked and the user's own desktop takes the
-// input.
-inline bool gateOpen(SessionLock lock, const std::wstring& inputDesktop) {
-    return lock == SessionLock::unlocked && normalDesktop(inputDesktop);
-}
+// The gate's state (desktop_gate_win.hpp keeps one, under its mutex; no
+// Windows calls here, so host_test drives it). Review of #102 r2: it fails
+// closed. It opens only when all of these hold, else check() says why not:
+//   - the lock-watch window gets this session's events (eventsOn); before
+//     that, and for good once registering failed or the watch ended
+//     (eventsOff), it stays closed;
+//   - no WTS_SESSION_LOCK without a WTS_SESSION_UNLOCK after it: a lock
+//     event holds the gate closed whatever the session answers, until an
+//     unlock event comes;
+//   - the session's last answer was asked after the last event and says
+//     unlocked (an answer from before an unlock event does not count, and
+//     neither does one that says locked or could not be had);
+//   - the user's own desktop takes the input, and has for kDesktopSettleMs
+//     when the input desktop changed (a lock event that comes late).
+// Each time the gate goes from open to closed, and at each lock event and
+// eventsOff, closings() counts one: a frame captured before that count
+// moved is never handed out after it (capture.cpp, host_main.cpp).
+class LockGate {
+public:
+    // The lock-watch window is registered: events from now on. The session
+    // has to be asked after this.
+    void eventsOn() {
+        if (events_ == Events::off) return;
+        events_ = Events::on;
+        ++seq_;
+    }
+    // Registering failed or the watch ended.
+    void eventsOff() {
+        if (events_ != Events::off) ++closings_;
+        events_ = Events::off;
+    }
+    // A WM_WTSSESSION_CHANGE for this session (the WTS_* code). Every
+    // event makes the last answer too old to count.
+    void event(unsigned long e) {
+        ++seq_;
+        if (e == kWtsSessionLock) {
+            ++closings_;
+            latched_ = true;
+        } else if (e == kWtsSessionUnlock) {
+            latched_ = false;
+        }
+    }
+    // Ask the session now: never asked, an event since, the input desktop
+    // changed, or the answer is kLockAskMs old.
+    bool askDue(bool desktopChanged, uint64_t nowMs) const {
+        return !asked_ || answerSeq_ != seq_ || desktopChanged || nowMs - askedAtMs_ >= kLockAskMs;
+    }
+    // The session's answer, asked after every event recorded so far (the
+    // caller holds the lock events are recorded under while it asks).
+    void answer(SessionLock l, uint64_t nowMs) {
+        answer_ = l;
+        answerSeq_ = seq_;
+        asked_ = true;
+        askedAtMs_ = nowMs;
+    }
+    // The input desktop now (`name`, "" when it could not be named):
+    // open, or why not.
+    GateWhy check(const std::wstring& name, uint64_t nowMs) {
+        if (name != desktop_) {
+            desktop_ = name;
+            changedAtMs_ = nowMs;
+            settling_ = true;
+        }
+        const GateWhy w = why(nowMs);
+        if (w == GateWhy::open) settling_ = false;
+        if (wasOpen_ && w != GateWhy::open) ++closings_;
+        wasOpen_ = w == GateWhy::open;
+        return w;
+    }
+    // For the log's locked=: 1 while a lock event holds, else the last
+    // answer if it counts, else unknown.
+    SessionLock shown() const {
+        if (latched_) return SessionLock::locked;
+        if (!asked_ || answerSeq_ != seq_) return SessionLock::unknown;
+        return answer_;
+    }
+    uint64_t closings() const { return closings_; }
+    const std::wstring& desktop() const { return desktop_; }
+
+private:
+    GateWhy why(uint64_t nowMs) const {
+        if (events_ == Events::pending) return GateWhy::events_pending;
+        if (events_ == Events::off) return GateWhy::events_off;
+        if (latched_) return GateWhy::lock_event;
+        if (!asked_ || answerSeq_ != seq_) return GateWhy::not_asked;
+        if (answer_ == SessionLock::locked) return GateWhy::locked;
+        if (answer_ != SessionLock::unlocked) return GateWhy::unknown;
+        if (!normalDesktop(desktop_)) return GateWhy::desktop;
+        if (settling_ && nowMs - changedAtMs_ < kDesktopSettleMs) return GateWhy::settle;
+        return GateWhy::open;
+    }
+
+    enum class Events { pending, on, off };
+    Events events_ = Events::pending;
+    bool latched_ = false;
+    uint64_t seq_ = 0, answerSeq_ = 0;
+    bool asked_ = false;
+    uint64_t askedAtMs_ = 0;
+    SessionLock answer_ = SessionLock::unknown;
+    std::wstring desktop_ = L"Default";
+    bool settling_ = false;
+    uint64_t changedAtMs_ = 0;
+    bool wasOpen_ = false;
+    uint64_t closings_ = 0;
+};
 
 // ---- Who may change the exe and the folders above it
 

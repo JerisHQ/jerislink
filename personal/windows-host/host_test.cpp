@@ -5763,8 +5763,10 @@ static void testServiceNormalDesktop() {
 
 // Lock screen on Windows 11: after the lock, the input desktop is
 // "Default" again (it shows the lock screen) while the session stays
-// locked. The gate opens only for an unlocked session on "Default"; a lock
-// event closes it at once, no event opens it (the session is asked again).
+// locked. Review of #102 r2: the gate (LockGate) fails closed. Driven here
+// as desktop_gate_win.hpp drives it: open() asks the session when askDue()
+// says so, then check() with the input desktop's name; a session event
+// goes to event(), and the session is asked again after any but a lock.
 static void testServiceGateLock() {
     using namespace jlh::service;
     CHECK(sessionLockFromFlags(0) == SessionLock::locked);     // WTS_SESSIONSTATE_LOCK
@@ -5774,49 +5776,258 @@ static void testServiceGateLock() {
     CHECK(std::string(sessionLockName(SessionLock::locked)) == "1");
     CHECK(std::string(sessionLockName(SessionLock::unlocked)) == "0");
     CHECK(std::string(sessionLockName(SessionLock::unknown)) == "unknown");
+    CHECK(kWtsSessionLock == 7 && kWtsSessionUnlock == 8);
 
-    CHECK(gateOpen(SessionLock::unlocked, L"Default"));
-    CHECK(gateOpen(SessionLock::unlocked, L"default"));
-    CHECK(!gateOpen(SessionLock::locked, L"Default"));     // the lock screen on "Default"
-    CHECK(!gateOpen(SessionLock::unknown, L"Default"));    // the session could not be asked
-    CHECK(!gateOpen(SessionLock::unlocked, L"Winlogon"));  // UAC prompt, sign-in screen
-    CHECK(!gateOpen(SessionLock::locked, L"Winlogon"));
-    CHECK(!gateOpen(SessionLock::unlocked, L""));
-    CHECK(!gateOpen(SessionLock::unlocked, L"Screen-saver"));
+    CHECK(std::string(gateWhyName(GateWhy::open)) == "open");
+    CHECK(std::string(gateWhyName(GateWhy::events_pending)) == "events_pending");
+    CHECK(std::string(gateWhyName(GateWhy::events_off)) == "events_off");
+    CHECK(std::string(gateWhyName(GateWhy::lock_event)) == "lock_event");
+    CHECK(std::string(gateWhyName(GateWhy::not_asked)) == "not_asked");
+    CHECK(std::string(gateWhyName(GateWhy::locked)) == "locked");
+    CHECK(std::string(gateWhyName(GateWhy::unknown)) == "unknown");
+    CHECK(std::string(gateWhyName(GateWhy::desktop)) == "desktop");
+    CHECK(std::string(gateWhyName(GateWhy::settle)) == "settle");
 
-    // WTS_SESSION_LOCK (7) locks at once and needs no answer; unlock (8)
-    // and the rest leave the state as it was until the session is asked.
-    CHECK(sessionLockAfter(SessionLock::unlocked, 7) == SessionLock::locked);
-    CHECK(sessionLockAfter(SessionLock::unknown, 7) == SessionLock::locked);
-    CHECK(!lockAskAgain(7));
-    CHECK(sessionLockAfter(SessionLock::locked, 8) == SessionLock::locked);
-    CHECK(lockAskAgain(8));
-    for (unsigned long e : {1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 9ul, 10ul, 11ul, 99ul}) {
-        CHECK(sessionLockAfter(SessionLock::locked, e) == SessionLock::locked);
-        CHECK(sessionLockAfter(SessionLock::unlocked, e) == SessionLock::unlocked);
-        CHECK(lockAskAgain(e));
+    // A gate as the agent has it once the lock watch is registered and the
+    // session said unlocked, on the user's own desktop.
+    auto opened = [](LockGate& g, uint64_t now) {
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, now);
+        return g.check(L"Default", now);
+    };
+
+    // The table: only unlocked on "Default" opens it.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        CHECK(g.shown() == SessionLock::unlocked);
+        CHECK(g.closings() == 0);
+        g.answer(SessionLock::locked, 10);  // the lock screen on "Default"
+        CHECK(g.check(L"Default", 10) == GateWhy::locked);
+        g.answer(SessionLock::unknown, 20);  // the session could not be asked
+        CHECK(g.check(L"Default", 20) == GateWhy::unknown);
+        CHECK(g.shown() == SessionLock::unknown);
+        g.answer(SessionLock::unlocked, 30);
+        CHECK(g.check(L"Default", 30) == GateWhy::open);
+        CHECK(g.check(L"Winlogon", 40) == GateWhy::desktop);  // UAC prompt, sign-in screen
+        CHECK(g.check(L"", 50) == GateWhy::desktop);          // could not be named
+        CHECK(g.check(L"Screen-saver", 60) == GateWhy::desktop);
+        CHECK(g.check(L"default", 70) == GateWhy::settle);
+        CHECK(g.check(L"default", 1069) == GateWhy::settle);
+        CHECK(g.check(L"default", 1070) == GateWhy::open);
     }
 
-    // Asked again at a desktop change, when never asked, and when the last
-    // answer is kLockAskMs old.
-    CHECK(lockAskDue(true, true, 1000, 1001));
-    CHECK(lockAskDue(false, false, 0, 0));
-    CHECK(!lockAskDue(false, true, 1000, 1000 + kLockAskMs - 1));
-    CHECK(lockAskDue(false, true, 1000, 1000 + kLockAskMs));
+    // Registering fails (no WM_WTSSESSION_CHANGE): closed before the watch
+    // is registered whatever the session says, and closed for good once it
+    // failed, after an unlock event and an unlocked answer too.
+    {
+        LockGate g;
+        CHECK(g.check(L"Default", 0) == GateWhy::events_pending);
+        g.answer(SessionLock::unlocked, 0);
+        CHECK(g.check(L"Default", 5000) == GateWhy::events_pending);
+        g.eventsOff();
+        CHECK(g.check(L"Default", 5000) == GateWhy::events_off);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, 5100);
+        CHECK(g.check(L"Default", 60000) == GateWhy::events_off);
+        g.eventsOn();  // too late: stays off
+        g.answer(SessionLock::unlocked, 60000);
+        CHECK(g.check(L"Default", 60000) == GateWhy::events_off);
+    }
+    // The watch's message loop ends: closed at once, and the count moves.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c = g.closings();
+        g.eventsOff();
+        CHECK(g.closings() > c);
+        g.answer(SessionLock::unlocked, 100);
+        CHECK(g.check(L"Default", 100) == GateWhy::events_off);
+    }
+    // An answer from before the watch was registered does not count.
+    {
+        LockGate g;
+        g.answer(SessionLock::unlocked, 0);
+        g.eventsOn();
+        CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
+        CHECK(g.shown() == SessionLock::unknown);
+        CHECK(g.askDue(false, 0));
+        g.answer(SessionLock::unlocked, 0);
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+    }
 
-    // The sequence seen on a Windows 11 test host: unlocked on "Default",
-    // locked ("Winlogon" for about 0.6 s), "Default" again while locked,
-    // signed in again.
-    SessionLock l = SessionLock::unlocked;
-    CHECK(gateOpen(l, L"Default"));
-    CHECK(!gateOpen(l, L"Winlogon"));
-    l = sessionLockAfter(l, 7);
-    CHECK(!gateOpen(l, L"Winlogon"));
-    CHECK(!gateOpen(l, L"Default"));
-    l = sessionLockAfter(l, 8);                 // unlock event: still locked until asked
-    CHECK(!gateOpen(l, L"Default"));
-    l = sessionLockFromFlags(1);                // asked: unlocked
-    CHECK(gateOpen(l, L"Default"));
+    // When the session is asked again: never asked, any event since the
+    // answer, a change of the input desktop, an answer kLockAskMs old.
+    {
+        LockGate g;
+        CHECK(g.askDue(false, 0));
+        CHECK(opened(g, 1000) == GateWhy::open);
+        CHECK(!g.askDue(false, 1000));
+        CHECK(!g.askDue(false, 1000 + kLockAskMs - 1));
+        CHECK(g.askDue(false, 1000 + kLockAskMs));
+        CHECK(g.askDue(true, 1001));
+        g.event(5);  // WTS_SESSION_LOGON, any event
+        CHECK(g.askDue(false, 1001));
+    }
+
+    // Notice late, the query behind: the sequence seen on a Windows 11 test
+    // host (locked, "Winlogon" for about 0.6 s, "Default" again while
+    // locked), with the lock event 1.5 s after the switch and the session
+    // still answering "unlocked" all the while.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c0 = g.closings();
+        CHECK(g.askDue(true, 1000));
+        g.answer(SessionLock::unlocked, 1000);  // the query behind
+        CHECK(g.check(L"Winlogon", 1000) == GateWhy::desktop);
+        CHECK(g.closings() == c0 + 1);
+        g.answer(SessionLock::unlocked, 1600);
+        CHECK(g.check(L"Default", 1600) == GateWhy::settle);  // the lock screen, on "Default"
+        g.answer(SessionLock::unlocked, 2000);
+        CHECK(g.check(L"Default", 2000) == GateWhy::settle);
+        CHECK(g.check(L"Default", 2499) == GateWhy::settle);
+        g.event(kWtsSessionLock);  // 2.5 s: the lock event, 1.5 s late
+        CHECK(g.closings() > c0 + 1);
+        CHECK(g.shown() == SessionLock::locked);
+        CHECK(g.check(L"Default", 2500) == GateWhy::lock_event);
+        g.answer(SessionLock::unlocked, 2600);  // still behind: does not open it
+        CHECK(g.check(L"Default", 2600) == GateWhy::lock_event);
+        CHECK(g.check(L"Default", 30000) == GateWhy::lock_event);
+        CHECK(g.shown() == SessionLock::locked);
+        // Signing in: "Winlogon", then "Default"; the unlock event.
+        CHECK(g.check(L"Winlogon", 40000) == GateWhy::lock_event);
+        CHECK(g.check(L"Default", 40500) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        CHECK(g.shown() == SessionLock::unknown);
+        CHECK(g.check(L"Default", 40600) == GateWhy::not_asked);  // the answer before the event
+        g.answer(SessionLock::locked, 40600);  // the query behind the other way
+        CHECK(g.check(L"Default", 40600) == GateWhy::locked);
+        CHECK(g.askDue(false, 40600 + kLockAskMs));
+        g.answer(SessionLock::unlocked, 40850);
+        CHECK(g.check(L"Default", 40850) == GateWhy::settle);  // "Default" only since 40500
+        g.answer(SessionLock::unlocked, 41499);
+        CHECK(g.check(L"Default", 41499) == GateWhy::settle);
+        CHECK(g.check(L"Default", 41500) == GateWhy::open);
+    }
+
+    // A lock event while the gate is open closes it at once, before the
+    // desktop changes and whatever the last answer said; the count moves.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const uint64_t c0 = g.closings();
+        g.event(kWtsSessionLock);
+        CHECK(g.closings() > c0);
+        CHECK(g.check(L"Default", 10) == GateWhy::lock_event);
+        // The session is not asked after a lock event (desktop_gate_win.hpp);
+        // asked anyway and still behind, it changes nothing.
+        g.answer(SessionLock::unlocked, 10);
+        CHECK(g.check(L"Default", 2000) == GateWhy::lock_event);
+    }
+
+    // The query behind across events other than lock and unlock: an answer
+    // from before any event does not count until the session is asked again.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        for (unsigned long e : {1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 9ul, 10ul, 11ul, 99ul}) {
+            g.event(e);
+            CHECK(g.check(L"Default", 0) == GateWhy::not_asked);
+            CHECK(g.shown() == SessionLock::unknown);
+            g.answer(SessionLock::unlocked, 0);
+            CHECK(g.check(L"Default", 0) == GateWhy::open);
+        }
+        // An unlock event with no lock before it does not open anything.
+        g.answer(SessionLock::locked, 100);
+        CHECK(g.check(L"Default", 100) == GateWhy::locked);
+        g.event(kWtsSessionUnlock);
+        CHECK(g.check(L"Default", 100) == GateWhy::not_asked);
+        g.answer(SessionLock::locked, 110);
+        CHECK(g.check(L"Default", 110) == GateWhy::locked);
+    }
+
+    // The count of closings: one at each open-to-closed change, at each
+    // lock event and at eventsOff; never while it stays closed or open.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        CHECK(g.check(L"Default", 10) == GateWhy::open && g.closings() == 0);
+        CHECK(g.check(L"Winlogon", 20) == GateWhy::desktop && g.closings() == 1);
+        CHECK(g.check(L"Winlogon", 30) == GateWhy::desktop && g.closings() == 1);
+        CHECK(g.check(L"Default", 40) == GateWhy::settle && g.closings() == 1);
+        CHECK(g.check(L"Default", 1040) == GateWhy::open && g.closings() == 1);
+        g.event(kWtsSessionLock);
+        CHECK(g.closings() == 2);
+        CHECK(g.check(L"Default", 1050) == GateWhy::lock_event && g.closings() == 3);
+        CHECK(g.check(L"Default", 1060) == GateWhy::lock_event && g.closings() == 3);
+    }
+}
+
+// Review of #102 r2: a frame goes out only while the gate is open and has
+// not closed since its grab began, and DDA's staging copy is never handed
+// out again once the gate closed after it was made. Driven as the capture
+// thread and capture.cpp drive them, with a LockGate in place of the
+// agent's.
+static void testGateHandOut() {
+    using namespace jlh::service;
+    using jlh::gateHandOut;
+    using jlh::stagedCopyUsable;
+    CHECK(gateHandOut(true, 3, 3));
+    CHECK(!gateHandOut(false, 3, 3));
+    CHECK(!gateHandOut(true, 3, 4));
+    CHECK(!stagedCopyUsable(false, 3, true, 3));
+    CHECK(stagedCopyUsable(true, 3, true, 3));
+    CHECK(!stagedCopyUsable(true, 3, false, 3));
+    CHECK(!stagedCopyUsable(true, 3, true, 5));
+
+    LockGate g;
+    g.eventsOn();
+    g.answer(SessionLock::unlocked, 0);
+    CHECK(g.check(L"Default", 0) == GateWhy::open);
+    // The gate asked first, then its count read (as open(closings) does).
+    auto openNow = [&](uint64_t now) { return g.check(L"Default", now) == GateWhy::open; };
+
+    // A grab begun while open and handed out while open: goes out; its
+    // staging copy may go out again (a new session on a still desktop).
+    const uint64_t atCopy = g.closings();
+    bool o = openNow(10);
+    CHECK(gateHandOut(o, atCopy, g.closings()));
+    o = openNow(20);
+    CHECK(stagedCopyUsable(true, atCopy, o, g.closings()));
+
+    // A grab begun, then a lock and an unlock before it is handed out
+    // (the gate open again by then): dropped.
+    const uint64_t atGrab = g.closings();
+    g.event(kWtsSessionLock);
+    o = openNow(30);
+    CHECK(!o);
+    CHECK(!gateHandOut(o, atGrab, g.closings()));
+    // While locked: no repeat of the copy for a new session.
+    o = openNow(40);
+    CHECK(!stagedCopyUsable(true, atCopy, o, g.closings()));
+    g.event(kWtsSessionUnlock);
+    g.answer(SessionLock::unlocked, 5000);
+    o = openNow(5000);
+    CHECK(o);
+    CHECK(!gateHandOut(o, atGrab, g.closings()));
+    // The copy made before the lock: not usable after the unlock either.
+    CHECK(!stagedCopyUsable(true, atCopy, o, g.closings()));
+    // A grab begun after the unlock goes out.
+    const uint64_t after = g.closings();
+    o = openNow(5010);
+    CHECK(gateHandOut(o, after, g.closings()));
+    o = openNow(5020);
+    CHECK(stagedCopyUsable(true, after, o, g.closings()));
+
+    // A UAC prompt that comes and goes during one grab: dropped too.
+    const uint64_t atGrab2 = g.closings();
+    CHECK(g.check(L"Winlogon", 6000) == GateWhy::desktop);
+    CHECK(g.check(L"Default", 6100) == GateWhy::settle);
+    o = openNow(7100);
+    CHECK(o);
+    CHECK(!gateHandOut(o, atGrab2, g.closings()));
+    CHECK(!stagedCopyUsable(true, after, o, g.closings()));
 }
 
 static void testServiceQuoteArg() {
@@ -6075,6 +6286,7 @@ int main() {
     testServiceOptionRefusal();
     testServiceNormalDesktop();
     testServiceGateLock();
+    testGateHandOut();
     testServiceQuoteArg();
     testServicePathTrust();
     testServiceParentFolders();

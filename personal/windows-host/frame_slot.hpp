@@ -181,6 +181,26 @@ private:
     uint64_t epoch_ = 0;
 };
 
+// H7a, review of #102 r2: the agent's desktop gate (host_service.hpp,
+// LockGate) counts each closing (`closings`: open to closed, a lock event,
+// the lock events lost). A frame goes to the viewer only when the gate is
+// open as it is handed out and the count has not moved since the grab
+// began: one captured while the gate closed and opened again in between
+// (a lock and an unlock, a UAC prompt) is dropped, not handed out late.
+inline bool gateHandOut(bool gateOpenNow, uint64_t closingsAtGrab, uint64_t closingsNow) {
+    return gateOpenNow && closingsAtGrab == closingsNow;
+}
+
+// The same for DDA's staging copy (capture.cpp, repeat()): it holds the
+// desktop as it was when the copy was made, under `closingsAtCopy`. It may
+// go out again only while the gate is open and has not closed since; once
+// the count moved the copy is dropped for good (a gate closed is not "no
+// new frame"), and only a frame acquired after the gate opened again is
+// handed out.
+inline bool stagedCopyUsable(bool staged, uint64_t closingsAtCopy, bool gateOpenNow, uint64_t closingsNow) {
+    return staged && gateHandOut(gateOpenNow, closingsAtCopy, closingsNow);
+}
+
 // The capture thread's stop (2026-11-29, review of #86). Its pacing wait
 // (one --fps interval: 1 s at --fps 1) and DDA's wait for the readback of a
 // frame (pollUntil) end at stop(), so stop() does not wait for them to run
