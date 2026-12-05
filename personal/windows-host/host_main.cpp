@@ -3228,7 +3228,12 @@ jl::sendto::Reply onSendTo(State& st, std::vector<std::wstring>&& items) {
     st.files->update([](jlh::files::Shared::Stats& s) { ++s.sendToRequests; });
     jlh::fileswin::PushBuild built = jlh::fileswin::buildPush(*st.user, items);
     if (built.refused) {
-        logf("sendto.request items=%zu result=%s", items.size(), jl::sendto::name(*built.refused));
+        // The step that refused it, the item (0-based) and, for "open", the
+        // NTSTATUS (review of #102, item 6). Never the path: it is the
+        // user's.
+        logf("sendto.request items=%zu result=%s step=%s item=%zu status=0x%08lx", items.size(),
+             jl::sendto::name(*built.refused), built.step ? built.step : "unknown", built.item,
+             (unsigned long)built.status);
         return *built.refused;
     }
     const auto job = std::make_shared<jlh::files::PushJob>(std::move(built.files));

@@ -232,10 +232,13 @@ public:
     // again by its path without following a link, it must be a folder with
     // the id `id`; it is held (no FILE_SHARE_DELETE: neither it nor a folder
     // above it can be renamed or replaced) while openFolder is called, and
-    // only when the shell is fit (shellCheck).
+    // only when the shell is fit (shellCheck). In the agent
+    // (UserContext::startsExplorer) Explorer is started with the user's
+    // own restricted token instead of asking the shell over COM.
     // Returns "ok" or why not ("link", "not_folder", "other_folder",
     // "missing", "busy", "failed"; "shell_elevated", "shell_unverified":
-    // nothing was opened, the folder is as it is).
+    // nothing was opened, the folder is as it is; "open_failed": the
+    // agent's Explorer did not start, file.open_folder=failed says why).
     const char* showFolder(const SentFolder& folder, uint32_t transfer);
 
 private:
@@ -274,6 +277,13 @@ files::Opener announceOpener(UserContext& ctx);
 struct PushBuild {
     std::optional<jl::sendto::Reply> refused;
     std::vector<files::PushFile> files;
+    // Refused: the step that refused it ("path", "open", "link", "folder",
+    // "access", "name", "size", "mtime", "user_context"), the item (0-based)
+    // and, for "open", the NTSTATUS (fsw::lastStatus). nullptr when not
+    // refused.
+    const char* step = nullptr;
+    size_t item = 0;
+    long status = 0;
 };
 // A Send to request as push files: full paths of plain files the user may
 // read, opened as themselves (a folder, link or anything else: BadRequest).

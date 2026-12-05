@@ -2,6 +2,7 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <userenv.h>
 #include <wtsapi32.h>
 
 #include <cstring>
@@ -441,6 +442,69 @@ std::wstring SessionContext::userSid() {
     if (!tried_) build();
     if (sid_.empty() || !current()) return {};
     return sidText(reinterpret_cast<TOKEN_USER*>(sid_.data())->User.Sid);
+}
+
+// Review of #102 (item 5): the agent runs as SYSTEM, so the shell COM path
+// (exploreAsUser) would be SYSTEM's, not the user's. Instead it starts
+// Explorer with the user's own restricted token (the one run() uses, made
+// primary) on the user's desktop. With the user's shell running, that
+// Explorer hands the folder to it and ends. Nothing runs elevated or as
+// SYSTEM, and the agent never activates a shell COM object.
+const char* SessionContext::startExplorer(const std::wstring& folder, HANDLE& process, DWORD& err) {
+    process = nullptr;
+    err = 0;
+    // One quoted argument: no quote inside it, and no trailing backslash
+    // (it would escape the closing quote).
+    if (folder.size() < 3 || folder.find(L'"') != std::wstring::npos || folder.find(L'\0') != std::wstring::npos ||
+        folder.back() == L'\\') {
+        err = ERROR_INVALID_PARAMETER;
+        return "path";
+    }
+    TokenHandle primary;
+    void* env = nullptr;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        if (!tried_) build();
+        if (!impersonate_ || !user_ || !current()) {
+            err = ERROR_NO_TOKEN;
+            return "user";
+        }
+        if (!DuplicateTokenEx(impersonate_, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                              nullptr, SecurityImpersonation, TokenPrimary, &primary.h)) {
+            err = GetLastError();
+            return "token";
+        }
+        // The user's own variables (USERPROFILE, TEMP, ...), not SYSTEM's.
+        if (!CreateEnvironmentBlock(&env, user_, FALSE)) {
+            err = GetLastError();
+            return "environment";
+        }
+    }
+    wchar_t win[MAX_PATH] = {};
+    const UINT n = GetSystemWindowsDirectoryW(win, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        err = n == 0 ? GetLastError() : ERROR_BUFFER_OVERFLOW;
+        DestroyEnvironmentBlock(env);
+        return "windows_dir";
+    }
+    const std::wstring dir(win, n);
+    const std::wstring exe = dir + L"\\explorer.exe";
+    std::wstring cmd = L"\"" + exe + L"\" \"" + folder + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    wchar_t desktop[] = L"winsta0\\default";
+    si.lpDesktop = desktop;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi{};
+    const BOOL made = CreateProcessAsUserW(primary.h, exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                           CREATE_UNICODE_ENVIRONMENT, env, dir.c_str(), &si, &pi);
+    err = made ? 0 : GetLastError();
+    DestroyEnvironmentBlock(env);
+    if (!made) return "create_process";
+    CloseHandle(pi.hThread);
+    process = pi.hProcess;
+    return nullptr;
 }
 
 }  // namespace jlh

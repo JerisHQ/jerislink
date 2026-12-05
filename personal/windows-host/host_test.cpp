@@ -5761,6 +5761,64 @@ static void testServiceNormalDesktop() {
     CHECK(!normalDesktop(L"Defaul"));
 }
 
+// Lock screen on Windows 11: after the lock, the input desktop is
+// "Default" again (it shows the lock screen) while the session stays
+// locked. The gate opens only for an unlocked session on "Default"; a lock
+// event closes it at once, no event opens it (the session is asked again).
+static void testServiceGateLock() {
+    using namespace jlh::service;
+    CHECK(sessionLockFromFlags(0) == SessionLock::locked);     // WTS_SESSIONSTATE_LOCK
+    CHECK(sessionLockFromFlags(1) == SessionLock::unlocked);   // WTS_SESSIONSTATE_UNLOCK
+    CHECK(sessionLockFromFlags(-1) == SessionLock::unknown);   // WTS_SESSIONSTATE_UNKNOWN
+    CHECK(sessionLockFromFlags(2) == SessionLock::unknown);
+    CHECK(std::string(sessionLockName(SessionLock::locked)) == "1");
+    CHECK(std::string(sessionLockName(SessionLock::unlocked)) == "0");
+    CHECK(std::string(sessionLockName(SessionLock::unknown)) == "unknown");
+
+    CHECK(gateOpen(SessionLock::unlocked, L"Default"));
+    CHECK(gateOpen(SessionLock::unlocked, L"default"));
+    CHECK(!gateOpen(SessionLock::locked, L"Default"));     // the lock screen on "Default"
+    CHECK(!gateOpen(SessionLock::unknown, L"Default"));    // the session could not be asked
+    CHECK(!gateOpen(SessionLock::unlocked, L"Winlogon"));  // UAC prompt, sign-in screen
+    CHECK(!gateOpen(SessionLock::locked, L"Winlogon"));
+    CHECK(!gateOpen(SessionLock::unlocked, L""));
+    CHECK(!gateOpen(SessionLock::unlocked, L"Screen-saver"));
+
+    // WTS_SESSION_LOCK (7) locks at once and needs no answer; unlock (8)
+    // and the rest leave the state as it was until the session is asked.
+    CHECK(sessionLockAfter(SessionLock::unlocked, 7) == SessionLock::locked);
+    CHECK(sessionLockAfter(SessionLock::unknown, 7) == SessionLock::locked);
+    CHECK(!lockAskAgain(7));
+    CHECK(sessionLockAfter(SessionLock::locked, 8) == SessionLock::locked);
+    CHECK(lockAskAgain(8));
+    for (unsigned long e : {1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 9ul, 10ul, 11ul, 99ul}) {
+        CHECK(sessionLockAfter(SessionLock::locked, e) == SessionLock::locked);
+        CHECK(sessionLockAfter(SessionLock::unlocked, e) == SessionLock::unlocked);
+        CHECK(lockAskAgain(e));
+    }
+
+    // Asked again at a desktop change, when never asked, and when the last
+    // answer is kLockAskMs old.
+    CHECK(lockAskDue(true, true, 1000, 1001));
+    CHECK(lockAskDue(false, false, 0, 0));
+    CHECK(!lockAskDue(false, true, 1000, 1000 + kLockAskMs - 1));
+    CHECK(lockAskDue(false, true, 1000, 1000 + kLockAskMs));
+
+    // The sequence seen on a Windows 11 test host: unlocked on "Default",
+    // locked ("Winlogon" for about 0.6 s), "Default" again while locked,
+    // signed in again.
+    SessionLock l = SessionLock::unlocked;
+    CHECK(gateOpen(l, L"Default"));
+    CHECK(!gateOpen(l, L"Winlogon"));
+    l = sessionLockAfter(l, 7);
+    CHECK(!gateOpen(l, L"Winlogon"));
+    CHECK(!gateOpen(l, L"Default"));
+    l = sessionLockAfter(l, 8);                 // unlock event: still locked until asked
+    CHECK(!gateOpen(l, L"Default"));
+    l = sessionLockFromFlags(1);                // asked: unlocked
+    CHECK(gateOpen(l, L"Default"));
+}
+
 static void testServiceQuoteArg() {
     using jlh::service::quoteArg;
     CHECK(quoteArg(std::string("abc")) == "abc");
@@ -6016,6 +6074,7 @@ int main() {
     testServiceSessionKey();
     testServiceOptionRefusal();
     testServiceNormalDesktop();
+    testServiceGateLock();
     testServiceQuoteArg();
     testServicePathTrust();
     testServiceParentFolders();

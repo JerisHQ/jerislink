@@ -1421,8 +1421,30 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
     // process's token is not file work. The files stay where they landed.
     DWORD pid = 0;
     if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid, ctx_)) return shell;
-    if (cfg_.openFolder) cfg_.openFolder(f.path);   // still held
-    else openInUserShell(f.path, std::move(held), pid, log_, transfer);
+    if (cfg_.openFolder) {
+        cfg_.openFolder(f.path);   // still held
+    } else if (ctx_.startsExplorer()) {
+        // The agent (SYSTEM): Explorer started with the user's own
+        // restricted token (SessionContext::startExplorer), not the shell
+        // COM path. It hands the folder to the user's shell checked above
+        // and ends; the folder stays held until then and 3 s more (at most
+        // 13 s), as openInUserShell does.
+        HANDLE process = nullptr;
+        DWORD err = 0;
+        if (const char* failed = ctx_.startExplorer(f.path, process, err)) {
+            log(fmt("file.open_folder=failed transfer=%u step=%s err=%lu", transfer, failed, (unsigned long)err));
+            return "open_failed";
+        }
+        log(fmt("file.open_folder=started transfer=%u how=explorer pid=%lu", transfer,
+                (unsigned long)GetProcessId(process)));
+        std::thread([p = fsw::Handle(process), h = std::move(held)]() mutable {
+            WaitForSingleObject(p.get(), 10000);
+            Sleep(3000);
+            h.reset();
+        }).detach();
+    } else {
+        openInUserShell(f.path, std::move(held), pid, log_, transfer);
+    }
     return "ok";
 }
 
@@ -1624,22 +1646,34 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items) {
     const auto checked = jl::sendto::checkItems(items);
     if (checked != jl::sendto::Reply::Started) {
         out.refused = checked;
+        out.step = "path";
         return out;
     }
     const bool ran = ctx.run([&] {
-        for (const std::wstring& full : items) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            const std::wstring& full = items[i];
+            // Review of #102 (item 6): the first step that refuses the item
+            // is kept for the log (sendto.request step= item= status=).
+            const auto refuse = [&](const char* step, long status) {
+                out.refused = jl::sendto::Reply::BadRequest;
+                out.step = step;
+                out.item = i;
+                out.status = status;
+                out.files.clear();
+            };
             fsw::Handle h = fsw::openPath(full, GENERIC_READ, kShareReaders);
+            if (!h) return refuse("open", fsw::lastStatus());
+            if (fsw::isReparse(h.get())) return refuse("link", 0);
+            if (fsw::isDirectory(h.get())) return refuse("folder", 0);
+            if (!ctx.may(h.get(), FILE_READ_DATA)) return refuse("access", 0);
             const std::wstring leaf = leafOf(full);
             const std::string utf8 = fsw::narrow(leaf);
             const auto v = jl::file::path::validate(std::vector<uint8_t>(utf8.begin(), utf8.end()), false);
-            const auto size = h ? fsw::sizeOf(h.get()) : std::nullopt;
-            const auto mtime = h ? fsw::mtimeOf(h.get()) : std::nullopt;
-            if (!h || fsw::isReparse(h.get()) || fsw::isDirectory(h.get()) || !ctx.may(h.get(), FILE_READ_DATA) ||
-                leaf.empty() || !v.ok() || !size || !mtime) {
-                out.refused = jl::sendto::Reply::BadRequest;
-                out.files.clear();
-                return;
-            }
+            if (leaf.empty() || !v.ok()) return refuse("name", 0);
+            const auto size = fsw::sizeOf(h.get());
+            if (!size) return refuse("size", 0);
+            const auto mtime = fsw::mtimeOf(h.get());
+            if (!mtime) return refuse("mtime", 0);
             files::PushFile f;
             f.name.assign(v.utf8.begin(), v.utf8.end());
             f.size = *size;
@@ -1650,6 +1684,7 @@ PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items) {
     });
     if (!ran) {   // never read as the host itself
         out.refused = jl::sendto::Reply::Failed;
+        out.step = "user_context";
         out.files.clear();
     }
     return out;

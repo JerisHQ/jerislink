@@ -73,6 +73,21 @@ public:
     virtual bool isUser(PSID sid) = 0;
     // That user's SID as text ("S-1-5-21-..."), "" when there is none.
     virtual std::wstring userSid() = 0;
+    // H7a: whether a folder is shown by startExplorer (the agent: it runs
+    // as SYSTEM, whose COM calls do not reach the user's own Explorer) or
+    // by asking the user's running Explorer (false: the host runs in the
+    // user's own logon, host_files_win.cpp exploreAsUser).
+    virtual bool startsExplorer() const { return false; }
+    // Starts %SystemRoot%\explorer.exe "<folder>" as this context's user,
+    // unelevated, on winsta0\default. nullptr when it started (`process`
+    // gets its handle, to close); else the failing step, `err` its Win32
+    // error.
+    virtual const char* startExplorer(const std::wstring& folder, HANDLE& process, DWORD& err) {
+        (void)folder;
+        process = nullptr;
+        err = ERROR_NOT_SUPPORTED;
+        return "not_supported";
+    }
 };
 
 // This process (H1-H6: the user's session, started by hand), run with the
@@ -134,6 +149,11 @@ public:
     bool may(HANDLE h, ACCESS_MASK want) override;
     bool isUser(PSID sid) override;
     std::wstring userSid() override;
+    // The restricted token below as a primary token (admin groups
+    // deny-only, no privilege but SeChangeNotifyPrivilege, Medium), with
+    // the user's own environment.
+    bool startsExplorer() const override { return true; }
+    const char* startExplorer(const std::wstring& folder, HANDLE& process, DWORD& err) override;
 
     // "session" (the user's token was made), "none" (no user, or it could
     // not be made: everything fails).

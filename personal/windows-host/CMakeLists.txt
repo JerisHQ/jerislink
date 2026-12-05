@@ -29,7 +29,7 @@ message(STATUS "JerisLink host version ${JERISLINK_VERSION}-h5dev")
 set(JERISLINK_HOST_DEFS UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS
     _WIN32_WINNT=0x0A00 WINVER=0x0A00 JERISLINK_VERSION_STRING="${JERISLINK_VERSION}-h5dev")
 set(JERISLINK_HOST_LIBS ws2_32 ole32 oleaut32 mfplat mfuuid wmcodecdspuuid d3d11 dxgi user32 gdi32 uuid
-    bcrypt crypt32 normaliz advapi32 iphlpapi shell32 dwmapi avrt shlwapi wtsapi32)
+    bcrypt crypt32 normaliz advapi32 iphlpapi shell32 dwmapi avrt shlwapi wtsapi32 userenv)
 
 # H4: libopus (BSD-3-Clause), the same vendored copy and build as the
 # viewer's (../windows-client/CMakeLists.txt): the portable float C sources.

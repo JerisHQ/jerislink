@@ -163,11 +163,12 @@ S quoteArg(const S& a) {
 // ---- The desktop the agent shows and drives
 
 // Review of #102 (item 4): the agent runs as SYSTEM, which may open the
-// secure desktops ("Winlogon": the UAC prompt, the lock screen, the sign-in
-// screen). H7a captures and injects only while the user's own desktop
-// ("Default") takes the input; any other name, or "" (the input desktop
-// could not be opened), means no picture and no input. H7b and H7c decide
-// the secure desktops.
+// secure desktops ("Winlogon": the UAC prompt, the sign-in screen, the lock
+// screen for a moment). H7a captures and injects only while the user's own
+// desktop ("Default") takes the input and the session is unlocked
+// (gateOpen, below); any other name, or "" (the input desktop could not be
+// opened), means no picture and no input. H7b and H7c decide the secure
+// desktops.
 inline bool normalDesktop(const std::wstring& inputDesktop) {
     static const wchar_t kDefault[] = L"default";
     if (inputDesktop.size() != sizeof(kDefault) / sizeof(kDefault[0]) - 1) return false;
@@ -177,6 +178,50 @@ inline bool normalDesktop(const std::wstring& inputDesktop) {
         if (c != kDefault[i]) return false;
     }
     return true;
+}
+
+// Whether the console session is locked. The input desktop's name alone
+// does not tell: on Windows 11 the lock screen takes "Winlogon" only for a
+// moment, then the input desktop is "Default" again while the session
+// stays locked and the lock screen is what "Default" shows. Unknown (the
+// session could not be asked) counts as locked.
+enum class SessionLock { unknown, unlocked, locked };
+
+// From WTSINFOEX_LEVEL1's SessionFlags: WTS_SESSIONSTATE_LOCK (0) and
+// WTS_SESSIONSTATE_UNLOCK (1) on Windows 10 and later (Windows 7 and
+// Server 2008 R2 had the two swapped); anything else, unknown.
+inline SessionLock sessionLockFromFlags(long flags) {
+    return flags == 0 ? SessionLock::locked : flags == 1 ? SessionLock::unlocked : SessionLock::unknown;
+}
+
+// For the log ("locked=1").
+inline const char* sessionLockName(SessionLock l) {
+    return l == SessionLock::unlocked ? "0" : l == SessionLock::locked ? "1" : "unknown";
+}
+
+// A WM_WTSSESSION_CHANGE (`event`, the WTS_* code) for the agent's own
+// session: WTS_SESSION_LOCK (7) locks at once. Every other event, unlock
+// (8) included, only makes the session be asked again (sessionLockAfter
+// returns `now` and lockAskAgain true): an event never opens the gate by
+// itself.
+inline SessionLock sessionLockAfter(SessionLock now, unsigned long event) {
+    return event == 7 ? SessionLock::locked : now;
+}
+inline bool lockAskAgain(unsigned long event) { return event != 7; }
+
+// How old the last answer may be before the gate asks the session again
+// (also asked at every change of the input desktop's name and at every
+// session event).
+constexpr uint64_t kLockAskMs = 250;
+inline bool lockAskDue(bool desktopChanged, bool asked, uint64_t askedAtMs, uint64_t nowMs) {
+    return desktopChanged || !asked || nowMs - askedAtMs >= kLockAskMs;
+}
+
+// The gate (desktop_gate_win.hpp): a picture and input only while the
+// session is known to be unlocked and the user's own desktop takes the
+// input.
+inline bool gateOpen(SessionLock lock, const std::wstring& inputDesktop) {
+    return lock == SessionLock::unlocked && normalDesktop(inputDesktop);
 }
 
 // ---- Who may change the exe and the folders above it
