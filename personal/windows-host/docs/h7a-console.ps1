@@ -100,7 +100,8 @@
                                 autologon_not_from_this_helper=1 when one is set up (left as it is)
     autologon-check             read it back, change nothing: cleared=1 (exit code 0) only when
                                 no password is stored (LSA secret or registry value),
-                                AutoAdminLogon is not 1, and the task and the marker are gone;
+                                AutoAdminLogon is not 1, no AutoLogonCount is left, and the task
+                                and the marker are gone;
                                 otherwise cleared=0 (exit code 1). The task is what tries again:
                                 a marker left without it (task removed by hand) is cleared only by
                                 autologon-off or cleanup (no_task_to_retry=1)
@@ -737,10 +738,11 @@ function Get-AutologonState {
     "auto_admin_logon=$($f.auto_admin_logon) default_user=$($f.default_user) autologon_count=$($f.autologon_count) default_password=$($f.default_password) lsa_secret=$($f.lsa_secret) off_task=$($f.off_task) marker=$($f.marker)"
 }
 
-# Cleared: no stored password (LSA secret or registry value), AutoAdminLogon not 1, task and marker gone.
+# Cleared: no stored password (LSA secret or registry value), AutoAdminLogon not 1, no AutoLogonCount,
+# task and marker gone.
 function Test-AutologonCleared($f) {
     $f.lsa_secret -eq 'absent' -and $f.default_password -eq 'absent' -and $f.auto_admin_logon -ne '1' -and
-        -not $f.off_task -and -not $f.marker
+        $f.autologon_count -eq 'absent' -and -not $f.off_task -and -not $f.marker
 }
 
 # Something of an automatic sign-in is on this PC: AutoAdminLogon=1, a stored password (LSA secret or
@@ -1708,7 +1710,8 @@ switch ($Action) {
         } elseif (-not (Get-AutologonMarker) -and -not (Get-ScheduledTask -TaskName $AutoOffTask -ErrorAction SilentlyContinue)) {
             # By hand, with neither the marker nor the task: nothing here is this helper's, so nothing is
             # changed (an automatic sign-in or AutoLogonCount from before the test stays as it is).
-            # The exit code is the one autologon-check gives: 1 while a password is stored or AutoAdminLogon=1.
+            # The exit code is the one autologon-check gives: 1 while a password is stored, AutoAdminLogon=1
+            # or an AutoLogonCount is there.
             $f = Get-AutologonFacts
             $line = "h7a.autologon-off skipped=not_armed_by_this_helper by=$by at=$(Get-Date -Format s)"
             if (Test-AutologonSetUp $f) { $line += ' autologon_not_from_this_helper=1 (left as it is)' }
