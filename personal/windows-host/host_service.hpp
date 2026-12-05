@@ -20,6 +20,11 @@
 //     once per code and then every 10 minutes; anything else (2 a port
 //     taken, a crash) backs off 1, 2, 4 ... 60 s, back to 1 s once an agent
 //     ran for 60 s.
+//   - Windows ended the agent because the user signs out (0x40010004,
+//     DBG_TERMINATE_PROCESS, about a second before the service hears of
+//     the logoff): not a crash, and no new agent for the session that is
+//     ending. The next one starts when the console session or the user
+//     changes (the logoff), or after 10 s if neither does.
 // The agent is the host itself (host_main.cpp): it needs a password before
 // it listens, as always. Its file work runs as the console session's user
 // (host_user_context.hpp, SessionContext).
@@ -44,6 +49,10 @@ constexpr uint32_t kHostBadOptions = 64;
 constexpr uint32_t kHostNotElevated = 77;
 constexpr uint32_t kHostNotConfigured = 78;   // no password, or no listen address
 constexpr uint32_t kHostBindFailed = 2;
+// Windows ends the processes of a session the user signs out of with
+// DBG_TERMINATE_PROCESS, the agent too (it runs as SYSTEM, but in that
+// session), before WTS_SESSION_LOGOFF reaches the service.
+constexpr uint32_t kSessionEnded = 0x40010004u;
 // The service's own, as its service-specific exit code (sc query shows it).
 constexpr uint32_t kServiceBadOptions = 1;
 constexpr uint32_t kServiceUnsafePath = 2;
@@ -53,14 +62,22 @@ constexpr uint32_t kServiceFailed = 4;        // the service's own setup (job ob
 // control manager.
 constexpr int kNotFromScm = 64;
 
-enum class ExitKind { Config, Crash };
+enum class ExitKind { Config, Crash, SessionEnd };
 
 inline ExitKind exitKind(uint32_t code) {
-    return code == kHostBadOptions || code == kHostNotElevated || code == kHostNotConfigured ? ExitKind::Config
-                                                                                            : ExitKind::Crash;
+    if (code == kHostBadOptions || code == kHostNotElevated || code == kHostNotConfigured) return ExitKind::Config;
+    if (code == kSessionEnded) return ExitKind::SessionEnd;
+    return ExitKind::Crash;
 }
 
-inline const char* exitKindName(ExitKind k) { return k == ExitKind::Config ? "config" : "crash"; }
+inline const char* exitKindName(ExitKind k) {
+    switch (k) {
+    case ExitKind::Config: return "config";
+    case ExitKind::SessionEnd: return "session_end";
+    case ExitKind::Crash: break;
+    }
+    return "crash";
+}
 
 // ---- Restart policy
 
@@ -71,12 +88,17 @@ public:
     static constexpr uint64_t kCrashMaxMs = 60'000;
     static constexpr uint64_t kStableMs = 60'000;   // an agent that ran this long resets the backoff
     static constexpr uint64_t kConfigLogEveryMs = 600'000;
+    // After a sign-out ended the agent: the longest wait for the logoff to
+    // change the console session or user (it starts the next agent at once).
+    static constexpr uint64_t kSessionEndWaitMs = 10'000;
 
     // The agent ended with `code` after `ranMs`: how long to wait before
     // the next one.
     uint64_t exited(uint32_t code, uint64_t ranMs) {
         if (ranMs >= kStableMs) crashes_ = 0;
-        if (exitKind(code) == ExitKind::Config) return kConfigRetryMs;
+        const ExitKind kind = exitKind(code);
+        if (kind == ExitKind::Config) return kConfigRetryMs;
+        if (kind == ExitKind::SessionEnd) return kSessionEndWaitMs;   // not a crash: the backoff stays
         const int n = std::min(crashes_, 6);   // 1 << 6 s = 64 s, capped below
         ++crashes_;
         return std::min<uint64_t>(kCrashFirstMs << n, kCrashMaxMs);
@@ -86,10 +108,10 @@ public:
     void sessionChanged() { crashes_ = 0; }
     int crashes() const { return crashes_; }
 
-    // Whether to log this exit: always for a crash; a settings exit once
-    // per code, and again every 10 minutes while it lasts.
+    // Whether to log this exit: always for a crash or a sign-out; a settings
+    // exit once per code, and again every 10 minutes while it lasts.
     bool logExit(uint32_t code, uint64_t nowMs) {
-        if (exitKind(code) == ExitKind::Crash) {
+        if (exitKind(code) != ExitKind::Config) {
             lastConfig_.reset();
             return true;
         }

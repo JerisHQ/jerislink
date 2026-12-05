@@ -5644,10 +5644,15 @@ static void testServiceExitKind() {
     CHECK(exitKind(64) == ExitKind::Config);
     CHECK(exitKind(77) == ExitKind::Config);
     CHECK(exitKind(78) == ExitKind::Config);
-    for (uint32_t c : {0u, 1u, 2u, 3u, 63u, 65u, 76u, 79u, 0xC0000005u, 0x4A4C0001u, 0xFFFFFFFFu})
+    for (uint32_t c : {0u, 1u, 2u, 3u, 63u, 65u, 76u, 79u, 0xC0000005u, 0x4A4C0001u, 0xFFFFFFFFu, 0x40010003u,
+                       0x40010005u, 0xC0010004u})
         CHECK(exitKind(c) == ExitKind::Crash);
+    // A sign-out: Windows ends the session's processes with DBG_TERMINATE_PROCESS.
+    CHECK(exitKind(0x40010004u) == ExitKind::SessionEnd);
+    CHECK(exitKind(1073807364u) == ExitKind::SessionEnd);
     CHECK(std::string(exitKindName(ExitKind::Config)) == "config");
     CHECK(std::string(exitKindName(ExitKind::Crash)) == "crash");
+    CHECK(std::string(exitKindName(ExitKind::SessionEnd)) == "session_end");
 }
 
 static void testServiceSupervisor() {
@@ -5691,6 +5696,30 @@ static void testServiceSupervisor() {
         CHECK(s.crashes() == 0);
         CHECK(s.exited(2, 0) == 1000);
     }
+    {
+        // A sign-out ended the agent: no restart within 1 s for the session
+        // that is ending; 10 s at most, and it is not a crash.
+        Supervisor s;
+        CHECK(s.exited(0x40010004u, 82047) == 10000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(2, 0) == 1000);
+    }
+    {
+        // ... and leaves an earlier crash backoff where it was.
+        Supervisor s;
+        s.exited(2, 0);
+        s.exited(2, 0);
+        CHECK(s.exited(0x40010004u, 0) == 10000);
+        CHECK(s.crashes() == 2);
+        CHECK(s.exited(2, 0) == 4000);
+        // An agent that ran 60 s before the sign-out still resets it.
+        CHECK(s.exited(0x40010004u, 60000) == 10000);
+        CHECK(s.crashes() == 0);
+        CHECK(s.exited(2, 0) == 1000);
+    }
 }
 
 static void testServiceLogExit() {
@@ -5712,6 +5741,11 @@ static void testServiceLogExit() {
     CHECK(s.logExit(0xC0000005u, 634000));
     CHECK(s.logExit(78, 635000));
     CHECK(!s.logExit(78, 636000));
+    // A sign-out is always logged, and counts as a break like a crash.
+    CHECK(s.logExit(0x40010004u, 637000));
+    CHECK(s.logExit(0x40010004u, 637001));
+    CHECK(s.logExit(78, 638000));
+    CHECK(!s.logExit(78, 639000));
 }
 
 static void testServiceSessionKey() {

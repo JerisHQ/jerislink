@@ -475,7 +475,8 @@ private:
             }
             if (!agent.process.h) {
                 if (key != lastStarted && nextStart > now) {
-                    // A new session or user while waiting to restart: now.
+                    // A new session or user while waiting to restart (after
+                    // a sign-out ended the agent, the logoff): now.
                     sup.sessionChanged();
                     nextStart = now;
                 }
