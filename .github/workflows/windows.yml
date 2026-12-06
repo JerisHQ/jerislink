@@ -125,9 +125,31 @@ jobs:
         run: build\Release\JerislinkSendToTest.exe
       - name: Build Send to pipe test
         run: cmake --build build --config Release --target JerislinkSendToPipeTest
-      - name: Send to pipe test (real named pipe, paths round trip, first instance, this-user DACL, corrupt / idle / slow peers, quiet exit)
+      - name: Send to pipe test (real named pipe, paths round trip, first instance, this-user DACL, client ACE mask, a real standard user sends but cannot change the DACL or make an instance, corrupt / idle / slow peers, quiet exit)
         timeout-minutes: 3
-        run: build\Release\JerislinkSendToPipeTest.exe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A local standard user made for this run only (review of #102, item 2).
+          $name = 'jlpipe' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $pw = 'Pt-' + [guid]::NewGuid().ToString('N') + '!a'
+          Write-Output "::add-mask::$pw"
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name $name -Password $secure -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
+          $code = 1
+          try {
+            # Users only; the test itself checks the logged-on token is not an administrator.
+            try { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
+            $env:JLH_PIPE_TEST_USER = $name
+            $env:JLH_PIPE_TEST_PASSWORD = $pw
+            $env:JLH_PIPE_TEST_REQUIRED = '1'
+            & .\build\Release\JerislinkSendToPipeTest.exe
+            $code = $LASTEXITCODE
+          } finally {
+            Remove-Item Env:JLH_PIPE_TEST_PASSWORD -ErrorAction Ignore
+            Remove-LocalUser -Name $name
+          }
+          exit $code
       - name: Build Store Explorer command test
         run: cmake --build build --config Release --target JerislinkSendToShellTest
       - name: Store Explorer command test (JerisLinkSendTo.dll COM factory, title, icon, state, Invoke starts Jerislink.exe --send-to with the exact paths)

@@ -2646,7 +2646,71 @@ static void testRegistryStore() {
 }
 #endif
 
+#ifdef _WIN32
+// H7a, CI only: "--ci-host-password set" stores the host's password (from
+// the JLH_CI_PASSWORD environment variable, never the command line) and
+// ListenMode "loopback" under HKLM, so the service's agent listens on
+// 127.0.0.1 on a CI runner; "--ci-host-password clear" deletes the host's
+// whole key again. Refused unless CI=true (GitHub Actions sets it) and
+// elevated: on a real PC the connection settings window does this.
+static int ciHostPassword(const std::string& what) {
+    const char* ci = std::getenv("CI");
+    if (!ci || std::string(ci) != "true") {
+        std::printf("FAIL --ci-host-password runs on CI only (CI=true)\n");
+        return 2;
+    }
+    if (!jlh::config::isElevated()) {
+        std::printf("FAIL --ci-host-password needs an elevated runner\n");
+        return 2;
+    }
+    const jlh::config::Location loc;
+    if (what == "clear") {
+        const LONG r = RegDeleteTreeW(loc.hive, loc.path.c_str());
+        if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) {
+            std::printf("FAIL --ci-host-password clear err=%ld\n", long(r));
+            return 1;
+        }
+        std::printf("ci-host-password: cleared\n");
+        return 0;
+    }
+    if (what != "set") {
+        std::printf("usage: JerisLinkHostAuthTest --ci-host-password set|clear\n");
+        return 2;
+    }
+    const char* pw = std::getenv("JLH_CI_PASSWORD");
+    if (!pw || !*pw) {
+        std::printf("FAIL --ci-host-password set: JLH_CI_PASSWORD is empty\n");
+        return 2;
+    }
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pw, -1, nullptr, 0);
+    std::wstring w(size_t(n > 0 ? n : 1), L'\0');
+    if (n <= 0 || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pw, -1, w.data(), n) != n) {
+        std::printf("FAIL --ci-host-password set: JLH_CI_PASSWORD is not UTF-8\n");
+        return 2;
+    }
+    w.resize(size_t(n - 1));
+    const auto saved = jlh::config::setPassword(loc, w, w);
+    SecureZeroMemory(w.data(), w.size() * sizeof(wchar_t));
+    if (!saved.ok) {
+        std::printf("FAIL --ci-host-password set: %s\n", saved.text.c_str());
+        return 1;
+    }
+    jlh::config::Key k;
+    if (k.create(loc.hive, loc.path, KEY_QUERY_VALUE | KEY_SET_VALUE) != ERROR_SUCCESS ||
+        jlh::config::setString(k.get(), L"ListenMode", "loopback") != ERROR_SUCCESS ||
+        jlh::config::bumpSerial(k.get()) != ERROR_SUCCESS) {
+        std::printf("FAIL --ci-host-password set: ListenMode not written\n");
+        return 1;
+    }
+    std::printf("ci-host-password: set, ListenMode=loopback\n");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 3 && std::string(argv[1]) == "--ci-host-password") return ciHostPassword(argv[2]);
+#endif
     if (argc < 2) {
         std::printf("usage: JerisLinkHostAuthTest <auth_vectors.json>\n");
         return 2;

@@ -48,6 +48,15 @@ public:
     // Up frames not sent to Windows because another connection still holds
     // that key or button (HeldInput's rule).
     uint64_t upsHeld() const { return upsHeld_.load(); }
+    // Review of #102 r6 (item 4): the viewer's key frames alone, each
+    // counted once, by one counter: keysIn() the key downs and key ups
+    // Windows took (an up held back for another connection is in
+    // upsHeld(), not here), keysFailed() those Windows refused. injected()
+    // and failed() count them too, with the pointer and the buttons; a
+    // tool that needs the keys reads these instead of taking the pointer
+    // moves (pointer_udp) off injected().
+    uint64_t keysIn() const { return keysIn_.load(); }
+    uint64_t keysFailed() const { return keysFailed_.load(); }
     // The GetLastError of the most recent SendInput that took nothing.
     unsigned long lastError() const { return lastError_.load(); }
 
@@ -67,6 +76,7 @@ private:
     DesktopRect desktop_{};
     bool haveDesktop_ = false;
     std::atomic<uint64_t> injected_{0}, failed_{0}, ignored_{0}, upsHeld_{0};
+    std::atomic<uint64_t> keysIn_{0}, keysFailed_{0};
     std::atomic<unsigned long> lastError_{0};
 };
 

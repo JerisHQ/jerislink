@@ -7,6 +7,7 @@
 #include <sddl.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <memory>
 
 namespace jl::sendto {
@@ -139,10 +140,25 @@ bool Server::start(const std::wstring& name, Handler handler, ServerOptions opti
         error_ = ERROR_INVALID_PARAMETER;
         return false;
     }
-    // Protected DACL: full access for this user only (no inherited ACEs).
-    // The owner, when asked for, is set explicitly (see ServerOptions).
+    // Only a SID's own characters go into the SDDL below.
+    const std::wstring& client = options.clientSid;
+    if (!client.empty() &&
+        (client.rfind(L"S-1-", 0) != 0 || client.find_first_not_of(L"S-0123456789") != std::wstring::npos)) {
+        error_ = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    // Protected DACL: full access for this user, and for the client user
+    // when one is given (no inherited ACEs). The owner, when asked for, is
+    // set explicitly (see ServerOptions).
     const std::wstring owner = options.owner.empty() ? std::wstring() : L"O:" + options.owner;
-    const std::wstring sddl = owner + L"D:P(A;;GA;;;" + sid + L")";
+    std::wstring sddl = owner + L"D:P(A;;GA;;;" + sid + L")";
+    // Review of #102 (item 2): the client user gets a client's rights only
+    // (kClientAccess): no server instance, DACL or owner of its own.
+    if (!client.empty() && client != sid) {
+        wchar_t mask[16];
+        swprintf(mask, 16, L"0x%08lx", static_cast<unsigned long>(kClientAccess));
+        sddl += L"(A;;" + std::wstring(mask) + L";;;" + client + L")";
+    }
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
         error_ = GetLastError();
@@ -250,7 +266,7 @@ Reply sendItems(const std::wstring& name, const std::vector<std::wstring>& items
     Handle pipe;
     for (;;) {
         // Identification only: the viewer can see who we are, not act as us.
-        HANDLE h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        HANDLE h = CreateFileW(name.c_str(), kClientAccess, 0, nullptr, OPEN_EXISTING,
                                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             pipe.reset(h);

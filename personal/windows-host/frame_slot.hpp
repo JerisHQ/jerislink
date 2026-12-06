@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -47,6 +48,22 @@ public:
             return false;
         }
         return putLocked(l, item);
+    }
+
+    // As put(item, epoch), but true when `item` went into the slot (a
+    // replaced item included) and false only when it was stale and not put
+    // (review of #102 r3: the gate counts a frame only once it is in the
+    // slot).
+    bool putCurrent(T& item, uint64_t epoch) {
+        std::unique_lock<std::mutex> l(m_);
+        if (epoch != epoch_) {
+            ++puts_;
+            ++stale_;
+            ++dropped_;
+            return false;
+        }
+        putLocked(l, item);
+        return true;
     }
 
     // The current epoch. The producer reads it before it starts a grab and
@@ -180,6 +197,90 @@ private:
     bool put_ = false;
     uint64_t epoch_ = 0;
 };
+
+// H7a, review of #102 r2: the agent's desktop gate (host_service.hpp,
+// LockGate) counts each closing (`closings`: open to closed, a lock event,
+// the lock events lost). A frame goes to the viewer only when the gate is
+// open as it is handed out and the count has not moved since the grab
+// began: one captured while the gate closed and opened again in between
+// (a lock and an unlock, a UAC prompt) is dropped, not handed out late.
+inline bool gateHandOut(bool gateOpenNow, uint64_t closingsAtGrab, uint64_t closingsNow) {
+    return gateOpenNow && closingsAtGrab == closingsNow;
+}
+
+// Review of #102 r3: the hand-out itself, under the gate's lock `m` (the
+// lock session events are recorded under). `ask(closingsNow)` asks the
+// gate (true: open) and sets its count of closings; when gateHandOut lets
+// the frame go, `publish()` puts it where the encoder takes it (true: it is
+// there) and only then `count()` counts it. All three run before `m` is
+// let go, so a lock event (which takes `m`) comes either before the check,
+// and the frame is not published, or after the frame is published and
+// counted: never between them. Lock order: `m`, then whatever publish()
+// takes (the slot's own lock); nothing takes them the other way round.
+template <class Mutex, class Ask, class Publish, class Count>
+bool handOutUnder(Mutex& m, uint64_t closingsAtGrab, Ask&& ask, Publish&& publish, Count&& count) {
+    std::lock_guard<Mutex> g(m);
+    uint64_t closingsNow = 0;
+    const bool openNow = ask(closingsNow);
+    if (!gateHandOut(openNow, closingsAtGrab, closingsNow)) return false;
+    if (!publish()) return false;
+    count();
+    return true;
+}
+
+// Review of #104 r15 (item 1): the gate's own record of what crossed it,
+// kept under the gate's lock, so a log can put input in order against the
+// gate closing without the clock. `seq` moves by one at each desktop.gate
+// line (line()), at each SendInput the gate let through (`sent`, counted
+// before the call whether or not Windows takes the events) and at each
+// input the gate refused because it was closed (`refused`). Logging only:
+// nothing reads it to decide anything.
+struct GateRecord {
+    uint64_t seq = 0;
+    uint64_t sent = 0;
+    uint64_t refused = 0;
+    void line() { ++seq; }
+};
+
+// " gate_seq=<n> gate_sent=<n> gate_refused=<n>", as the desktop.gate and
+// stats lines end with it.
+inline std::string gateRecordText(const GateRecord& r) {
+    return " gate_seq=" + std::to_string(r.seq) + " gate_sent=" + std::to_string(r.sent) +
+           " gate_refused=" + std::to_string(r.refused);
+}
+
+// Review of #102 r4: input's check and its injection, the same way, under
+// the gate's lock `m`. `ask()` asks the gate (true: open); only then does
+// `send()` hand the events to Windows (true: Windows took them all), and
+// `m` is let go only after send() returns. A lock event (which takes `m`)
+// therefore comes before the check, and nothing is sent, or after the
+// events went in: never between the check and the injection. False: the
+// gate is closed (send() not called) or send() failed. Lock order: `m`,
+// and send() takes none of the gate's locks. `record` (guarded by `m`)
+// counts the refusal or the send in the same step, after ask() (which may
+// write the desktop.gate line that closes the gate) and before send().
+template <class Mutex, class Ask, class Send>
+bool injectUnder(Mutex& m, GateRecord& record, Ask&& ask, Send&& send) {
+    std::lock_guard<Mutex> g(m);
+    if (!ask()) {
+        ++record.seq;
+        ++record.refused;
+        return false;
+    }
+    ++record.seq;
+    ++record.sent;
+    return send();
+}
+
+// The same for DDA's staging copy (capture.cpp, repeat()): it holds the
+// desktop as it was when the copy was made, under `closingsAtCopy`. It may
+// go out again only while the gate is open and has not closed since; once
+// the count moved the copy is dropped for good (a gate closed is not "no
+// new frame"), and only a frame acquired after the gate opened again is
+// handed out.
+inline bool stagedCopyUsable(bool staged, uint64_t closingsAtCopy, bool gateOpenNow, uint64_t closingsNow) {
+    return staged && gateHandOut(gateOpenNow, closingsAtCopy, closingsNow);
+}
 
 // The capture thread's stop (2026-11-29, review of #86). Its pacing wait
 // (one --fps interval: 1 s at --fps 1) and DDA's wait for the readback of a

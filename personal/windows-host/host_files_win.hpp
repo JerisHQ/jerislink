@@ -170,6 +170,9 @@ const char* shellTokenVerdict(HANDLE token, PSID user, DWORD session);
 // shellTokenVerdict for the session's desktop shell (GetShellWindow's
 // process) against this process's user and session; `pid` gets its pid.
 const char* desktopShellVerdict(DWORD& pid);
+// H7a: the same against the user of `ctx` (the agent runs as SYSTEM; its
+// user is the session's, SessionContext) in this process's session.
+const char* desktopShellVerdict(DWORD& pid, UserContext& ctx);
 
 struct DiskConfig {
     // Where pastes stage: "" means %LOCALAPPDATA%\JerisLinkHost\incoming.
@@ -229,10 +232,13 @@ public:
     // again by its path without following a link, it must be a folder with
     // the id `id`; it is held (no FILE_SHARE_DELETE: neither it nor a folder
     // above it can be renamed or replaced) while openFolder is called, and
-    // only when the shell is fit (shellCheck).
+    // only when the shell is fit (shellCheck). In the agent
+    // (UserContext::startsExplorer) Explorer is started with the user's
+    // own restricted token instead of asking the shell over COM.
     // Returns "ok" or why not ("link", "not_folder", "other_folder",
     // "missing", "busy", "failed"; "shell_elevated", "shell_unverified":
-    // nothing was opened, the folder is as it is).
+    // nothing was opened, the folder is as it is; "open_failed": the
+    // agent's Explorer did not start, file.open_folder=failed says why).
     const char* showFolder(const SentFolder& folder, uint32_t transfer);
 
 private:
@@ -271,18 +277,32 @@ files::Opener announceOpener(UserContext& ctx);
 struct PushBuild {
     std::optional<jl::sendto::Reply> refused;
     std::vector<files::PushFile> files;
+    // Refused: the step that refused it ("path", "open", "link", "folder",
+    // "access", "name", "size", "mtime", "user_context"), the item (0-based)
+    // and, for "open", the NTSTATUS (fsw::lastStatus). nullptr when not
+    // refused.
+    const char* step = nullptr;
+    size_t item = 0;
+    long status = 0;
 };
 // A Send to request as push files: full paths of plain files the user may
 // read, opened as themselves (a folder, link or anything else: BadRequest).
 PushBuild buildPush(UserContext& ctx, const std::vector<std::wstring>& items);
 jl::sendto::Reply pipeReply(files::PushReply r);
-// \\.\pipe\JerisLinkHost.SendTo.<user sid>.<session>
+// \\.\pipe\JerisLinkHost.SendTo.<user sid>.<session>, this process's
+// user (the "--send-to" client, a host started by hand).
 std::wstring hostPipeName();
+// H7a: the same for the user `sid` (the agent: its context's user) in this
+// process's session; "" when `sid` is "".
+std::wstring hostPipeName(const std::wstring& sid);
 // The host's pipe server, for each client once its request is read: the
 // client's session (as Windows reports it for the pipe, and its token's)
 // is the host's, and its token's user is the host's user. The pipe is
 // made owned by Administrators (ServerOptions::owner "BA").
 bool clientIsUser(HANDLE pipe);
+// H7a: the same with the client's user checked against `ctx`'s user, not
+// this process's (the agent runs as SYSTEM).
+bool clientIsUser(HANDLE pipe, UserContext& ctx);
 // The "--send-to" client, before it sends anything: the server is in this
 // session, the pipe is owned by Administrators or SYSTEM (an unelevated
 // program cannot make that, so not a squatter that took the name first),

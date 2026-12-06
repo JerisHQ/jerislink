@@ -4,6 +4,9 @@
 // clients, no listener, the quiet "--send-to" exit code, the Store
 // Explorer command's command line through the real CommandLineToArgvW, and
 // the Store and installer builds open at once, each reached by its own menu.
+// Review of #102 (item 2): the client user's ACE grants a client's rights
+// only, and a real standard user (made by CI for the run) sends but cannot
+// change the DACL or owner, nor make a server instance.
 #include "send_to_win.hpp"
 
 #include <aclapi.h>
@@ -13,9 +16,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace jl::sendto;
@@ -260,6 +265,262 @@ void bothBuilds() {
     }
 }
 
+// The SIDs and access masks of a pipe's DACL, in order; empty when it is
+// not protected or has an ACE that is not access-allowed.
+std::vector<std::pair<std::wstring, DWORD>> protectedDacl(const std::wstring& name) {
+    std::vector<std::pair<std::wstring, DWORD>> sids;
+    HANDLE h = openPipe(name);
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (h != INVALID_HANDLE_VALUE &&
+        GetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd) ==
+            ERROR_SUCCESS) {
+        SECURITY_DESCRIPTOR_CONTROL control = 0;
+        DWORD revision = 0;
+        ACL_SIZE_INFORMATION info{};
+        if (dacl && GetSecurityDescriptorControl(sd, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+            GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+            for (DWORD i = 0; i < info.AceCount; ++i) {
+                void* ace = nullptr;
+                LPWSTR text = nullptr;
+                if (!GetAce(dacl, i, &ace) || static_cast<ACE_HEADER*>(ace)->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+                    !ConvertSidToStringSidW(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart, &text)) {
+                    sids.clear();
+                    break;
+                }
+                sids.emplace_back(text, static_cast<ACCESS_ALLOWED_ACE*>(ace)->Mask);
+                LocalFree(text);
+            }
+        }
+        LocalFree(sd);
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return sids;
+}
+
+std::vector<std::wstring> protectedDaclSids(const std::wstring& name) {
+    std::vector<std::wstring> sids;
+    for (const auto& a : protectedDacl(name)) sids.push_back(a.first);
+    return sids;
+}
+
+// H7a: a host agent runs as SYSTEM and serves the console user, so the pipe
+// also allows that user (ServerOptions::clientSid); nothing but a SID gets
+// into the DACL.
+void clientSid() {
+    const auto handler = [](std::vector<std::wstring>&&) { return Reply::Started; };
+    const std::wstring users = L"S-1-5-32-545";
+    {
+        Server server;
+        ServerOptions options;
+        options.clientSid = users;
+        const std::wstring name = testPipe(L"client");
+        expect(server.start(name, handler, std::move(options)), "client sid: server listening");
+        const auto sids = protectedDaclSids(name);
+        std::printf("client sid: dacl aces=%zu\n", sids.size());
+        expect(sids == std::vector<std::wstring>{currentUserSid(), users},
+               "client sid: protected DACL allows this user and the client user, nothing else");
+        // Review of #102 (item 2): the client user may read, write, set
+        // message mode and read the owner; never make a server instance
+        // (FILE_CREATE_PIPE_INSTANCE), change the DACL or owner, or delete.
+        const auto aces = protectedDacl(name);
+        const DWORD clientMask = aces.size() == 2 ? aces[1].second : 0;
+        std::printf("client sid: client ace mask=0x%08lx (want 0x%08lx)\n", clientMask, kClientAccess);
+        expect(clientMask == kClientAccess &&
+                   (clientMask & (FILE_CREATE_PIPE_INSTANCE | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_ALL)) == 0,
+               "client sid: the client user's ACE grants a client's rights only");
+        expect(sendItems(name, {L"C:\\a"}) == Reply::Started, "client sid: this user still gets through");
+    }
+    {
+        Server server;
+        ServerOptions options;
+        options.clientSid = currentUserSid();
+        const std::wstring name = testPipe(L"self");
+        expect(server.start(name, handler, std::move(options)) &&
+                   protectedDaclSids(name) == std::vector<std::wstring>{currentUserSid()},
+               "client sid: this user as the client user gives one ACE");
+    }
+    for (const std::wstring bad : {std::wstring(L"S-1-5-32-545)(A;;GA;;;WD"), std::wstring(L"WD"), std::wstring(L"S-1-")}) {
+        Server server;
+        ServerOptions options;
+        options.clientSid = bad;
+        const bool started = server.start(testPipe(L"bad"), handler, std::move(options));
+        expect(!started && (bad == L"S-1-" || server.error() == ERROR_INVALID_PARAMETER),
+               "client sid: refused: " + std::string(bad.begin(), bad.end()));
+    }
+}
+
+std::wstring envVar(const wchar_t* name) {
+    wchar_t buf[512] = {};
+    const DWORD n = GetEnvironmentVariableW(name, buf, 512);
+    return n > 0 && n < 512 ? std::wstring(buf, n) : std::wstring();
+}
+
+// The error opening the pipe with `access` as the caller (thread token),
+// waiting while its one instance serves someone else; 0 when it opened.
+DWORD openError(const std::wstring& name, DWORD access) {
+    for (int i = 0; i < 50; ++i) {
+        HANDLE h = CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            return 0;
+        }
+        const DWORD e = GetLastError();
+        if (e != ERROR_PIPE_BUSY) return e;
+        WaitNamedPipeW(name.c_str(), 200);
+    }
+    return ERROR_PIPE_BUSY;
+}
+
+// The error making another server instance of the pipe as the caller; 0
+// when it was made.
+DWORD instanceError(const std::wstring& name) {
+    HANDLE h = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX,
+                                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                                64, 64, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return 0;
+    }
+    return GetLastError();
+}
+
+// Review of #102 (item 2), against a real standard user: CI makes one for
+// the run (JLH_PIPE_TEST_USER, JLH_PIPE_TEST_PASSWORD; JLH_PIPE_TEST_REQUIRED=1
+// makes its absence a failure). The pipe is served as the host's agent
+// serves the console user (owner Administrators, ServerOptions::clientSid).
+// As that user, with a client's rights, the whole exchange works; opening
+// the pipe for WRITE_DAC or WRITE_OWNER, changing the DACL through the
+// handle it has, and making a server instance are all refused.
+void standardUser() {
+    const std::wstring user = envVar(L"JLH_PIPE_TEST_USER"), password = envVar(L"JLH_PIPE_TEST_PASSWORD");
+    if (user.empty() || password.empty()) {
+        if (envVar(L"JLH_PIPE_TEST_REQUIRED") == L"1")
+            expect(false, "standard user: JLH_PIPE_TEST_USER and JLH_PIPE_TEST_PASSWORD are set");
+        else
+            std::printf("SKIP standard user: JLH_PIPE_TEST_USER not set\n");
+        return;
+    }
+    HANDLE token = nullptr;
+    std::string logon = "interactive";
+    if (!LogonUserW(user.c_str(), L".", password.c_str(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &token)) {
+        std::printf("standard user: interactive logon err=%lu; network logon instead\n", GetLastError());
+        logon = "network";
+        if (!LogonUserW(user.c_str(), L".", password.c_str(), LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &token))
+            token = nullptr;
+    }
+    expect(token != nullptr, "standard user: logged on (" + logon + ")");
+    if (!token) return;
+    std::wstring sid;
+    {
+        DWORD size = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+        std::vector<uint8_t> buf(size ? size : 1);
+        LPWSTR text = nullptr;
+        if (size && GetTokenInformation(token, TokenUser, buf.data(), size, &size) &&
+            ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &text)) {
+            sid = text;
+            LocalFree(text);
+        }
+    }
+    BOOL admin = TRUE;
+    {
+        HANDLE ident = nullptr;
+        BYTE ba[SECURITY_MAX_SID_SIZE];
+        DWORD baSize = sizeof(ba);
+        if (DuplicateToken(token, SecurityIdentification, &ident) &&
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, ba, &baSize) &&
+            !CheckTokenMembership(ident, ba, &admin))
+            admin = TRUE;
+        if (ident) CloseHandle(ident);
+    }
+    expect(!sid.empty() && sid != currentUserSid() && !admin, "standard user: its own SID, not an administrator");
+
+    std::mutex m;
+    std::vector<std::wstring> got;
+    Server server;
+    ServerOptions options;
+    options.owner = L"BA";  // as the host's agent
+    options.clientSid = sid;
+    const std::wstring name = testPipe(L"std");
+    const bool started = server.start(
+        name,
+        [&](std::vector<std::wstring>&& items) {
+            std::lock_guard<std::mutex> lock(m);
+            got = std::move(items);
+            return Reply::Started;
+        },
+        std::move(options));
+    expect(started, "standard user: pipe served for it (owner Administrators)");
+    if (!started || !ImpersonateLoggedOnUser(token)) {
+        if (started) expect(false, "standard user: impersonated");
+        CloseHandle(token);
+        return;
+    }
+    // As the standard user from here to RevertToSelf.
+    Reply reply = Reply::Failed;
+    bool modeSet = false, ownerRead = false, serverRead = false;
+    DWORD daclChange = ERROR_SUCCESS;
+    HANDLE h = CreateFileW(name.c_str(), kClientAccess, 0, nullptr, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    const DWORD opened = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        modeSet = SetNamedPipeHandleState(h, &mode, nullptr, nullptr) != FALSE;
+        ULONG pid = 0;
+        serverRead = GetNamedPipeServerProcessId(h, &pid) && pid == GetCurrentProcessId();
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) ==
+            ERROR_SUCCESS) {
+            ownerRead = owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid);
+            LocalFree(sd);
+        }
+        // Everyone full access, through the handle it has: refused.
+        PSECURITY_DESCRIPTOR open = nullptr;
+        PACL openDacl = nullptr;
+        BOOL present = FALSE, defaulted = FALSE;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)", SDDL_REVISION_1, &open, nullptr) &&
+            GetSecurityDescriptorDacl(open, &present, &openDacl, &defaulted)) {
+            daclChange = SetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, openDacl,
+                                         nullptr);
+        }
+        if (open) LocalFree(open);
+        const auto request = encodeRequest({L"C:\\std.txt"});
+        uint8_t buf[16] = {};
+        DWORD n = 0;
+        if (WriteFile(h, request.data(), static_cast<DWORD>(request.size()), &n, nullptr) && n == request.size() &&
+            ReadFile(h, buf, sizeof(buf), &n, nullptr))
+            decodeReply(buf, n, reply);
+        CloseHandle(h);
+    }
+    const DWORD forDac = openError(name, kClientAccess | WRITE_DAC);
+    const DWORD forOwner = openError(name, kClientAccess | WRITE_OWNER);
+    const DWORD instance = instanceError(name);
+    if (!RevertToSelf()) std::terminate();
+    // The same instance call as this process's own user (full access): only
+    // the one-instance limit stops it, so the refusal above is the DACL's.
+    const DWORD ownInstance = instanceError(name);
+    std::printf("standard user: open=%lu mode=%d server=%d owner=%d reply=%d dacl_change=%lu open_write_dac=%lu "
+                "open_write_owner=%lu instance=%lu own_instance=%lu\n",
+                opened, modeSet ? 1 : 0, serverRead ? 1 : 0, ownerRead ? 1 : 0, static_cast<int>(reply), daclChange,
+                forDac, forOwner, instance, ownInstance);
+    {
+        std::lock_guard<std::mutex> lock(m);
+        expect(opened == 0 && modeSet && serverRead && ownerRead && reply == Reply::Started &&
+                   got == std::vector<std::wstring>{L"C:\\std.txt"},
+               "standard user: sends with a client's rights (message mode, server and owner read, reply started)");
+    }
+    expect(daclChange == ERROR_ACCESS_DENIED, "standard user: cannot change the DACL through its handle");
+    expect(forDac == ERROR_ACCESS_DENIED && forOwner == ERROR_ACCESS_DENIED,
+           "standard user: cannot open the pipe for WRITE_DAC or WRITE_OWNER");
+    expect(instance == ERROR_ACCESS_DENIED && ownInstance == ERROR_PIPE_BUSY,
+           "standard user: cannot make a server instance (this user only hits the one-instance limit)");
+    server.stop();
+    CloseHandle(token);
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +538,8 @@ int main() {
     roundTrip();
     slowViewer();
     quietExit();
+    clientSid();
+    standardUser();
     commandLineRoundTrip();
     bothBuilds();
     std::printf("send to pipe: %d passed, %d failed\n", gPass, gFail);
