@@ -6599,25 +6599,45 @@ static void testGateHandOutUnder() {
 
 // Review of #102 r4: input's gate check and its SendInput under one lock
 // (frame_slot.hpp, injectUnder; desktop_gate_win.hpp, inject). `send`
-// stands in for SendInput: it counts the events that went in.
+// stands in for SendInput: it counts the events that went in. Review of
+// #104 r15: the gate's record (GateRecord) counts each refusal and each
+// send in the same step, and `ask` writes a desktop.gate line on each
+// change as openLocked() does, so its gate_sent counts every send before
+// it and a refusal by the call that closed the gate counts after it.
 static void testGateInjectUnder() {
     using namespace jlh::service;
     using jlh::injectUnder;
 
+    CHECK(jlh::gateRecordText(jlh::GateRecord{}) == " gate_seq=0 gate_sent=0 gate_refused=0");
+
     std::mutex m;  // the gate's lock (desktop_gate_win.hpp, State::m)
     LockGate g;
+    jlh::GateRecord rec;  // State::record
+    std::vector<std::string> lines;  // the desktop.gate lines ask() wrote
+    bool loggedOpen = true;  // openLocked() starts from the gate open
     int sent = 0;
     bool called = false;
-    auto ask = [&] { return g.check(L"Default", 0) == GateWhy::open; };
+    auto ask = [&] {
+        const bool ok = g.check(L"Default", 0) == GateWhy::open;
+        if (ok != loggedOpen) {
+            loggedOpen = ok;
+            rec.line();
+            lines.push_back(std::string(ok ? "input=on" : "input=dropped") + jlh::gateRecordText(rec));
+        }
+        return ok;
+    };
     auto send = [&] {
         called = true;
         ++sent;
         return true;
     };
 
-    // Closed (no lock watch yet): nothing is sent.
-    CHECK(!injectUnder(m, ask, send));
+    // Closed (no lock watch yet): nothing is sent. The line comes first,
+    // then the refusal.
+    CHECK(!injectUnder(m, rec, ask, send));
     CHECK(!called && sent == 0);
+    CHECK(lines.size() == 1 && lines.back() == "input=dropped gate_seq=1 gate_sent=0 gate_refused=0");
+    CHECK(rec.seq == 2 && rec.sent == 0 && rec.refused == 1);
 
     {
         std::lock_guard<std::mutex> l(m);
@@ -6625,24 +6645,28 @@ static void testGateInjectUnder() {
         g.answer(SessionLock::unlocked, LockScreen::absent, 0);
     }
 
-    // Open: sent.
-    CHECK(injectUnder(m, ask, send));
+    // Open: sent, counted after the line that opened the gate.
+    CHECK(injectUnder(m, rec, ask, send));
     CHECK(called && sent == 1);
+    CHECK(lines.size() == 2 && lines.back() == "input=on gate_seq=3 gate_sent=0 gate_refused=1");
+    CHECK(rec.seq == 4 && rec.sent == 1 && rec.refused == 1);
 
     // Open, but Windows takes nothing: false, and send() was called (the
-    // agent then reports SendInput's own error, not a closed gate).
+    // agent then reports SendInput's own error, not a closed gate). The
+    // gate let it through, so it counts as sent.
     called = false;
-    CHECK(!injectUnder(m, ask, [&] {
+    CHECK(!injectUnder(m, rec, ask, [&] {
         called = true;
         return false;
     }));
     CHECK(called && sent == 1);
+    CHECK(rec.seq == 5 && rec.sent == 2 && rec.refused == 1);
 
     // The lock event comes while the events are going in: it waits for
     // send() to return, and then finds them sent.
     std::future<int> lockSeen;
     bool lockWaited = false;
-    CHECK(injectUnder(m, ask, [&] {
+    CHECK(injectUnder(m, rec, ask, [&] {
         lockSeen = std::async(std::launch::async, [&] {
             std::lock_guard<std::mutex> l(m);  // as onSessionEvent()
             g.event(kWtsSessionLock);
@@ -6654,12 +6678,17 @@ static void testGateInjectUnder() {
     }));
     CHECK(lockWaited);
     CHECK(lockSeen.get() == 2);
+    CHECK(rec.seq == 6 && rec.sent == 3 && rec.refused == 1);
 
-    // After the lock event nothing is sent, however often it is asked.
+    // After the lock event nothing is sent, however often it is asked. The
+    // line that closed the gate counts the three sends before it; both
+    // refusals count after it.
     called = false;
-    CHECK(!injectUnder(m, ask, send));
-    CHECK(!injectUnder(m, ask, send));
+    CHECK(!injectUnder(m, rec, ask, send));
+    CHECK(!injectUnder(m, rec, ask, send));
     CHECK(!called && sent == 2);
+    CHECK(lines.size() == 3 && lines.back() == "input=dropped gate_seq=7 gate_sent=3 gate_refused=1");
+    CHECK(rec.seq == 9 && rec.sent == 3 && rec.refused == 3);
 
     // Unlocked again and asked after the unlock: sent again.
     {
@@ -6667,8 +6696,104 @@ static void testGateInjectUnder() {
         g.event(kWtsSessionUnlock);
         g.answer(SessionLock::unlocked, LockScreen::absent, 0);
     }
-    CHECK(injectUnder(m, ask, send));
+    CHECK(injectUnder(m, rec, ask, send));
     CHECK(called && sent == 3);
+    CHECK(lines.size() == 4 && lines.back() == "input=on gate_seq=10 gate_sent=3 gate_refused=3");
+    CHECK(rec.seq == 11 && rec.sent == 4 && rec.refused == 3);
+}
+
+// Review of #104 r15: two input threads and the lock events racing. The
+// order the record gives is the order things happened under the gate's
+// lock: no send falls between a line that closed the gate and the line
+// that opened it again, each such line's gate_sent is the sends before it,
+// and every step moved gate_seq by one.
+static void testGateRecordOrder() {
+    using namespace jlh::service;
+    using jlh::injectUnder;
+
+    struct Line {
+        bool open;
+        jlh::GateRecord r;
+    };
+    std::mutex m;
+    LockGate g;
+    jlh::GateRecord rec;
+    std::vector<Line> lines;
+    std::vector<uint64_t> sendSeqs;  // gate_seq as each send() ran (under m)
+    bool loggedOpen = true;
+    auto ask = [&] {
+        const bool ok = g.check(L"Default", 0) == GateWhy::open;
+        if (ok != loggedOpen) {
+            loggedOpen = ok;
+            rec.line();
+            lines.push_back({ok, rec});
+        }
+        return ok;
+    };
+    {
+        std::lock_guard<std::mutex> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+    }
+    std::atomic<bool> stop{false};
+    auto input = [&] {
+        while (!stop.load()) {
+            injectUnder(m, rec, ask, [&] {
+                sendSeqs.push_back(rec.seq);
+                return true;
+            });
+        }
+    };
+    // Waits, the input threads running, until `count` moved past `from`.
+    auto until = [&](uint64_t jlh::GateRecord::*count, uint64_t from) {
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> l(m);
+                if (rec.*count > from) return;
+            }
+            std::this_thread::yield();
+        }
+    };
+    std::thread a(input), b(input);
+    for (int i = 0; i < 200; ++i) {
+        uint64_t from = 0;
+        {
+            std::lock_guard<std::mutex> l(m);
+            g.event(kWtsSessionLock);
+            from = rec.refused;
+        }
+        until(&jlh::GateRecord::refused, from);  // input asked while closed
+        {
+            std::lock_guard<std::mutex> l(m);
+            g.event(kWtsSessionUnlock);
+            g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+            from = rec.sent;
+        }
+        until(&jlh::GateRecord::sent, from);  // and again once open
+    }
+    stop.store(true);
+    a.join();
+    b.join();
+
+    CHECK(rec.seq == rec.sent + rec.refused + lines.size());
+    CHECK(rec.sent == sendSeqs.size());
+    size_t closes = 0;
+    bool orderOk = true;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].open) continue;
+        ++closes;
+        const uint64_t c = lines[i].r.seq;
+        const uint64_t o = i + 1 < lines.size() ? lines[i + 1].r.seq : UINT64_MAX;
+        uint64_t before = 0;
+        for (uint64_t q : sendSeqs) {
+            if (q < c) ++before;
+            if (q > c && q < o) orderOk = false;
+        }
+        if (before != lines[i].r.sent) orderOk = false;
+        if (i + 1 < lines.size() && !lines[i + 1].open) orderOk = false;
+    }
+    CHECK(orderOk);
+    CHECK(closes == 200 && lines.size() == 400);
 }
 
 static void testServiceQuoteArg() {
@@ -6931,6 +7056,7 @@ int main() {
     testGateHandOut();
     testGateHandOutUnder();
     testGateInjectUnder();
+    testGateRecordOrder();
     testServiceQuoteArg();
     testServicePathTrust();
     testServiceParentFolders();

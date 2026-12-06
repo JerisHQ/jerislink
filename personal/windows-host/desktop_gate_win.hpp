@@ -54,6 +54,16 @@
 // capture_last is when the last of them was handed out (local time, as the
 // log's own, with a "T"), so the log shows that no frame went out from the
 // moment the gate closed.
+// Review of #104 r15 (item 1): each desktop.gate line, and each stats line
+// while the gate is on, ends with " gate_seq=<n> gate_sent=<n>
+// gate_refused=<n>" (frame_slot.hpp, GateRecord), read under the gate's
+// lock: gate_seq moves by one at each desktop.gate line, at each SendInput
+// the gate let through (gate_sent) and at each input it refused because it
+// was closed (gate_refused). A desktop.gate line's own gate_seq is its
+// place in that order; a stats line's is the last event before it was
+// read. So gate_sent on the line that closed the gate counts every
+// SendInput made before it, and nothing more, and a refusal made by the
+// call that closed it counts after that line.
 // The host started any other way (not --agent) runs as a user, who cannot
 // open those desktops anyway: the gate stays off and nothing changes.
 
@@ -138,6 +148,8 @@ struct State {
     service::SessionLock loggedLock = service::SessionLock::unlocked;
     service::LockScreen loggedScreen = service::LockScreen::absent;
     std::function<void(const std::string&)> log;
+    // What crossed the gate, in order (review of #104 r15; guarded by m).
+    GateRecord record;
     // Frames the capture thread handed out (handOut), and when the last one
     // went (FILETIME, UTC; 0: none yet). Counted with the gate off too.
     std::atomic<uint64_t> frames{0};
@@ -280,6 +292,7 @@ inline bool openLocked(State& s, const std::wstring& name, uint64_t& closings) {
         s.loggedWhy = why;
         s.loggedLock = shown;
         s.loggedScreen = screen;
+        s.record.line();
         if (s.log) {
             // The count first: countFrame() stores the time before it counts,
             // so capture_last is never older than the frame counted.
@@ -290,7 +303,7 @@ inline bool openLocked(State& s, const std::wstring& name, uint64_t& closings) {
                   (ok ? " capture=on input=on" : " capture=paused input=dropped") +
                   " locked=" + service::sessionLockName(shown) + " why=" + service::gateWhyName(why) +
                   " capture_total=" + std::to_string(frames) + " capture_last=" + localTime(lastFt) +
-                  " lock_screen=" + service::lockScreenName(screen));
+                  " lock_screen=" + service::lockScreenName(screen) + gateRecordText(s.record));
         }
     }
     closings = s.gate.closings();
@@ -371,7 +384,7 @@ bool inject(Send&& send) {
     if (!s.on.load(std::memory_order_relaxed)) return send();
     const std::wstring name = inputDesktopName();
     return injectUnder(
-        s.m,
+        s.m, s.record,
         [&] {
             uint64_t closings = 0;
             return openLocked(s, name, closings);
@@ -380,5 +393,14 @@ bool inject(Send&& send) {
 }
 
 inline uint64_t framesOut() { return state().frames.load(); }
+
+// The gate's record as the stats line ends with it, read under the gate's
+// lock (review of #104 r15); "" with the gate off.
+inline std::string recordText() {
+    State& s = state();
+    if (!s.on.load(std::memory_order_relaxed)) return std::string();
+    std::lock_guard<std::mutex> g(s.m);
+    return gateRecordText(s.record);
+}
 
 }  // namespace jlh::desktopgate

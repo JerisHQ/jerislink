@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -227,6 +228,27 @@ bool handOutUnder(Mutex& m, uint64_t closingsAtGrab, Ask&& ask, Publish&& publis
     return true;
 }
 
+// Review of #104 r15 (item 1): the gate's own record of what crossed it,
+// kept under the gate's lock, so a log can put input in order against the
+// gate closing without the clock. `seq` moves by one at each desktop.gate
+// line (line()), at each SendInput the gate let through (`sent`, counted
+// before the call whether or not Windows takes the events) and at each
+// input the gate refused because it was closed (`refused`). Logging only:
+// nothing reads it to decide anything.
+struct GateRecord {
+    uint64_t seq = 0;
+    uint64_t sent = 0;
+    uint64_t refused = 0;
+    void line() { ++seq; }
+};
+
+// " gate_seq=<n> gate_sent=<n> gate_refused=<n>", as the desktop.gate and
+// stats lines end with it.
+inline std::string gateRecordText(const GateRecord& r) {
+    return " gate_seq=" + std::to_string(r.seq) + " gate_sent=" + std::to_string(r.sent) +
+           " gate_refused=" + std::to_string(r.refused);
+}
+
 // Review of #102 r4: input's check and its injection, the same way, under
 // the gate's lock `m`. `ask()` asks the gate (true: open); only then does
 // `send()` hand the events to Windows (true: Windows took them all), and
@@ -234,11 +256,19 @@ bool handOutUnder(Mutex& m, uint64_t closingsAtGrab, Ask&& ask, Publish&& publis
 // therefore comes before the check, and nothing is sent, or after the
 // events went in: never between the check and the injection. False: the
 // gate is closed (send() not called) or send() failed. Lock order: `m`,
-// and send() takes none of the gate's locks.
+// and send() takes none of the gate's locks. `record` (guarded by `m`)
+// counts the refusal or the send in the same step, after ask() (which may
+// write the desktop.gate line that closes the gate) and before send().
 template <class Mutex, class Ask, class Send>
-bool injectUnder(Mutex& m, Ask&& ask, Send&& send) {
+bool injectUnder(Mutex& m, GateRecord& record, Ask&& ask, Send&& send) {
     std::lock_guard<Mutex> g(m);
-    if (!ask()) return false;
+    if (!ask()) {
+        ++record.seq;
+        ++record.refused;
+        return false;
+    }
+    ++record.seq;
+    ++record.sent;
     return send();
 }
 

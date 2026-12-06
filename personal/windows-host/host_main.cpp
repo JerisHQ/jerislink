@@ -3117,6 +3117,10 @@ void videoLoop(State& st) {
             const double copyMs = c.grabs ? c.copyMs / double(c.grabs) : 0.0;
             const double gapMax = gaps.empty() ? 0.0 : *std::max_element(gaps.begin(), gaps.end());
             const double gapP50 = jlh::percentile(gaps, 0.5), gapP90 = jlh::percentile(gaps, 0.9);
+            // Review of #104 r15: the desktop gate's record, last ("" with
+            // the gate off; desktop_gate_win.hpp). Read here, before logf,
+            // as it takes the gate's lock.
+            const std::string gateRecord = jlh::desktopgate::recordText();
             logf("stats size=%dx%d source=%dx%d capture_fps=%.1f sent_fps=%.1f mbps=%.2f keyframes=%llu "
                  "keyframe_requests=%llu enc_ms_avg=%.1f packets=%llu send_fail=%llu send_fail_total=%llu "
                  "send_err=%d control_conns=%d pings=%llu input=%llu input_fail=%llu input_ignored=%llu input_up_held=%llu "
@@ -3130,7 +3134,7 @@ void videoLoop(State& st) {
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
-                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu",
+                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu%s",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -3165,7 +3169,7 @@ void videoLoop(State& st) {
                  (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
                  nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
                  (unsigned long long)jlh::desktopgate::framesOut(), (unsigned long long)st.input.keysIn(),
-                 (unsigned long long)st.input.keysFailed());
+                 (unsigned long long)st.input.keysFailed(), gateRecord.c_str());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
