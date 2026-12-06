@@ -1458,6 +1458,8 @@ static void testAuthOverLoopback(const Vector& v) {
         CHECK(o.open(h.port) && o.readChallenge());
         CHECK(sendAllBlocking(o.s, frame(0x01, Bytes{0, 0, 0, 1})));
         CHECK(o.result() == Bytes{4});
+        // Its 4-byte payload is left unread: drained, so a FIN, not a reset.
+        CHECK(o.closeKind() == 0);
         CHECK(h.waitFor("auth.old_viewer peer=127.0.0.1 type=0x1 counted=0"));
         // PR-C item 5: a probe that crossed the challenge: tries left, not counted.
         h.serveNext();

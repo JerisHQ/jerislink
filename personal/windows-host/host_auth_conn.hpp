@@ -577,10 +577,14 @@ public:
         if (isMrc1 && type != kMsgResponse && isLegacyFirstHeader(type, length)) {
             // r2/r3 (Pepper's PR-C review, items 8 and 4): a 0.3.x viewer's
             // own first header, exact length: no password was tried, not
-            // counted.
+            // counted. Only the header was read, so its payload (and anything
+            // sent after it) can be unread: drain like a failure answer (a
+            // plain close is then an RST, and Windows may drop the RESULT
+            // before the viewer reads it).
             if (env_.counters) ++env_.counters->oldViewers;
-            sendHandshake(kMsgResult, resultStatus(Status::AuthRequired));
+            const bool sent = sendHandshake(kMsgResult, resultStatus(Status::AuthRequired));
             authLog("auth.old_viewer", "auth.old_viewer peer=" + ip_ + " type=0x" + hexByte(type) + " counted=0");
+            lingerAfterNotice(sent);
             return std::nullopt;
         }
         if (!isMrc1 || type != kMsgResponse) {
