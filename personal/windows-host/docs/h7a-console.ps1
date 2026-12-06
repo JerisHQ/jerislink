@@ -1869,15 +1869,12 @@ function Get-KeyCounters([object]$From, [object]$To, [Collections.Generic.List[s
 #    such a frame can only come from the lock); capture_total moving after the gate closed;
 #    capture_fps above 0.0 in a stats line that counts only time after the lock; no capture=paused
 #    line although the session locked; gate lines with input= but none with input=dropped; a new
-#    agent in the run, or after the unlock. Input (review of #104 r13 and r14, item 1: a FAIL only
-#    where host.log orders it after the gate's closing, with no grace; what it cannot order is
-#    NOT_VERIFIED): two or more keys counted (input_keys=) after the gate line, from the second
-#    stats line after it (a stats line reads its counters before the clock, so the first one's
-#    counters can be from before the close) to the last before the end. The agent counts a key
-#    right after its SendInput, out of the gate's lock (input_win.cpp, InputInjector::key), but
-#    one key at a time: InputClaims holds its own lock over each key's SendInput and count
-#    (host_protocol.hpp, frameIfLive), so at most one key sent before the gate closed is counted
-#    after it, and a second one was sent after the close (input_sent_after_close). More
+#    agent in the run, or after the unlock. Input (review of #104 r15, item 1): the gate's own
+#    record (gate_seq, gate_sent, gate_refused on the desktop.gate and stats lines, kept under the
+#    lock SendInput runs under) puts each SendInput the gate let through in order against the gate
+#    line, without the clock: gate_sent moving after that line, before the gate opened again, is a
+#    SendInput after the close, of any kind of input (input_sent_after_close; the rules are at the
+#    input block below). More
 #    keys taken by Windows than keys that reached the picture, from the last stats line before the
 #    viewer's typing (a lock call) or before the marker (a lock at the console; review of #104
 #    r11, item 3: one check, Get-KeyCounters, for both, and for key-count) to the last stats line
@@ -1893,27 +1890,17 @@ function Get-KeyCounters([object]$From, [object]$To, [Collections.Generic.List[s
 #  NOT_VERIFIED (whatever else passed): no marker, no lock event, no agent.identity line before the
 #    run, the gate already closed at the call, no live DDA stream with a moving picture before the
 #    call (the best capture_fps in the 6 s before: at least 10), fewer than 5 stats lines after the
-#    lock, a gate or stats line without capture_total, no input tried after the gate closed
-#    (input_fail and input_up_pending not moving), input whose order against the gate line the
-#    records cannot tell (input_order_unknown_at_close: one key counted after the gate line as
-#    above, which can be the key sent just before it; input other than keys, input= less
-#    input_keys=, counted after the gate line or in a stats interval around it that starts before
-#    the second stats line after it: pointer, button and wheel input has no record of its own and
-#    more than one path sends it; a key the picture logged at or after the gate line whose message
-#    was made, its line's time less ago=, later than 33 ms before that line: two steps of up to
-#    16 ms, the tick count's and the clock's, and 1 ms of rounding, and the message is made at or
-#    after the agent's SendInput, so the picture's time can show a key was sent before the line,
-#    never after it), input_fail moving after the gate line with an input_err other than 5
-#    (input_err_not_gate: the agent stores input_err and counts input_fail after it leaves the
-#    gate's lock, so the failure can be from before the close, and SendInput can give 5 itself),
-#    a key line at or after the gate line without a usable ago= (no_key_time: another picture).
+#    lock, a gate or stats line without capture_total, no gate record on the gate line or on a
+#    line after it (no_gate_record: a host before the record), no input refused after the gate
+#    closed (gate_refused not moving: no_input_tried).
 #    Group still: no picture log, no target.still=1
 #    at the call, the picture still for less than 250 ms before the call, moving again before the
 #    gate closed or not at all, the last frame within one 16 ms tick of the call, a frame after the
 #    call while the picture was not held still. Group moving: the picture held still. A lock call:
 #    no key reaching the picture in the 2 s before the call, no quiet stats line before the typing,
-#    nothing tried in the first stats interval after the gate closed. Both kinds of lock (review of
-#    #104 r11, item 3): no input_keys= / input_keys_fail= in a stats line the key check reads
+#    nothing refused by the first stats line after the gate closed (input_not_right_after_close).
+#    Both kinds of lock (review of #104 r11, item 3): no input_keys= / input_keys_fail= in a stats
+#    line the key check reads
 #    (no_key_counters: a host before these counters; never PASS), more keys taken than reached the
 #    picture by more than the key downs without their key up while a
 #    POINTER_SYNC (pointer_sync) or a click came in the counted window (pointer_or_click_in_window:
@@ -2136,95 +2123,78 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         $inSent = [string]([int64]$inAfter - [int64]$inBefore); $failDelta = [string]([int64]$failAfter - [int64]$failBefore)
         if ($mode -eq 'event' -and [int64]$inSent -ne 0) { $fail.Add('input_sent') }
     } else { $nv.Add('no_input_counters') }
-    # After the gate closed (input=dropped). Review of #104 r13 and r14 (item 1): a FAIL only where
-    # host.log puts input after the gate line, with no grace; input it cannot order is
-    # NOT_VERIFIED. The gate decides and logs that line under the lock SendInput runs under
-    # (desktop_gate_win.hpp, openLocked and inject), so every SendInput it let through started
-    # before the line's time, and it refuses every one after it (until a capture=on line: FAIL
-    # above). The counts come later: the agent counts input after its SendInput, out of the gate's
-    # lock (input_win.cpp, sendInputs and InputInjector::key), and a stats line reads its counters
-    # before logf reads the clock (host_main.cpp). The stats lines come from one loop, so the
-    # counters of the second stats line after the gate line (strictly: a stats line in the same
-    # millisecond can be on either side) were read after the close. From there to the last stats
-    # line before the end:
-    #  - keys (input_keys=): InputClaims holds its own lock over each key's SendInput and count
-    #    (host_protocol.hpp, frameIfLive, the only way to InputInjector::key: host_main.cpp), so a
-    #    key is sent only once the one before it is counted, and of the keys sent before the close
-    #    at most one, the last, is counted after it. Two or more: one was sent after the close
-    #    (FAIL input_sent_after_close). One: it can be that last key (NOT_VERIFIED).
-    #  - other input (input= less input_keys=: pointer, button and wheel input has no record of its
-    #    own, and more than one path sends it): NOT_VERIFIED.
-    # Before that (a stats interval that spans the line, or the first one after it): a sum whose
-    # order the stats cannot tell. Its keys are put in order by the picture's key lines below, and
-    # its other input leaves the order unknown. Tries (input_fail, input_up_pending: no input
-    # tried is NOT_VERIFIED) count from the first stats line after the gate line. input_fail with
-    # an input_err other than 5 is NOT_VERIFIED too (input_err_not_gate): the agent sets both
-    # after it leaves the gate's lock, so the failure can be from before the close, and SendInput
-    # can give 5 itself.
-    $closedMs = 'none'; $sentAfter = 'n/a'; $keysSentAfter = 'n/a'; $otherSentAfter = 'n/a'; $countedFrom = 'none'
-    $triedAfter = 'n/a'; $firstTried = 'n/a'; $errs = 'n/a'
-    $keysQueuedAfter = 'n/a'; $keysAtClose = 'n/a'; $keysNoTime = 'n/a'; $lastKeyMs = 'n/a'; $otherAtClose = 'n/a'
+    # After the gate closed (input=dropped). Review of #104 r15 (item 1): judged by the gate's own
+    # record, not the clock. Under the lock SendInput runs under (desktop_gate_win.hpp, openLocked
+    # and inject; frame_slot.hpp, injectUnder and GateRecord), gate_seq moves by one at each
+    # desktop.gate line, at each SendInput the gate let through (gate_sent, counted whether or not
+    # Windows took the events) and at each input it refused because it was closed (gate_refused).
+    # Each desktop.gate line carries the record as of that line, and each stats line the record as
+    # it read it (before logf reads the clock). So the gate line's gate_sent counts every SendInput
+    # made before it and nothing more, a refusal by the call that closed the gate counts after it,
+    # and a stats line with a gate_seq below the gate line's was read before the close, whatever
+    # its time. The closed span: from the gate line to the next desktop.gate line with input=on
+    # (the gate open again, which counts the sends before it), or to this agent's last line (up to
+    # a new agent.identity line: a new agent counts from 0).
+    #  - gate_sent above the gate line's on any line of the span: a SendInput after the close, of
+    #    any kind of input (FAIL input_sent_after_close).
+    #  - gate_refused not above the gate line's by the end of the span: no input tried after the
+    #    close (NOT_VERIFIED no_input_tried); a lock call: none by the first stats line of the span
+    #    either (NOT_VERIFIED input_not_right_after_close).
+    #  - no record on the gate line, or no line of the span with one (a host before the record):
+    #    NOT_VERIFIED no_gate_record; then none of the above is judged, and the run is never PASS.
+    # The picture's key lines after the gate line are for the record only: a key whose message was
+    # made after the line while gate_sent did not move was sent before it and delivered late.
+    $closedMs = 'none'; $recClose = 'none'; $recLast = 'none'; $lastFrom = 'none'
+    $sentAfter = 'n/a'; $triedAfter = 'n/a'; $firstTried = 'n/a'
+    $keysQueuedAfter = 'n/a'; $keysAtClose = 'n/a'; $keysNoTime = 'n/a'; $lastKeyMs = 'n/a'
     if ($pIn) {
         $closedMs = & $Ms $pIn.t $ref
-        $sentAfter = 0; $keysSentAfter = 0; $otherSentAfter = 0
-        $triedAfter = 0; $firstTried = 'none'; $errList = New-Object 'Collections.Generic.List[string]'
-        $otherAtClose = 0
-        $prev = $null; $pprev = $null
-        foreach ($s in $stats) {
-            if ($null -ne $endAt -and $s.t -ge $endAt) { break }
-            if ($null -ne $prev -and $prev.t -gt $pIn.t) {
-                $dFail = $null
-                $a = & $Num $s.m 'input_fail'; $b = & $Num $prev.m 'input_fail'; if ($null -ne $a -and $null -ne $b) { $dFail = $a - $b }
-                $a = & $Num $s.m 'input_up_pending'; $b = & $Num $prev.m 'input_up_pending'; $dPend = if ($null -ne $a -and $null -ne $b) { $a - $b } else { 0 }
-                if ($null -eq $dFail) { & $Once $nv 'no_input_counters' }
-                else {
-                    $triedAfter += $dFail + $dPend
-                    if ($firstTried -eq 'none') { $firstTried = [string]($dFail + $dPend) }
-                    if ($dFail -gt 0) {
-                        $e = & $Kv $s.m 'input_err'
-                        if (-not $errList.Contains($e)) { $errList.Add($e) }
-                        if ($e -ne '5') { & $Once $nv 'input_err_not_gate'; $evidence.Add("h7a.lock-check input_err $($s.l)") }
-                    }
-                }
-            }
-            if ($null -ne $prev -and $s.t -ge $pIn.t) {
-                $dIn = $null; $dKeys = $null
-                $a = & $Num $s.m 'input'; $b = & $Num $prev.m 'input'; if ($null -ne $a -and $null -ne $b) { $dIn = $a - $b }
-                $a = & $Num $s.m 'input_keys'; $b = & $Num $prev.m 'input_keys'; if ($null -ne $a -and $null -ne $b) { $dKeys = $a - $b }
-                if ($null -ne $pprev -and $pprev.t -gt $pIn.t) {
-                    if ($countedFrom -eq 'none') { $countedFrom = & $Fmt $prev.t }
-                    if ($null -eq $dIn) { & $Once $nv 'no_input_counters' }
-                    elseif ($null -eq $dKeys) {
-                        if ($dIn -gt 0) { $sentAfter += $dIn; & $Once $nv 'no_key_counters'; $evidence.Add("h7a.lock-check input $($s.l)") }
-                    } else {
-                        if ($dIn -gt 0) { $sentAfter += $dIn }
-                        if ($dKeys -gt 0) { $keysSentAfter += $dKeys }
-                        if ($dIn - $dKeys -gt 0) { $otherSentAfter += $dIn - $dKeys }
-                        if ($dIn -gt 0 -or $dKeys -gt 0) { $evidence.Add("h7a.lock-check input $($s.l)") }
-                    }
-                } elseif ($null -eq $dIn) { & $Once $nv 'no_input_counters' }
-                elseif ($null -eq $dKeys) { & $Once $nv 'no_key_counters' }
-                elseif ($dIn - $dKeys -gt 0) { $otherAtClose += $dIn - $dKeys; $evidence.Add("h7a.lock-check input_at_close $($s.l)") }
-            }
-            $pprev = $prev; $prev = $s
+        $Rec = {
+            param($line)
+            if ($line -match '(^|\s)gate_seq=(\d+) gate_sent=(\d+) gate_refused=(\d+)(\s|$)') {
+                [pscustomobject]@{ seq = [int64]$Matches[2]; sent = [int64]$Matches[3]; refused = [int64]$Matches[4] }
+            } else { $null }
         }
-        $errs = if ($errList.Count) { $errList -join ',' } else { 'none' }
-        if ($keysSentAfter -ge 2) { $fail.Add('input_sent_after_close') }
-        elseif ($keysSentAfter -eq 1) { & $Once $nv 'input_order_unknown_at_close' }
-        if ($otherSentAfter -gt 0) { & $Once $nv 'input_order_unknown_at_close' }
-        if ($triedAfter -le 0) { $nv.Add('no_input_tried') }
-        elseif ($mode -eq 'call' -and $firstTried -eq '0') { $nv.Add('input_not_right_after_close') }
+        $RecText = { param($x) "$($x.seq)/$($x.sent)/$($x.refused)" }
+        $c0 = & $Rec $pIn.m
+        $snaps = New-Object 'Collections.Generic.List[object]'
+        if ($null -ne $c0) {
+            $recClose = & $RecText $c0
+            $nextId = @($mine | Where-Object { $_.i -gt $pIn.i -and $_.m -match '^agent\.identity ' }) | Select-Object -First 1
+            $span = @($mine | Where-Object { $_.i -gt $pIn.i -and ($null -eq $nextId -or $_.i -lt $nextId.i) -and $_.m -match '^(desktop\.gate |stats size=)' })
+            $reopenAt = @($span | Where-Object { $_.m -match '^desktop\.gate ' -and $_.m -match ' input=on ' }) | Select-Object -First 1
+            $oRec = if ($reopenAt) { & $Rec $reopenAt.m } else { $null }
+            foreach ($r in $span) {
+                $x = & $Rec $r.m
+                if ($null -eq $x -or $x.seq -lt $c0.seq) { continue }
+                if ($reopenAt -and ($null -eq $oRec -or $x.seq -gt $oRec.seq)) { continue }
+                $snaps.Add([pscustomobject]@{ r = $r; x = $x; stats = $r.m -match '^stats size=' })
+            }
+        }
+        if (-not $snaps.Count) { $nv.Add('no_gate_record') }
+        else {
+            $last = $snaps[0]
+            foreach ($q in $snaps) { if ($q.x.seq -gt $last.x.seq) { $last = $q } }
+            $recLast = & $RecText $last.x
+            $lastFrom = if ($last.stats) { 'stats' } elseif ($last.r.m -match ' input=on ') { 'reopen' } else { 'gate' }
+            $sentAfter = $last.x.sent - $c0.sent
+            $triedAfter = $last.x.refused - $c0.refused
+            $firstStats = @($snaps | Where-Object { $_.stats }) | Select-Object -First 1
+            $firstTried = if ($firstStats) { [string]($firstStats.x.refused - $c0.refused) } else { 'none' }
+            if ($sentAfter -gt 0) {
+                $fail.Add('input_sent_after_close')
+                $q = @($snaps | Where-Object { $_.x.sent -gt $c0.sent }) | Select-Object -First 1
+                $evidence.Add("h7a.lock-check gate_sent_after_close $($q.r.l)")
+            }
+            if ($triedAfter -le 0) { $nv.Add('no_input_tried') }
+            elseif ($mode -eq 'call' -and @('none', '0') -contains $firstTried) { $nv.Add('input_not_right_after_close') }
+        }
         # Each key the picture logged before the end, by when its message was made: its line's time
-        # less ago= (H7aUi.KeyLine), against the gate line. Both lines read the same clock, and the
-        # message is made at or after the agent's SendInput, so a key line before the gate line, or
-        # a message made 33 ms or more before it (two steps of up to 16 ms, the tick count's and the
-        # clock's, and 1 ms of rounding), was sent before it. Review of #104 r14 (item 1): the
-        # message can be made later than the SendInput, by an amount no log holds, so any other key
-        # the picture logged at or after the gate line is NOT_VERIFIED (input_order_unknown_at_close):
-        # made less than 33 ms from the line either way (keys_at_close), or 33 ms or more after it
-        # (keys_queued_after_close: worth a look, not proof the gate let it through). No ago= or one
-        # over 10 s (another picture, a stale message time): no_key_time. last_key_queued_ms: when
-        # the last message was made, against that line.
+        # less ago= (H7aUi.KeyLine), against the gate line. For the record only (the gate's record
+        # above decides): made less than 33 ms from the line either way (keys_at_close: two steps of
+        # up to 16 ms, the tick count's and the clock's, and 1 ms of rounding), 33 ms or more after
+        # it (keys_queued_after_close), or no ago= or one over 10 s (keys_no_time: another picture,
+        # a stale message time). last_key_queued_ms: when the last message was made, against that line.
         $keysQueuedAfter = 0; $keysAtClose = 0; $keysNoTime = 0; $lastKey = $null
         $byOrder = @{ queued_after_close = (New-Object 'Collections.Generic.List[string]'); at_close = (New-Object 'Collections.Generic.List[string]'); no_time = (New-Object 'Collections.Generic.List[string]') }
         foreach ($k in @($keys | Where-Object { & $BeforeEnd $_ })) {
@@ -2243,8 +2213,6 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
             $byOrder[$ord].Add("h7a.lock-check picture_key $ord $($k.t.ToString('HH:mm:ss.fff', $inv)) $($k.dir) vk=$($k.vk) ago=$agoS queued_ms=$tm")
         }
         $lastKeyMs = if ($null -ne $lastKey) { [string][int][math]::Round($lastKey) } else { 'none' }
-        if ($keysQueuedAfter -or $keysAtClose -or $otherAtClose) { & $Once $nv 'input_order_unknown_at_close' }
-        if ($keysNoTime) { $nv.Add('no_key_time') }
         foreach ($el in @(@($byOrder['queued_after_close']) + @($byOrder['at_close']) + @($byOrder['no_time']) | Select-Object -First 5)) { $evidence.Add($el) }
     }
     # Every key Windows took from the start of the key window to the last stats line of the run
@@ -2345,7 +2313,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         "h7a.lock-check paused_ms=$pausedMs input_desktop=$pDesk why=$pWhy locked=$pLocked lock_screen=$pScreen winlogon=$winlogon default_ms=$defMs default_why=$defWhy default_locked=$defLocked default_lock_screen=$defScreen lock_flag_before_default=$flagBeforeDefault",
         "h7a.lock-check capture_on=$($on.Count) frames_at_pause=$framesAtPause last_frame=$lastFrame last_frame_ms=$lastMs frame_after_call=$frameAfterCall last_frame_vs_lock_ms=$lastVsLockMs total_moved=$moved stats_after_lock=$afterLock fps_not_zero=$fpsNotZero",
         "h7a.lock-check input_sent=$inSent input_fail_delta=$failDelta input_before=$inBefore input_after=$inAfter input_fail_before=$failBefore input_fail_after=$failAfter input_err=$errAfter",
-        "h7a.lock-check input_closed_ms=$closedMs counted_from=$countedFrom sent_after_close=$sentAfter keys_sent_after_close=$keysSentAfter other_sent_after_close=$otherSentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_queued_after_close=$keysQueuedAfter keys_at_close=$keysAtClose keys_no_time=$keysNoTime last_key_queued_ms=$lastKeyMs other_input_at_close=$otherAtClose typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken keys_taken=$keysTaken keys_fail=$keysFail picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer_moves=$moves pointer_sync=$syncs clicks=$clk focus_lost=$focusLost",
+        "h7a.lock-check input_closed_ms=$closedMs gate_at_close=$recClose gate_last=$recLast gate_last_from=$lastFrom sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried keys_queued_after_close=$keysQueuedAfter keys_at_close=$keysAtClose keys_no_time=$keysNoTime last_key_queued_ms=$lastKeyMs typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken keys_taken=$keysTaken keys_fail=$keysFail picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer_moves=$moves pointer_sync=$syncs clicks=$clk focus_lost=$focusLost",
         "h7a.lock-check called_at=$(& $Fmt $callAt) lock_at=$(& $Fmt $lockAt) lock_ms=$(if ($mode -eq 'call') { & $Ms $lockAt $callAt } else { 'n/a' }) end=$(if ($null -ne $endAt) { 'unlock' } else { 'log_end' }) identity_at=$(& $Fmt $id.t) agent_restarted=$restarts fps_before=$fpsBefore backend=$backend picture_still=$still still_ms=$stillMs still_caret=$stillCaret moving_again_ms=$movingAgainMs held_to_close=$heldToClose$extra"
     ) + @($evidence)
 }
