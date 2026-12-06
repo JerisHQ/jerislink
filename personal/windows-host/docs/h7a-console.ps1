@@ -1895,9 +1895,10 @@ function Get-KeyCounters([object]$From, [object]$To, [Collections.Generic.List[s
 #    closed (gate_refused not moving: no_input_tried), fewer than 2 of the viewer's own inputs
 #    refused after it by input_fail (gate_refused moves for the host's own key and button ups too;
 #    review of #104 r16, item 1: no_viewer_input_tried), a desktop.gate or stats line without a
-#    record from the gate line to the one that opens input again (gate_record_gap) or the record
-#    going backward (gate_record_backward; review of #104 r16, item 2; the rules of all three are
-#    at the input block below).
+#    record from the gate line to the one that opens input again, or a gate change the record
+#    counts there with no desktop.gate line of its own (gate_record_gap; review of #104 r17), or
+#    the record going backward (gate_record_backward; review of #104 r16, item 2; the rules of all
+#    three are at the input block below).
 #    Group still: no picture log, no target.still=1
 #    at the call, the picture still for less than 250 ms before the call, moving again before the
 #    gate closed or not at all, the last frame within one 16 ms tick of the call, a frame after the
@@ -2153,6 +2154,15 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     #    before it is logged, so a stats line's gate_seq is not below the stats line's before it (it
     #    may be below a gate line logged before it: read before that line, logged after); and in
     #    gate_seq order gate_sent, gate_refused and the gate lines (gate_seq less both) never go down.
+    #  - Review of #104 r17: a gate change the record counts with no desktop.gate line of its own (a
+    #    reopen and a close again missing from the log, say): NOT_VERIFIED gate_record_gap. The
+    #    record counts this agent's desktop.gate lines (gate_seq less gate_sent and gate_refused: the
+    #    agent's n-th gate line carries n), and each line is logged under the lock the count moves
+    #    under, so the line with a count is in the log before any line whose record has that count;
+    #    a stats line can be logged after gate lines it did not count (read before them, logged
+    #    late), never before one it counted. So each count above the gate line's, up to the highest
+    #    count on a line of the span, needs a desktop.gate line with a record of this agent after
+    #    the gate line carrying it.
     #  - gate_refused not above the gate line's by the end of the span: no input tried after the
     #    close (NOT_VERIFIED no_input_tried).
     #  - Review of #104 r16 (item 1): the viewer's own input refused after the close. gate_refused
@@ -2208,6 +2218,22 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
             }
             $gGap = @($closed | Where-Object { $null -eq (& $Rec $_.m) }) | Select-Object -First 1
             if ($gGap) { $nv.Add('gate_record_gap'); $evidence.Add("h7a.lock-check gate_record_gap $($gGap.l)") }
+            # Every gate change counted on the span's lines has its own desktop.gate line (the rule above).
+            $gLines = { param($x) $x.seq - $x.sent - $x.refused }
+            $gHave = New-Object 'Collections.Generic.HashSet[int64]'
+            foreach ($r in $span) {
+                if ($r.m -notmatch '^desktop\.gate ') { continue }
+                $x = & $Rec $r.m
+                if ($null -ne $x) { [void]$gHave.Add((& $gLines $x)) }
+            }
+            $gHi = & $gLines $c0; $gHiAt = $null
+            foreach ($r in $closed) {
+                $x = & $Rec $r.m
+                if ($null -ne $x -and (& $gLines $x) -gt $gHi) { $gHi = & $gLines $x; $gHiAt = $r }
+            }
+            $gWant = (& $gLines $c0) + 1
+            foreach ($gv in @($gHave | Where-Object { $_ -ge $gWant -and $_ -le $gHi } | Sort-Object)) { if ($gv -ne $gWant) { break }; $gWant++ }
+            if ($gWant -le $gHi) { & $Once $nv 'gate_record_gap'; $evidence.Add("h7a.lock-check gate_record_gap gate_line=$gWant of=$gHi $($gHiAt.l)") }
             # Backward: this agent's lines with a record, from its agent.identity line to the span's end.
             $gEnd = if ($closed.Count) { $closed[-1].i } else { $pIn.i }
             $gRecs = @(foreach ($r in $mine) {
