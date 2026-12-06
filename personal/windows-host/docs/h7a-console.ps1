@@ -136,7 +136,9 @@
                                 full-screen test picture with a text box that logs clicks and
                                 typing (target.ready ... front=1: it is in front, input reaches
                                 it; target.key down|up vk=<n> for every key that reaches it,
-                                target.text value='<the last 64 characters>'); input-log prints
+                                target.text value='<the last 64 characters>'; target.focus=0
+                                when another window takes the focus from it, target.focus=1 when
+                                it has it again; target.lock when it made `lock`'s call); input-log prints
                                 the log so far, input-target-stop ends it and prints the log
                                 (saved in out\target-<time>-input-target.log).
                                 -Moving: a white block 8 px high runs along the top edge, redrawn
@@ -147,12 +149,21 @@
                                 prompt on the secure desktop. Approval would write
                                 uac-marker.txt (it must never appear)
     uac-dismiss                 end the UAC prompt (stops consent.exe) and report the result
-    lock [-Moving]              lock the console session (LockWorkStation): first
+    lock [-Moving] [-ViaTask]   lock the console session (LockWorkStation): first
                                 h7a.lock marker host_log_lines=<n> service_log_lines=<m> (the lines
                                 in host.log and service.log before the call, -1 when there is no
                                 such file), then h7a.lock picture_still=<0|1> group=<still|moving>
                                 and h7a.lock called=<0|1>
-                                at=<local time just before the call, yyyy-MM-ddTHH:mm:ss.fff>.
+                                at=<local time just before the call, yyyy-MM-ddTHH:mm:ss.fff>
+                                via=<picture|task>. With input-target running, the test picture
+                                makes the call itself (via=picture; target.lock in its log): no
+                                new process, and so no console window that could take the focus
+                                and the viewer's keys from the picture, starts in the session
+                                while the viewer types over the call. No answer from it within
+                                5 s: h7a.lock called=0 via=picture error=no_answer. Without a
+                                running picture, or with -ViaTask (to see that window's effect
+                                on the picture's focus), a task in the session makes the call
+                                (via=task).
                                 With input-target running, its picture stands still from about
                                 0.5 s before the call until about 3 s after it (picture_still=1;
                                 keys reaching it do not change the text then, but their key down
@@ -265,6 +276,7 @@ param(
     [switch]$Restart,
     [switch]$All,
     [switch]$Moving,
+    [switch]$ViaTask,
     [string]$LockCalledAt = '',
     [int]$HostLogLines = -1,
     [int]$ServiceLogLines = -1,
@@ -599,12 +611,48 @@ function Get-RunFile([string]$Path) {
 # no link and only while the picture runs (its .keep file), and removed as a file. 1: the hold is
 # in place (made now, or already there); 0: no picture to hold.
 function Set-PictureStill {
-    $trun = Join-Path $RunsDir 'target'
+    $trun = Get-PictureRun
+    if (-not $trun) { return 0 }
     $sf = Join-Path $trun 'input-target.still'
-    $ti = Get-Item -LiteralPath $trun -Force -ErrorAction SilentlyContinue
-    if (-not ($ti -and $ti.PSIsContainer -and -not (Test-Link $ti) -and (Get-RunFile (Join-Path $trun 'input-target.keep')))) { return 0 }
     if (Get-RunFile $sf) { return 1 }
     try { ([IO.File]::Open($sf, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)).Dispose(); return 1 } catch { return 0 }
+}
+
+# The test picture's run folder while it runs (a folder, no link, with its .keep file), or $null.
+function Get-PictureRun {
+    $trun = Join-Path $RunsDir 'target'
+    $ti = Get-Item -LiteralPath $trun -Force -ErrorAction SilentlyContinue
+    if ($ti -and $ti.PSIsContainer -and -not (Test-Link $ti) -and (Get-RunFile (Join-Path $trun 'input-target.keep'))) { return $trun }
+    return $null
+}
+
+# `lock` while the test picture runs: the picture makes the lock call itself. 4.7R on #102
+# b8d1f73 lost 10 to 19 key events per run that Windows took before the gate closed, while
+# 4.7K (the same counting, no lock) lost none: the task `lock` used to start in the session
+# runs powershell.exe, a console program, whose console window comes up before
+# -WindowStyle Hidden hides it and can take the focus, and with it the viewer's keys, from the
+# picture. The request: input-target.lock in the picture's run folder, made new; the answer:
+# input-target.locked, renamed into place by the picture once written. Old ones are removed
+# first, both after. $null: no picture running (`lock` uses the task then). Else the answer
+# (h7a.lock called=<0|1> at=<time> via=picture), or called=0 with error= when the request could
+# not be made, no answer came within 5 s, or the answer is not one.
+function Request-PictureLock {
+    $trun = Get-PictureRun
+    if (-not $trun) { return $null }
+    $req = Join-Path $trun 'input-target.lock'
+    $ans = Join-Path $trun 'input-target.locked'
+    foreach ($p in $req, $ans, "$ans.tmp") { $g = Get-RunFile $p; if ($g) { [IO.File]::Delete($g.FullName) } }
+    try { ([IO.File]::Open($req, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)).Dispose() }
+    catch { return 'h7a.lock called=0 via=picture error=no_request' }
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline -and -not (Get-RunFile $ans)) { Start-Sleep -Milliseconds 20 }
+    $g = Get-RunFile $ans
+    $text = if (-not $g) { 'h7a.lock called=0 via=picture error=no_answer' } else {
+        $a = (Read-Text $g.FullName).Trim()
+        if ($a -match '^h7a\.lock called=[01] at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3} via=picture$') { $a } else { 'h7a.lock called=0 via=picture error=bad_answer' }
+    }
+    foreach ($p in $req, $ans) { $g = Get-RunFile $p; if ($g) { [IO.File]::Delete($g.FullName) } }
+    return $text
 }
 
 function Clear-PictureStill {
@@ -1408,9 +1456,31 @@ function Invoke-Inner($d) {
             $f.Add_KeyDown({ param($s, $e) TL "target.key down vk=$([int]$e.KeyCode)" })
             $f.Add_KeyUp({ param($s, $e) TL "target.key up vk=$([int]$e.KeyCode)" })
             $tb.Add_KeyPress({ param($s, $e) if ($st.still) { $e.Handled = $true } })
+            # A key Windows takes while another window has the focus goes to that window, not here:
+            # target.focus=0 when the picture loses the focus to another window, target.focus=1 when
+            # it has it again. lock-check and key-count read the 0 lines.
+            $f.Add_Activated({ TL 'target.focus=1' })
+            $f.Add_Deactivate({ TL 'target.focus=0' })
+            # `lock` with this picture running (Request-PictureLock): the picture makes the lock
+            # call itself when input-target.lock appears in its run folder. It removes the request
+            # first (one call per request), logs target.lock called=<0|1> at=<time just before the
+            # call> and answers in input-target.locked (an old one removed first), written under
+            # another name and then renamed, so `lock` never reads half an answer.
+            $lockReq = Join-Path $d.run 'input-target.lock'
+            $lockAns = Join-Path $d.run 'input-target.locked'
+            $lt = New-Object System.Windows.Forms.Timer; $lt.Interval = 15
+            $lt.Add_Tick({
+                if (-not [IO.File]::Exists($lockReq)) { return }
+                try { [IO.File]::Delete($lockReq) } catch { return }
+                $at = (Get-Date).ToString("yyyy-MM-dd'T'HH:mm:ss.fff", [Globalization.CultureInfo]::InvariantCulture)
+                $ok = [int][H7aUi]::LockWorkStation()
+                TL "target.lock called=$ok at=$at"
+                try { [IO.File]::WriteAllText("$lockAns.tmp", "h7a.lock called=$ok at=$at via=picture"); [IO.File]::Delete($lockAns); [IO.File]::Move("$lockAns.tmp", $lockAns) }
+                catch { TL "target.lock answer_failed='$($_.Exception.Message)'" }
+            })
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $t = New-Object System.Windows.Forms.Timer; $t.Interval = 500
-            $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or -not [IO.File]::Exists($keep)) { $t.Stop(); $mt.Stop(); $f.Close() } })
+            $t.Add_Tick({ if ($sw.Elapsed.TotalSeconds -ge $d.seconds -or -not [IO.File]::Exists($keep)) { $t.Stop(); $mt.Stop(); $lt.Stop(); $f.Close() } })
             $mt = New-Object System.Windows.Forms.Timer; $mt.Interval = 15
             $mt.Add_Tick({
                 $now = [IO.File]::Exists($stillFile)
@@ -1426,7 +1496,7 @@ function Invoke-Inner($d) {
             })
             # front=1: the picture took the foreground, so input the viewer sends goes to it. A
             # window Windows keeps above it (a first sign-in's privacy settings page, say) gives 0.
-            $f.Add_Shown({ $t.Start(); if ($moving) { $mt.Start() }; $f.Activate(); TL "target.ready screen=$($scr.Width)x$($scr.Height) session=$((Get-Process -Id $PID).SessionId) front=$([int][H7aUi]::Front($f.Handle)) moving=$([int]$moving)" })
+            $f.Add_Shown({ $t.Start(); $lt.Start(); if ($moving) { $mt.Start() }; $f.Activate(); TL "target.ready screen=$($scr.Width)x$($scr.Height) session=$((Get-Process -Id $PID).SessionId) front=$([int][H7aUi]::Front($f.Handle)) moving=$([int]$moving)" })
             [System.Windows.Forms.Application]::Run($f)
             TL 'target.end'
             Say 'h7a.input-target ended'
@@ -1457,7 +1527,7 @@ function Invoke-Inner($d) {
             # at=: the time just before the call (local time, as the agent's log has it). The lock
             # cannot begin before it, so Step 4.7 checks every frame handed out after it.
             $calledAt = (Get-Date).ToString("yyyy-MM-dd'T'HH:mm:ss.fff", [Globalization.CultureInfo]::InvariantCulture)
-            Say "h7a.lock called=$([int][H7aUi]::LockWorkStation()) at=$calledAt"
+            Say "h7a.lock called=$([int][H7aUi]::LockWorkStation()) at=$calledAt via=task"
         }
         'signout' {
             # EWX_LOGOFF (0) | EWX_FORCEIFHUNG (0x10): sign out this process's own user. It returns
@@ -1801,7 +1871,10 @@ function Get-KeyCounters([object]$From, [object]$To, [Collections.Generic.List[s
 #    (no_key_counters: a host before these counters; never PASS), more keys taken than reached the
 #    picture by more than the key downs without their key up while a
 #    POINTER_SYNC (pointer_sync) or a click came in the counted window (pointer_or_click_in_window:
-#    a click can move the focus off the picture), more keys taken than reached the picture but by
+#    a click can move the focus off the picture), or (a lock call) while the picture lost the focus
+#    to another window between the start of the count and the call (picture_lost_focus: its
+#    target.focus=0 lines, focus_lost; a key taken then went to that window; with `lock` making
+#    the call through the picture nothing in the test opens a window then), more keys taken than reached the picture but by
 #    no more than the key downs without their key up (key_up_not_logged: a key up that went to the
 #    lock screen and a key up whose line is missing from the picture's log look the same; the
 #    picture logs every key up, and Step 4.7K checks that on the machine). Keys Windows refused
@@ -1873,6 +1946,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     $marks = New-Object 'Collections.Generic.List[object]'
     $keys = New-Object 'Collections.Generic.List[object]'
     $clicks = New-Object 'Collections.Generic.List[object]'
+    $unfocus = New-Object 'Collections.Generic.List[object]'
     foreach ($l in $TargetLines) {
         if ([string]$l -notmatch '^(\d\d:\d\d:\d\d\.\d{3}) (target\.\S+)(.*)$') { continue }
         $tt = $Matches[1]; $what = $Matches[2]; $rest = $Matches[3]; $ts = [TimeSpan]::Zero
@@ -1885,6 +1959,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         } elseif ($what -eq 'target.key' -and $rest -match '^ (down|up) vk=(\d+)\s*$') {
             $keys.Add([pscustomobject]@{ t = $t; dir = $Matches[1]; vk = $Matches[2] })
         } elseif ($what -eq 'target.click') { $clicks.Add([pscustomobject]@{ t = $t }) }
+        elseif ($what -eq 'target.focus=0') { $unfocus.Add([pscustomobject]@{ t = $t }) }
     }
     # Group still: the last target.still line at or before the call says 1, from at least 250 ms
     # before it, and the picture moves again only after the gate closed.
@@ -2060,7 +2135,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
     # neither Windows nor the picture.
     $typingFrom = $null; $typingTo = $null; $taken = 'n/a'; $seen = 'n/a'; $keysBefore = 'n/a'; $keysToClose = 'n/a'; $clk = 'n/a'
     $moves = 'n/a'; $syncs = 'n/a'; $keysTaken = 'n/a'; $keysFail = 'n/a'
-    $pDowns = 'n/a'; $pUps = 'n/a'; $upMissing = 'n/a'
+    $pDowns = 'n/a'; $pUps = 'n/a'; $upMissing = 'n/a'; $focusLost = 'n/a'
     $sa = $null
     if ($mode -eq 'call') {
         $kc = @($keys | Where-Object { $_.t -le $callAt })
@@ -2087,6 +2162,9 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         $kp = Get-KeyPairs $inWin
         $pDowns = $kp.downs; $pUps = $kp.ups; $upMissing = $kp.upMissing
         $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and (& $BeforeEnd $_) }).Count
+        # A lock call: the picture losing the focus from the start of the count to the call (the
+        # lock itself may take it after the call).
+        if ($mode -eq 'call') { $focusLost = @($unfocus | Where-Object { $_.t -gt $sa.t -and $_.t -le $callAt }).Count }
         # Review of #104 r10 (item 4): the keys Windows took, as the agent counted them
         # (input_keys=), against the keys that reached the picture.
         $kn = Get-KeyCounters $sa $statLast $nv
@@ -2098,6 +2176,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
             # have moved the focus.
             if ($keysTaken - $seen -gt $kp.upMissing) {
                 if ((($syncs -is [int64]) -and $syncs -gt 0) -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+                elseif (($focusLost -is [int]) -and $focusLost -gt 0) { $nv.Add('picture_lost_focus') }
                 else { $fail.Add('input_not_in_picture') }
             } elseif ($keysTaken -gt $seen) { $nv.Add('key_up_not_logged') }
         }
@@ -2146,7 +2225,7 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
         "h7a.lock-check paused_ms=$pausedMs input_desktop=$pDesk why=$pWhy locked=$pLocked lock_screen=$pScreen winlogon=$winlogon default_ms=$defMs default_why=$defWhy default_locked=$defLocked default_lock_screen=$defScreen lock_flag_before_default=$flagBeforeDefault",
         "h7a.lock-check capture_on=$($on.Count) frames_at_pause=$framesAtPause last_frame=$lastFrame last_frame_ms=$lastMs frame_after_call=$frameAfterCall last_frame_vs_lock_ms=$lastVsLockMs total_moved=$moved stats_after_lock=$afterLock fps_not_zero=$fpsNotZero",
         "h7a.lock-check input_sent=$inSent input_fail_delta=$failDelta input_before=$inBefore input_after=$inAfter input_fail_before=$failBefore input_fail_after=$failAfter input_err=$errAfter",
-        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken keys_taken=$keysTaken keys_fail=$keysFail picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer_moves=$moves pointer_sync=$syncs clicks=$clk",
+        "h7a.lock-check input_closed_ms=$closedMs sent_after_close=$sentAfter tried_after_close=$triedAfter first_interval_tried=$firstTried input_err_after_close=$errs keys_late=$keysLate typing_from=$(& $Fmt $typingFrom) typing_to=$(& $Fmt $typingTo) taken=$taken keys_taken=$keysTaken keys_fail=$keysFail picture_keys=$seen picture_downs=$pDowns picture_ups=$pUps up_missing=$upMissing keys_before_call=$keysBefore keys_call_to_close=$keysToClose pointer_moves=$moves pointer_sync=$syncs clicks=$clk focus_lost=$focusLost",
         "h7a.lock-check called_at=$(& $Fmt $callAt) lock_at=$(& $Fmt $lockAt) lock_ms=$(if ($mode -eq 'call') { & $Ms $lockAt $callAt } else { 'n/a' }) end=$(if ($null -ne $endAt) { 'unlock' } else { 'log_end' }) identity_at=$(& $Fmt $id.t) agent_restarted=$restarts fps_before=$fpsBefore backend=$backend picture_still=$still still_ms=$stillMs still_caret=$stillCaret moving_again_ms=$movingAgainMs held_to_close=$heldToClose$extra"
     ) + @($evidence)
 }
@@ -2174,7 +2253,9 @@ function Measure-LockRun([string[]]$HostLines, [string[]]$SvcLines, [int]$HostFr
 #    input_keys_fail moving (input_refused: a key Windows refused, and a key up it refused is sent
 #    again later outside input_keys=), keys_taken not the picture's count while a click or a
 #    POINTER_SYNC came in between
-#    (pointer_or_click_in_window: a click can move the focus off the picture's text box); group
+#    (pointer_or_click_in_window: a click can move the focus off the picture's text box), or while
+#    the picture lost the focus to another window in between (picture_lost_focus: its
+#    target.focus=0 lines, focus_lost; a key taken then went to that window); group
 #    still: no target.still=1 before the first key, or target.still=0 before the last one; group
 #    moving: the picture held still in the burst, or no text change.
 function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]$Group = 'still') {
@@ -2201,6 +2282,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
     $ks = New-Object 'Collections.Generic.List[object]'
     $clicks = New-Object 'Collections.Generic.List[object]'
     $texts = New-Object 'Collections.Generic.List[object]'
+    $unfocus = New-Object 'Collections.Generic.List[object]'
     foreach ($l in $TargetLines) {
         if ([string]$l -notmatch '^(\d\d:\d\d:\d\d\.\d{3}) (target\.\S+)(.*)$') { continue }
         $tt = $Matches[1]; $what = $Matches[2]; $rest = $Matches[3]; $ts = [TimeSpan]::Zero
@@ -2212,6 +2294,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
         elseif ($what -eq 'target.key' -and $rest -match '^ (down|up) vk=(\d+)\s*$') { $ks.Add([pscustomobject]@{ t = $t; dir = $Matches[1]; vk = $Matches[2] }) }
         elseif ($what -eq 'target.click') { $clicks.Add([pscustomobject]@{ t = $t }) }
         elseif ($what -eq 'target.text') { $texts.Add([pscustomobject]@{ t = $t }) }
+        elseif ($what -eq 'target.focus=0') { $unfocus.Add([pscustomobject]@{ t = $t }) }
     }
     if (-not $ks.Count) { $nv.Add('no_keys'); return @(& $Head) }
     # Back from the last key while the keys come less than 1.5 s apart.
@@ -2225,7 +2308,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
     $stats = @($rows | Where-Object { $_.m -match '^stats size=' })
     $sa = @($stats | Where-Object { $_.t -le $k0.t.AddMilliseconds(-200) -and ($null -eq $kPrev -or $_.t -ge $kPrev.t.AddMilliseconds(200)) }) | Select-Object -Last 1
     $sb = @($stats | Where-Object { $_.t -ge $k1.t.AddMilliseconds(200) }) | Select-Object -First 1
-    $taken = 'n/a'; $failDelta = 'n/a'; $keysTaken = 'n/a'; $keysFail = 'n/a'; $moves = 'n/a'; $syncs = 'n/a'; $clk = 'n/a'
+    $taken = 'n/a'; $failDelta = 'n/a'; $keysTaken = 'n/a'; $keysFail = 'n/a'; $moves = 'n/a'; $syncs = 'n/a'; $clk = 'n/a'; $focusLost = 'n/a'
     if (-not $sa) { $nv.Add('no_quiet_stats_before_typing') }
     if (-not $sb) { $nv.Add('no_stats_after_typing') }
     if ($sa -and $sb) {
@@ -2236,6 +2319,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
         $x = & $Num $sb.m 'pointer_udp'; $y = & $Num $sa.m 'pointer_udp'; if ($null -ne $x -and $null -ne $y) { $moves = $x - $y }
         $x = & $Num $sb.m 'pointer_sync'; $y = & $Num $sa.m 'pointer_sync'; if ($null -ne $x -and $null -ne $y) { $syncs = $x - $y }
         $clk = @($clicks | Where-Object { $_.t -gt $sa.t -and $_.t -le $sb.t }).Count
+        $focusLost = @($unfocus | Where-Object { $_.t -gt $sa.t -and $_.t -le $sb.t }).Count
         # Review of #104 r10 (item 4): the keys Windows took, as the agent counted them; r11 (item
         # 3): the same check as lock-check's (Get-KeyCounters).
         $kn = Get-KeyCounters $sa $sb $nv
@@ -2244,6 +2328,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
             if ($keysFail -gt 0) { $nv.Add('input_refused') }
             elseif ($keysTaken -ne $burst.Count) {
                 if ((($syncs -is [int64]) -and $syncs -gt 0) -or $clk -gt 0) { $nv.Add('pointer_or_click_in_window') }
+                elseif ($focusLost -gt 0) { $nv.Add('picture_lost_focus') }
                 else { $fail.Add('counts_differ') }
             }
         }
@@ -2265,7 +2350,7 @@ function Measure-KeyCount([string[]]$HostLines, [string[]]$TargetLines, [string]
     } elseif ($anyStill) { $nv.Add('picture_held_still') }
     elseif (-not $tw) { $nv.Add('no_text') }
     @(& $Head) + @(
-        "h7a.key-count typing_from=$(& $Fmt $k0.t) typing_to=$(& $Fmt $k1.t) stats_before=$(& $Fmt $(if ($sa) { $sa.t })) stats_after=$(& $Fmt $(if ($sb) { $sb.t })) taken=$taken keys_taken=$keysTaken keys_fail=$keysFail input_fail_delta=$failDelta picture_keys=$($burst.Count) downs=$($kp.downs) ups=$($kp.ups) up_missing=$($kp.upMissing) up_only=$($kp.upOnly) held_still=$held text_changes=$tw pointer_moves=$moves pointer_sync=$syncs clicks=$clk"
+        "h7a.key-count typing_from=$(& $Fmt $k0.t) typing_to=$(& $Fmt $k1.t) stats_before=$(& $Fmt $(if ($sa) { $sa.t })) stats_after=$(& $Fmt $(if ($sb) { $sb.t })) taken=$taken keys_taken=$keysTaken keys_fail=$keysFail input_fail_delta=$failDelta picture_keys=$($burst.Count) downs=$($kp.downs) ups=$($kp.ups) up_missing=$($kp.upMissing) up_only=$($kp.upOnly) held_still=$held text_changes=$tw pointer_moves=$moves pointer_sync=$syncs clicks=$clk focus_lost=$focusLost"
     )
 }
 
@@ -2668,7 +2753,11 @@ switch ($Action) {
         $still = 0
         if (-not $Moving) { $still = Set-PictureStill; if ($still) { Start-Sleep -Milliseconds 500 } }
         Say "h7a.lock picture_still=$still group=$(if ($Moving) { 'moving' } else { 'still' })"
-        Say (Invoke-InSession -Inner 'lock')
+        # With the test picture running it makes the call (Request-PictureLock); else, or with
+        # -ViaTask, a task in the session does.
+        $r = if ($ViaTask) { $null } else { Request-PictureLock }
+        if ($null -eq $r) { $r = Invoke-InSession -Inner 'lock' }
+        Say $r
         Start-Sleep -Seconds 3
         if ($still) { [void](Clear-PictureStill) }
         Show-Console 'h7a.lock now'
