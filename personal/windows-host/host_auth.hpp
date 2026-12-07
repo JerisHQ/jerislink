@@ -1555,24 +1555,41 @@ private:
 // (`dropErr`, `failErr`: the last of each). A drop is logged with its own
 // error (logFrameDrops), never with the code of a failure later in the
 // same frame.
+// H7b r3 (review of #106 r3, item 2): `held`, `under` held a packet back
+// (sendFrameWhileCurrentUnder) and the frame ended there.
 enum class DatagramSend { Sent, Dropped, Failed };
 struct FrameSend {
     size_t sent = 0, dropped = 0, failed = 0;
     int dropErr = 0, failErr = 0;
     bool cut = false;
+    bool held = false;
 };
-template <class Pace, class Send>
-FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t packets, Pace&& pace, Send&& send) {
+// H7b r3 (review of #106 r3, item 2): as sendFrameWhileCurrent, and inside
+// the send gate packet i goes through `under(write)`: `under` makes its
+// own check and calls `write` (the send) only when it passes, under the
+// same lock as that check. False: held back, not sent, and the frame ends
+// there (`held`), as a cut does. The video sender asks there whether the
+// desktop visit the frame shows is still the one the input is on.
+template <class Pace, class Send, class Under>
+FrameSend sendFrameWhileCurrentUnder(SessionBroker& broker, uint64_t gen, size_t packets, Pace&& pace, Send&& send,
+                                     Under&& under) {
     FrameSend r;
     for (size_t i = 0; i < packets; ++i) {
         pace(i);
         DatagramSend d = DatagramSend::Failed;
         int err = 0;
+        bool passed = true;
         if (!broker.sendIfCurrent(gen, [&] {
-                if constexpr (std::is_invocable_v<Send&, size_t, int&>) d = send(i, err);
-                else d = send(i);
+                passed = under([&] {
+                    if constexpr (std::is_invocable_v<Send&, size_t, int&>) d = send(i, err);
+                    else d = send(i);
+                });
             })) {
             r.cut = true;
+            break;
+        }
+        if (!passed) {
+            r.held = true;
             break;
         }
         if (d == DatagramSend::Sent) {
@@ -1586,6 +1603,14 @@ FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t pack
         }
     }
     return r;
+}
+template <class Pace, class Send>
+FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t packets, Pace&& pace, Send&& send) {
+    return sendFrameWhileCurrentUnder(broker, gen, packets, std::forward<Pace>(pace), std::forward<Send>(send),
+                                      [](const auto& write) {
+                                          write();
+                                          return true;
+                                      });
 }
 
 // ------------------------------------------------------------- UDP checks

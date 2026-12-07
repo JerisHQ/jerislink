@@ -70,15 +70,32 @@ HWND ownerWindow();
 // CF_UNICODETEXT as UTF-8; nullopt when there is none or it is not valid
 // UTF-16. No line-end conversion (as the viewer).
 std::optional<std::string> readText();
-bool writeText(const std::string& utf8);
-// Empties the clipboard (H7b r2: a write taken back).
-bool clear();
+// H7b r3: `seqOut` (if given) gets the clipboard's sequence number right
+// after the write, read on the owner thread (for undoWrite).
+bool writeText(const std::string& utf8, DWORD* seqOut = nullptr);
 DWORD sequence();
 bool hasFiles();
 // CF_HDROP paths ({} when none).
 std::vector<std::wstring> readFiles();
-// CF_HDROP plus "Preferred DropEffect" = copy.
-bool writeFiles(const std::vector<std::wstring>& paths);
+// CF_HDROP plus "Preferred DropEffect" = copy. `seqOut` as writeText's.
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut = nullptr);
+
+// H7b r3 (review of #106 r3, item 3): takes back one write of the host's
+// (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and
+// only while the clipboard still holds that write: its owner is the host's
+// window and its sequence number is still `seq` (nothing was copied or
+// cleared since, here or by any program). Then it is emptied, and `before`
+// (if given and set) put back as text. skipped: something else is there
+// now, left as it is; failed: the clipboard could not be opened, emptied
+// or written.
+enum class Undo { done, skipped, failed };
+Undo undoWrite(DWORD seq, const std::optional<std::string>* before);
+// The check undoWrite makes, with the clipboard open: its owner now, the
+// host's window, its sequence number now and the one the write left (0:
+// not known, never a match).
+inline bool undoMatches(HWND ownerNow, HWND host, DWORD seqNow, DWORD seqAtWrite) {
+    return host != nullptr && ownerNow == host && seqAtWrite != 0 && seqNow == seqAtWrite;
+}
 }  // namespace clip
 
 // A folder a send landed in: its path when it landed and its volume and

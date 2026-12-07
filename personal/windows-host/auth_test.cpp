@@ -1789,6 +1789,59 @@ static void testFrameSendCut() {
     CHECK(!r2.cut && r2.sent == 2 && r2.failed == 1 && r2.dropped == 0);
 }
 
+// H7b r3 (review of #106 r3, item 2): each packet goes through `under`
+// inside the send gate; held back (false, write not called), the frame
+// ends there: nothing after it goes, and `held` (not `cut`) says why.
+static void testFrameSendHeld() {
+    SessionBroker b(portableTags(), [](const std::string&) {});
+    CHECK(takeOver(b, 1).refused == SessionBroker::Refusal::None);
+    const uint64_t gen = b.generation();
+    std::vector<size_t> sent, asked;
+    const FrameSend r = sendFrameWhileCurrentUnder(
+        b, gen, 6, [](size_t) {},
+        [&](size_t i) {
+            sent.push_back(i);
+            return DatagramSend::Sent;
+        },
+        [&](const auto& write) {
+            asked.push_back(asked.size());
+            if (asked.size() > 3) return false;  // the 4th packet: held
+            write();
+            return true;
+        });
+    CHECK(r.held && !r.cut && r.sent == 3 && r.failed == 0 && r.dropped == 0);
+    CHECK((sent == std::vector<size_t>{0, 1, 2}) && asked.size() == 4);
+    // Held at the first packet: nothing went.
+    sent.clear();
+    const FrameSend r2 = sendFrameWhileCurrentUnder(
+        b, gen, 3, [](size_t) {},
+        [&](size_t i) {
+            sent.push_back(i);
+            return DatagramSend::Sent;
+        },
+        [](const auto&) { return false; });
+    CHECK(r2.held && r2.sent == 0 && sent.empty());
+    // A void wins over `under`: cut, and `under` is not asked.
+    CHECK(takeOver(b, 2).refused == SessionBroker::Refusal::None);
+    bool askedAfter = false;
+    const FrameSend r3 = sendFrameWhileCurrentUnder(
+        b, gen, 2, [](size_t) {}, [](size_t) { return DatagramSend::Sent; },
+        [&](const auto& write) {
+            askedAfter = true;
+            write();
+            return true;
+        });
+    CHECK(r3.cut && !r3.held && r3.sent == 0 && !askedAfter);
+    // Always passing: as sendFrameWhileCurrent.
+    const FrameSend r4 = sendFrameWhileCurrentUnder(
+        b, b.generation(), 3, [](size_t) {}, [](size_t i) { return i != 1 ? DatagramSend::Sent : DatagramSend::Failed; },
+        [](const auto& write) {
+            write();
+            return true;
+        });
+    CHECK(!r4.cut && !r4.held && r4.sent == 2 && r4.failed == 1);
+}
+
 // Item 2: a void (a takeover, a policy change, a block) does not return
 // while a datagram checked against the old session is still going out,
 // and after it returns none goes out under the old session.
@@ -2805,6 +2858,7 @@ int main(int argc, char** argv) {
     testAcceptScreen(vs.front());
     testHandshakePlaces(vs.front());
     testFrameSendCut();
+    testFrameSendHeld();  // H7b r3
     testSendGate();
     testSendBufferFull();
     testBlocklistUnreadAtStart();

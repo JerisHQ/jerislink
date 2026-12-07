@@ -896,6 +896,48 @@ inline void frameShown(uint64_t generation, uint64_t conn, uint64_t fid) {
               " input_desktop=" + ascii(s.gate.desktop()));
 }
 
+// ---- H7b r3 (review of #106 r3, item 2): the visit at send time, in
+// follow mode. handOut() tags each picture with its visit and hands out
+// none of an old one; these ask again where the picture leaves, so what
+// the encoder still held from the visit before, and NACK repairs of old
+// frames, never go out once that visit is over.
+
+// The encode loop, once per frame (before encoding a picture, and before
+// sending what the encoder gave back): the input desktop named and the
+// gate asked (and logged) with it, as handOut() does; true while `visit`
+// is still the gate's visit. Always true outside follow mode.
+inline bool visitHolds(uint64_t visit) {
+    if (!following()) return true;
+    State& s = state();
+    const std::wstring name = inputDesktopName();
+    std::lock_guard<std::mutex> g(s.m);
+    uint64_t closings = 0;
+    openLocked(s, name, closings);
+    return visit != 0 && !name.empty() && s.gate.epoch() == visit;
+}
+
+// One packet of a frame of visit `visit`, or a NACK repair of one, goes
+// to the socket: `send()` runs under the gate's lock, and only while
+// `visit` is still the gate's visit (a lock or an unlock event moves it at
+// once; a new input desktop the next time it is named: visitHolds() per
+// frame, handOut() per picture, inject() per input). False: held back,
+// send() not called. Outside follow mode send() runs and it is true. The
+// senders call it inside the broker's send gate: the order is broker,
+// then the gate's lock, and nothing under the gate's lock takes the
+// broker's.
+template <class Send>
+bool sendOnVisit(uint64_t visit, Send&& send) {
+    if (!following()) {
+        send();
+        return true;
+    }
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    if (visit == 0 || s.gate.epoch() != visit) return false;
+    send();
+    return true;
+}
+
 inline uint64_t framesOut() { return state().frames.load(); }
 
 // The gate's record as the stats line ends with it, read under the gate's

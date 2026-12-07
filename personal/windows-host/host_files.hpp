@@ -471,6 +471,35 @@ public:
 // the same file (volume, file id, size) as at copy time.
 using Opener = std::function<std::unique_ptr<Reader>(const AnnounceItem&)>;
 
+// Review of #106 r3 (item 4): a batch (an announce, a push's OFFER and
+// ENTRYs) sent message by message, each through `put`, which may hold one
+// back before any of its bytes go (the desktop gate, host_main.cpp).
+// HeldNone: held at the first message, nothing went, the batch can wait
+// and go again later. HeldPart: held after `sent` messages went: those
+// cannot be taken back, so the caller aborts the transfer. Failed: a send
+// failed (`sent` went before it).
+enum class Put : uint8_t { Sent, Held, Failed };
+struct BatchSend {
+    enum Result : uint8_t { Sent, HeldNone, HeldPart, Failed } result = Sent;
+    size_t sent = 0;
+};
+inline BatchSend sendBatch(const std::vector<Message>& ms, const std::function<Put(const Message&)>& put) {
+    BatchSend r;
+    for (const Message& m : ms) {
+        const Put p = put(m);
+        if (p == Put::Failed) {
+            r.result = BatchSend::Failed;
+            return r;
+        }
+        if (p == Put::Held) {
+            r.result = r.sent == 0 ? BatchSend::HeldNone : BatchSend::HeldPart;
+            return r;
+        }
+        ++r.sent;
+    }
+    return r;
+}
+
 // Host->viewer paste (the Mac's F3), the host half. When the user copies
 // files in Explorer, `announce` sends OFFER purpose=announce plus one ENTRY
 // per file or folder: a manifest with no data. Only when the viewer PC
@@ -495,34 +524,40 @@ public:
     // clipboard holds no files (or this host's own paste). Returns CANCEL
     // for the announce it replaces, then OFFER + ENTRYs.
     std::vector<Message> announce(const Manifest* m) {
-        std::vector<Message> out;
-        if (current_) {
-            out.push_back(wire::Cancel{*current_, wire::status::kCancelled});
-            drop();
-        }
+        std::vector<Message> out = plan(m);
+        if (current_) drop();
         if (!m) return out;
         if (m->refused) {
             ++refused_;
             log(fmt("file.announce=skipped reason=%s", m->refused));
             return out;
         }
-        // Host ids are even, viewer upload ids are odd: never the same.
-        // Below 2^31, so never a push id either.
-        next_ = (next_ + 1) & 0x3FFFFFFFu;
-        if (next_ == 0) next_ = 1;
+        next_ = following(next_);
         const uint32_t id = next_ << 1;
         current_ = id;
         items_ = m->items;
         ++announces_;
-        out.push_back(wire::Offer{id, wire::purpose::kAnnounce, uint32_t(items_.size()), m->total});
         size_t files = 0;
-        for (size_t i = 0; i < items_.size(); ++i) {
-            const AnnounceItem& it = items_[i];
+        for (const AnnounceItem& it : items_)
             if (it.kind == wire::kind::kFile) ++files;
-            out.push_back(wire::Entry{id, uint32_t(i), it.kind, it.size, it.mtime, it.path});
-        }
         log(fmt("file.announce transfer=%u entries=%zu files=%zu bytes=%llu skipped=%zu", id, items_.size(), files,
                 (unsigned long long)m->total, m->skipped));
+        return out;
+    }
+    // Review of #106 r3 (item 4): what announce(m) returns, with nothing
+    // changed. The session sends it under the desktop gate first and calls
+    // announce only once it went (or went in part, to abort it then); held
+    // before any of it went, the announce it replaces stays as it was.
+    std::vector<Message> plan(const Manifest* m) const {
+        std::vector<Message> out;
+        if (current_) out.push_back(wire::Cancel{*current_, wire::status::kCancelled});
+        if (!m || m->refused) return out;
+        const uint32_t id = following(next_) << 1;
+        out.push_back(wire::Offer{id, wire::purpose::kAnnounce, uint32_t(m->items.size()), m->total});
+        for (size_t i = 0; i < m->items.size(); ++i) {
+            const AnnounceItem& it = m->items[i];
+            out.push_back(wire::Entry{id, uint32_t(i), it.kind, it.size, it.mtime, it.path});
+        }
         return out;
     }
 
@@ -599,6 +634,12 @@ private:
 
     void log(const std::string& s) {
         if (log_) log_(s);
+    }
+    // Host ids are even, viewer upload ids are odd: never the same.
+    // Below 2^31, so never a push id either.
+    static uint32_t following(uint32_t n) {
+        n = (n + 1) & 0x3FFFFFFFu;
+        return n == 0 ? 1 : n;
     }
     void forget(uint32_t index) {
         readers_.erase(index);
@@ -831,6 +872,19 @@ public:
             run->answer(PushReply::NotConnected);
             run->abandon();
         }
+    }
+    // Review of #106 r3 (item 4): session `id` took `job` but sent nothing
+    // of it (the desktop gate held its OFFER back): the job waits for it
+    // again, as if never taken. False (the caller ends the push) when the
+    // job is no longer this session's running one, the session was aborted,
+    // the client stopped waiting, or another job waits.
+    bool putBack(uint64_t id, const std::shared_ptr<PushJob>& job) {
+        std::lock_guard<std::mutex> g(m_);
+        if (!running_ || running_->first != id || running_->second != job) return false;
+        if (aborted_.count(id) || pending_ || job->abandoned()) return false;
+        pending_ = std::move(running_);
+        running_.reset();
+        return true;
     }
     // The session is done with `job` (any ending).
     void finished(const std::shared_ptr<PushJob>& job) {

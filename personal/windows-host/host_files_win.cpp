@@ -203,7 +203,7 @@ std::optional<std::string> readText() {
     });
 }
 
-bool writeText(const std::string& utf8) {
+bool writeText(const std::string& utf8, DWORD* seqOut) {
     const std::wstring text = fsw::widen(utf8);
     if (text.empty() && !utf8.empty()) return false;
     return onOwner<bool>(false, [&] {
@@ -216,15 +216,7 @@ bool writeText(const std::string& utf8) {
             }
         }
         CloseClipboard();
-        return ok;
-    });
-}
-
-bool clear() {
-    return onOwner<bool>(false, [] {
-        if (!openClipboard()) return false;
-        const bool ok = EmptyClipboard() != 0;
-        CloseClipboard();
+        if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();
         return ok;
     });
 }
@@ -258,7 +250,7 @@ std::vector<std::wstring> readFiles() {
     });
 }
 
-bool writeFiles(const std::vector<std::wstring>& paths) {
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut) {
     if (paths.empty()) return false;
     size_t chars = 1;   // the closing NUL
     for (const auto& p : paths) chars += p.size() + 1;
@@ -288,7 +280,38 @@ bool writeFiles(const std::vector<std::wstring>& paths) {
             }
         }
         CloseClipboard();
+        if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();
         return ok;
+    });
+}
+
+Undo undoWrite(DWORD seq, const std::optional<std::string>* before) {
+    std::wstring text;
+    const bool restore = before && before->has_value();
+    if (restore) {
+        text = fsw::widen(**before);
+        if (text.empty() && !(*before)->empty()) return Undo::failed;
+    }
+    return onOwner<Undo>(Undo::failed, [&] {
+        if (!openClipboard()) return Undo::failed;
+        // Checked and acted on with the clipboard open: nobody can write
+        // between the check and EmptyClipboard.
+        Undo out = Undo::skipped;
+        if (undoMatches(GetClipboardOwner(), Owner::get().hwnd(), GetClipboardSequenceNumber(), seq)) {
+            out = Undo::failed;
+            if (EmptyClipboard()) {
+                out = Undo::done;
+                if (restore) {
+                    HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+                    if (!h || !SetClipboardData(CF_UNICODETEXT, h)) {
+                        if (h) GlobalFree(h);
+                        out = Undo::failed;
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+        return out;
     });
 }
 
@@ -1041,7 +1064,8 @@ public:
         for (const std::string& t : tops) paths.push_back(at + L"\\" + fsw::widen(t));
         // The clipboard is the session's, written by the owner thread (clip).
         const auto& set = disk_.config().setClipboardFiles;
-        const DWORD seq = set ? set(paths) : (clip::writeFiles(paths) ? clip::sequence() : 0);
+        DWORD own = 0;
+        const DWORD seq = set ? set(paths) : (clip::writeFiles(paths, &own) ? own : 0);
         if (seq == 0) return false;
         disk_.memory().noteOwnWrite(seq);
         return true;
@@ -1450,6 +1474,11 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
         // its resume runs inside openUnder: held back, it is ended before
         // any of it ran; when the input desktop moved while it was resumed,
         // it is ended at once.
+        // Review of #106 r3 (item 3): that ending is best effort. Explorer
+        // started this way hands the folder to the user's running shell
+        // (another Explorer process) and may already have done so when it
+        // is ended: a request already handed to an existing Explorer cannot
+        // be taken back, and that window opens.
         HANDLE process = nullptr, thread = nullptr;
         DWORD err = 0;
         if (const char* failed = ctx_.startExplorer(f.path, process, thread, err)) {

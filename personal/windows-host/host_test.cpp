@@ -4646,6 +4646,77 @@ static void testRetransmitter() {
     CHECK(!cad.abrWindow().sendSlope.valid);
 }
 
+// H7b r3 (review of #106 r3, item 1): a frame counts as sent (and so may
+// prove its desktop visit) only once each of its packets went at least
+// once, in its own send or in a NACK repair; a frame none of whose packets
+// went never counts.
+static void testSentFramesWhole() {
+    jlh::netq::SentFrames f;
+    f.begin(1, 10, 7, 0);  // no packets: not kept
+    CHECK(f.size() == 0 && !f.sent(1, 10, 0));
+    // Nothing went (sent == 0): never complete.
+    f.begin(1, 11, 7, 3);
+    CHECK(f.size() == 1);
+    // All of it in its own send: once, with its visit.
+    f.begin(1, 12, 7, 2);
+    CHECK(!f.sent(1, 12, 0));
+    const auto whole = f.sent(1, 12, 1);
+    CHECK(whole && *whole == 7);
+    CHECK(!f.sent(1, 12, 1) && !f.sent(1, 12, 0));  // again: not twice
+    // Part in its own send, the rest by repair (any order, duplicates).
+    f.begin(1, 13, 8, 3);
+    CHECK(!f.sent(1, 13, 0) && !f.sent(1, 13, 2));
+    CHECK(!f.sent(1, 13, 0));       // a repair of a packet that went
+    CHECK(!f.sent(1, 13, 3));       // past the frame
+    CHECK(!f.sent(2, 13, 1));       // another session's frame 13
+    const auto repaired = f.sent(1, 13, 1);
+    CHECK(repaired && *repaired == 8);
+    // Frame 11 is still not complete.
+    CHECK(!f.sent(1, 11, 0) && !f.sent(1, 11, 1));
+    // Kept: the newest kKept frames only; an older one never completes.
+    for (uint64_t i = 0; i < jlh::netq::SentFrames::kKept; ++i) f.begin(1, 100 + i, 9, 1);
+    CHECK(f.size() == jlh::netq::SentFrames::kKept);
+    CHECK(!f.sent(1, 11, 2));
+    const auto last = f.sent(1, 100 + jlh::netq::SentFrames::kKept - 1, 0);
+    CHECK(last && *last == 9);
+}
+
+// H7b r3 (review of #106 r3, item 2): a resend carries its frame, its
+// index and its desktop visit; once the visit is over its waiting resends
+// and cached frames go (dropVisit), and a NACK of one then misses.
+static void testRetransmitVisit() {
+    using jlh::netq::NackResult;
+    using jlh::netq::Resend;
+    const double T = 1000.0 / 60;
+    jlh::netq::Retransmitter r(true, 18000, T);
+    const auto a = h6Packets(30, 3000, true);
+    const auto b = h6Packets(31, 3000, false);
+    const auto c = h6Packets(32, 3000, false);
+    CHECK(a->size() >= 3 && b->size() >= 2 && c->size() >= 2);
+    r.noteFrame(5, 30, a, 0, 4);  // visit 4
+    r.noteFrame(5, 31, b, 0, 4);
+    r.noteFrame(5, 32, c, 0, 6);  // visit 6
+    size_t n = 0;
+    CHECK(r.onNack(5, 30, {{1, 2}}, 1000, false, &n) == NackResult::Sent && n == 2);
+    CHECK(r.onNack(5, 32, {{0, 1}}, 1000, false, &n) == NackResult::Sent && n == 1);
+    Resend out;
+    CHECK(r.takeResend(out, 1000) && out.frameId == 30 && out.index == 1 && out.visit == 4);
+    // Visit 4 is over: the one in hand, the one waiting and frames 30, 31
+    // go; visit 6's resend and frame stay.
+    CHECK(r.dropVisit(5, 4, true) == 2);
+    auto s = r.stats();
+    CHECK(s.pending == 1 && s.pendingOldVisit == 2 && s.cacheFrames == 1);
+    CHECK(r.onNack(5, 31, {{0, 1}}, 2000) == NackResult::Miss);
+    CHECK(r.takeResend(out, 2000) && out.frameId == 32 && out.index == 0 && out.visit == 6);
+    CHECK(r.onNack(5, 32, {{1, 1}}, 2000) == NackResult::Sent);
+    // Another session's visit 6 is not this one's.
+    CHECK(r.dropVisit(9, 6, false) == 0 && r.stats().pending == 1);
+    CHECK(r.dropVisit(5, 6, false) == 1);
+    s = r.stats();
+    CHECK(s.pending == 0 && s.pendingBytes == 0 && s.pendingOldVisit == 3 && s.cacheFrames == 0);
+    CHECK(!r.takeResend(out, 2000));
+}
+
 // Pepper's H6 r1 review, item 3: a sender that stalls (nothing taken) does
 // not pile up repairs. A resend queued more than 250 ms ago (the cache's
 // age) is dropped at dequeue (takeResend, waitResend) and when the next
@@ -7521,6 +7592,8 @@ int main() {
     testRetransmitCache();
     testRetransmitBudget();
     testRetransmitter();
+    testSentFramesWhole();  // H7b r3
+    testRetransmitVisit();  // H7b r3
     testResendQueueLimits();
     testResendRefusal();
     testAbrGoldenOnHost();

@@ -728,6 +728,152 @@ void testPush() {
     }
 }
 
+// ---------------------------------------------------------------- H7b r3
+
+std::vector<std::vector<uint8_t>> encodeAll(const std::vector<Message>& ms) {
+    std::vector<std::vector<uint8_t>> out;
+    for (const Message& m : ms) out.push_back(wire::encode(m).value_or(std::vector<uint8_t>{}));
+    return out;
+}
+
+// Review of #106 r3 (item 4): a batch goes message by message through
+// `put`; held at the first, nothing went; held later, part went (the
+// caller aborts); a failure stops it.
+void testSendBatch() {
+    const std::vector<Message> ms = {wire::Cancel{2, wire::status::kCancelled},
+                                     wire::Offer{4, wire::purpose::kAnnounce, 1, 1},
+                                     wire::Entry{4, 0, wire::kind::kFile, 1, 5, bytes("a")}};
+    const auto run = [&](size_t heldAt, size_t failAt, size_t& calls) {
+        calls = 0;
+        return jf::sendBatch(ms, [&](const Message&) {
+            const size_t i = calls++;
+            if (i == heldAt) return jf::Put::Held;
+            if (i == failAt) return jf::Put::Failed;
+            return jf::Put::Sent;
+        });
+    };
+    size_t calls = 0;
+    auto r = run(99, 99, calls);
+    CHECK(r.result == jf::BatchSend::Sent && r.sent == 3 && calls == 3);
+    r = run(0, 99, calls);
+    CHECK(r.result == jf::BatchSend::HeldNone && r.sent == 0 && calls == 1);
+    r = run(1, 99, calls);
+    CHECK(r.result == jf::BatchSend::HeldPart && r.sent == 1 && calls == 2);
+    r = run(99, 2, calls);
+    CHECK(r.result == jf::BatchSend::Failed && r.sent == 2 && calls == 3);
+    r = jf::sendBatch({}, [](const Message&) { return jf::Put::Held; });
+    CHECK(r.result == jf::BatchSend::Sent && r.sent == 0);
+}
+
+// Review of #106 r3 (item 4): plan() is what announce() returns, with
+// nothing changed, so an announce held before any of it went leaves the
+// one it replaces as it was.
+void testAnnouncePlan() {
+    jf::Opener open = [](const jf::AnnounceItem&) -> std::unique_ptr<jf::Reader> {
+        return std::make_unique<MemReader>("abc");
+    };
+    jf::Announcer an(0x12345, open, testDigest(), nullptr);
+    jf::Manifest m;
+    jf::AnnounceItem file;
+    file.size = 3;
+    file.mtime = 5;
+    file.path = bytes("f.txt");
+    file.full = L"f";
+    m.items = {file};
+    m.total = 3;
+    const auto p1 = an.plan(&m);
+    CHECK(p1.size() == 2 && find<wire::Offer>(p1) && !find<wire::Cancel>(p1));
+    CHECK(!an.current() && an.announces() == 0);
+    CHECK(encodeAll(an.plan(&m)) == encodeAll(p1));  // asked again: the same
+    const auto a1 = an.announce(&m);
+    CHECK(encodeAll(a1) == encodeAll(p1));
+    const uint32_t id1 = find<wire::Offer>(a1) ? find<wire::Offer>(a1)->transfer : 0;
+    CHECK(an.current() && *an.current() == id1 && an.announces() == 1);
+    // With one current: its CANCEL first, then the next id; still current.
+    const auto p2 = an.plan(&m);
+    const auto* c2 = find<wire::Cancel>(p2);
+    const auto* o2 = find<wire::Offer>(p2);
+    CHECK(p2.size() == 3 && c2 && c2->transfer == id1 && o2 && o2->transfer != id1 && o2->transfer % 2 == 0);
+    CHECK(an.current() && *an.current() == id1 && an.announces() == 1);
+    // Held: nothing changed, and the current one is still served.
+    std::vector<Message> sent;
+    CHECK(an.serve(id1, 0, 0, 100, [&](const Message& msg) {
+        sent.push_back(msg);
+        return true;
+    }));
+    CHECK(find<wire::Data>(sent) && find<wire::FileEnd>(sent));
+    // Went: announce() sends exactly the plan.
+    CHECK(encodeAll(an.announce(&m)) == encodeAll(p2));
+    CHECK(an.current() && o2 && *an.current() == o2->transfer);
+    // No files, or a refused copy: only the CANCEL, and nothing counted
+    // until it is announced.
+    jf::Manifest refused;
+    refused.refused = "too_big";
+    CHECK(an.plan(nullptr).size() == 1 && an.plan(&refused).size() == 1 && an.refusedAnnounces() == 0);
+    // Part of it went: announced, then cancelled (the session aborts it).
+    const auto p3 = an.plan(&m);
+    an.announce(&m);
+    const auto* o3 = find<wire::Offer>(p3);
+    CHECK(o3 && an.current() && *an.current() == o3->transfer);
+    an.cancel(o3 ? o3->transfer : 0);
+    CHECK(!an.current() && an.plan(&m).size() == 2);
+}
+
+// Review of #106 r3 (item 4): a push the session took but sent nothing of
+// waits again (putBack); the client, still waiting, hears the viewer's
+// answer when the session sends it later.
+void testPushPutBack() {
+    std::atomic<int64_t> nowMs{1000};
+    const auto now = [&] { return nowMs.load(); };
+    {
+        jf::PushBroker b(now);
+        const uint64_t s = b.registerSession(wire::caps::kPushService);
+        auto job = jobOf("hello");
+        std::atomic<int> answer{-1};
+        std::thread client([&] { answer = int(b.submit(job, 5000)); });
+        std::shared_ptr<jf::PushJob> got;
+        for (int i = 0; i < 500 && !got; ++i) {
+            got = b.take(s);
+            if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(got == job);
+        if (!got) {
+            client.join();
+            return;
+        }
+        // Only this session's running job goes back.
+        CHECK(!b.putBack(s + 1, job) && !b.putBack(s, jobOf("x")));
+        CHECK(b.putBack(s, job) && !b.idle());
+        CHECK(!b.putBack(s, job));  // no longer running
+        CHECK(b.submit(jobOf("y"), 50) == jf::PushReply::Busy);
+        CHECK(answer.load() == -1);  // the client still waits
+        // Taken again and sent: the viewer's ok reaches the client.
+        got = b.take(s);
+        CHECK(got == job);
+        if (got) {
+            jf::PushSender ps(got, jf::pushTransferId(8), testDigest(), nullptr, nullptr);
+            ps.start();
+            ps.reply(wire::status::kOk);
+        }
+        client.join();
+        CHECK(answer.load() == int(jf::PushReply::Ok));
+        // The client stopped waiting: not put back.
+        job->abandon();
+        CHECK(!b.putBack(s, job));
+        b.finished(job);
+        CHECK(b.idle());
+    }
+    {   // A session a takeover aborted: nothing goes back.
+        jf::PushBroker b(now);
+        const uint64_t s = b.registerSession(wire::caps::kPushService);
+        auto job = jobOf("hello");
+        CHECK(!b.offer(job));
+        CHECK(b.take(s) == job);
+        b.abort(s);
+        CHECK(!b.putBack(s, job) && b.idle());
+    }
+}
+
 #ifdef _WIN32
 // ---------------------------------------------------------------- Windows
 
@@ -2503,6 +2649,20 @@ void testClipboardOwnerWindow() {
     CHECK(w && GetClassNameW(w, cls, 64) > 0 && std::wstring(cls) == L"JerisLinkHostClipboard");
 }
 
+// Review of #106 r3 (item 3), no clipboard contents touched: a write is
+// taken back only while the clipboard is still that write (its owner the
+// host's window, its sequence number the one the write left).
+void testClipboardUndoMatches() {
+    const HWND host = reinterpret_cast<HWND>(uintptr_t(0x1000));
+    const HWND other = reinterpret_cast<HWND>(uintptr_t(0x2000));
+    CHECK(fw::clip::undoMatches(host, host, 41, 41));
+    CHECK(!fw::clip::undoMatches(other, host, 41, 41));    // another program wrote
+    CHECK(!fw::clip::undoMatches(nullptr, host, 41, 41));  // emptied with no owner
+    CHECK(!fw::clip::undoMatches(host, host, 42, 41));     // the host wrote again
+    CHECK(!fw::clip::undoMatches(host, host, 0, 0));       // the write's number unknown
+    CHECK(!fw::clip::undoMatches(nullptr, nullptr, 41, 41));
+}
+
 // --clipboard: the real clipboard of this session.
 int runClipboard() {
     const auto before = fw::clip::readText();
@@ -2561,6 +2721,47 @@ int runClipboard() {
     GetWindowThreadProcessId(GetClipboardOwner(), &ownerPid);
     std::printf("  host way: owner=%p (pid %lu, this pid %lu), text and CF_HDROP read back\n", (void*)GetClipboardOwner(),
                 (unsigned long)ownerPid, (unsigned long)GetCurrentProcessId());
+    // Review of #106 r3 (item 3): undoWrite takes back the host's own write
+    // (and puts the text before back), and leaves a copy made since.
+    DWORD seq = 0;
+    CHECK(fw::clip::writeText("jl undo one", &seq) && seq != 0 && seq == GetClipboardSequenceNumber());
+    const std::optional<std::string> prior("jl prior");
+    CHECK(fw::clip::undoWrite(seq, &prior) == fw::clip::Undo::done);
+    CHECK(fw::clip::readText() == prior);
+    CHECK(fw::clip::writeText("jl undo two", &seq) && seq != 0);
+    CHECK(fw::clip::undoWrite(seq, nullptr) == fw::clip::Undo::done);
+    CHECK(!fw::clip::readText());
+    // Another write after the host's (here a NULL-owner one, as another
+    // program's): skipped, that copy stays.
+    CHECK(fw::clip::writeText("jl undo three", &seq) && seq != 0);
+    bool open2 = false;
+    for (int i = 0; i < 25 && !open2; ++i) {
+        open2 = OpenClipboard(nullptr) != FALSE;
+        if (!open2) Sleep(20);
+    }
+    CHECK(open2);
+    if (open2) {
+        EmptyClipboard();
+        const std::wstring t = L"jl someone else";
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+        if (g) {
+            std::memcpy(GlobalLock(g), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(g);
+            if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+        }
+        CloseClipboard();
+        CHECK(fw::clip::undoWrite(seq, &prior) == fw::clip::Undo::skipped);
+        CHECK(fw::clip::readText() == std::optional<std::string>("jl someone else"));
+    }
+    // The host wrote again since: the older write is not taken back.
+    DWORD first = 0, second = 0;
+    CHECK(fw::clip::writeText("jl undo four", &first) && fw::clip::writeText("jl undo five", &second));
+    CHECK(first != second && fw::clip::undoWrite(first, nullptr) == fw::clip::Undo::skipped);
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl undo five"));
+    // Files the same way.
+    CHECK(fw::clip::writeFiles(paths, &seq) && seq != 0);
+    CHECK(fw::clip::undoWrite(seq, nullptr) == fw::clip::Undo::done && !fw::clip::hasFiles());
+    std::printf("  undo: own write taken back (text restored), a later copy left as it was\n");
     // The text that was there before, back.
     if (before) CHECK(fw::clip::writeText(*before));
     return 0;
@@ -2973,6 +3174,7 @@ void runWindows(bool keep) {
     testDisk();
     testManifestAndPush();
     testClipboardOwnerWindow();
+    testClipboardUndoMatches();  // H7b r3
     testContextToken();
     testUserRights();
     testStagingLedger();
@@ -3052,6 +3254,9 @@ int main() {
     testReceiver();
     testAnnouncer();
     testPush();
+    testSendBatch();     // H7b r3
+    testAnnouncePlan();  // H7b r3
+    testPushPutBack();   // H7b r3
 #ifdef _WIN32
     runWindows(keep);
 #endif
