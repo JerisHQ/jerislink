@@ -15,6 +15,7 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <exception>
 #include <thread>
@@ -203,14 +204,67 @@ std::optional<std::string> textWhileOpen() {
     return utf8;
 }
 
-// Empties the clipboard (it is open) and puts `text` on it as
-// CF_UNICODETEXT.
+// `text` in code page `cp` (NUL included) as clipboard format `format`,
+// with the clipboard open. False when it could not be converted or set.
+bool putNarrowWhileOpen(UINT format, UINT cp, const std::wstring& text) {
+    if (text.size() >= size_t(INT_MAX)) return false;
+    const int wide = int(text.size() + 1);
+    const int n = WideCharToMultiByte(cp, 0, text.c_str(), wide, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return false;
+    std::string narrow(size_t(n), '\0');
+    if (WideCharToMultiByte(cp, 0, text.c_str(), wide, narrow.data(), n, nullptr, nullptr) != n) return false;
+    HGLOBAL h = globalCopy(narrow.data(), narrow.size());
+    if (!h) return false;
+    if (SetClipboardData(format, h)) return true;
+    GlobalFree(h);
+    return false;
+}
+
+// A locale's default code page (`what`: LOCALE_IDEFAULTANSICODEPAGE or
+// LOCALE_IDEFAULTCODEPAGE); `fallback` when it cannot be read. A locale
+// with no ANSI or OEM code page of its own gives 0 (CP_ACP) or 1
+// (CP_OEMCP), which WideCharToMultiByte takes as they are.
+UINT localeCodePage(LCID locale, LCTYPE what, UINT fallback) {
+    DWORD cp = 0;
+    if (GetLocaleInfoW(locale, what | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&cp),
+                       sizeof(cp) / sizeof(wchar_t)) == 0)
+        return fallback;
+    return UINT(cp);
+}
+
+// Empties the clipboard (it is open) and puts `text` on it: CF_UNICODETEXT,
+// CF_LOCALE (the current input language), and CF_TEXT and CF_OEMTEXT in
+// that locale's ANSI and OEM code pages.
+// Review of #106 r4 (item 3), found on the CI runner: with only
+// CF_UNICODETEXT, CloseClipboard adds CF_LOCALE, CF_TEXT and CF_OEMTEXT
+// itself, and each moves the sequence number once more (three in all),
+// after the write's own number was read; with all four set in the open,
+// the close moves it no more (the runner's numbers are in PR #106). So
+// they are set here, in the write's own open, and the number read before
+// CloseClipboard is the one the clipboard keeps, as for files. Windows'
+// own rule is followed: CF_LOCALE is what the close would set ("Standard
+// Clipboard Formats", CF_LOCALE: the current input language), and the
+// narrow text is converted with that locale's code pages, as Windows
+// converts the Unicode text for CF_TEXT and CF_OEMTEXT ("Clipboard
+// Formats", synthesized formats). A narrow form that cannot be made is
+// left out: the write still holds, the close adds that form and moves the
+// number, and the write's number then never matches, so nothing of it is
+// undone (undoWrite skips).
 bool putTextWhileOpen(const std::wstring& text) {
     if (!EmptyClipboard()) return false;
     HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
-    if (h && SetClipboardData(CF_UNICODETEXT, h)) return true;
-    if (h) GlobalFree(h);
-    return false;
+    if (!h || !SetClipboardData(CF_UNICODETEXT, h)) {
+        if (h) GlobalFree(h);
+        return false;
+    }
+    const LANGID language = LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0)));
+    const LCID locale = MAKELCID(language, SORT_DEFAULT);
+    if (HGLOBAL l = globalCopy(&locale, sizeof(locale))) {
+        if (!SetClipboardData(CF_LOCALE, l)) GlobalFree(l);
+    }
+    putNarrowWhileOpen(CF_TEXT, localeCodePage(locale, LOCALE_IDEFAULTANSICODEPAGE, CP_ACP), text);
+    putNarrowWhileOpen(CF_OEMTEXT, localeCodePage(locale, LOCALE_IDEFAULTCODEPAGE, CP_OEMCP), text);
+    return true;
 }
 
 }  // namespace

@@ -2726,103 +2726,6 @@ void testClipboardUndoMatches() {
     CHECK(!fw::clip::undoMatches(nullptr, nullptr, 41, 41));
 }
 
-// How the clipboard's sequence number moves inside one OpenClipboard and at
-// its CloseClipboard, per kind of write, printed for the record: "+n" is
-// GetClipboardSequenceNumber() minus its value before the open, after each
-// step ("later": 100 ms after the close). Three runs each. NULL-owner
-// opens, as runClipboard's first probe.
-void printClipboardSequence(const std::vector<std::wstring>& paths) {
-    auto put = [](UINT format, const void* data, size_t size) {
-        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, size);
-        if (!g) return false;
-        std::memcpy(GlobalLock(g), data, size);
-        GlobalUnlock(g);
-        if (SetClipboardData(format, g)) return true;
-        GlobalFree(g);
-        return false;
-    };
-    const std::wstring wide = L"jl seq";
-    const char ansi[] = "jl seq";
-    const LCID lcid = GetUserDefaultLCID();
-    size_t chars = 1;
-    for (const auto& p : paths) chars += p.size() + 1;
-    std::vector<uint8_t> drop(sizeof(DROPFILES) + chars * sizeof(wchar_t), 0);
-    reinterpret_cast<DROPFILES*>(drop.data())->pFiles = sizeof(DROPFILES);
-    reinterpret_cast<DROPFILES*>(drop.data())->fWide = TRUE;
-    wchar_t* at = reinterpret_cast<wchar_t*>(drop.data() + sizeof(DROPFILES));
-    for (const auto& p : paths) {
-        std::memcpy(at, p.c_str(), p.size() * sizeof(wchar_t));
-        at += p.size() + 1;
-    }
-    const UINT effectFormat = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
-    const DWORD effect = DROPEFFECT_COPY;
-    const char* kinds[] = {"text", "text+locale", "text+locale+ansi+oem", "ansi", "files", "empty", "none",
-                           "text, no empty"};
-    for (int k = 0; k < int(sizeof(kinds) / sizeof(kinds[0])); ++k) {
-        for (int run = 0; run < 3; ++run) {
-            const DWORD s0 = GetClipboardSequenceNumber();
-            bool opened = false;
-            for (int i = 0; i < 25 && !opened; ++i) {
-                opened = OpenClipboard(nullptr) != FALSE;
-                if (!opened) Sleep(20);
-            }
-            if (!opened) {
-                std::printf("  clipseq %s #%d: open failed\n", kinds[k], run);
-                continue;
-            }
-            std::string steps;
-            auto mark = [&](const char* what) {
-                steps += std::string(" ") + what + "=+" + std::to_string(GetClipboardSequenceNumber() - s0);
-            };
-            mark("open");
-            if (k != 6 && k != 7) {
-                EmptyClipboard();
-                mark("empty");
-            }
-            if (k <= 2 || k == 7) {
-                put(CF_UNICODETEXT, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
-                mark("unicode");
-            }
-            if (k == 1 || k == 2) {
-                put(CF_LOCALE, &lcid, sizeof(lcid));
-                mark("locale");
-            }
-            if (k == 2 || k == 3) {
-                put(CF_TEXT, ansi, sizeof(ansi));
-                mark("ansi");
-            }
-            if (k == 2) {
-                put(CF_OEMTEXT, ansi, sizeof(ansi));
-                mark("oem");
-            }
-            if (k == 4) {
-                put(CF_HDROP, drop.data(), drop.size());
-                mark("hdrop");
-                put(effectFormat, &effect, sizeof(effect));
-                mark("effect");
-            }
-            CloseClipboard();
-            mark("close");
-            Sleep(100);
-            mark("later");
-            std::printf("  clipseq %s #%d:%s\n", kinds[k], run, steps.c_str());
-        }
-    }
-    // The host's own writes: the number writeText / writeFiles read before
-    // their CloseClipboard against the clipboard's after it.
-    for (int run = 0; run < 3; ++run) {
-        DWORD in = 0, inFiles = 0;
-        const DWORD s0 = GetClipboardSequenceNumber();
-        const bool okText = fw::clip::writeText("jl seq host", &in);
-        const DWORD afterText = GetClipboardSequenceNumber();
-        const bool okFiles = fw::clip::writeFiles(paths, &inFiles);
-        const DWORD afterFiles = GetClipboardSequenceNumber();
-        std::printf("  clipseq host #%d: writeText=%d in=+%lu after=+%lu; writeFiles=%d in=+%lu after=+%lu\n", run,
-                    okText ? 1 : 0, (unsigned long)(in - s0), (unsigned long)(afterText - s0), okFiles ? 1 : 0,
-                    (unsigned long)(inFiles - s0), (unsigned long)(afterFiles - s0));
-    }
-}
-
 // --clipboard: the real clipboard of this session.
 int runClipboard() {
     const auto before = fw::clip::readText();
@@ -2881,7 +2784,6 @@ int runClipboard() {
     GetWindowThreadProcessId(GetClipboardOwner(), &ownerPid);
     std::printf("  host way: owner=%p (pid %lu, this pid %lu), text and CF_HDROP read back\n", (void*)GetClipboardOwner(),
                 (unsigned long)ownerPid, (unsigned long)GetCurrentProcessId());
-    printClipboardSequence(paths);
     // Review of #106 r3 (item 3): undoWrite takes back the host's own write
     // (and puts the text before back), and leaves a copy made since.
     DWORD seq = 0;
@@ -2921,8 +2823,50 @@ int runClipboard() {
     CHECK(fw::clip::readText() == std::optional<std::string>("jl undo five"));
     // Review of #106 r4 (item 3): a write's number is read before its
     // CloseClipboard; with nobody else writing it is the clipboard's number
-    // once the write is closed (so Windows moves it at the write, not at
-    // the close), for files too.
+    // once the write is closed, and still a moment later, for files too.
+    // For text that holds because the write sets CF_LOCALE, CF_TEXT and
+    // CF_OEMTEXT itself: with CF_UNICODETEXT alone, the close adds those
+    // three and moves the number three more (seen on this runner). The
+    // narrow forms on the clipboard are the write's own.
+    DWORD textSeq = 0;
+    CHECK(fw::clip::writeText("jl r4 text", &textSeq) && textSeq != 0 && textSeq == GetClipboardSequenceNumber());
+    Sleep(100);
+    CHECK(textSeq == GetClipboardSequenceNumber());
+    {
+        bool open3 = false;
+        for (int i = 0; i < 25 && !open3; ++i) {
+            open3 = OpenClipboard(nullptr) != FALSE;
+            if (!open3) Sleep(20);
+        }
+        CHECK(open3);
+        if (open3) {
+            auto narrowText = [](UINT format) {
+                std::string s;
+                if (HANDLE h = GetClipboardData(format)) {
+                    if (const auto* p = static_cast<const char*>(GlobalLock(h))) {
+                        const SIZE_T cap = GlobalSize(h);
+                        size_t n = 0;
+                        while (n < cap && p[n]) ++n;
+                        s.assign(p, n);
+                        GlobalUnlock(h);
+                    }
+                }
+                return s;
+            };
+            LCID locale = 0;
+            if (HANDLE h = GetClipboardData(CF_LOCALE)) {
+                if (const auto* p = static_cast<const LCID*>(GlobalLock(h))) {
+                    if (GlobalSize(h) >= sizeof(LCID)) locale = *p;
+                    GlobalUnlock(h);
+                }
+            }
+            CHECK(locale != 0);
+            CHECK(narrowText(CF_TEXT) == "jl r4 text");
+            CHECK(narrowText(CF_OEMTEXT) == "jl r4 text");
+            CloseClipboard();
+        }
+        CHECK(textSeq == GetClipboardSequenceNumber());
+    }
     DWORD filesSeq = 0;
     CHECK(fw::clip::writeFiles(paths, &filesSeq) && filesSeq != 0 && filesSeq == GetClipboardSequenceNumber());
     // replaceText: the text before, the same-text check, the write and its
