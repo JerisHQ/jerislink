@@ -432,7 +432,8 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   and the HOST_INFO goes right behind it in the same write, on each
   VIDEO_CONFIG of the connection. Platform 2 (Windows), capability bits
   (keyboard 0x01, pointer 0x02, cursor shape 0x04, Task Manager 0x08,
-  POINTER_SYNC 0x20), monitor count, version. A viewer that knows it sends
+  POINTER_SYNC 0x20, FRAME_SHOWN 0x40 in H7b follow mode), monitor count,
+  version. A viewer that knows it sends
   Windows keys as they are (no Mac shortcut rewrites). A 0.4.x viewer does
   not ask and gets the 10-byte ACK alone: nothing stays unread on its
   socket, so its read-only view still sees the host close the connection.
@@ -450,6 +451,14 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   own seq order (a new socket starts at 1); one not heard from for 10 s
   starts over. The 10-byte 0x27 format (with cap 0x20) was approved by
   Morris on 2026-11-28 at 01:19 HKT. It is the only wire addition in H2.
+- FRAME_SHOWN (MRC1 0x28, 8 bytes: [MR02 frame id BE64]), H7b: a viewer
+  that sets VIDEO_CONFIG caps 0x20 and saw HOST_INFO cap 0x40 sends the id
+  of the newest frame it has put on screen, on the control connection its
+  keys and clicks use, when that frame is newer than the last one sent or
+  the connection is new, at most every 50 ms. In follow mode the host lets
+  input onto a desktop it switched to only once the viewer showed a frame
+  captured there (USAGE.md section 2a). Not input: it neither arms nor
+  takes ownership. A host without cap 0x40 never gets it.
 - H2 development builds must be used in pairs: a host and a viewer from the
   same build. Mixing an earlier H2 development viewer or host with this one
   is not supported. For example, a build with the early 8-byte 0x27
