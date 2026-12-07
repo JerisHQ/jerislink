@@ -20,6 +20,7 @@
 #include <wrl/client.h>
 #include "control_channel.hpp"
 #include "udp_plan.hpp"
+#include "wait_status.hpp"
 #include "read_only_session.hpp"
 #include "auth_ui.hpp"
 #include <cstdlib>
@@ -2065,11 +2066,31 @@ static std::wstring codecDisplayName(const std::string& codec) {
     return utf8ToWide(codec);
 }
 
+// Until the first picture: what the viewer waits for (see the waiting card).
+namespace vw = jl::viewer;
+static vw::WaitStatus gWaitStatus = vw::WaitStatus::none;
+static bool gWaitDone = false;  // the first frame was presented: never again
+static std::wstring gWaitHost;
+
+static std::wstring waitHeadline() {
+    switch (gWaitStatus) {
+    case vw::WaitStatus::connecting: return L"Connecting to " + gWaitHost + L"\u2026";
+    case vw::WaitStatus::unreachable: return L"Can't reach " + gWaitHost;
+    case vw::WaitStatus::waiting_picture: return L"Connected. Waiting for the picture\u2026";
+    default: return L"";
+    }
+}
+
 static void updateViewerTitle(HWND hwnd) {
     if (!hwnd) return;
     std::wostringstream title;
-    title << L"JerisLink \u2014 " << codecDisplayName(gConnectionInfo.effectiveCodec)
-          << L" \u00b7 " << gConnectionInfo.effectiveBitrateMbps << L" Mbps";
+    title << L"JerisLink \u2014 ";
+    if (gWaitStatus != vw::WaitStatus::none) {
+        title << waitHeadline();
+    } else {
+        title << codecDisplayName(gConnectionInfo.effectiveCodec) << L" \u00b7 "
+              << gConnectionInfo.effectiveBitrateMbps << L" Mbps";
+    }
     SetWindowTextW(hwnd, title.str().c_str());
 }
 
@@ -2895,6 +2916,168 @@ static void overlayDestroy() {
     gOverlayHot = ov::Item::None;
     gOverlayPressed = ov::Item::None;
     gOverlaySwallowUp.reset();
+}
+
+// ---- Waiting card -----------------------------------------------------------
+//
+// Until the first picture is on screen, a card in the middle of the viewer
+// says what it waits for: the host to answer, that the host cannot be
+// reached (at once when the start-up exchange failed, else after
+// vw::kUnreachableAfterMs), or the first picture once the host answered.
+// The video presenter owns the client area, so this is a layered,
+// non-activating, click-through popup owned by the viewer, drawn with GDI
+// like the overlay. It goes for good with the first presented frame.
+
+static HWND gWaitCard = nullptr;
+
+static const wchar_t* waitDetail() {
+    switch (gWaitStatus) {
+    case vw::WaitStatus::connecting: return L"Waiting for the JerisLink host to answer.";
+    case vw::WaitStatus::unreachable:
+        return L"Check that the JerisLink host is running on that computer and that this PC can "
+               L"reach it (Tailscale on, same tailnet). Still trying…";
+    case vw::WaitStatus::waiting_picture: return L"The host answered; the first picture is on its way.";
+    default: return L"";
+    }
+}
+
+static void waitCardReposition() {
+    if (!gWaitCard || !gViewerHwnd || IsIconic(gViewerHwnd)) return;
+    const UINT dpi = jl::ui::windowDpi(gViewerHwnd);
+    RECT c{};
+    GetClientRect(gViewerHwnd, &c);
+    const int cw = c.right - c.left, ch = c.bottom - c.top;
+    MapWindowPoints(gViewerHwnd, nullptr, reinterpret_cast<POINT*>(&c), 2);
+    const int w = std::max(1, std::min(ov::scale(460, dpi), cw - ov::scale(32, dpi)));
+    const int h = ov::scale(120, dpi);
+    SetWindowPos(gWaitCard, nullptr, c.left + (cw - w) / 2, c.top + (ch - h) / 2, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    // Also after a restore: a card made while minimised was never shown.
+    if (gWaitStatus != vw::WaitStatus::none && !IsWindowVisible(gWaitCard)) {
+        ShowWindow(gWaitCard, SW_SHOWNOACTIVATE);
+    }
+}
+
+static void paintWaitCard(HWND hwnd) {
+    namespace c = jl::ui::color;
+    PAINTSTRUCT ps{};
+    HDC wdc = BeginPaint(hwnd, &ps);
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max<LONG>(1, client.right), std::max<LONG>(1, client.bottom));
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    const UINT dpi = jl::ui::windowDpi(hwnd);
+    if (gOverlayThemeDpi != dpi || !gOverlayTheme.text) {
+        gOverlayTheme.build(hwnd, 9);
+        gOverlayThemeDpi = dpi;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    jl::ui::fillRect(dc, client, c::kBody);
+    jl::ui::roundRect(dc, client, ov::scale(10, dpi), c::kBody, c::kBorder, 1);
+    const int pad = ov::scale(16, dpi);
+    RECT head{client.left + pad, client.top + pad, client.right - pad, client.top + pad + ov::scale(24, dpi)};
+    const COLORREF fg = gWaitStatus == vw::WaitStatus::unreachable ? c::kError : c::kText;
+    overlayText(dc, waitHeadline(), head, gOverlayTheme.label, fg, DT_LEFT | DT_VCENTER);
+    RECT body{head.left, head.bottom + ov::scale(6, dpi), head.right, client.bottom - pad};
+    HGDIOBJ oldFont = SelectObject(dc, gOverlayTheme.smallText);
+    SetTextColor(dc, c::kMuted);
+    DrawTextW(dc, waitDetail(), -1, &body, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+    BitBlt(wdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK WaitCardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_WINDOWPOSCHANGING: {
+        // Owned by the viewer, so Windows shows it again when the viewer is
+        // restored (see FileChipWndProc); never once the wait is over.
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+        if (gWaitStatus == vw::WaitStatus::none && (wp->flags & SWP_SHOWWINDOW)) {
+            wp->flags &= ~UINT(SWP_SHOWWINDOW);
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        paintWaitCard(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (gWaitCard == hwnd) gWaitCard = nullptr;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void waitCardCreate(HWND viewer) {
+    if (gWaitCard || !viewer) return;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = WaitCardWndProc;
+        wc.hInstance = hi;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"JerislinkWaitCard";
+        registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }
+    gWaitCard = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                                L"JerislinkWaitCard", L"JerisLink status", WS_POPUP, 0, 0, 1, 1, viewer,
+                                nullptr, hi, nullptr);
+    if (!gWaitCard) {
+        logLine("viewer.wait_card_create_failed error=" + std::to_string(GetLastError()));
+        return;
+    }
+    if (!SetLayeredWindowAttributes(gWaitCard, 0, 235, LWA_ALPHA)) {
+        logLine("viewer.wait_card_alpha_failed error=" + std::to_string(GetLastError()));
+    }
+    DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(gWaitCard, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+}
+
+// A new viewer window: wait again.
+static void waitStatusReset(const std::string& hostIp) {
+    if (gWaitCard && IsWindow(gWaitCard)) DestroyWindow(gWaitCard);
+    gWaitCard = nullptr;
+    gWaitStatus = vw::WaitStatus::none;
+    gWaitDone = false;
+    gWaitHost = wideFromAscii(hostIp);
+}
+
+// UI thread, at start and every 250 ms until the first presented frame.
+static void waitStatusTick(HWND viewer, uint64_t presentedFrames, bool controlUp, bool startupFailed,
+                           double waitedMs) {
+    if (gWaitDone) return;
+    const vw::WaitStatus s = vw::waitStatusFor(presentedFrames, controlUp, startupFailed, waitedMs);
+    if (s == vw::WaitStatus::none) gWaitDone = true;
+    if (s == gWaitStatus) return;
+    logLine(std::string("viewer.wait_status=") + vw::waitStatusName(s) + " was=" +
+            vw::waitStatusName(gWaitStatus) + " waited_ms=" + std::to_string(static_cast<long long>(waitedMs)) +
+            " frames=" + std::to_string(presentedFrames));
+    gWaitStatus = s;
+    if (s == vw::WaitStatus::none) {
+        if (gWaitCard && IsWindow(gWaitCard)) DestroyWindow(gWaitCard);
+        gWaitCard = nullptr;
+    } else {
+        waitCardCreate(viewer);
+        if (gWaitCard) {
+            InvalidateRect(gWaitCard, nullptr, FALSE);
+            waitCardReposition();
+        }
+    }
+    updateViewerTitle(viewer);
 }
 
 // ---- F2 Windows->Mac paste: Cmd+V hold, progress chip, disconnect confirm ----
@@ -4136,6 +4319,7 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_MOVE:
         overlayReposition();
         fileUiReposition();
+        waitCardReposition();
         break;
     case WM_MR_FILE_UPLOAD_DONE:
         onFileUploadDone();
@@ -4374,6 +4558,7 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (type == SIZE_MINIMIZED) overlayHide("minimized");
         else overlayReposition();
         fileUiReposition();
+        waitCardReposition();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -6379,6 +6564,9 @@ static int appMain(int argc, char** argv) {
         std::unique_ptr<MouseMoveUdpChannel> mouseMoveUdp;
         // Declared after mouseMoveUdp so it is destroyed (threads joined) first.
         std::unique_ptr<jl::audio::AudioPlayer> audio;
+        // The start-up exchange got no answer: the waiting card says at once
+        // that the host cannot be reached.
+        bool controlStartupFailed = false;
         // r2 (Pepper's PR-C review, item 5): --no-control is a read-only
         // view, not a session without control. The control connection is
         // still made, authenticated and kept: the Mac sends video and audio
@@ -6478,6 +6666,7 @@ static int appMain(int argc, char** argv) {
                 }
             } else {
                 gConnectionInfo.controlConnected = false;
+                controlStartupFailed = true;
                 logLine("control.initial_connect_failed; will reconnect on input");
                 effectiveCodec = "h264";
                 effectiveBitrateMbps = 25;
@@ -6535,6 +6724,8 @@ static int appMain(int argc, char** argv) {
         }
 
         HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
+        waitStatusReset(o.sourceIp);
+        const double waitStartMs = steadyMsNow();
         ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
         UpdateWindow(hwnd);
         logLine(o.startMaximized ? "window.start=maximized" : "window.start=normal");
@@ -6607,6 +6798,8 @@ static int appMain(int argc, char** argv) {
         logLine("viewer.title_status codec=" + effectiveCodec +
                 " bitrate_mbps=" + std::to_string(effectiveBitrateMbps));
 
+        // Before the first frame can come: the waiting card and title.
+        waitStatusTick(hwnd, 0, control && control->connected(), controlStartupFailed, steadyMsNow() - waitStartMs);
         logLine("viewer.waiting_for_stream");
         const bool strictLossRecovery = o.lossRecovery == "strict";
         logLine("loss.recovery=" + o.lossRecovery);
@@ -6951,6 +7144,12 @@ static int appMain(int argc, char** argv) {
                 const auto pausedAc = jl::auth::current();
                 const uint32_t paused = pausedAc ? pausedAc->takePausedChannels() : 0;
                 if (paused) showChannelPaused(paused);
+                // Until the first presented frame: the waiting card.
+                if (!gWaitDone) {
+                    waitStatusTick(hwnd, videoSink.presented.load(std::memory_order_relaxed),
+                                   control && control->connected(), controlStartupFailed,
+                                   steadyMsNow() - waitStartMs);
+                }
                 // r2: the Mac said another viewer took the session: halts the
                 // attempt (gAuthHalt, next iteration), no reconnect.
                 if (control) {

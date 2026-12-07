@@ -2582,6 +2582,25 @@ static void testRegistryStore() {
     CHECK(cfg::setTheme(loc, "blue").ok && cfg::readSettings(loc).theme == "blue");
     CHECK(!cfg::setTheme(loc, "red").ok && cfg::readSettings(loc).theme == "blue");
 
+    // H7b: SecureDesktop. Absent: not set (follow); a string as written; a
+    // value that is not a string: set, unreadable (pause).
+    {
+        const auto none = cfg::readSettings(loc);
+        CHECK(!none.secureDesktopSet && none.secureDesktop.empty());
+        const wchar_t pause[] = L"pause";
+        CHECK(RegSetKeyValueW(loc.hive, loc.path.c_str(), L"SecureDesktop", REG_SZ, pause, sizeof(pause)) ==
+              ERROR_SUCCESS);
+        const auto set = cfg::readSettings(loc);
+        CHECK(set.secureDesktopSet && set.secureDesktop == "pause");
+        const DWORD one = 1;
+        CHECK(RegSetKeyValueW(loc.hive, loc.path.c_str(), L"SecureDesktop", REG_DWORD, &one, sizeof(one)) ==
+              ERROR_SUCCESS);
+        const auto odd = cfg::readSettings(loc);
+        CHECK(odd.secureDesktopSet && odd.secureDesktop.empty() && odd.problem == "SecureDesktop_unreadable");
+        CHECK(RegDeleteKeyValueW(loc.hive, loc.path.c_str(), L"SecureDesktop") == ERROR_SUCCESS);
+        CHECK(!cfg::readSettings(loc).secureDesktopSet);
+    }
+
     // The failure list and the pending journal round-trip.
     {
         cfg::RegistryFailureLog fl(loc);

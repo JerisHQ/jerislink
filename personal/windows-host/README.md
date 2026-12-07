@@ -27,7 +27,8 @@ a short cache, and the viewer's receiver reports (MRM1 0x42) move the
 bitrate up and down (ABR), with the pacing following it (see Network
 quality below). Nothing changes in the viewer.
 
-Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen),
+Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen;
+H7b adds them to the service agent, see USAGE.md section 2a),
 HEVC, hardware encoders, service/installer. The viewer's requests for
 those are refused or ignored the way an older macOS host would.
 
@@ -1001,7 +1002,10 @@ Limits in H5:
   checked again before each action, refused once another logon has the
   session). The service refuses an exe in a folder anyone but SYSTEM,
   Administrators and TrustedInstaller may change. Still on
-  WinSta0\Default only: the secure desktop is H7b.
+  WinSta0\Default only in H7a. H7b: the agent's capture and input threads
+  follow the input desktop (OpenInputDesktop, SetThreadDesktop) onto the
+  UAC prompt, the lock screen and the sign-in screen (desktop_gate_win.hpp,
+  follow mode; SecureDesktop "pause" keeps the H7a gate).
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for

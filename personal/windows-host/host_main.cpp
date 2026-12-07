@@ -633,6 +633,12 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     ac.resetPeer();
                     return "voided";
                 }
+                // H7b: nothing lands while the session is locked or another
+                // desktop takes the input (desktop_gate_win.hpp, userDesktop).
+                if (!jlh::desktopgate::userDesktop()) {
+                    logf("clipboard.rx_paused bytes=%zu reason=not_user_desktop", payload.size());
+                    continue;
+                }
                 if (clip::readText() != text && !clip::writeText(text)) {
                     logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), GetLastError());
                     continue;
@@ -650,6 +656,10 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
 
         const DWORD seq = clip::sequence();
         if (seq == lastSeq) continue;
+        // H7b: a change waits (lastSeq stays) while the session is locked or
+        // another desktop takes the input; it goes once the user's own
+        // desktop is back.
+        if (!jlh::desktopgate::userDesktop()) continue;
         // Mid-paste the change waits: the files Explorer reads stay put.
         if (st.files->pullHeld()) continue;
         // This host's own file paste: the viewer already has those files.
@@ -732,7 +742,23 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
     ++st.fileSessions;
     const std::function<bool()> live = [life] { return !life->revoked(); };
     const jf::LogFn log = [](const std::string& s) { logf("%s", s.c_str()); };
-    fw::Disk disk(*st.user, *st.fileMemory, fw::DiskConfig{}, live, log);
+    // H7b: while the session is locked or another desktop takes the input
+    // (desktop_gate_win.hpp, userDesktop), a paste does not land on the
+    // clipboard (the viewer is told it failed) and no folder is opened for
+    // a send or REVEAL (the files stay where they landed).
+    fw::DiskConfig diskCfg;
+    diskCfg.setClipboardFiles = [](const std::vector<std::wstring>& paths) -> DWORD {
+        if (!jlh::desktopgate::userDesktop()) {
+            logf("file.paste_clipboard=paused items=%zu reason=not_user_desktop", paths.size());
+            return 0;
+        }
+        return fw::clip::writeFiles(paths) ? fw::clip::sequence() : 0;
+    };
+    diskCfg.shellCheck = [&st](DWORD& pid) -> const char* {
+        if (!jlh::desktopgate::userDesktop()) return "shell_not_user_desktop";
+        return fw::desktopShellVerdict(pid, *st.user);
+    };
+    fw::Disk disk(*st.user, *st.fileMemory, std::move(diskCfg), live, log);
     jf::UploadReceiver receiver(disk, fw::sha256(), live, log);
     std::optional<jf::Announcer> announcer;
     if (peerCaps & wire::caps::kAnnounce) {
@@ -793,14 +819,18 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
                 if (!sendAll(push->abandon())) return "send_failed";
                 endPush();
             }
-            if (!push) {
+            // H7b: while the session is locked or another desktop takes the
+            // input, no Send to job starts and no Explorer copy is announced
+            // (they wait); REVEAL is skipped below.
+            const bool userDesk = jlh::desktopgate::userDesktop();
+            if (!push && userDesk) {
                 if (auto job = st.pushBroker->take(pushSession, live)) {
                     push = std::make_unique<jf::PushSender>(job, jf::pushTransferId(++st.pushCounter), fw::sha256(),
                                                             live, log);
                     if (!sendAll(push->start())) return "send_failed";
                 }
             }
-            if (announcer) {
+            if (announcer && userDesk) {
                 const DWORD seq = fw::clip::sequence();
                 // Mid-paste the change waits (lastSeq stays), so the
                 // announce Explorer is reading stays served.
@@ -2448,6 +2478,10 @@ private:
         jlh::ScreenCapture& cap = *cap_;
         std::string err;
         cap.setStop(&stop_);  // DDA's readback poll ends at stop()
+        // H7b follow mode: this thread (new at each open, with no window)
+        // moves to the input desktop first, so DDA and GDI open on the UAC
+        // prompt or the sign-in screen when that is what shows.
+        jlh::desktopgate::followCaptureThread();
         if (!cap.open(mode_, err)) {
             cap.setStop(nullptr);
             openError_ = err;
@@ -2471,6 +2505,16 @@ private:
             // H7a, review of #102 r2: the desktop gate's count of closings
             // before the grab begins (0 with the gate off).
             const uint64_t closings = jlh::desktopgate::closings();
+            // H7b follow mode: the input desktop is another one now (a UAC
+            // prompt came or went, the lock, the sign-in): lost, as DDA's
+            // ACCESS_LOST, and the capture opens again on a new thread
+            // that follows it. GDI has no such signal; DDA's may come later.
+            if (jlh::desktopgate::threadLeft(err)) {
+                std::lock_guard<std::mutex> l(m_);
+                lost_ = true;
+                lostError_ = err;
+                break;
+            }
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
             // A rotated DDA frame is turned straight into the grab (review of
@@ -3324,10 +3368,20 @@ int main(int argc, char** argv) {
          JERISLINK_VERSION_STRING);
     if (o.agent) {
         logf("agent.identity %s", jlh::service::processIdentity().c_str());
-        // Review of #102 (item 4): only the user's own desktop is captured
-        // and driven (desktop_gate_win.hpp); each switch is logged.
-        jlh::desktopgate::enable([](const std::string& line) { logf("%s", line.c_str()); });
-        logf("agent.desktop_gate on");
+        // Review of #102 (item 4): each switch of the input desktop is
+        // logged (desktop_gate_win.hpp). H7b: in follow mode (the default)
+        // capture and input follow it onto the UAC prompt, the lock screen
+        // and the sign-in screen; SecureDesktop "pause" keeps H7a's gate
+        // (only the user's own desktop, unlocked, is captured and driven).
+        // A settings key that could not be read, or a value nobody knows,
+        // is pause.
+        const jlh::config::Settings early = jlh::config::readSettings(jlh::config::Location{});
+        bool badMode = false;
+        const jlh::service::SecureDesktopMode mode = jlh::service::secureDesktopModeFrom(
+            early.secureDesktop, early.secureDesktopSet, badMode);
+        jlh::desktopgate::enable([](const std::string& line) { logf("%s", line.c_str()); }, mode);
+        logf("agent.desktop_gate on mode=%s%s", jlh::service::secureDesktopModeName(mode),
+             badMode ? " setting=unknown" : "");
     }
     if (o.probe) {
         const int rc = runProbe(o);

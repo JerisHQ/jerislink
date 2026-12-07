@@ -516,6 +516,48 @@ inline const char* gateWhyName(GateWhy w) {
     return "unknown";
 }
 
+// H7b: what the agent does while the session is locked or another desktop
+// takes the input (the registry's SecureDesktop value, host_config_win.hpp).
+//   follow (the default): capture and input follow the input desktop, so a
+//     UAC prompt, the lock screen and the sign-in screen are seen and driven
+//     from the viewer; clipboard and file work wait for the user's own
+//     desktop (LockGate open);
+//   pause: H7a's gate, nothing from or to those desktops.
+enum class SecureDesktopMode { follow, pause };
+
+inline const char* secureDesktopModeName(SecureDesktopMode m) {
+    return m == SecureDesktopMode::follow ? "follow" : "pause";
+}
+
+// The registry's text: unset is follow; "follow" or "pause" (any case);
+// anything else is pause, the narrower one, and `bad` says so.
+inline SecureDesktopMode secureDesktopModeFrom(const std::string& v, bool set, bool& bad) {
+    bad = false;
+    if (!set) return SecureDesktopMode::follow;
+    std::string l;
+    for (char c : v) l.push_back(c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c);
+    if (l == "follow") return SecureDesktopMode::follow;
+    if (l == "pause") return SecureDesktopMode::pause;
+    bad = true;
+    return SecureDesktopMode::pause;
+}
+
+// H7b follow mode: input to the input desktop (LockGate::followInput).
+enum class FollowInput {
+    on,
+    settle,   // the input desktop changed less than kDesktopSettleMs ago
+    dropped,  // the input desktop could not be named
+};
+
+inline const char* followInputName(FollowInput f) {
+    switch (f) {
+    case FollowInput::on: return "on";
+    case FollowInput::settle: return "settle";
+    case FollowInput::dropped: return "dropped";
+    }
+    return "dropped";
+}
+
 // The gate's state (desktop_gate_win.hpp keeps one, under its mutex; no
 // Windows calls here, so host_test drives it). Review of #102 r2: it fails
 // closed. It opens only when all of these hold, else check() says why not:
@@ -585,6 +627,7 @@ public:
             desktop_ = name;
             changedAtMs_ = nowMs;
             settling_ = true;
+            changed_ = true;
         }
         const GateWhy w = why(nowMs);
         if (w == GateWhy::open) settling_ = false;
@@ -607,6 +650,18 @@ public:
     }
     uint64_t closings() const { return closings_; }
     const std::wstring& desktop() const { return desktop_; }
+
+    // H7b follow mode (SecureDesktopMode::follow): whether input may go to
+    // the input desktop check() was last given, whichever it is (the UAC
+    // prompt and the sign-in screen too). Dropped while it could not be
+    // named; held back (settle) until it has kept the same name for
+    // kDesktopSettleMs, so that keys and clicks sent for one desktop never
+    // land on the next one (an Enter typed as a UAC prompt comes up).
+    FollowInput followInput(uint64_t nowMs) const {
+        if (desktop_.empty()) return FollowInput::dropped;
+        if (changed_ && nowMs - changedAtMs_ < kDesktopSettleMs) return FollowInput::settle;
+        return FollowInput::on;
+    }
 
 private:
     GateWhy why(uint64_t nowMs) const {
@@ -633,6 +688,7 @@ private:
     LockScreen screen_ = LockScreen::unknown;
     std::wstring desktop_ = L"Default";
     bool settling_ = false;
+    bool changed_ = false;  // the name changed at least once (followInput)
     uint64_t changedAtMs_ = 0;
     bool wasOpen_ = false;
     uint64_t closings_ = 0;

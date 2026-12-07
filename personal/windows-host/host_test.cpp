@@ -6436,6 +6436,71 @@ static void testServiceGateLock() {
     }
 }
 
+// H7b: SecureDesktop's value (secureDesktopModeFrom), and follow mode's input
+// (LockGate::followInput): whichever the input desktop is, locked or not,
+// once it kept its name for kDesktopSettleMs; dropped while it has none.
+static void testServiceFollowMode() {
+    using namespace jlh::service;
+    bool bad = true;
+    CHECK(secureDesktopModeFrom("", false, bad) == SecureDesktopMode::follow && !bad);  // not set
+    CHECK(secureDesktopModeFrom("follow", true, bad) == SecureDesktopMode::follow && !bad);
+    CHECK(secureDesktopModeFrom("FOLLOW", true, bad) == SecureDesktopMode::follow && !bad);
+    CHECK(secureDesktopModeFrom("pause", true, bad) == SecureDesktopMode::pause && !bad);
+    CHECK(secureDesktopModeFrom("Pause", true, bad) == SecureDesktopMode::pause && !bad);
+    // Set but empty or unreadable, or a value nobody knows: pause.
+    CHECK(secureDesktopModeFrom("", true, bad) == SecureDesktopMode::pause && bad);
+    CHECK(secureDesktopModeFrom("on", true, bad) == SecureDesktopMode::pause && bad);
+    CHECK(secureDesktopModeFrom(" follow", true, bad) == SecureDesktopMode::pause && bad);
+    CHECK(std::string(secureDesktopModeName(SecureDesktopMode::follow)) == "follow");
+    CHECK(std::string(secureDesktopModeName(SecureDesktopMode::pause)) == "pause");
+    CHECK(std::string(followInputName(FollowInput::on)) == "on");
+    CHECK(std::string(followInputName(FollowInput::settle)) == "settle");
+    CHECK(std::string(followInputName(FollowInput::dropped)) == "dropped");
+
+    // A UAC prompt: its Yes takes clicks 1 s after it came up. The gate
+    // itself (clipboard and files) stays closed.
+    {
+        LockGate g;  // no lock watch yet: the gate is closed
+        CHECK(g.followInput(0) == FollowInput::on);  // the user's own desktop from the start
+        CHECK(g.check(L"Default", 0) == GateWhy::events_pending);
+        CHECK(g.followInput(0) == FollowInput::on);
+        CHECK(g.check(L"Winlogon", 100) == GateWhy::events_pending);
+        CHECK(g.followInput(100) == FollowInput::settle);
+        CHECK(g.followInput(1099) == FollowInput::settle);
+        CHECK(g.followInput(1100) == FollowInput::on);
+        CHECK(g.check(L"Winlogon", 1100) == GateWhy::events_pending);
+        CHECK(g.followInput(1100) == FollowInput::on);
+        CHECK(g.check(L"", 1200) == GateWhy::events_pending);  // could not be named
+        CHECK(g.followInput(1200) == FollowInput::dropped);
+        CHECK(g.followInput(9000) == FollowInput::dropped);
+        CHECK(g.check(L"Default", 9000) == GateWhy::events_pending);
+        CHECK(g.followInput(9000) == FollowInput::settle);
+        CHECK(g.followInput(10000) == FollowInput::on);
+    }
+
+    // Win+L on Windows 11: Winlogon, then the lock screen on Default. Its
+    // password box takes keys; the gate stays closed until the unlock.
+    {
+        LockGate g;
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.event(kWtsSessionLock);
+        CHECK(g.check(L"Winlogon", 10) == GateWhy::lock_event);
+        CHECK(g.followInput(10) == FollowInput::settle);
+        CHECK(g.check(L"Default", 600) == GateWhy::lock_event);
+        CHECK(g.followInput(600) == FollowInput::settle);
+        CHECK(g.followInput(1599) == FollowInput::settle);
+        CHECK(g.followInput(1600) == FollowInput::on);
+        CHECK(g.check(L"Default", 1600) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2000);
+        CHECK(g.check(L"Default", 2000) == GateWhy::open);
+        CHECK(g.followInput(2000) == FollowInput::on);
+    }
+}
+
 // Review of #102 r2: a frame goes out only while the gate is open and has
 // not closed since its grab began, and DDA's staging copy is never handed
 // out again once the gate closed after it was made. Driven as the capture
@@ -7053,6 +7118,7 @@ int main() {
     testServiceOptionRefusal();
     testServiceNormalDesktop();
     testServiceGateLock();
+    testServiceFollowMode();
     testGateHandOut();
     testGateHandOutUnder();
     testGateInjectUnder();

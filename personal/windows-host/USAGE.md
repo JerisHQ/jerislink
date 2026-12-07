@@ -65,6 +65,14 @@ The `JerisLinkHost` service runs as LocalSystem and never listens itself. It sta
 
 File actions run as the user logged on to the console session (`files.user_context token=session`).
 
+**UAC prompts, the lock screen and the sign-in screen (H7b, dev builds).** By default the agent's capture and input follow the active input desktop, as at the machine itself: a UAC prompt, the lock screen and the sign-in screen show on the viewer, and the input owner can click Yes or No, or type the Windows password to unlock. What does not change: the JerisLink connection password is still required, and nothing is shown or driven before it is accepted; only the input owner injects; file actions still run as the user logged on to the console session.
+
+- After the input desktop changes (a UAC prompt comes up or goes, a lock, an unlock), viewer input is held back for 1 second, so a key or click meant for one screen never lands on the next one (an Enter typed just as a UAC prompt comes up does not answer it).
+- While the session is locked or another desktop has the input, the clipboard (both ways), Explorer copy announces and `Send to` wait until the user's own desktop is back. A file paste from the viewer at that moment fails (the viewer is told; nothing goes on the clipboard); a file send still lands in `Downloads\JerisLink`, but no Explorer window opens for it or for `REVEAL` (`reason=shell_not_user_desktop`).
+- `Ctrl+Alt+Del` (the secure attention sequence) and `Win+L` cannot be sent from the viewer yet.
+- To keep the H7a behaviour (the picture freezes and input is dropped on those screens), set `SecureDesktop` to `pause` (see Registry keys) and restart the service. A value other than `follow` or `pause`, or one that cannot be read, also means `pause`.
+- The agent logs its mode at start (`agent.desktop_gate on mode=follow` or `mode=pause`; `setting=unknown` when the value was not understood). In follow mode each change logs `desktop.gate mode=follow input_desktop=<name> capture=on input=<on|settle|dropped> clipboard=<on|paused> …`, and each thread that moves to a desktop logs `desktop.follow thread=<capture|input> … desktop=<name> ok=1` (`ok=0 err=<n>` when it could not).
+
 Install, check, and remove it from an elevated PowerShell:
 
 ```powershell
@@ -248,6 +256,7 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 | `PasswordSet` | `REG_DWORD` | `1` once a password is set (`Secret\Key` is authoritative) |
 | `Theme` | `REG_SZ` | `green` (default) or `blue` for `--connection-settings` |
 | `LogPath` | `REG_SZ` | Default log file path when `--log` is omitted |
+| `SecureDesktop` | `REG_SZ` | Service agent only (H7b): `follow` (default when absent) shows and drives UAC prompts, the lock screen and the sign-in screen; `pause` keeps the H7a gate. Anything else, or an unreadable value, means `pause`. Read when the agent starts |
 | `Secret\Key` | `REG_BINARY` | DPAPI-protected password key, salt, iteration count, and host ID |
 
 ## Known limitations
@@ -255,7 +264,7 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 - **H.264 software encoding only (no HEVC, no hardware encoder):** Media Foundation's software H.264 encoder (`CLSID_CMSH264EncoderMFT`) is used and capped at `--max-size` (default `1920x1080`). Viewer requests for HEVC fall back to H.264 (`VIDEO_CONFIG` ACK flag `0x04`).
 - **ABR and RTT-trend limits (H6):** ABR adjusts bitrate only (it does not lower frame rate or enforce an IDR size cap). Below 35 fps (including default `--fps 30`), when the viewer's own delay slope is unmeasured, `RttTrend` relies on 1/8-smoothed ping RTT: congestion step-down reacts slower than at 60 fps, climbing back waits first for the smoothed RTT to settle and build at least 3 s of flat history (range ≤ 2 ms within `RttTrend`'s 4 s window; tens of seconds after a queue drains) and then separately for 3 s of accumulated qualifying clear reports in `AbrController` before stepping up, and paths whose smoothed RTT jitters by more than 2 ms over 4 s do not climb back. On real lossy, narrow, or DERP-relayed networks, H6 and viewer #90 have not yet been field-tested end to end (verified by unit tests, simulated-link loopbacks, and synthetic-loss host runs).
 - **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
-- **No secure desktop yet:** UAC prompts, the lock screen, the sign-in screen, `Ctrl+Alt+Del`, and `Win+L` (ignored by `SendInput`) are not supported. H7a adds the service and its per-session agent (section 2a) but the agent still captures and injects on `WinSta0\Default` only; the secure desktop comes in H7b. Clipboard, sound, capture, input, and Explorer reveal from the SYSTEM agent have not yet been hand-tested on a real console session.
+- **Secure desktop (H7b) only through the service:** UAC prompts, the lock screen and the sign-in screen are shown and driven only by the service's SYSTEM agent (section 2a); a host started by hand runs as the user and cannot open them. `Ctrl+Alt+Del` and `Win+L` (ignored by `SendInput`) cannot be sent from the viewer, the cursor shape may not update on those screens, and the sign-in screen right after a restart has not been hand-tested yet. Clipboard, sound, capture, input, and Explorer reveal from the SYSTEM agent have not yet been hand-tested at length on a real console session.
 - **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`), so which branch automated runs cover depends on the runner account's elevation type, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
 - **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer exists yet (the service is installed with `tools\host-service-dev.ps1`, dev builds only).
 - **Capture and input edge cases:**

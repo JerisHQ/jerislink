@@ -51,6 +51,7 @@
 #include "control_channel.hpp"
 #include "read_only_session.hpp"
 #include "udp_plan.hpp"
+#include "wait_status.hpp"
 #include "../windows-host/host_protocol.hpp"
 
 #include <atomic>
@@ -3445,9 +3446,30 @@ void h2R10StartupPingTest() {
     }
 }
 
+// The viewer window before its first picture (wait_status.hpp).
+void waitStatusTests() {
+    using jl::viewer::WaitStatus;
+    using jl::viewer::waitStatusFor;
+    using jl::viewer::waitStatusName;
+    expect(waitStatusFor(0, false, false, 0) == WaitStatus::connecting, "wait: connecting at first");
+    expect(waitStatusFor(0, false, false, 4999) == WaitStatus::connecting, "wait: connecting up to 5 s");
+    expect(waitStatusFor(0, false, false, 5000) == WaitStatus::unreachable, "wait: unreachable after 5 s");
+    expect(waitStatusFor(0, false, true, 0) == WaitStatus::unreachable, "wait: start-up failed is unreachable at once");
+    expect(waitStatusFor(0, true, true, 60000) == WaitStatus::waiting_picture, "wait: control back, no picture yet");
+    expect(waitStatusFor(0, true, false, 0) == WaitStatus::waiting_picture, "wait: control up, no picture yet");
+    expect(waitStatusFor(1, false, true, 60000) == WaitStatus::none, "wait: none once a picture was shown");
+    expect(waitStatusFor(1, true, false, 0) == WaitStatus::none, "wait: none with control and a picture");
+    expect(std::string(waitStatusName(WaitStatus::unreachable)) == "unreachable" &&
+               std::string(waitStatusName(WaitStatus::waiting_picture)) == "waiting_picture" &&
+               std::string(waitStatusName(WaitStatus::connecting)) == "connecting" &&
+               std::string(waitStatusName(WaitStatus::none)) == "none",
+           "wait: names");
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    waitStatusTests();
     reconnectTests();
     stopTests();
     staleInputTests();
