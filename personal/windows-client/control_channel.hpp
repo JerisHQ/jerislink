@@ -108,6 +108,7 @@ public:
             s_ = INVALID_SOCKET;
             a->pointerSync = pointerSync_.load(std::memory_order_relaxed);
             a->liveness = liveness_.load(std::memory_order_relaxed);
+            a->frameShown = frameShown_.load(std::memory_order_relaxed);
             // H2 r10 (Pepper's review of f919167, item 1): the start-up
             // connection gets a liveness ping as it is adopted, before the
             // UI thread can send any input on it (viewer.cpp pumps messages
@@ -133,6 +134,7 @@ public:
             closeSocket(a->s);
             pointerSync_.store(a->pointerSync, std::memory_order_relaxed);
             liveness_.store(a->liveness, std::memory_order_relaxed);
+            frameShown_.store(a->frameShown, std::memory_order_relaxed);
         }
     }
 
@@ -160,6 +162,7 @@ public:
         uint64_t livenessPings = 0;      // H2 r9: liveness pings sent (UI thread, and two per new connection)
         uint64_t pongs = 0;              // H2 r9: their pongs, read and dropped
         uint64_t pointerBinds = 0;       // H2 r9: MRM1 sockets named to the host (0x27 then 0x24)
+        uint64_t framesShown = 0;        // H7b: FRAME_SHOWN sent (UI thread)
         bool pausedNow = false;    // r6: paused right now
         bool live = false;         // r14: a connection is up right now
         bool connecting = false;
@@ -390,6 +393,63 @@ public:
         return false;
     }
 
+    // H7b (review of #106 r1, item 2): a Windows host with HOST_INFO cap
+    // 0x40 lets input onto a desktop it has just switched to (a UAC prompt,
+    // the sign-in screen) only once this viewer has shown a frame of it.
+    // Set like liveness, from every ACK the channel reads; setFrameShown:
+    // tests.
+    void setFrameShown(bool on) {
+        if (!async_) {
+            frameShown_.store(on, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard<std::mutex> g(async_->m);
+        async_->frameShown = on;
+    }
+    bool frameShown() const {
+        if (!async_) return frameShown_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> g(async_->m);
+        return async_->frameShown;
+    }
+    // The UI thread, the one that sends input, calls this from its loop
+    // with the MR02 frame id of the newest frame on screen (0: none yet).
+    // It sends MRC1 0x28 FRAME_SHOWN [frame id BE64] on the live control
+    // connection when that frame is newer than the one last told, or the
+    // connection is new, at most every kFrameShownGapMs. On the same
+    // connection as keys and clicks, from the same thread: what was sent
+    // before reaches the host before it. Never queued, and not while a
+    // reconnect runs or input waits for one (the next tick tells the new
+    // connection). Not input: sentEvents() does not count it. True when one
+    // went out.
+    static constexpr int kFrameShownGapMs = 50;
+    bool frameShownTick(std::chrono::steady_clock::time_point now, uint64_t shownFid) {
+        std::shared_ptr<Async> a = async_;
+        if (!a || shownFid == 0) return false;
+        SOCKET live = INVALID_SOCKET;
+        bool failNow = false;  // tests
+        {
+            std::lock_guard<std::mutex> g(a->m);
+            if (!a->frameShown || a->stopping || a->connecting || !a->queue.empty() || a->s == INVALID_SOCKET)
+                return false;
+            if (shownFid <= a->shownFid && a->shownGen == a->liveGen) return false;
+            if (now - a->lastFrameShown < std::chrono::milliseconds(kFrameShownGapMs)) return false;
+            live = a->s;
+            a->shownFid = shownFid;
+            a->shownGen = a->liveGen;
+            a->lastFrameShown = now;
+            if (a->failLiveSends > 0) { --a->failLiveSends; failNow = true; }
+        }
+        if (!failNow && sendAllOn(live, packet(jl::hostinfo::kFrameShownType, jl::hostinfo::frameShownPayload(shownFid)))) {
+            std::lock_guard<std::mutex> g(a->m);
+            ++a->stats.framesShown;
+            return true;
+        }
+        // As a failed input send: the worker reads a notice still arriving
+        // and closes it; the next input reconnects.
+        std::lock_guard<std::mutex> g(a->m);
+        handOverForNoticeLocked(*a, live);
+        return false;
+    }
     // H2 r9 (Pepper's review of 0d74abe, item 2): a Windows host takes MRM1
     // pointer moves only from its input owner's own UDP socket, the one a
     // POINTER_SYNC (0x27) on the owner's control connection named; until
@@ -555,7 +615,10 @@ public:
         if (clientAudio) caps |= 0x04;
         // H2: this viewer reads a HOST_INFO behind the ACK (a Windows host
         // sends one only when asked; the macOS host ignores the bit).
-        caps |= jl::hostinfo::kViewerCapHostInfo;
+        caps         // H7b: this viewer sends MRC1 0x28 FRAME_SHOWN to a host whose
+        // HOST_INFO has kCapFrameShown (frameShownTick); others ignore the bit.
+        caps |= jl::hostinfo::kViewerCapFrameShown;
+|= jl::hostinfo::kViewerCapHostInfo;
         // 2026-11-30: this viewer reads MR02 capture times (A/V sync); a
         // host that does not know the bit ignores it.
         caps |= jl::hostinfo::kViewerCapCaptureTime;
@@ -676,6 +739,7 @@ public:
         } else {
             setPointerSync(jl::hostinfo::pointerSyncFor(result.hostInfo));  // item 5b
             setLiveness(jl::hostinfo::livenessFor(result.hostInfo));        // H2 r9, item 1
+            setFrameShown(jl::hostinfo::frameShownFor(result.hostInfo));    // H7b
         }
         return result;
     }
@@ -1040,6 +1104,13 @@ private:
         uint64_t liveGen = 1;
         uint64_t boundGen = 0;
         uint16_t boundPort = 0;
+        // H7b: the host reads MRC1 0x28 FRAME_SHOWN (the newest ACK said so,
+        // HOST_INFO cap 0x40); the frame id and connection (liveGen) last
+        // told, and when (frameShownTick).
+        bool frameShown = false;
+        uint64_t shownFid = 0;
+        uint64_t shownGen = 0;
+        std::chrono::steady_clock::time_point lastFrameShown{};
         std::function<void()> beforeRenegotiate;  // tests only (r5)
         ReconnectStats stats;
     };
@@ -1566,6 +1637,7 @@ private:
                 // Item 5b: the queue below goes out as this ACK says.
                 a->pointerSync = jl::hostinfo::pointerSyncFor(vc.hostInfo);
                 a->liveness = jl::hostinfo::livenessFor(vc.hostInfo);  // H2 r9
+                a->frameShown = jl::hostinfo::frameShownFor(vc.hostInfo);  // H7b
             }
             bool alive = true;
             if (a->liveness) {
@@ -1814,6 +1886,7 @@ private:
     std::atomic<uint64_t> lastPointerUdp_{0};  // H2: MRM1 port << 32 | seq of that position (0: TCP)
     std::atomic<bool> pointerSync_{false};     // H2: POINTER_SYNC before buttons (Async::pointerSync once async)
     std::atomic<bool> liveness_{false};        // H2 r9: liveness pings (Async::liveness once async)
+    std::atomic<bool> frameShown_{false};      // H7b: FRAME_SHOWN (Async::frameShown once async)
     uint64_t sentEvents_ = 0;
     uint64_t failures_ = 0;
 };

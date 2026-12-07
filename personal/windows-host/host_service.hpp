@@ -545,13 +545,17 @@ inline SecureDesktopMode secureDesktopModeFrom(const std::string& v, bool set, b
 // H7b follow mode: input to the input desktop (LockGate::followInput).
 enum class FollowInput {
     on,
-    settle,   // the input desktop changed less than kDesktopSettleMs ago
-    dropped,  // the input desktop could not be named
+    await_frame,  // the viewer has not shown a frame of this desktop yet (FRAME_SHOWN)
+    user_only,    // a viewer that sends no FRAME_SHOWN, and the gate is closed: H7a's rule
+    settle,       // the same, the user's own desktop again less than kDesktopSettleMs ago
+    dropped,      // the input desktop could not be named
 };
 
 inline const char* followInputName(FollowInput f) {
     switch (f) {
     case FollowInput::on: return "on";
+    case FollowInput::await_frame: return "await_frame";
+    case FollowInput::user_only: return "user_only";
     case FollowInput::settle: return "settle";
     case FollowInput::dropped: return "dropped";
     }
@@ -627,7 +631,10 @@ public:
             desktop_ = name;
             changedAtMs_ = nowMs;
             settling_ = true;
-            changed_ = true;
+            // H7b r1 (review item 2): a new visit of the input desktop; no
+            // frame of it was sent or shown yet.
+            ++epoch_;
+            proofFid_ = 0;
         }
         const GateWhy w = why(nowMs);
         if (w == GateWhy::open) settling_ = false;
@@ -651,17 +658,95 @@ public:
     uint64_t closings() const { return closings_; }
     const std::wstring& desktop() const { return desktop_; }
 
+    // H7b r1 (review item 4): one stretch of the input desktop, as clipboard
+    // and file work hold it: the same visit (no change of the name) and no
+    // closing of the gate (no lock event, no check that found it closed)
+    // since it was taken. Taken while the gate is open, and asked again,
+    // with the gate still open, right before anything lands or is sent.
+    struct Stretch {
+        uint64_t epoch = 0, closings = 0;
+        bool operator==(const Stretch& o) const { return epoch == o.epoch && closings == o.closings; }
+        bool operator!=(const Stretch& o) const { return !(*this == o); }
+    };
+    Stretch stretch() const { return Stretch{epoch_, closings_}; }
+
     // H7b follow mode (SecureDesktopMode::follow): whether input may go to
     // the input desktop check() was last given, whichever it is (the UAC
     // prompt and the sign-in screen too). Dropped while it could not be
-    // named; held back (settle) until it has kept the same name for
-    // kDesktopSettleMs, so that keys and clicks sent for one desktop never
-    // land on the next one (an Enter typed as a UAC prompt comes up).
+    // named.
+    // H7b r1 (review item 2): a name kept for a while is no proof that the
+    // viewer shows that desktop yet. Each change of the name starts a new
+    // visit (epoch()), and input to it is refused (dropped, never kept for
+    // later: whatever was typed or queued for the desktop before is gone)
+    // until the newest session's viewer says it presented a frame captured
+    // on this visit: frameSent() names the first such frame, frameShown()
+    // takes the viewer's MRC1 FRAME_SHOWN. The viewer sends FRAME_SHOWN on
+    // the control connection its keys and clicks go on, so whatever it sent
+    // before reaches the host before the proof, and is refused. A viewer
+    // that sends no FRAME_SHOWN (viewer(): an older one) gets H7a's rule
+    // instead: input only while the gate is open (the user's own desktop,
+    // unlocked, settled), none to a secure desktop.
     FollowInput followInput(uint64_t nowMs) const {
         if (desktop_.empty()) return FollowInput::dropped;
-        if (changed_ && nowMs - changedAtMs_ < kDesktopSettleMs) return FollowInput::settle;
-        return FollowInput::on;
+        if (!showsFrames_) {
+            const GateWhy w = why(nowMs);
+            if (w == GateWhy::open) return FollowInput::on;
+            return w == GateWhy::settle ? FollowInput::settle : FollowInput::user_only;
+        }
+        return shownEpoch_ == epoch_ ? FollowInput::on : FollowInput::await_frame;
     }
+
+    // The visit of the input desktop check() was last given: one more at
+    // each change of its name (from 1). A frame captured on that desktop
+    // during this visit carries it (frameSent); 0 is no visit.
+    uint64_t epoch() const { return epoch_; }
+
+    // Whether the session `generation`'s viewer sends FRAME_SHOWN
+    // (VIDEO_CONFIG caps 0x20). A note for an older generation is ignored;
+    // a newer one starts with nothing shown.
+    void viewer(uint64_t generation, bool showsFrames) {
+        if (generation < generation_) return;
+        if (generation > generation_) shownEpoch_ = 0;
+        generation_ = generation;
+        showsFrames_ = showsFrames;
+    }
+    // A control login of the session `generation`. A new session (a
+    // takeover) is taken as one whose viewer sends no FRAME_SHOWN until its
+    // VIDEO_CONFIG says otherwise; the same session (the same viewer,
+    // reconnecting) keeps what its VIDEO_CONFIG said but proves the visit
+    // again on the new connection.
+    void login(uint64_t generation) {
+        if (generation < generation_) return;
+        if (generation > generation_) showsFrames_ = false;
+        generation_ = generation;
+        shownEpoch_ = 0;
+    }
+    bool showsFrames() const { return showsFrames_; }
+
+    // Frame `fid` went to the session `generation`, captured on visit
+    // `epoch` (0: not on the input desktop). The first one of this visit
+    // (per session) is the one the viewer has to show. True: it is (once
+    // per visit and session, for the log).
+    bool frameSent(uint64_t generation, uint64_t fid, uint64_t epoch) {
+        if (epoch == 0 || epoch != epoch_ || fid == 0) return false;
+        if (proofFid_ != 0 && proofGeneration_ == generation) return false;
+        proofFid_ = fid;
+        proofGeneration_ = generation;
+        return true;
+    }
+
+    // The viewer of the session `generation` presented frame `fid`. True
+    // when that proves this visit now (input goes in from here): the
+    // newest session's viewer, which sends FRAME_SHOWN, showed a frame sent
+    // to it no older than this visit's first.
+    bool frameShown(uint64_t generation, uint64_t fid) {
+        if (!showsFrames_ || generation != generation_ || shownEpoch_ == epoch_) return false;
+        if (proofFid_ == 0 || proofGeneration_ != generation || fid < proofFid_) return false;
+        shownEpoch_ = epoch_;
+        return true;
+    }
+    // This visit's first frame sent (0: none yet).
+    uint64_t proofFid() const { return proofFid_; }
 
 private:
     GateWhy why(uint64_t nowMs) const {
@@ -688,8 +773,14 @@ private:
     LockScreen screen_ = LockScreen::unknown;
     std::wstring desktop_ = L"Default";
     bool settling_ = false;
-    bool changed_ = false;  // the name changed at least once (followInput)
     uint64_t changedAtMs_ = 0;
+    // H7b r1: the input desktop's visit, and what proves it (followInput).
+    uint64_t epoch_ = 1;
+    uint64_t generation_ = 0;     // the newest session viewer() heard of
+    bool showsFrames_ = false;    // its viewer sends FRAME_SHOWN
+    uint64_t proofFid_ = 0;       // this visit's first frame sent, to proofGeneration_
+    uint64_t proofGeneration_ = 0;
+    uint64_t shownEpoch_ = 0;     // the visit generation_'s viewer showed a frame of
     bool wasOpen_ = false;
     uint64_t closings_ = 0;
 };

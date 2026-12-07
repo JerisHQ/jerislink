@@ -78,25 +78,39 @@
 //     with its own (threadLeft); on a change it ends, as on DDA's
 //     ACCESS_LOST, and the capture that opens again does so on the new
 //     desktop (host_main.cpp). The gate is still asked and still logs, but
-//     hands every frame out.
+//     hands every frame of the input desktop out (handOut), each tagged
+//     with its visit of that desktop. Review of #106 r1 (item 3): no frame
+//     while the capture thread could not follow, or while the input
+//     desktop cannot be named; the capture is opened again.
 //   - Input: before each SendInput, under the gate's lock as before, the
 //     calling thread sets itself to the input desktop if it is not on it
-//     yet. Input is held back (refused, gate_refused counts it) until the
-//     input desktop has kept its name for kDesktopSettleMs
-//     (LockGate::followInput), so that keys and clicks meant for one
+//     yet. Review of #106 r1 (item 2): at each change of the input
+//     desktop, input is refused (gate_refused counts it; nothing is kept
+//     for later) until the viewer says it presented a frame of the new one
+//     (MRC1 FRAME_SHOWN, on the control connection the input comes on;
+//     LockGate::followInput), so that keys and clicks meant for one
 //     desktop never land on the next: an Enter typed as a UAC prompt comes
-//     up does not answer it.
+//     up does not answer it. A viewer without FRAME_SHOWN drives the
+//     user's own desktop only, as in H7a.
 //   - Clipboard and file work go on only while LockGate is open (the
 //     user's own desktop, unlocked; userDesktop(), host_main.cpp), in
-//     either mode.
+//     either mode, and (review of #106 r1, item 4) ask again right before
+//     anything lands or is sent that it is still the same stretch of it
+//     (stillUserDesktop()).
 //   - What stays: no picture and no input before AUTH, only the input owner
 //     injects, file actions run as the logged-on user, the password is
 //     required.
 // Log lines in follow mode: "desktop.gate mode=follow input_desktop=<name>
-// capture=on input=<on|settle|dropped> clipboard=<on|paused>" and the rest
-// as above, at each change of those fields too; "desktop.follow
-// thread=<capture|input> tid=<n> desktop=<name> ok=1" when a thread moved to
-// a desktop, "ok=0 err=<n>" when it could not (once per change).
+// capture=on input=<on|await_frame|user_only|settle|dropped>
+// clipboard=<on|paused>" and the rest as above, at each change of those
+// fields too; "desktop.follow thread=<capture|input> tid=<n> desktop=<name>
+// ok=1" when a thread moved to a desktop, "ok=0 err=<n>" when it could not
+// (once per change); "desktop.follow thread=<..> tid=<n> close=kept err=<n>
+// kept_total=<n>" and "desktop.follow leave tid=<n> restore=<ok|fail err=<n>>
+// close=<ok|kept err=<n>> kept_total=<n>" when a desktop handle could not be
+// closed (kept, closed later); "desktop.input proof=sent ..." when the first
+// frame of a visit went out and "desktop.input proof=shown ..." when the
+// viewer presented it (frameSent, frameShown).
 
 #include <windows.h>
 #include <wtsapi32.h>
@@ -111,6 +125,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "frame_slot.hpp"
 #include "host_service.hpp"
@@ -227,59 +242,142 @@ inline std::string localTime(uint64_t ft) {
     return b;
 }
 
+// H7b r1 (review item 1): the access follow() opens the input desktop
+// with, and nothing more. The capture thread reads the screen there (DDA,
+// GDI, the cursor: DESKTOP_READOBJECTS); the input thread moves the pointer
+// and injects (SetCursorPos: DESKTOP_WRITEOBJECTS; SendInput:
+// DESKTOP_JOURNALPLAYBACK). Neither thread hooks, makes windows or menus,
+// lists the desktop's windows or switches desktops (SwitchDesktop is never
+// called: whichever desktop Windows shows is followed), so no
+// DESKTOP_HOOKCONTROL, CREATEWINDOW, CREATEMENU, ENUMERATE or
+// SWITCHDESKTOP, and no DF_ALLOWOTHERACCOUNTHOOK (no hooks at all).
+constexpr ACCESS_MASK kFollowAccess = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK;
+
+// H7b r1 (review item 3): desktop handles a CloseDesktop failed on (one
+// still in use: a thread that could not go back to the desktop it started
+// on keeps the one it was on until it ends). Kept here, never dropped, and
+// closed again at the next move of any thread and as each follow thread
+// ends; `failures` counts every close that failed, for the log.
+struct StaleDesktops {
+    std::mutex m;
+    std::vector<HDESK> handles;
+    uint64_t failures = 0;
+};
+
+inline StaleDesktops& staleDesktops() {
+    static StaleDesktops s;
+    return s;
+}
+
+// Closes `d`; if Windows refuses, it is kept for a later try. True: closed.
+inline bool closeOrKeep(HDESK d, DWORD& err) {
+    err = 0;
+    if (!d || CloseDesktop(d)) return true;
+    err = GetLastError();
+    StaleDesktops& s = staleDesktops();
+    std::lock_guard<std::mutex> g(s.m);
+    s.handles.push_back(d);
+    ++s.failures;
+    return false;
+}
+
+// Tries the kept handles again; the ones closed now are dropped. Returns
+// how many are still kept.
+inline size_t closeStaleDesktops() {
+    StaleDesktops& s = staleDesktops();
+    std::lock_guard<std::mutex> g(s.m);
+    std::vector<HDESK> keep;
+    for (HDESK d : s.handles)
+        if (!CloseDesktop(d)) keep.push_back(d);
+    s.handles.swap(keep);
+    return s.handles.size();
+}
+
+inline size_t staleDesktopCount() {
+    StaleDesktops& s = staleDesktops();
+    std::lock_guard<std::mutex> g(s.m);
+    return s.handles.size();
+}
+
 // H7b follow mode: the desktop this thread is set to. A thread starts on
 // the agent's own (winsta0\Default); follow() moves it to the input desktop
 // (SetThreadDesktop fails on a thread that owns a window or a hook: the
 // capture and input threads own none). At the thread's end it goes back to
-// the desktop it started on and the one it opened is closed.
+// the desktop it started on and the one it opened is closed. H7b r1
+// (review item 3): every SetThreadDesktop and CloseDesktop result is
+// checked. A handle that does not close is kept (closeOrKeep) and closed
+// later, never lost; `closeErr` holds the last such failure of a move for
+// the caller to log (follow() may run under the gate's lock), and the end
+// of the thread logs its own.
 struct ThreadDesktop {
     HDESK original = nullptr;  // the thread's desktop before the first move (the system's: never closed)
     HDESK opened = nullptr;    // the desktop the thread is on, opened by follow()
     std::wstring name;         // its name
     FollowLogged logged;       // an input thread's desktop.follow lines
+    DWORD closeErr = 0;        // a close that failed in the last follow() (the handle is kept)
 
     ThreadDesktop() = default;
     ThreadDesktop(const ThreadDesktop&) = delete;
     ThreadDesktop& operator=(const ThreadDesktop&) = delete;
-    ~ThreadDesktop() {
-        if (!opened) return;
-        if (original) SetThreadDesktop(original);
-        CloseDesktop(opened);
-    }
+    ~ThreadDesktop();
 
     // Puts this thread on the input desktop. `want`: the name it must have
     // ("" takes whichever it is). True: the thread is on it; false: `err`
     // says why (ERROR_INVALID_STATE: the input desktop is another one now).
     bool follow(const std::wstring& want, DWORD& err) {
         err = 0;
+        closeErr = 0;
         if (opened && !want.empty() && name == want) return true;
-        HDESK d = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
+        closeStaleDesktops();
+        HDESK d = OpenInputDesktop(0, FALSE, kFollowAccess);
         if (!d) {
             err = GetLastError();
             return false;
         }
         std::wstring got = desktopName(d);
         if (got.empty() || (!want.empty() && got != want)) {
-            CloseDesktop(d);
+            closeOrKeep(d, closeErr);
             err = got.empty() ? ERROR_INVALID_NAME : ERROR_INVALID_STATE;
             return false;
         }
         if (opened && got == name) {  // on it already ("" asked again)
-            CloseDesktop(d);
+            closeOrKeep(d, closeErr);
             return true;
         }
         if (!original) original = GetThreadDesktop(GetCurrentThreadId());
         if (!SetThreadDesktop(d)) {
             err = GetLastError();
-            CloseDesktop(d);
+            closeOrKeep(d, closeErr);
             return false;
         }
-        if (opened) CloseDesktop(opened);
+        // The thread is on `d` now; the desktop it left can be closed.
+        if (opened) closeOrKeep(opened, closeErr);
         opened = d;
         name = std::move(got);
         return true;
     }
 };
+
+// The thread's end: back to the desktop it started on, then the one it was
+// on is closed. If the way back fails the thread still uses that desktop
+// and Windows will not close it: it is kept and closed once the thread is
+// gone (closeStaleDesktops). Logged when either fails; no lock is held at
+// a thread's end.
+inline ThreadDesktop::~ThreadDesktop() {
+    if (!opened) return;
+    const bool back = !original || SetThreadDesktop(original);
+    const DWORD backErr = back ? 0 : GetLastError();
+    DWORD err = 0;
+    const bool closed = closeOrKeep(opened, err);
+    if (back && closed) return;
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    if (s.log)
+        s.log("desktop.follow leave tid=" + std::to_string(GetCurrentThreadId()) + " restore=" +
+              (back ? std::string("ok") : "fail err=" + std::to_string(backErr)) + " close=" +
+              (closed ? std::string("ok") : "kept err=" + std::to_string(err)) +
+              " kept_total=" + std::to_string(staleDesktopCount()));
+}
 
 inline ThreadDesktop& threadDesktop() {
     thread_local ThreadDesktop t;
@@ -453,13 +551,33 @@ inline bool open(uint64_t& closings) {
 
 // Clipboard and file work (host_main.cpp): true while the gate is off or
 // LockGate is open (the user's own desktop, unlocked), in either mode.
-inline bool userDesktop() {
+// H7b r1 (review item 4): `stretch` (if given) gets the stretch of the
+// user's desktop this answer is in; stillUserDesktop() asks again, right
+// before the work lands or is sent, that it is the same one.
+using Stretch = service::LockGate::Stretch;
+
+inline bool userDesktop(Stretch* stretch = nullptr) {
+    State& s = state();
+    if (stretch) *stretch = Stretch{};
+    if (!s.on.load(std::memory_order_relaxed)) return true;
+    const std::wstring name = inputDesktopName();
+    std::lock_guard<std::mutex> g(s.m);
+    uint64_t closings = 0;
+    const bool ok = openLocked(s, name, closings);
+    if (stretch) *stretch = s.gate.stretch();
+    return ok;
+}
+
+// The input desktop named again now: still the user's own, unlocked, in
+// the stretch userDesktop() gave (no switch, lock or closing since). With
+// the gate off, true.
+inline bool stillUserDesktop(const Stretch& stretch) {
     State& s = state();
     if (!s.on.load(std::memory_order_relaxed)) return true;
     const std::wstring name = inputDesktopName();
     std::lock_guard<std::mutex> g(s.m);
     uint64_t closings = 0;
-    return openLocked(s, name, closings);
+    return openLocked(s, name, closings) && s.gate.stretch() == stretch;
 }
 
 inline bool following() {
@@ -491,12 +609,20 @@ inline std::wstring threadDesktopName(const ThreadDesktop& t) {
     return d ? desktopName(d) : std::wstring();
 }
 
+// With s.m held: a desktop handle the last follow() of `t` could not close
+// (kept, closeOrKeep) is logged.
+inline void logCloseLocked(State& s, const ThreadDesktop& t, const char* kind) {
+    if (!t.closeErr || !s.log) return;
+    s.log(std::string("desktop.follow thread=") + kind + " tid=" + std::to_string(GetCurrentThreadId()) +
+          " close=kept err=" + std::to_string(t.closeErr) + " kept_total=" + std::to_string(staleDesktopCount()));
+}
+
 // Follow mode, the capture thread before it opens DDA or GDI: onto the
-// input desktop, whichever it is. False (logged) when it could not; the
-// capture then opens where the thread is, and threadLeft() has it opened
-// again (after the caller's back-off) while the input desktop is another.
-// A no-op otherwise.
-inline bool followCaptureThread() {
+// input desktop, whichever it is. A no-op otherwise. H7b r1 (review item
+// 3): false (logged, `why` for the caller) when it could not; the capture
+// then does not open at all (no frame of a desktop that is not the input
+// one), and the caller tries again after its back-off.
+inline bool followCaptureThread(std::string* why = nullptr) {
     if (!following()) return true;
     State& s = state();
     ThreadDesktop& t = threadDesktop();
@@ -505,20 +631,26 @@ inline bool followCaptureThread() {
     const std::wstring name = ok ? t.name : inputDesktopName();
     std::lock_guard<std::mutex> g(s.m);
     logFollowLocked(s, s.captureLogged, "capture", name, ok, err);
+    logCloseLocked(s, t, "capture");
+    if (!ok && why) *why = "desktop.follow_failed err=" + std::to_string(err);
     return ok;
 }
 
 // Follow mode, the capture thread before each grab: true when the input
 // desktop is no longer the one this thread is on, `why` for the log; the
 // capture is then opened again, on a new thread that follows the new one.
-// False while the input desktop could not be named (a switch in progress:
-// DDA's ACCESS_LOST ends the capture if it must), and always outside
-// follow mode.
+// H7b r1 (review item 3): an input desktop that cannot be named counts as
+// left too ("desktop.unknown"): no frame goes out while it is not known
+// which desktop takes the input, and the capture opens again (after the
+// caller's back-off) once it is. Always false outside follow mode.
 inline bool threadLeft(std::string& why) {
     if (!following()) return false;
     const std::wstring now = inputDesktopName();
-    if (now.empty()) return false;
     const std::wstring mine = threadDesktopName(threadDesktop());
+    if (now.empty()) {
+        why = "desktop.unknown from=" + (mine.empty() ? std::string("unknown") : ascii(mine));
+        return true;
+    }
     if (now == mine) return false;
     why = "desktop.switched from=" + (mine.empty() ? std::string("unknown") : ascii(mine)) + " to=" + ascii(now);
     return true;
@@ -558,19 +690,38 @@ inline void countFrame(State& s) {
 // published) or after the count, never between: a desktop.gate line that
 // says capture=paused has counted every frame published before it, and no
 // frame is published after it until the gate opens again. With the gate
-// off and in follow mode (H7b: every desktop is shown), publish and count.
+// off, publish and count. `publish(visit)` gets the visit of the input
+// desktop the frame shows (LockGate::epoch(); 0 with the gate off and in
+// pause mode).
+// H7b follow mode (every desktop is shown): under the gate's lock the
+// input desktop is named again and the gate asked (and logged) with it;
+// the frame is published only while the capture thread is still on that
+// desktop (review of #106 r1, item 3: none of a desktop that is no longer
+// the input one, nor while the input desktop cannot be named; threadLeft()
+// then has the capture opened again), tagged with that visit. The encode
+// loop hands the tag to frameSent() once the frame went out, and the
+// viewer's FRAME_SHOWN for it lets input in (item 2).
 template <class Publish>
 bool handOut(uint64_t closingsAtGrab, Publish&& publish) {
     State& s = state();
-    if (!s.on.load(std::memory_order_relaxed) || s.follow.load(std::memory_order_relaxed)) {
-        if (!publish()) return false;
+    if (!s.on.load(std::memory_order_relaxed)) {
+        if (!publish(uint64_t(0))) return false;
         countFrame(s);
         return true;
     }
     const std::wstring name = inputDesktopName();
+    if (s.follow.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> g(s.m);
+        uint64_t closingsNow = 0;
+        openLocked(s, name, closingsNow);
+        if (name.empty() || threadDesktopName(threadDesktop()) != name) return false;
+        if (!publish(s.gate.epoch())) return false;
+        countFrame(s);
+        return true;
+    }
     return handOutUnder(
-        s.m, closingsAtGrab, [&](uint64_t& closingsNow) { return openLocked(s, name, closingsNow); }, publish,
-        [&] { countFrame(s); });
+        s.m, closingsAtGrab, [&](uint64_t& closingsNow) { return openLocked(s, name, closingsNow); },
+        [&] { return publish(uint64_t(0)); }, [&] { countFrame(s); });
 }
 
 // Input goes to Windows (input_win.cpp, sendInputs): `send()` injects the
@@ -579,12 +730,17 @@ bool handOut(uint64_t closingsAtGrab, Publish&& publish) {
 // injectUnder), so a lock event comes before the check (nothing is sent)
 // or after send() returned, never between. False: the gate is closed and
 // send() was not called, or send() failed. With the gate off, send() only.
-// H7b follow mode: under the same lock, the input desktop has to have kept
-// its name for kDesktopSettleMs (LockGate::followInput), and the calling
-// thread is moved onto it (ThreadDesktop) before send(); either failing is
-// a refusal (gate_refused). A desktop that switches between the move and
-// send() makes SendInput fail (the thread is no longer on the input
-// desktop), so nothing lands on a desktop it was not meant for.
+// H7b follow mode: under the same lock, LockGate::followInput has to say
+// on, and the calling thread is moved onto the input desktop
+// (ThreadDesktop) before send(); either failing is a refusal
+// (gate_refused). Review of #106 r1 (item 2): on means the viewer of the
+// newest session presented a frame of this visit of the input desktop
+// (FRAME_SHOWN, frameShown()); until then every event is refused, so input
+// queued or in flight from before the switch is dropped, never replayed
+// later. An older viewer (no FRAME_SHOWN) gets H7a's rule: the user's own
+// desktop, unlocked and settled, only. A desktop that switches between the
+// move and send() makes SendInput fail (the thread is no longer on the
+// input desktop), so nothing lands on a desktop it was not meant for.
 template <class Send>
 bool inject(Send&& send) {
     State& s = state();
@@ -610,9 +766,58 @@ bool inject(Send&& send) {
             DWORD err = 0;
             const bool ok = t.follow(name, err);
             logFollowLocked(s, t.logged, "input", name, ok, err);
+            logCloseLocked(s, t, "input");
             return ok;
         },
         send);
+}
+
+// ---- H7b r1 (review of #106, item 2): FRAME_SHOWN, in follow mode.
+// host_main.cpp tells the gate about the session's viewer and its frames;
+// the rules are LockGate's (host_service.hpp, followInput). Each takes
+// the gate's lock; a no-op outside follow mode.
+
+// A control login of the session `generation` (a new viewer, or the same
+// one reconnecting): input waits for a frame shown on this connection.
+inline void viewerLogin(uint64_t generation) {
+    if (!following()) return;
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    s.gate.login(generation);
+}
+
+// The session's VIDEO_CONFIG: whether its viewer sends FRAME_SHOWN.
+inline void viewerShowsFrames(uint64_t generation, bool showsFrames) {
+    if (!following()) return;
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    s.gate.viewer(generation, showsFrames);
+}
+
+// Frame `fid` went to the session `generation` (the encode loop, after
+// the send), a picture of visit `visit` (handOut's tag). The first of a
+// visit is logged: "desktop.input proof=sent gen=<n> fid=<n> visit=<n>".
+inline void frameSent(uint64_t generation, uint64_t fid, uint64_t visit) {
+    if (!following() || visit == 0) return;
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    if (s.gate.frameSent(generation, fid, visit) && s.log)
+        s.log("desktop.input proof=sent gen=" + std::to_string(generation) + " fid=" + std::to_string(fid) +
+              " visit=" + std::to_string(visit) + " input_desktop=" + ascii(s.gate.desktop()));
+}
+
+// The session `generation`'s viewer presented frame `fid` (MRC1
+// FRAME_SHOWN). When that proves this visit, input goes in from now on,
+// logged: "desktop.input proof=shown gen=<n> fid=<n> first=<n> visit=<n>".
+inline void frameShown(uint64_t generation, uint64_t fid) {
+    if (!following()) return;
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    const uint64_t first = s.gate.proofFid();
+    if (s.gate.frameShown(generation, fid) && s.log)
+        s.log("desktop.input proof=shown gen=" + std::to_string(generation) + " fid=" + std::to_string(fid) +
+              " first=" + std::to_string(first) + " visit=" + std::to_string(s.gate.epoch()) +
+              " input_desktop=" + ascii(s.gate.desktop()));
 }
 
 inline uint64_t framesOut() { return state().frames.load(); }

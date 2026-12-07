@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 // MRC1 0x06 HOST_INFO (design D10, Windows host H2): what kind of host this
 // is. Pure, so the host's unit test decodes what the host encodes
@@ -41,6 +42,38 @@ inline constexpr uint8_t kAckExtHostInfo = 0x01;
 // with the feature stamps the video of the session that asked; the macOS
 // host and older Windows hosts ignore the bit and send plain MR02.
 inline constexpr uint8_t kViewerCapCaptureTime = 0x10;
+// H7b (review of #106 r1, item 2): VIDEO_CONFIG caps bit "this viewer
+// sends MRC1 0x28 FRAME_SHOWN", and the HOST_INFO cap of a Windows host
+// that reads it. The viewer sends FRAME_SHOWN [frame id BE64], the MR02
+// frame id of the newest frame it has put on screen, on its control
+// connection (the one its keys and clicks go on), only to a host with
+// kCapFrameShown (frameShownFor). Such a host lets input onto a desktop
+// it has just switched to (a UAC prompt, the sign-in screen) only once
+// the viewer has shown a frame of it.
+inline constexpr uint8_t kViewerCapFrameShown = 0x20;
+inline constexpr uint32_t kCapFrameShown = 0x40;
+inline constexpr uint8_t kFrameShownType = 0x28;
+inline constexpr uint16_t kFrameShownBytes = 8;
+
+inline std::vector<uint8_t> frameShownPayload(uint64_t frameId) {
+    std::vector<uint8_t> p(kFrameShownBytes);
+    for (size_t i = 0; i < kFrameShownBytes; ++i) p[i] = uint8_t(frameId >> (8 * (kFrameShownBytes - 1 - i)));
+    return p;
+}
+
+// The decoders stamp frame `frameId` (from 1) with the sample time
+// (frameId - 1) * 10^7 / fps, in 100 ns units, rounded down
+// (hardware_video_pipeline.cpp, viewer.cpp MfCpuDecoder::submit); the MF
+// H.264 decoder hands the picture back with the same time. This gives the
+// frame id back from it (0: none), for FRAME_SHOWN.
+inline int64_t frameSampleTime(uint64_t frameId, uint32_t fps) {
+    if (frameId == 0 || fps == 0) return 0;
+    return int64_t((frameId - 1) * 10000000ULL / fps);
+}
+inline uint64_t frameIdFromSampleTime(int64_t sampleTime, uint32_t fps) {
+    if (sampleTime < 0 || fps == 0 || fps > 10000000) return 0;
+    return (uint64_t(sampleTime) * fps + 10000000ULL - 1) / 10000000ULL + 1;
+}
 
 struct Info {
     uint8_t format = 0;
@@ -77,6 +110,11 @@ inline bool pointerSyncFor(const std::optional<Info>& i) {
 // no cap bit. One that does not time out only answers them. A macOS host
 // gets none, so its control connection carries what it did before.
 inline bool livenessFor(const std::optional<Info>& i) { return i && i->windows(); }
+
+// H7b: FRAME_SHOWN goes only to a Windows host that said it reads it.
+inline bool frameShownFor(const std::optional<Info>& i) {
+    return i && i->windows() && (i->caps & kCapFrameShown) != 0;
+}
 
 // The first n bytes waiting on the socket could be a HOST_INFO frame: the
 // header so far matches MRC1 v1 type 0x06 and, once the length is there, it

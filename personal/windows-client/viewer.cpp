@@ -1,4 +1,7 @@
-#include <winsock2.h>
+    // fid: the MR02 frame id of the picture (0: unknown), for FRAME_SHOWN
+    // once paintToDc has put it on screen.
+    void present(IMFSample* sample, uint64_t fid) {
+        if (!sample || gWindowClosed) return;#include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
@@ -4752,6 +4755,53 @@ static void pumpMessages() {
     }
 }
 
+// H7b r1 (review item 5): the start-up pings (up to three attempts, 4 s
+// timeout each) run on a worker so the window and its waiting card stay live
+// meanwhile. This thread pumps messages and ticks the card, which says
+// "Can't reach" after 5 s as it does before the first frame. A window closed
+// in that time stops further attempts; the one in flight finishes first.
+struct StartupPings {
+    bool ready = false;
+    double rttMs = 0.0;
+    bool windowClosed = false;
+};
+
+static StartupPings startupPings(ControlChannel& control, HWND hwnd, double waitStartMs) {
+    StartupPings r;
+    std::atomic<bool> done{false};
+    std::atomic<bool> stop{false};
+    std::thread worker([&] {
+        try {
+            for (int attempt = 1; attempt <= 3 && !stop.load(); ++attempt) {
+                double rtt = 0.0;
+                if (control.ping(&rtt)) {
+                    r.ready = true;
+                    r.rttMs = rtt;
+                    break;
+                }
+                logLine("control.startup_retry attempt=" + std::to_string(attempt));
+                if (attempt < 3 && !stop.load()) Sleep(250);
+            }
+        } catch (const std::exception& e) {
+            logLine(std::string("control.startup_ping_failed reason=") + e.what());
+        }
+        done.store(true);
+    });
+    while (!done.load()) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+        if (r.windowClosed) continue;
+        pumpMessages();
+        if (gWindowClosed) {
+            r.windowClosed = true;
+            stop.store(true);
+        } else {
+            waitStatusTick(hwnd, 0, false, false, steadyMsNow() - waitStartMs);
+        }
+    }
+    worker.join();  // r.ready and r.rttMs are read only after this
+    return r;
+}
+
 // Windows 11 may slow a process whose window is in the background
 // (EcoQoS) and ignore its 1 ms timer request while the window is occluded.
 // The viewer keeps receiving video and NACK timing in the background, so
@@ -4833,6 +4883,8 @@ public:
 
     uint64_t presented() const { return presented_; }
     uint64_t busyDrops() const { return 0; }
+    // H7b: the MR02 frame id of the newest frame WM_PAINT drew (0: none).
+    uint64_t presentedFrameId() const { return paintedFid_.load(std::memory_order_relaxed); }
     uint64_t nonDxgiDrops() const { return bufferDrops_; }
     double avgPresentMs() const { return presented_ ? totalMs_ / double(presented_) : 0.0; }
     double maxPresentMs() const { return maxMs_; }
@@ -4863,6 +4915,7 @@ public:
                 ++bufferDrops_;
                 return;
             }
+            pendingFid_ = fid;
             if (presented_ == 0) logFirstFrameStats(data, curLen);
             // The BMP is a picture of the Mac screen: debug mode only.
             if (presented_ == 0 && debugMode()) dumpFirstFrameBmp();
@@ -4894,6 +4947,7 @@ public:
         FillRect(memDC_, &fill, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         std::lock_guard<std::mutex> lk(frameMu_);
         if (frame_.hasPicture()) {
+            paintedFid_.store(pendingFid_, std::memory_order_relaxed);  // H7b: FRAME_SHOWN
             const int srcW = static_cast<int>(frame_.width());
             const int srcH = static_cast<int>(frame_.height());
             // The pointer maps through the same rectangle (sendAbsolutePointer).
@@ -5000,8 +5054,10 @@ private:
     HBITMAP oldBitmap_ = nullptr;
     int backW_ = 0;
     int backH_ = 0;
-    std::mutex frameMu_;  // frame_ and bmi_
+    std::mutex frameMu_;  // frame_, bmi_ and pendingFid_
     jl::Nv12ToBgra frame_;
+    uint64_t pendingFid_ = 0;                 // the frame id of frame_
+    std::atomic<uint64_t> paintedFid_{0};    // H7b: of the newest frame painted to the window
     uint64_t presented_ = 0;
     uint64_t bufferDrops_ = 0;
     double totalMs_ = 0.0;
@@ -5146,7 +5202,11 @@ private:
             check(hr, "decoder ProcessOutput");
             if (odb.pSample) {
                 ++decodedFrames_;
-                presenter_.present(odb.pSample);
+                LONGLONG sampleTime = 0;
+                const uint64_t fid = SUCCEEDED(odb.pSample->GetSampleTime(&sampleTime))
+                                         ? jl::hostinfo::frameIdFromSampleTime(sampleTime, fps_)
+                                         : 0;
+                presenter_.present(odb.pSample, fid);
             }
             if (odb.pSample && odb.pSample != clientSample.Get()) odb.pSample->Release();
         }
@@ -5503,6 +5563,12 @@ public:
     uint64_t occludedPresents() const {
         return hardwareOccludedSaved_ + (hardware_ ? hardware_->occludedPresents() : 0);
     }
+    // H7b: the MR02 frame id of the newest frame on screen (0: none yet),
+    // for FRAME_SHOWN. Video thread.
+    uint64_t presentedFrameId() const {
+        if (hardware_) return hardware_->presentedFrameId();
+        return cpuPresenter_ ? cpuPresenter_->presentedFrameId() : 0;
+    }
     uint64_t hiddenPeriods() const {
         return hardwareHiddenPeriodsSaved_ + (hardware_ ? hardware_->hiddenPeriods() : 0);
     }
@@ -5662,6 +5728,7 @@ public:
         busyRetries.store(video_.busyRetries(), std::memory_order_relaxed);
         hiddenDrops.store(video_.hiddenDrops(), std::memory_order_relaxed);
         occludedPresents.store(video_.occludedPresents(), std::memory_order_relaxed);
+        presentedFid.store(video_.presentedFrameId(), std::memory_order_relaxed);
         scratch_.clear();
         video_.takeDisplayLatencyMs(scratch_);
         if (!scratch_.empty()) {
@@ -5681,6 +5748,9 @@ public:
 
     std::atomic<uint64_t> decoded{0}, presented{0}, busyDrops{0}, busyRetries{0};
     std::atomic<uint64_t> hiddenDrops{0}, occludedPresents{0};
+    // H7b: the MR02 frame id of the newest frame on screen; the main loop
+    // tells the host (ControlChannel::frameShownTick).
+    std::atomic<uint64_t> presentedFid{0};
 
 private:
     VideoPipeline& video_;
@@ -6567,6 +6637,21 @@ static int appMain(int argc, char** argv) {
         // The start-up exchange got no answer: the waiting card says at once
         // that the host cannot be reached.
         bool controlStartupFailed = false;
+        // H7b r1 (review item 5): the window, its title and the waiting card
+        // are up before the start-up exchange, so "Connecting to <host>..."
+        // shows from the first moment, not after up to three 4 s attempts.
+        // The attempts run on a worker (startupPings) while this thread keeps
+        // the window painting and the keyboard hook answered. Every session
+        // global (gControl, gClipboard, gFileSession, gMouseMoveUdp) is still
+        // null then, so a key, click, drop or Send to in that time goes
+        // nowhere: nothing is queued to land once the session is up.
+        HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
+        waitStatusReset(o.sourceIp);
+        const double waitStartMs = steadyMsNow();
+        ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
+        UpdateWindow(hwnd);
+        logLine(o.startMaximized ? "window.start=maximized" : "window.start=normal");
+        waitStatusTick(hwnd, 0, false, false, 0.0);
         // r2 (Pepper's PR-C review, item 5): --no-control is a read-only
         // view, not a session without control. The control connection is
         // still made, authenticated and kept: the Mac sends video and audio
@@ -6576,7 +6661,10 @@ static int appMain(int argc, char** argv) {
         // sent, and there is no mouse UDP, clipboard or file transfer.
         {
             control = std::make_unique<ControlChannel>(o.bindIp, o.sourceIp, o.controlPort);
-            gControl = o.controlEnabled ? control.get() : nullptr;
+            // gControl is set once the start-up pings are over (below): the
+            // window is already up, and nothing on this thread may use the
+            // channel while the worker does.
+            gControl = nullptr;
             // H2: a Mac until the host says otherwise (HOST_INFO); keys wait
             // until an ACK said which (item 4).
             gHostWindows = false;
@@ -6592,14 +6680,20 @@ static int appMain(int argc, char** argv) {
             control->setIoTimeoutMs(4000);
             double controlRtt = 0.0;
             bool controlReady = false;
-            for (int attempt = 1; attempt <= 3 && !controlReady; ++attempt) {
-                if (control->ping(&controlRtt)) {
-                    controlReady = true;
-                    break;
-                }
-                logLine("control.startup_retry attempt=" + std::to_string(attempt));
-                Sleep(250);
+            const StartupPings pings = startupPings(*control, hwnd, waitStartMs);
+            controlRtt = pings.rttMs;
+            controlReady = pings.ready;
+            if (pings.windowClosed) {
+                // Closed while connecting: nothing else was started yet.
+                logLine(std::string("viewer.closed_during_startup control_ready=") + (controlReady ? "yes" : "no"));
+                control->stop();
+                control.reset();
+                if (wsaStarted) { WSACleanup(); wsaStarted = false; }
+                if (mfStarted) { MFShutdown(); mfStarted = false; }
+                CoUninitialize();
+                return 0;
             }
+            gControl = o.controlEnabled ? control.get() : nullptr;
             if (controlReady) {
                 std::ostringstream ctl;
                 ctl << "control.connected rtt_ms=" << controlRtt;
@@ -6723,12 +6817,6 @@ static int appMain(int argc, char** argv) {
             logLine("clipboard.disabled");
         }
 
-        HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
-        waitStatusReset(o.sourceIp);
-        const double waitStartMs = steadyMsNow();
-        ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
-        UpdateWindow(hwnd);
-        logLine(o.startMaximized ? "window.start=maximized" : "window.start=normal");
         logLine("present.mode=" + o.presentMode);
         std::unique_ptr<VideoPipeline> video;
         try {
@@ -7043,6 +7131,11 @@ static int appMain(int argc, char** argv) {
             // the host lets go of its keys and buttons. Not a read-only view
             // (no gControl: it never holds anything).
             if (gControl) gControl->livenessTick(now);
+            // H7b (review of #106 r1, item 2): to a Windows host that reads
+            // it, the newest frame on screen (MRC1 0x28 FRAME_SHOWN), from
+            // this thread, on the connection keys and clicks go on: the
+            // host lets input onto a desktop it switched to only after it.
+            if (gControl) gControl->frameShownTick(now, videoSink.presentedFid.load(std::memory_order_relaxed));
             if (audio && now - lastAudioRequest >= std::chrono::seconds(1)) {
                 // Keep-alive: the host stops capturing 3 s after the last request.
                 mouseMoveUdp->sendAudioRequest(true, audio->port());

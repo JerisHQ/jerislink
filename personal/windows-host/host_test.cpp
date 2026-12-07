@@ -414,6 +414,67 @@ static void testCaptureTimeConfig() {
     CHECK(!jlh::decideVideoConfig(asks, 5, 25, 1920, 1080).captureTime);  // malformed
 }
 
+// H7b (review of #106 r1, item 2): FRAME_SHOWN on both sides. Caps 0x20
+// on an accepted VIDEO_CONFIG says the viewer sends it; the viewer sends
+// it only to a Windows host with HOST_INFO cap 0x40; the host reads back
+// the frame id the viewer wrote, and the viewer gets the frame id back
+// from the sample time its decoders stamp.
+static void testFrameShownProtocol() {
+    CHECK(jlh::kMsgFrameShown == jl::hostinfo::kFrameShownType && jlh::kFrameShownBytes == jl::hostinfo::kFrameShownBytes);
+    CHECK(jlh::kViewerCapFrameShown == jl::hostinfo::kViewerCapFrameShown);
+    CHECK(jlh::kHostCapFrameShown == jl::hostinfo::kCapFrameShown);
+    const uint8_t plain[6] = {1, 0, 0x1D, 0, 0, 0};
+    const uint8_t shows[6] = {1, 0, 0x3D, 0, 0, 0};
+    const auto d0 = jlh::decideVideoConfig(plain, 6, 25, 1920, 1080);
+    const auto d1 = jlh::decideVideoConfig(shows, 6, 25, 1920, 1080);
+    CHECK(d0.accepted && !d0.frameShown);
+    CHECK(d1.accepted && d1.frameShown && d1.captureTime && d1.hostInfo);
+    CHECK(d1.ack == d0.ack);  // the ACK does not change
+    const uint8_t refused[6] = {1, 3, 0x21, 0, 0, 0};
+    CHECK(!jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).frameShown);
+    CHECK(!jlh::decideVideoConfig(shows, 5, 25, 1920, 1080).frameShown);  // malformed
+
+    for (const uint64_t fid : {uint64_t(1), uint64_t(2), uint64_t(0x0102030405060708), ~uint64_t(0)}) {
+        const auto p = jl::hostinfo::frameShownPayload(fid);
+        CHECK(p.size() == 8);
+        CHECK(jlh::frameShownId(p.data(), p.size()) == fid);
+    }
+    const auto five = jl::hostinfo::frameShownPayload(5);
+    CHECK(five == (std::vector<uint8_t>{0, 0, 0, 0, 0, 0, 0, 5}));
+    CHECK(!jlh::frameShownId(five.data(), 7));
+    CHECK(!jlh::frameShownId(five.data(), 0));
+    const auto zero = jl::hostinfo::frameShownPayload(0);
+    CHECK(!jlh::frameShownId(zero.data(), zero.size()));  // MR02 frame ids start at 1
+    const uint8_t nine[9] = {0, 0, 0, 0, 0, 0, 0, 1, 0};
+    CHECK(!jlh::frameShownId(nine, sizeof(nine)));
+
+    // Sample time and back, at the rates the viewer runs.
+    for (const uint32_t fps : {24u, 25u, 30u, 50u, 59u, 60u, 75u, 90u, 120u, 144u, 165u, 240u}) {
+        bool ok = true;
+        for (uint64_t fid = 1; fid < 20000; ++fid)
+            if (jl::hostinfo::frameIdFromSampleTime(jl::hostinfo::frameSampleTime(fid, fps), fps) != fid) ok = false;
+        const uint64_t late = 60ull * 60 * 24 * 30 * fps;  // a month of frames
+        if (jl::hostinfo::frameIdFromSampleTime(jl::hostinfo::frameSampleTime(late, fps), fps) != late) ok = false;
+        CHECK(ok);
+    }
+    CHECK(jl::hostinfo::frameSampleTime(1, 60) == 0);
+    CHECK(jl::hostinfo::frameIdFromSampleTime(-1, 60) == 0);
+    CHECK(jl::hostinfo::frameIdFromSampleTime(0, 0) == 0);
+
+    jl::hostinfo::Info win;
+    win.format = 1;
+    win.platform = jl::hostinfo::kPlatformWindows;
+    win.caps = 0x6F;
+    CHECK(jl::hostinfo::frameShownFor(win));
+    win.caps = 0x2F;  // a host before H7b r1
+    CHECK(!jl::hostinfo::frameShownFor(win));
+    jl::hostinfo::Info mac = win;
+    mac.platform = jl::hostinfo::kPlatformMac;
+    mac.caps = 0x6F;
+    CHECK(!jl::hostinfo::frameShownFor(mac));
+    CHECK(!jl::hostinfo::frameShownFor(std::nullopt));
+}
+
 // The opt-in follows the session generation: a takeover (admission of the
 // next generation) turns it off, and a VIDEO_CONFIG of the old viewer that
 // raced the takeover cannot turn it on for the new one.
@@ -6437,8 +6498,10 @@ static void testServiceGateLock() {
 }
 
 // H7b: SecureDesktop's value (secureDesktopModeFrom), and follow mode's input
-// (LockGate::followInput): whichever the input desktop is, locked or not,
-// once it kept its name for kDesktopSettleMs; dropped while it has none.
+// (LockGate::followInput). Review of #106 r1, item 2: whichever the input
+// desktop is, locked or not, input goes in only once the newest session's
+// viewer showed a frame captured on this visit of it (FRAME_SHOWN), never
+// on time alone; a viewer that sends no FRAME_SHOWN gets H7a's rule.
 static void testServiceFollowMode() {
     using namespace jlh::service;
     bool bad = true;
@@ -6454,50 +6517,257 @@ static void testServiceFollowMode() {
     CHECK(std::string(secureDesktopModeName(SecureDesktopMode::follow)) == "follow");
     CHECK(std::string(secureDesktopModeName(SecureDesktopMode::pause)) == "pause");
     CHECK(std::string(followInputName(FollowInput::on)) == "on");
+    CHECK(std::string(followInputName(FollowInput::await_frame)) == "await_frame");
+    CHECK(std::string(followInputName(FollowInput::user_only)) == "user_only");
     CHECK(std::string(followInputName(FollowInput::settle)) == "settle");
     CHECK(std::string(followInputName(FollowInput::dropped)) == "dropped");
 
-    // A UAC prompt: its Yes takes clicks 1 s after it came up. The gate
-    // itself (clipboard and files) stays closed.
+    // A UAC prompt, with a viewer that sends FRAME_SHOWN: nothing goes in
+    // until it showed a frame of the prompt, however long the name stays;
+    // a frame of the desktop before, or one sent before the switch, proves
+    // nothing. The gate itself (clipboard and files) stays closed.
     {
         LockGate g;  // no lock watch yet: the gate is closed
-        CHECK(g.followInput(0) == FollowInput::on);  // the user's own desktop from the start
+        g.viewer(7, true);
+        CHECK(g.showsFrames());
+        CHECK(g.epoch() == 1);
+        CHECK(g.followInput(0) == FollowInput::await_frame);  // nothing shown to this session yet
         CHECK(g.check(L"Default", 0) == GateWhy::events_pending);
+        CHECK(g.epoch() == 1);       // the same name: the same visit
+        CHECK(!g.frameShown(7, 1));  // no frame of this visit was sent yet
+        CHECK(!g.frameSent(7, 1, 0));        // captured off the input desktop: of no visit
+        CHECK(g.proofFid() == 0);
+        CHECK(g.frameSent(7, 2, 1));
+        CHECK(g.proofFid() == 2);
+        CHECK(!g.frameSent(7, 3, 1));
+        CHECK(g.proofFid() == 2);    // the first one stays
+        CHECK(!g.frameShown(7, 1));  // older than the visit's first
+        CHECK(!g.frameShown(6, 2));  // another session
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(g.frameShown(7, 2));
+        CHECK(!g.frameShown(7, 3));  // proven already
         CHECK(g.followInput(0) == FollowInput::on);
+        // The prompt comes up: a new visit, refused at once and for as long
+        // as no frame of it is shown (no wait lets input through).
         CHECK(g.check(L"Winlogon", 100) == GateWhy::events_pending);
-        CHECK(g.followInput(100) == FollowInput::settle);
-        CHECK(g.followInput(1099) == FollowInput::settle);
-        CHECK(g.followInput(1100) == FollowInput::on);
-        CHECK(g.check(L"Winlogon", 1100) == GateWhy::events_pending);
-        CHECK(g.followInput(1100) == FollowInput::on);
-        CHECK(g.check(L"", 1200) == GateWhy::events_pending);  // could not be named
-        CHECK(g.followInput(1200) == FollowInput::dropped);
-        CHECK(g.followInput(9000) == FollowInput::dropped);
-        CHECK(g.check(L"Default", 9000) == GateWhy::events_pending);
-        CHECK(g.followInput(9000) == FollowInput::settle);
-        CHECK(g.followInput(10000) == FollowInput::on);
+        CHECK(g.epoch() == 2);
+        CHECK(g.proofFid() == 0);
+        CHECK(g.followInput(100) == FollowInput::await_frame);
+        CHECK(g.followInput(60000) == FollowInput::await_frame);
+        CHECK(!g.frameShown(7, 3));  // a frame of Default, sent before the switch
+        CHECK(!g.frameSent(7, 4, 1));        // still Default's visit: proves nothing
+        CHECK(g.proofFid() == 0);
+        CHECK(!g.frameShown(7, 4));
+        g.frameSent(7, 5, 2);
+        CHECK(!g.frameShown(7, 4));
+        CHECK(g.followInput(200) == FollowInput::await_frame);
+        CHECK(g.frameShown(7, 6));   // a later frame of the visit proves it too
+        CHECK(g.followInput(200) == FollowInput::on);
+        CHECK(g.check(L"Winlogon", 300) == GateWhy::events_pending);
+        CHECK(g.followInput(300) == FollowInput::on);  // the same visit
+        CHECK(g.check(L"", 400) == GateWhy::events_pending);  // could not be named
+        CHECK(g.followInput(400) == FollowInput::dropped);
+        // The prompt answered: Default again, another visit.
+        CHECK(g.check(L"Default", 500) == GateWhy::events_pending);
+        CHECK(g.epoch() == 4);
+        CHECK(g.followInput(500) == FollowInput::await_frame);
+        CHECK(!g.frameShown(7, 6));  // a frame of the prompt
+        g.frameSent(7, 7, 4);
+        CHECK(g.frameShown(7, 7));
+        CHECK(g.followInput(500) == FollowInput::on);
     }
 
-    // Win+L on Windows 11: Winlogon, then the lock screen on Default. Its
-    // password box takes keys; the gate stays closed until the unlock.
+    // A prompt that came and went between two frames: Default's frames from
+    // before it do not prove the visit after it.
     {
         LockGate g;
+        g.viewer(1, true);
+        g.frameSent(1, 10, 1);
+        CHECK(g.frameShown(1, 10));
+        CHECK(g.check(L"Winlogon", 0) == GateWhy::events_pending);
+        CHECK(g.check(L"Default", 50) == GateWhy::events_pending);
+        CHECK(g.epoch() == 3);
+        g.frameSent(1, 11, 1);
+        CHECK(!g.frameShown(1, 11));
+        CHECK(g.followInput(50) == FollowInput::await_frame);
+        g.frameSent(1, 12, 3);
+        CHECK(g.frameShown(1, 12));
+        CHECK(g.followInput(50) == FollowInput::on);
+    }
+
+    // Sessions: a takeover starts with nothing shown, the old viewer's
+    // FRAME_SHOWN and frames sent to the old session prove nothing, and a
+    // late note for the old session changes nothing.
+    {
+        LockGate g;
+        g.viewer(1, true);
+        g.frameSent(1, 1, 1);
+        CHECK(g.frameShown(1, 1));
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.viewer(2, true);  // a takeover
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(!g.frameShown(1, 1));  // the old viewer
+        CHECK(!g.frameShown(2, 1));  // a frame sent to the old session
+        g.frameSent(1, 2, 1);        // to the old session still
+        CHECK(!g.frameShown(2, 2));
+        g.frameSent(2, 3, 1);
+        CHECK(g.proofFid() == 3);
+        CHECK(g.frameShown(2, 3));
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.viewer(1, false);  // late, for the old session: ignored
+        CHECK(g.showsFrames());
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.viewer(2, true);   // the same session again (its VIDEO_CONFIG after a reconnect)
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.login(2);          // the same viewer reconnecting: proves the visit again
+        CHECK(g.showsFrames());
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(g.frameShown(2, 3));  // a frame of this visit, shown on the new connection
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.login(1);          // late, for the old session: ignored
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.login(3);          // a takeover: no FRAME_SHOWN until its VIDEO_CONFIG, so H7a's rule
+        CHECK(!g.showsFrames());
+        CHECK(g.followInput(0) == FollowInput::user_only);  // no lock watch yet: the gate is closed
+        CHECK(!g.frameShown(3, 3));
+        g.viewer(3, true);
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(!g.frameShown(3, 3));  // sent to session 2
+        g.frameSent(3, 4, 1);
+        CHECK(g.frameShown(3, 4));
+        CHECK(g.followInput(0) == FollowInput::on);
+    }
+
+    // Win+L on Windows 11, with a viewer that sends FRAME_SHOWN: Winlogon,
+    // then the lock screen on Default. Its password box takes keys once a
+    // frame of it was shown; the gate stays closed until the unlock.
+    {
+        LockGate g;
+        g.viewer(3, true);
         g.eventsOn();
         g.answer(SessionLock::unlocked, LockScreen::absent, 0);
         CHECK(g.check(L"Default", 0) == GateWhy::open);
+        g.frameSent(3, 1, g.epoch());
+        CHECK(g.frameShown(3, 1));
         CHECK(g.followInput(0) == FollowInput::on);
         g.event(kWtsSessionLock);
         CHECK(g.check(L"Winlogon", 10) == GateWhy::lock_event);
-        CHECK(g.followInput(10) == FollowInput::settle);
+        CHECK(g.followInput(10) == FollowInput::await_frame);
+        g.frameSent(3, 2, g.epoch());
         CHECK(g.check(L"Default", 600) == GateWhy::lock_event);
-        CHECK(g.followInput(600) == FollowInput::settle);
-        CHECK(g.followInput(1599) == FollowInput::settle);
-        CHECK(g.followInput(1600) == FollowInput::on);
+        CHECK(!g.frameShown(3, 2));  // the Winlogon frame, after the lock screen came
+        CHECK(g.followInput(600) == FollowInput::await_frame);
+        g.frameSent(3, 3, g.epoch());
+        CHECK(g.frameShown(3, 3));
+        CHECK(g.followInput(600) == FollowInput::on);
         CHECK(g.check(L"Default", 1600) == GateWhy::lock_event);
+        CHECK(g.followInput(1600) == FollowInput::on);
         g.event(kWtsSessionUnlock);
         g.answer(SessionLock::unlocked, LockScreen::absent, 2000);
         CHECK(g.check(L"Default", 2000) == GateWhy::open);
         CHECK(g.followInput(2000) == FollowInput::on);
+    }
+
+    // The same with a viewer that sends no FRAME_SHOWN: H7a's rule, input
+    // only while the gate is open; none to Winlogon or the lock screen,
+    // and held while the user's desktop settles after the unlock.
+    {
+        LockGate g;
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(!g.showsFrames());
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.event(kWtsSessionLock);
+        CHECK(g.check(L"Winlogon", 10) == GateWhy::lock_event);
+        CHECK(g.followInput(10) == FollowInput::user_only);
+        g.frameSent(0, 1, g.epoch());
+        CHECK(!g.frameShown(0, 1));  // it proves nothing
+        CHECK(g.check(L"Default", 600) == GateWhy::lock_event);  // the lock screen on Default
+        CHECK(g.followInput(600) == FollowInput::user_only);
+        CHECK(g.followInput(60000) == FollowInput::user_only);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1000);
+        CHECK(g.check(L"Default", 1000) == GateWhy::settle);
+        CHECK(g.followInput(1000) == FollowInput::settle);
+        CHECK(g.check(L"Default", 1600) == GateWhy::open);
+        CHECK(g.followInput(1600) == FollowInput::on);
+    }
+}
+
+// H7b r1 (review item 4): the stretch a clipboard or file step holds from
+// its gate check to its write or send. It stays while the gate stays open on
+// the same visit, and moves on a desktop switch (also one that comes back to
+// the same name), a lock event (at once, before any check) and any closing.
+static void testServiceStretch() {
+    using namespace jlh::service;
+    auto opened = [](LockGate& g, uint64_t now) {
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, now);
+        return g.check(L"Default", now);
+    };
+    // Open the whole time, asked again in between: the same stretch.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        CHECK(g.check(L"Default", 500) == GateWhy::open);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 600);
+        CHECK(g.check(L"Default", 700) == GateWhy::open);
+        CHECK(g.stretch() == held);
+    }
+    // A UAC prompt and back: open again on "Default", but not the stretch
+    // that was held before the prompt.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        CHECK(g.check(L"Winlogon", 100) == GateWhy::desktop);
+        CHECK(g.stretch() != held);
+        CHECK(g.check(L"Default", 200) == GateWhy::settle);
+        CHECK(g.check(L"Default", 1200) == GateWhy::open);
+        CHECK(g.stretch() != held);
+        CHECK(g.stretch().epoch == held.epoch + 2);
+        const LockGate::Stretch again = g.stretch();
+        CHECK(g.check(L"Default", 1300) == GateWhy::open);
+        CHECK(g.stretch() == again);
+    }
+    // Win+L: the lock event moves it before any check sees the desktop; an
+    // unlock and an unlocked answer open the gate on a new stretch.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        g.event(kWtsSessionLock);
+        CHECK(g.stretch() != held);
+        CHECK(g.stretch().epoch == held.epoch);
+        CHECK(g.check(L"Default", 100) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 200);
+        CHECK(g.check(L"Default", 200) == GateWhy::open);
+        CHECK(g.stretch() != held);
+    }
+    // The session says locked for a moment, same desktop, same visit: the
+    // closing alone moves it.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        g.answer(SessionLock::locked, LockScreen::absent, 10);
+        CHECK(g.check(L"Default", 10) == GateWhy::locked);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 20);
+        CHECK(g.check(L"Default", 20) == GateWhy::open);
+        CHECK(g.stretch().epoch == held.epoch);
+        CHECK(g.stretch() != held);
+    }
+    // The lock watch ends: closed, and the stretch moves.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        g.eventsOff();
+        CHECK(g.stretch() != held);
+        CHECK(g.check(L"Default", 100) == GateWhy::events_off);
     }
 }
 
@@ -7038,6 +7308,7 @@ int main() {
     testPacketizeRoundTrip();
     testCaptureTimePackets();
     testCaptureTimeConfig();
+    testFrameShownProtocol();
     testCaptureTimeOptIn();
     testCaptureTimeQueue();
     testQpcTicksToUs();
@@ -7119,6 +7390,7 @@ int main() {
     testServiceNormalDesktop();
     testServiceGateLock();
     testServiceFollowMode();
+    testServiceStretch();
     testGateHandOut();
     testGateHandOutUnder();
     testGateInjectUnder();

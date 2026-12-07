@@ -327,6 +327,15 @@ constexpr uint8_t kAckExtHostInfo = 0x01;  // ACK payload [10]: one MRC1 0x06 HO
 // and HOST_INFO are unchanged (the flag on each packet is the answer). The
 // macOS host ignores the bit and never stamps.
 constexpr uint8_t kViewerCapCaptureTime = 0x10;
+// H7b (review of #106 r1, item 2): caps 0x20 says "this viewer sends MRC1
+// 0x28 FRAME_SHOWN" (kMsgFrameShown) for each frame it has put on screen,
+// on its control connection, when this host's HOST_INFO has
+// kHostCapFrameShown. Only on an accepted VIDEO_CONFIG; follow mode then
+// lets input onto a desktop the viewer has just switched to only once the
+// viewer has shown a frame of that desktop (service::LockGate). Without
+// it, input goes in only while the gate is open, as in H7a. The macOS host
+// ignores the bit.
+constexpr uint8_t kViewerCapFrameShown = 0x20;
 // H4: ACK flag 0x80, as the macOS host sets it: this host sends MRA1 audio
 // when the viewer asks with MRM1 0x45. Only on an accepted VIDEO_CONFIG,
 // and not with --no-audio.
@@ -344,6 +353,7 @@ struct VideoConfigDecision {
     bool accepted = false;
     bool hostInfo = false;     // the viewer asked for HOST_INFO (caps 0x08)
     bool captureTime = false;  // accepted, and the viewer reads MR02 capture times (caps 0x10)
+    bool frameShown = false;   // accepted, and the viewer sends FRAME_SHOWN (caps 0x20)
     int bitrateMbps = 25;
     bool bitrateChanged = false;
 };
@@ -378,6 +388,7 @@ inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int cur
     ack(0, flags, selected, sized ? width : 0, sized ? height : 0);
     d.accepted = true;
     d.captureTime = (caps & kViewerCapCaptureTime) != 0;
+    d.frameShown = (caps & kViewerCapFrameShown) != 0;
     d.bitrateMbps = selected;
     return d;
 }
@@ -411,6 +422,7 @@ constexpr uint32_t kHostCapCursorShape = 0x04;  // MRM1 0x31 cursor state is sen
 constexpr uint32_t kHostCapTaskManager = 0x08;  // MRC1 0x60 opens Task Manager (Ctrl+Shift+Esc)
 // 0x10 is kept for the secure desktop (UAC, lock screen; design D1, not in H2).
 constexpr uint32_t kHostCapPointerSync = 0x20;  // MRC1 0x27 POINTER_SYNC is taken (decodeInput)
+constexpr uint32_t kHostCapFrameShown = 0x40;   // MRC1 0x28 FRAME_SHOWN is read (kViewerCapFrameShown)
 constexpr size_t kHostInfoMaxVersion = 64;
 
 inline std::vector<uint8_t> hostInfoPayload(uint8_t platform, uint32_t caps, uint8_t monitors,
@@ -446,6 +458,24 @@ constexpr uint8_t kMsgForceQuitOpen = 0x60;
 // position only, no seq mark.
 constexpr uint8_t kMsgPointerSync = 0x27;
 constexpr uint16_t kPointerSyncBytes = 10;
+// H7b (review of #106 r1, item 2), viewer -> host, only from a viewer this
+// host's HOST_INFO told (kHostCapFrameShown): [frame id BE64], the MR02
+// frame id of the newest frame the viewer has put on screen. Sent on the
+// control connection, the same one as keys and clicks, so TCP keeps it in
+// order with them: input the viewer sent before it saw a frame of a new
+// desktop reaches the host before this, and is refused. Not input: it
+// takes no ownership and counts as no input.
+constexpr uint8_t kMsgFrameShown = 0x28;
+constexpr uint16_t kFrameShownBytes = 8;
+// The frame id in a FRAME_SHOWN payload; nullopt for any other length or
+// frame id 0 (MR02 frame ids start at 1).
+inline std::optional<uint64_t> frameShownId(const uint8_t* p, size_t n) {
+    if (n != kFrameShownBytes) return std::nullopt;
+    uint64_t fid = 0;
+    for (size_t i = 0; i < kFrameShownBytes; ++i) fid = (fid << 8) | p[i];
+    if (fid == 0) return std::nullopt;
+    return fid;
+}
 
 // One input frame, decoded. Integers on the wire are big-endian.
 struct InputEvent {

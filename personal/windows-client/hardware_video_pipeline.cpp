@@ -1,4 +1,5 @@
 #include "hardware_video_pipeline.hpp"
+#include "host_info.hpp"
 #include "present_scheduler.hpp"
 
 #include <d3d10_1.h>
@@ -74,6 +75,12 @@ struct HardwareVideoPipeline::Impl {
     // Present() and drawn again on WM_PAINT / resize (FLIP_DISCARD leaves the
     // back buffer undefined after every present).
     ComPtr<IMFSample> lastSample;
+    // H7b: the MR02 frame id of lastSample, of the frame drawn into the
+    // back buffer, and of the newest frame a present put on screen
+    // (FRAME_SHOWN; 0: none yet). From the sample time submit() set.
+    uint64_t lastSampleFid = 0;
+    uint64_t renderedFid = 0;
+    uint64_t presentedFid = 0;
     std::unique_ptr<jl::LatestFramePresenter> presenter;
     double renderMs = 0.0;
     UINT lastTextureW = 0;
@@ -149,6 +156,7 @@ struct HardwareVideoPipeline::Impl {
         ops.render = [this] {
             const double t0 = steadyNowMs();
             renderLastSample();
+            renderedFid = lastSampleFid;
             noteSlow("render", steadyNowMs() - t0);
         };
         ops.present = [this] { return presentBackBuffer(); };
@@ -177,6 +185,7 @@ struct HardwareVideoPipeline::Impl {
     void abandonD3DSafely() noexcept {
         if (presenter) presenter->clear();
         lastSample.Reset();
+        lastSampleFid = renderedFid = 0;
         if (latencyHandle) {
             CloseHandle(latencyHandle);
             latencyHandle = nullptr;
@@ -450,6 +459,8 @@ struct HardwareVideoPipeline::Impl {
         if (!IsWindow(hwnd) || !swapChain) return;
         validateSample(sample);
         lastSample = sample;  // AddRef; the previous newest frame is released
+        LONGLONG sampleTime = 0;
+        lastSampleFid = SUCCEEDED(sample->GetSampleTime(&sampleTime)) ? jl::hostinfo::frameIdFromSampleTime(sampleTime, fps) : 0;
         updateHidden();
         presenter->onDecoded();
     }
@@ -623,6 +634,7 @@ struct HardwareVideoPipeline::Impl {
             }
         } else {
             sampleFrameStatistics();
+            presentedFid = renderedFid;  // H7b: on screen at the next refresh
         }
 
         double ms = renderMs + callMs;
@@ -915,6 +927,7 @@ uint64_t HardwareVideoPipeline::repaints() const { return impl_->presenter->coun
 uint64_t HardwareVideoPipeline::latencyTimeouts() const { return impl_->presenter->counters().latencyTimeouts; }
 uint64_t HardwareVideoPipeline::hiddenDrops() const { return impl_->presenter->counters().hiddenDrops; }
 uint64_t HardwareVideoPipeline::occludedPresents() const { return impl_->occludedPresents; }
+uint64_t HardwareVideoPipeline::presentedFrameId() const { return impl_->presentedFid; }
 uint64_t HardwareVideoPipeline::hiddenPeriods() const { return impl_->hiddenPeriods; }
 UINT HardwareVideoPipeline::maxFrameLatency() const { return impl_->maxFrameLatency; }
 void HardwareVideoPipeline::takeDisplayLatencyMs(std::vector<float>& out) {

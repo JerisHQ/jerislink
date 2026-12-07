@@ -54,6 +54,9 @@ public:
     uint64_t hiddenDrops() const;
     // Present() calls that returned DXGI_STATUS_OCCLUDED.
     uint64_t occludedPresents() const;
+    // H7b: the MR02 frame id of the newest frame a present put on screen
+    // (not while occluded); 0: none yet. For FRAME_SHOWN.
+    uint64_t presentedFrameId() const;
     // Times presenting stopped because the window was hidden.
     uint64_t hiddenPeriods() const;
     // Max frame latency in use (0 = no waitable object).

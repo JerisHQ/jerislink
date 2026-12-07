@@ -2793,8 +2793,9 @@ void h2OldViewerReconnectTest() {
         control.setIoTimeoutMs(100);
         control.setBackgroundReconnect(true);
         Bytes old = ControlChannel::videoConfigPayload("h264", true, false, 25, true);
-        // 0.4.x knows neither caps 0x08 nor 0x10 (MR02 capture times).
-        old[2] = uint8_t(old[2] & ~(jl::hostinfo::kViewerCapHostInfo | jl::hostinfo::kViewerCapCaptureTime));
+        // 0.4.x knows none of caps 0x08, 0x10 (MR02 capture times) and 0x20 (FRAME_SHOWN).
+        old[2] = uint8_t(old[2] & ~(jl::hostinfo::kViewerCapHostInfo | jl::hostinfo::kViewerCapCaptureTime |
+                                     jl::hostinfo::kViewerCapFrameShown));
         control.setRenegotiatePayloadForTest(old);
         constexpr int kSessions = 3;
         std::atomic<int> accepted{0};
@@ -3446,6 +3447,88 @@ void h2R10StartupPingTest() {
     }
 }
 
+// H7b (review of #106 r1, item 2): to a Windows host whose HOST_INFO has
+// cap 0x40 the channel sends MRC1 0x28 FRAME_SHOWN [frame id BE64] from the
+// UI thread (frameShownTick), on the connection keys go on: only for a
+// newer frame id, at most every kFrameShownGapMs, never counted as input.
+// To a host without the cap, none.
+void h7bFrameShownTest() {
+    for (const bool reads : {true, false}) {
+        const std::string name = reads ? "h7b frame shown, host reads it" : "h7b frame shown, host without the cap";
+        const Secret sec = h2Secret();
+        Listener l;
+        std::atomic<int> terminals{0};
+        std::atomic<int> lastOutcome{-1};
+        auto client = makeClient(terminals, lastOutcome);
+        setCurrent(client);
+        ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+        control.setIoTimeoutMs(1000);
+        const Bytes info = jlh::hostInfoPayload(jlh::kPlatformWindows, reads ? 0x6F : 0x2F, 1, "0.4.1-h7b");
+        const Bytes live{'L', 'I', 'V', 'E'};
+        std::vector<std::pair<uint8_t, Bytes>> got;
+        bool auth0 = false, asked = false;
+        std::thread host([&] {
+            SOCKET s = l.accept(8000);
+            if (s == INVALID_SOCKET) return;
+            auth0 = hostAuth(s, sec, Answer::Ok, 50);
+            const auto ping = readFrames(s, 1, 3000);  // the start-up ping
+            if (ping.size() == 1 && ping[0].first == 0x01)
+                sendAllBytes(s, frame(0x02, ping[0].second.data(), ping[0].second.size()));
+            const auto req = readFrames(s, 1, 3000);
+            if (req.size() == 1 && req[0].first == 0x40) {
+                asked = (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+                const auto d = jlh::decideVideoConfig(req[0].second.data(), req[0].second.size(), 25, 1024, 768);
+                sendAllBytes(s, jlh::videoConfigReply(d, info));
+            }
+            got = readFrames(s, reads ? 5 : 2, 3000);
+            Sleep(200);
+            closesocket(s);
+        });
+        const bool pinged = control.ping();
+        const auto vc = control.negotiateVideo("h264", true, false, 25, false);
+        control.setBackgroundReconnect(true);  // one liveness ping as it adopts the connection
+        const uint64_t events0 = control.sentEvents();
+        const auto t = std::chrono::steady_clock::now();
+        const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
+        const bool sent[] = {
+            control.frameShownTick(ms(0), 5),    // the first
+            control.frameShownTick(ms(10), 6),   // too soon
+            control.frameShownTick(ms(60), 6),
+            control.frameShownTick(ms(120), 6),  // not newer
+            control.frameShownTick(ms(180), 4),  // older
+            control.frameShownTick(ms(240), 0),  // none on screen
+            control.frameShownTick(ms(300), 9),
+        };
+        const uint64_t events1 = control.sentEvents();
+        const bool down = control.sendKey(true, 0x0041);
+        host.join();
+        const auto rs = control.reconnectStats();
+        const bool started = auth0 && pinged && vc.acked && vc.hostInfo && asked;
+        if (reads) {
+            expect(started && control.frameShown() && sent[0] && !sent[1] && sent[2] && !sent[3] && !sent[4] &&
+                       !sent[5] && sent[6] && rs.framesShown == 3,
+                   name + ": frames 5, 6 and 9 told, nothing too soon, older or the same (" +
+                       std::to_string(rs.framesShown) + " sent)");
+            expect(down && got.size() == 5 && isFrame(got[0], 0x01, live) &&
+                       isFrame(got[1], 0x28, jl::hostinfo::frameShownPayload(5)) &&
+                       isFrame(got[2], 0x28, Bytes{0, 0, 0, 0, 0, 0, 0, 6}) &&
+                       isFrame(got[3], 0x28, jl::hostinfo::frameShownPayload(9)) &&
+                       isFrame(got[4], 0x10, Bytes{1, 0, 0x41}),
+                   name + ": on the control connection, in order with the key (" + std::to_string(got.size()) +
+                       " frames)");
+        } else {
+            expect(started && !control.frameShown() && !sent[0] && !sent[2] && !sent[6] && rs.framesShown == 0,
+                   name + ": none sent");
+            expect(down && got.size() == 2 && isFrame(got[0], 0x01, live) && isFrame(got[1], 0x10, Bytes{1, 0, 0x41}),
+                   name + ": the key alone (" + std::to_string(got.size()) + " frames)");
+        }
+        expect(events1 == events0, name + ": not counted as input");
+        control.stop();
+        setCurrent(nullptr);
+        clearKnownModesForTest();
+    }
+}
+
 // The viewer window before its first picture (wait_status.hpp).
 void waitStatusTests() {
     using jl::viewer::WaitStatus;
@@ -3495,6 +3578,7 @@ int main() {
     h2R9PointerBindTest();
     h2R9MacUnchangedTest();
     h2R10StartupPingTest();
+    h7bFrameShownTest();
     WSACleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
