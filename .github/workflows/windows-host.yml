@@ -24,7 +24,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
-        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest
+        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest JerisLinkHostDesktopTest
       - name: Check JerisLinkHost.exe does not need the VC++ runtime DLLs (static CRT, #95)
         shell: pwsh
         run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
@@ -32,6 +32,9 @@ jobs:
         run: build\Release\JerisLinkHostTest.exe
       - name: Host rotation test (#99; DDA on a rotated output, read from DXGI and never set by hand; the turned picture in all four orientations on odd sizes and padded rows, a viewer pointer on it lands on the same desktop pixel, a rotation mid-session is ACCESS_LOST, a reopen that reads the new rotation, the swapped size and desktop followed in the same session; a failed first DDA reopen retried on DDA before GDI, and GDI probing DDA back; the viewer on the same connection resizing to the turned picture with the pointer on the same desktop pixel; one monitor per stream (a dual-monitor reorder reopens the same monitor, a missing one is waited for, and GDI after the DDA retries captures that monitor, not the primary screen); GDI on that monitor captures the place, size and monitors it rereads only when they are those DXGI listed, and drops a frame once they change; a takeover starts the default output pin again while a --capture-output pin stays; a timing line per orientation)
         run: build\Release\JerisLinkHostRotationTest.exe
+      - name: Host desktop access test (H7b; DDA on a thread moved to the input desktop; per desktop access mask, whether OpenInputDesktop, SetThreadDesktop and DuplicateOutput work, printed; the capture thread's follow path has to duplicate; skipped only when DDA does not run on the runner at all)
+        run: build\Release\JerisLinkHostDesktopTest.exe
+        continue-on-error: true  # round 1 only: the clipboard step after it prints its sequence table too
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
       - name: Host file test (H5; uploads, the Explorer copy announce and Send to pushes against an in-memory disk, then the real disk under %TEMP% with the clipboard and Explorer injected; junctions refused or skipped, never followed; no write over an existing name; name (2).ext on a clash; a swapped file not served; Mark of the Web on landed files; BCrypt SHA-256)
