@@ -36,6 +36,8 @@ jobs:
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
       - name: Host file test (H5; uploads, the Explorer copy announce and Send to pushes against an in-memory disk, then the real disk under %TEMP% with the clipboard and Explorer injected; junctions refused or skipped, never followed; no write over an existing name; name (2).ext on a clash; a swapped file not served; Mark of the Web on landed files; BCrypt SHA-256)
         run: build\Release\JerisLinkHostFileTest.exe
+      - name: Host clipboard test (the runner's own clipboard; the host's window owns what it writes; a write's sequence number is read before CloseClipboard and is the clipboard's number after it; the text before, the same-text check and the write in one open; an undo only of the host's own unchanged write, with the text from that open)
+        run: build\Release\JerisLinkHostFileTest.exe --clipboard
       - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64); H7a, --service not started by the service control manager and --agent not run as SYSTEM (64)
         shell: pwsh
         run: |

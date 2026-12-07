@@ -71,8 +71,21 @@ HWND ownerWindow();
 // UTF-16. No line-end conversion (as the viewer).
 std::optional<std::string> readText();
 // H7b r3: `seqOut` (if given) gets the clipboard's sequence number right
-// after the write, read on the owner thread (for undoWrite).
+// after the write, read on the owner thread (for undoWrite). Review of
+// #106 r4 (item 3): read before CloseClipboard, in the same open as the
+// write, so a program's copy right after it is never taken for the host's.
 bool writeText(const std::string& utf8, DWORD* seqOut = nullptr);
+// Review of #106 r4 (item 3): the viewer's text onto the clipboard, the
+// text it held before (for an undo) and the write's sequence number read
+// in one OpenClipboard. When it holds `utf8` already, nothing is written.
+struct TextWrite {
+    bool ok = false;     // the clipboard holds the text: written now, or already
+    bool wrote = false;  // written by this call
+    DWORD seq = 0;       // the sequence number as the clipboard held it (0 when not ok)
+    DWORD err = 0;       // GetLastError on the owner thread when not ok
+    std::optional<std::string> before;  // its text just before (nullopt: none)
+};
+TextWrite replaceText(const std::string& utf8);
 DWORD sequence();
 bool hasFiles();
 // CF_HDROP paths ({} when none).
@@ -87,9 +100,11 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut = nullptr)
 // cleared since, here or by any program). Then it is emptied, and `before`
 // (if given and set) put back as text. skipped: something else is there
 // now, left as it is; failed: the clipboard could not be opened, emptied
-// or written.
+// or written. Review of #106 r4 (item 3): `seqOut` (if given) gets the
+// sequence number the undo left, read in that same OpenClipboard (0
+// unless done).
 enum class Undo { done, skipped, failed };
-Undo undoWrite(DWORD seq, const std::optional<std::string>* before);
+Undo undoWrite(DWORD seq, const std::optional<std::string>* before, DWORD* seqOut = nullptr);
 // The check undoWrite makes, with the clipboard open: its owner now, the
 // host's window, its sequence number now and the one the write left (0:
 // not known, never a match).

@@ -4681,6 +4681,38 @@ static void testSentFramesWhole() {
     CHECK(last && *last == 9);
 }
 
+// H7b r4 (review of #106 r4, item 1): only a packet the socket took counts
+// toward its frame (netq::sendCounted); one the test link lost before the
+// socket, or one the socket refused, never does, so the frame proves its
+// visit only once a repair of that packet is taken.
+static void testSendCounted() {
+    using jlh::netq::sendCounted;
+    jlh::netq::SentFrames f;
+    f.begin(1, 20, 5, 3);
+    int writes = 0;
+    const auto pass = [] { return true; };
+    const auto lose = [] { return false; };
+    const auto take = [&] { ++writes; return true; };
+    const auto refuse = [&] { ++writes; return false; };
+    auto r = sendCounted(f, 1, 20, 0, pass, take);
+    CHECK(r.took && !r.lost && !r.whole && writes == 1);
+    r = sendCounted(f, 1, 20, 1, lose, take);  // the test link lost it
+    CHECK(r.lost && !r.took && !r.whole && writes == 1);  // the socket never saw it
+    r = sendCounted(f, 1, 20, 2, pass, refuse);  // the socket refused it
+    CHECK(!r.lost && !r.took && !r.whole && writes == 2);
+    // Packets 1 and 2 never reached the socket: their repairs complete it.
+    r = sendCounted(f, 1, 20, 1, lose, take);  // a repair the link lost too
+    CHECK(r.lost && !r.whole);
+    r = sendCounted(f, 1, 20, 1, pass, take);
+    CHECK(r.took && !r.whole);
+    r = sendCounted(f, 1, 20, 2, pass, take);
+    CHECK(r.took && r.whole && *r.whole == 5);
+    // Every packet lost by the link: the frame never counts.
+    f.begin(1, 21, 6, 2);
+    CHECK(!sendCounted(f, 1, 21, 0, lose, take).whole && !sendCounted(f, 1, 21, 1, lose, take).whole);
+    CHECK(!f.sent(1, 21, 0));  // packet 1 still missing
+}
+
 // H7b r3 (review of #106 r3, item 2): a resend carries its frame, its
 // index and its desktop visit; once the visit is over its waiting resends
 // and cached frames go (dropVisit), and a NACK of one then misses.
@@ -7060,6 +7092,69 @@ static void testGateHandOut() {
     CHECK(!stagedCopyUsable(true, after, o, g.closings()));
 }
 
+// H7b r4 (review of #106 r4, item 2): right before the socket write, under
+// the gate's lock, the input desktop is named again and the gate told of
+// it (sendOnVisitUnder): a UAC prompt that came up during the pacing wait
+// holds the packet back and moves the visit, as does a name that cannot be
+// read; the same desktop and visit send.
+static void testSendOnVisitUnder() {
+    using namespace jlh::service;
+    using jlh::sendOnVisitUnder;
+    struct SeenLock {  // a mutex that says whether it is held
+        std::mutex m;
+        bool held = false;
+        void lock() {
+            m.lock();
+            held = true;
+        }
+        void unlock() {
+            held = false;
+            m.unlock();
+        }
+    } m;
+    LockGate g;
+    {
+        std::lock_guard<SeenLock> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        g.check(L"Default", 0);
+    }
+    const uint64_t visit = g.epoch();
+    CHECK(visit != 0);
+    std::wstring input = L"Default";  // what OpenInputDesktop names now
+    int sent = 0, namedUnderLock = 0, sentUnderLock = 0;
+    const auto nameNow = [&] {
+        if (m.held) ++namedUnderLock;
+        return input;
+    };
+    const auto hear = [&](const std::wstring& name) { g.check(name, 10); };
+    const auto epoch = [&] { return g.epoch(); };
+    const auto send = [&] {
+        ++sent;
+        if (m.held) ++sentUnderLock;
+    };
+    // Same desktop, same visit: it goes, named and sent under the lock.
+    CHECK(sendOnVisitUnder(m, visit, nameNow, hear, epoch, send));
+    CHECK(sent == 1 && sentUnderLock == 1 && namedUnderLock == 1 && g.epoch() == visit);
+    // Visit 0 (a picture of no visit): never.
+    CHECK(!sendOnVisitUnder(m, 0, nameNow, hear, epoch, send) && sent == 1);
+    // The UAC prompt came up during pacing, no event and no frame check
+    // since: held back, and the gate's visit moved at this very check.
+    input = L"Winlogon";
+    CHECK(!sendOnVisitUnder(m, visit, nameNow, hear, epoch, send));
+    CHECK(sent == 1 && g.epoch() != visit && g.desktop() == L"Winlogon");
+    // A repair of the old visit after that: still held back.
+    CHECK(!sendOnVisitUnder(m, visit, nameNow, hear, epoch, send) && sent == 1);
+    // A packet of the prompt's visit goes.
+    const uint64_t prompt = g.epoch();
+    CHECK(sendOnVisitUnder(m, prompt, nameNow, hear, epoch, send) && sent == 2);
+    // The input desktop cannot be named: held back.
+    input.clear();
+    CHECK(!sendOnVisitUnder(m, prompt, nameNow, hear, epoch, send) && sent == 2);
+    CHECK(!sendOnVisitUnder(m, g.epoch(), nameNow, hear, epoch, send) && sent == 2);
+    CHECK(sentUnderLock == sent && namedUnderLock == 7);
+}
+
 // Review of #102 r3: the check, the publish into the slot and the count of
 // a frame are one step under the gate's lock (handOutUnder): a lock event
 // (recorded under that lock) comes before the check, and the frame is not
@@ -7594,6 +7689,7 @@ int main() {
     testRetransmitter();
     testSentFramesWhole();  // H7b r3
     testRetransmitVisit();  // H7b r3
+    testSendCounted();      // H7b r4
     testResendQueueLimits();
     testResendRefusal();
     testAbrGoldenOnHost();
@@ -7618,6 +7714,7 @@ int main() {
     testServiceStretch();
     testGateHandOut();
     testGateHandOutUnder();
+    testSendOnVisitUnder();  // H7b r4
     testGateInjectUnder();
     testGateRecordOrder();
     testServiceQuoteArg();

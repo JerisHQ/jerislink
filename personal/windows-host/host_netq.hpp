@@ -523,6 +523,31 @@ private:
     std::deque<Entry> frames_;  // oldest first
 };
 
+// H7b r4 (review of #106 r4, item 1): one packet of a frame, in its own
+// send or a NACK repair, through the test link (--test-*; `pass()`, true:
+// it goes on to the socket; true with no test link) and then the socket
+// (`write()`, true: the socket took it). A packet the test link loses is
+// gone as far as the link simulation's stats go (`lost`), but it never
+// reached the socket, so only a packet the socket took counts toward its
+// frame in `frames` (`whole`: the frame's visit when this packet was the
+// last of it to go).
+struct PacketSend {
+    bool lost = false;  // the test link dropped it before the socket
+    bool took = false;  // the socket took it
+    std::optional<uint64_t> whole;
+};
+template <class Pass, class Write>
+PacketSend sendCounted(SentFrames& frames, uint64_t gen, uint64_t frameId, size_t index, Pass&& pass, Write&& write) {
+    PacketSend r;
+    if (!pass()) {
+        r.lost = true;
+        return r;
+    }
+    r.took = write();
+    if (r.took) r.whole = frames.sent(gen, frameId, index);
+    return r;
+}
+
 // Windows only: the delay evidence for a host the viewer cannot measure
 // (AbrHost, slow host). The viewer's 0x42 already carries rtt_ms (offset
 // 27): its ping RTT (0x43 every second, the host's 0x44 echo), smoothed by

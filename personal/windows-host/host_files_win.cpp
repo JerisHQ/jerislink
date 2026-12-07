@@ -178,28 +178,50 @@ HGLOBAL globalCopy(const void* p, size_t n) {
 
 HWND ownerWindow() { return Owner::get().hwnd(); }
 
+namespace {
+
+// CF_UNICODETEXT as UTF-8, with the clipboard already open (readText's
+// rules).
+std::optional<std::string> textWhileOpen() {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::nullopt;
+    std::wstring text;
+    bool got = false;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            const SIZE_T cap = GlobalSize(h) / sizeof(wchar_t);
+            size_t n = 0;
+            while (n < cap && p[n]) ++n;
+            text.assign(p, n);
+            GlobalUnlock(h);
+            got = true;
+        }
+    }
+    if (!got) return std::nullopt;
+    if (text.empty()) return std::string();
+    std::string utf8 = fsw::narrow(text);
+    if (utf8.empty()) return std::nullopt;   // unpaired surrogate
+    return utf8;
+}
+
+// Empties the clipboard (it is open) and puts `text` on it as
+// CF_UNICODETEXT.
+bool putTextWhileOpen(const std::wstring& text) {
+    if (!EmptyClipboard()) return false;
+    HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    if (h && SetClipboardData(CF_UNICODETEXT, h)) return true;
+    if (h) GlobalFree(h);
+    return false;
+}
+
+}  // namespace
+
 std::optional<std::string> readText() {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::nullopt;
     return onOwner<std::optional<std::string>>(std::nullopt, [] () -> std::optional<std::string> {
         if (!openClipboard()) return std::nullopt;
-        std::wstring text;
-        bool got = false;
-        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-            if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
-                const SIZE_T cap = GlobalSize(h) / sizeof(wchar_t);
-                size_t n = 0;
-                while (n < cap && p[n]) ++n;
-                text.assign(p, n);
-                GlobalUnlock(h);
-                got = true;
-            }
-        }
+        std::optional<std::string> text = textWhileOpen();
         CloseClipboard();
-        if (!got) return std::nullopt;
-        if (text.empty()) return std::string();
-        std::string utf8 = fsw::narrow(text);
-        if (utf8.empty()) return std::nullopt;   // unpaired surrogate
-        return utf8;
+        return text;
     });
 }
 
@@ -208,16 +230,35 @@ bool writeText(const std::string& utf8, DWORD* seqOut) {
     if (text.empty() && !utf8.empty()) return false;
     return onOwner<bool>(false, [&] {
         if (!openClipboard()) return false;
-        bool ok = false;
-        if (EmptyClipboard()) {
-            if (HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t))) {
-                ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
-                if (!ok) GlobalFree(h);
-            }
-        }
-        CloseClipboard();
+        const bool ok = putTextWhileOpen(text);
+        // Review of #106 r4 (item 3): read before CloseClipboard, so it is
+        // this write's number, never that of a program's write right after.
         if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();
+        CloseClipboard();
         return ok;
+    });
+}
+
+TextWrite replaceText(const std::string& utf8) {
+    TextWrite w;
+    const std::wstring text = fsw::widen(utf8);
+    if (text.empty() && !utf8.empty()) return w;
+    return onOwner<TextWrite>(w, [&] {
+        TextWrite out;
+        if (!openClipboard()) {
+            out.err = GetLastError();
+            return out;
+        }
+        out.before = textWhileOpen();
+        if (out.before == utf8) {
+            out.ok = true;
+        } else {
+            out.ok = out.wrote = putTextWhileOpen(text);
+            if (!out.ok) out.err = GetLastError();
+        }
+        if (out.ok) out.seq = GetClipboardSequenceNumber();
+        CloseClipboard();
+        return out;
     });
 }
 
@@ -279,13 +320,14 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut) {
                 }
             }
         }
+        if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();  // before CloseClipboard (item 3)
         CloseClipboard();
-        if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();
         return ok;
     });
 }
 
-Undo undoWrite(DWORD seq, const std::optional<std::string>* before) {
+Undo undoWrite(DWORD seq, const std::optional<std::string>* before, DWORD* seqOut) {
+    if (seqOut) *seqOut = 0;
     std::wstring text;
     const bool restore = before && before->has_value();
     if (restore) {
@@ -298,17 +340,11 @@ Undo undoWrite(DWORD seq, const std::optional<std::string>* before) {
         // between the check and EmptyClipboard.
         Undo out = Undo::skipped;
         if (undoMatches(GetClipboardOwner(), Owner::get().hwnd(), GetClipboardSequenceNumber(), seq)) {
-            out = Undo::failed;
-            if (EmptyClipboard()) {
-                out = Undo::done;
-                if (restore) {
-                    HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
-                    if (!h || !SetClipboardData(CF_UNICODETEXT, h)) {
-                        if (h) GlobalFree(h);
-                        out = Undo::failed;
-                    }
-                }
-            }
+            if (restore) out = putTextWhileOpen(text) ? Undo::done : Undo::failed;
+            else out = EmptyClipboard() ? Undo::done : Undo::failed;
+            // Review of #106 r4 (item 3): the number the undo left, read
+            // before CloseClipboard.
+            if (out == Undo::done && seqOut) *seqOut = GetClipboardSequenceNumber();
         }
         CloseClipboard();
         return out;

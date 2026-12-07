@@ -684,15 +684,14 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     logf("clipboard.rx_paused bytes=%zu reason=not_user_desktop", payload.size());
                     continue;
                 }
-                const std::optional<std::string> before = clip::readText();
-                const bool same = before == text;
-                bool wrote = false;
-                DWORD writeErr = 0, wroteSeq = 0;
-                const auto step = jlh::desktopgate::commitOnUserDesktop(&held, [&] {
-                    if (same) return;
-                    wrote = clip::writeText(text, &wroteSeq);
-                    if (!wrote) writeErr = GetLastError();
-                });
+                // Review of #106 r4 (item 3): the text the clipboard held
+                // before (put back by an undo), the check that it holds
+                // this text already, the write and the write's sequence
+                // number are one OpenClipboard (clip::replaceText), so a
+                // program's copy just before or after it is never taken
+                // for the host's.
+                clip::TextWrite w;
+                const auto step = jlh::desktopgate::commitOnUserDesktop(&held, [&] { w = clip::replaceText(text); });
                 if (step == jlh::desktopgate::Commit::withheld) {
                     logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
                     continue;
@@ -704,7 +703,8 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     // its sequence number the one the write left), checked
                     // and undone in one OpenClipboard (clip::undoWrite).
                     // Anything copied since, here or by anyone, stays.
-                    const clip::Undo u = wrote ? clip::undoWrite(wroteSeq, &before) : clip::Undo::done;
+                    DWORD undoSeq = 0;
+                    const clip::Undo u = w.wrote ? clip::undoWrite(w.seq, &w.before, &undoSeq) : clip::Undo::done;
                     if (u == clip::Undo::skipped) {
                         // The user's own copy: lastSeq stays, so it goes to
                         // the viewer as any copy does.
@@ -713,15 +713,19 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     }
                     if (u == clip::Undo::failed)
                         logf("clipboard.rx_undo_failed bytes=%zu", payload.size());
-                    lastSeq = clip::sequence();
-                    logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=%d", payload.size(), wrote ? 1 : 0);
+                    // Item 3: the host's own numbers, never the clipboard's
+                    // number now (a copy since then still goes out).
+                    if (undoSeq != 0) lastSeq = undoSeq;
+                    else if (w.wrote) lastSeq = w.seq;
+                    logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=%d", payload.size(),
+                         w.wrote ? 1 : 0);
                     continue;
                 }
-                if (!same && !wrote) {
-                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), (unsigned long)writeErr);
+                if (!w.ok) {
+                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), (unsigned long)w.err);
                     continue;
                 }
-                lastSeq = clip::sequence();
+                lastSeq = w.seq;
                 lastRemote = text;
                 lastSent = text;
                 startRead = true;
@@ -869,6 +873,8 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
             // Review of #106 r3 (item 3): emptied only while the clipboard
             // still holds this write (owner and sequence number, in one
             // OpenClipboard: clip::undoWrite); a copy made since stays.
+            // Review of #106 r4 (item 3): `seq` is read before the write's
+            // CloseClipboard, so it is this write's number.
             const auto u = wrote ? fw::clip::undoWrite(seq, nullptr) : fw::clip::Undo::done;
             if (u == fw::clip::Undo::skipped) {
                 logf("file.paste_clipboard=undo_skipped items=%zu reason=clipboard_changed", paths.size());
@@ -2448,10 +2454,11 @@ int runProbe(const Options& o) {
 // while the desktop visit its frame shows is still the gate's
 // (desktopgate::sendOnVisit); a repair of an old visit is dropped, with
 // every other one of that visit and its frames in the cache (a NACK of
-// one then asks for a keyframe). Item 1: once it went (the test link's
-// loss counts, as for a frame), it counts as its packet sent; a frame
-// whose packets have all gone now counts as sent for the gate
-// (frameSent), outside the send gate.
+// one then asks for a keyframe). Item 1: once it went, it counts as its
+// packet sent; a frame whose packets have all gone now counts as sent for
+// the gate (frameSent), outside the send gate. Review of #106 r4 (item
+// 1): "went" is the socket took it (netq::sendCounted); the test link's
+// loss stays a loss for the link simulation only and proves nothing.
 void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& viewer, const jlh::netq::Resend& r) {
     if (!sess || sess->generation != r.gen) {
         st.netq->dropSession(r.gen);
@@ -2479,14 +2486,20 @@ void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& vie
             to.sin_addr = viewer;
             auto d = jlh::auth::DatagramSend::Failed;
             int err = 0;
-            bool lost = false, onVisit = true;
+            bool onVisit = true;
+            jlh::netq::PacketSend went;
             if (!st.broker->sendIfCurrent(rs.gen, [&] {
                     onVisit = jlh::desktopgate::sendOnVisit(rs.visit, [&] {
-                        if (st.testLink && !st.testLink->pass(usSinceStart(), rs.packet.size() + jlh::auth::kTagBytes)) {
-                            lost = true;  // it left; the test link lost it
-                            return;
-                        }
-                        d = sendSealed(st.videoSock, *sess, rs.packet.data(), rs.packet.size(), to, &err);
+                        went = jlh::netq::sendCounted(
+                            st.sentFrames, rs.gen, rs.frameId, rs.index,
+                            [&] {
+                                return !st.testLink ||
+                                       st.testLink->pass(usSinceStart(), rs.packet.size() + jlh::auth::kTagBytes);
+                            },
+                            [&] {
+                                d = sendSealed(st.videoSock, *sess, rs.packet.data(), rs.packet.size(), to, &err);
+                                return d == jlh::auth::DatagramSend::Sent;
+                            });
                     });
                 })) {
                 st.netq->dropSession(rs.gen);
@@ -2501,13 +2514,10 @@ void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& vie
                          (unsigned long long)k);
                 return;
             }
-            if (lost) {
-                whole = st.sentFrames.sent(rs.gen, rs.frameId, rs.index);
-                return;
-            }
-            if (d == jlh::auth::DatagramSend::Sent) {
+            if (went.lost) return;  // it left as far as the simulation goes; the test link lost it
+            if (went.took) {
                 ++st.resendSent;
-                whole = st.sentFrames.sent(rs.gen, rs.frameId, rs.index);
+                whole = went.whole;
             } else {
                 ++st.resendFail;
                 if (d == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("video_resend", err);
@@ -2558,7 +2568,10 @@ public:
     // sendOnVisit), otherwise the frame ends there (`held`). Item 1: the
     // frame counts as sent for the gate (frameSent) only once every one of
     // its packets went, here or in a repair later (SentFrames); called
-    // here, after the last packet, outside the send gate.
+    // here, after the last packet, outside the send gate. Review of #106
+    // r4 (item 1): "went" is the socket took it (netq::sendCounted); a
+    // packet the test link loses still counts in the link's simulated
+    // stats (bytes, and Sent to the frame loop) but proves nothing.
     jlh::auth::FrameSend send(const std::vector<uint8_t>& au, bool key, jlh::auth::SessionBroker& broker,
                               const jlh::auth::UdpSession& sess, const in_addr& viewer, uint64_t captureUs = 0,
                               uint64_t visit = 0) {
@@ -2584,17 +2597,18 @@ public:
             },
             [&](size_t i, int& err) {
                 const auto& p = packets[i];
-                if (st_.testLink && !st_.testLink->pass(usSinceStart(), p.size() + jlh::auth::kTagBytes)) {
-                    bytes_ += p.size() + jlh::auth::kTagBytes;  // it left; the test link lost it
-                    whole = st_.sentFrames.sent(sess.generation, frameId, i);
-                    return jlh::auth::DatagramSend::Sent;
-                }
-                const auto d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
-                if (d == jlh::auth::DatagramSend::Sent) {
-                    bytes_ += p.size() + jlh::auth::kTagBytes;
-                    whole = st_.sentFrames.sent(sess.generation, frameId, i);
-                }
-                return d;
+                const size_t onWire = p.size() + jlh::auth::kTagBytes;
+                auto d = jlh::auth::DatagramSend::Failed;
+                const jlh::netq::PacketSend went = jlh::netq::sendCounted(
+                    st_.sentFrames, sess.generation, frameId, i,
+                    [&] { return !st_.testLink || st_.testLink->pass(usSinceStart(), onWire); },
+                    [&] {
+                        d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
+                        return d == jlh::auth::DatagramSend::Sent;
+                    });
+                if (went.whole) whole = went.whole;
+                if (went.lost || went.took) bytes_ += onWire;
+                return went.lost ? jlh::auth::DatagramSend::Sent : d;  // the test link's loss: it left
             },
             [&](const auto& write) { return jlh::desktopgate::sendOnVisit(visit, write); });
         failed_ += r.failed + r.dropped;

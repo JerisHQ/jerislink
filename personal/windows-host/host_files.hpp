@@ -814,20 +814,27 @@ public:
             return *now;
         }
         if (const auto r = job->wait(waitMs)) return *r;
+        // Review of #106 r4 (item 4): the time-out is marked and the job
+        // taken out of the queue in one step under the broker's lock, so
+        // putBack() (which asks abandoned() under the same lock) can no
+        // longer queue it again in between, and take() never hands it out.
         bool untaken = false;
         {
             std::lock_guard<std::mutex> g(m_);
+            job->abandon();
             untaken = pending_ && pending_->second == job;
             if (untaken) pending_.reset();
         }
-        job->abandon();
         if (untaken) job->release();
         return PushReply::Failed;
     }
     // The session's poll: its job, if one waits. `live` is asked under the
-    // lock: a session a takeover voided claims nothing.
+    // lock: a session a takeover voided claims nothing. Review of #106 r4
+    // (item 4): nor a job whose client stopped waiting (abandoned): it
+    // leaves the queue and is closed, its OFFER never sent.
     std::shared_ptr<PushJob> take(uint64_t id, const std::function<bool()>& live = nullptr) {
         std::shared_ptr<PushJob> job;
+        bool replaced = false;
         {
             std::lock_guard<std::mutex> g(m_);
             if (!pending_ || pending_->first != id) return nullptr;
@@ -835,13 +842,18 @@ public:
             pending_.reset();
             if (aborted_.count(id) || (live && !live())) {
                 aborted_.insert(id);
-            } else {
+                replaced = true;
+            } else if (!job->abandoned()) {
                 running_ = std::make_pair(id, job);
                 return job;
             }
         }
-        log("file.push_route=aborted reason=replaced");
-        job->answer(PushReply::NotConnected);
+        if (replaced) {
+            log("file.push_route=aborted reason=replaced");
+            job->answer(PushReply::NotConnected);
+        } else {
+            log("file.push_route=aborted reason=client_gone");
+        }
         job->release();
         return nullptr;
     }

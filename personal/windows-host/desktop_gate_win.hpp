@@ -919,12 +919,16 @@ inline bool visitHolds(uint64_t visit) {
 // One packet of a frame of visit `visit`, or a NACK repair of one, goes
 // to the socket: `send()` runs under the gate's lock, and only while
 // `visit` is still the gate's visit (a lock or an unlock event moves it at
-// once; a new input desktop the next time it is named: visitHolds() per
-// frame, handOut() per picture, inject() per input). False: held back,
-// send() not called. Outside follow mode send() runs and it is true. The
-// senders call it inside the broker's send gate: the order is broker,
-// then the gate's lock, and nothing under the gate's lock takes the
-// broker's.
+// once). False: held back, send() not called. Outside follow mode send()
+// runs and it is true. The senders call it inside the broker's send gate,
+// after the pacing wait: the order is broker, then the gate's lock, and
+// nothing under the gate's lock takes the broker's. Review of #106 r4
+// (item 2): a UAC switch during the pacing wait is not left for the next
+// frame's visitHolds() to find: under the lock the input desktop is named
+// again right before the write (one OpenInputDesktop per packet) and the
+// gate told of it (openLocked, which moves the visit on a new name); a
+// name that cannot be read, or a visit that moved, holds the packet back
+// (frame_slot.hpp, sendOnVisitUnder).
 template <class Send>
 bool sendOnVisit(uint64_t visit, Send&& send) {
     if (!following()) {
@@ -932,10 +936,13 @@ bool sendOnVisit(uint64_t visit, Send&& send) {
         return true;
     }
     State& s = state();
-    std::lock_guard<std::mutex> g(s.m);
-    if (visit == 0 || s.gate.epoch() != visit) return false;
-    send();
-    return true;
+    return sendOnVisitUnder(
+        s.m, visit, [] { return inputDesktopName(); },
+        [&](const std::wstring& name) {
+            uint64_t closings = 0;
+            openLocked(s, name, closings);
+        },
+        [&] { return s.gate.epoch(); }, send);
 }
 
 inline uint64_t framesOut() { return state().frames.load(); }

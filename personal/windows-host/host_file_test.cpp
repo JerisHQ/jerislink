@@ -872,6 +872,69 @@ void testPushPutBack() {
         b.abort(s);
         CHECK(!b.putBack(s, job) && b.idle());
     }
+    // Review of #106 r4 (item 4): the client's time-out and the session's
+    // putBack meet under the broker's lock. Taken and held back after the
+    // client stopped waiting: not queued again, never taken again.
+    {
+        jf::PushBroker b(now);
+        const uint64_t s = b.registerSession(wire::caps::kPushService);
+        auto job = jobOf("hello");
+        std::atomic<int> answer{-1};
+        std::thread client([&] { answer = int(b.submit(job, 60)); });
+        std::shared_ptr<jf::PushJob> got;
+        for (int i = 0; i < 500 && !got; ++i) {
+            got = b.take(s);
+            if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(got == job);
+        client.join();
+        CHECK(answer.load() == int(jf::PushReply::Failed) && job->abandoned());
+        CHECK(!b.putBack(s, job) && !b.take(s));
+        b.finished(job);
+        CHECK(b.idle() && job->files()[0].file == nullptr);
+    }
+    {   // take() hands out no job whose client stopped waiting: it leaves
+        // the queue, closed, and the slot is free.
+        jf::PushBroker b(now);
+        const uint64_t s = b.registerSession(wire::caps::kPushService);
+        auto job = jobOf("hello");
+        CHECK(!b.offer(job));
+        job->abandon();
+        CHECK(!b.take(s) && b.idle() && job->files()[0].file == nullptr);
+        CHECK(!b.offer(jobOf("next")));  // not busy
+    }
+    {   // Raced many times: the session takes and puts back as fast as it
+        // can while the client times out; once submit() returned, take()
+        // never hands that job out again.
+        int handedLate = 0, rounds = 0;
+        for (int round = 0; round < 200; ++round) {
+            jf::PushBroker b(now);
+            const uint64_t s = b.registerSession(wire::caps::kPushService);
+            auto job = jobOf("hello");
+            std::atomic<bool> returned{false};
+            std::thread client([&] {
+                b.submit(job, 2);
+                returned = true;
+            });
+            for (;;) {
+                const bool before = returned.load();
+                auto got = b.take(s);
+                if (got) {
+                    if (before) ++handedLate;
+                    if (!b.putBack(s, got)) {
+                        b.finished(got);
+                        break;
+                    }
+                } else if (before) {
+                    break;
+                }
+            }
+            client.join();
+            CHECK(b.idle());
+            ++rounds;
+        }
+        CHECK(rounds == 200 && handedLate == 0);
+    }
 }
 
 #ifdef _WIN32
@@ -2758,6 +2821,42 @@ int runClipboard() {
     CHECK(fw::clip::writeText("jl undo four", &first) && fw::clip::writeText("jl undo five", &second));
     CHECK(first != second && fw::clip::undoWrite(first, nullptr) == fw::clip::Undo::skipped);
     CHECK(fw::clip::readText() == std::optional<std::string>("jl undo five"));
+    // Review of #106 r4 (item 3): a write's number is read before its
+    // CloseClipboard; with nobody else writing it is the clipboard's number
+    // once the write is closed (so Windows moves it at the write, not at
+    // the close), for files too.
+    DWORD filesSeq = 0;
+    CHECK(fw::clip::writeFiles(paths, &filesSeq) && filesSeq != 0 && filesSeq == GetClipboardSequenceNumber());
+    // replaceText: the text before, the same-text check, the write and its
+    // number in one OpenClipboard.
+    CHECK(fw::clip::writeText("jl r4 before"));
+    fw::clip::TextWrite tw = fw::clip::replaceText("jl r4 after");
+    CHECK(tw.ok && tw.wrote && tw.seq != 0 && tw.seq == GetClipboardSequenceNumber());
+    CHECK(tw.before == std::optional<std::string>("jl r4 before"));
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r4 after") && GetClipboardOwner() == w);
+    // The same text again: nothing written, its number as it was.
+    const DWORD held = GetClipboardSequenceNumber();
+    tw = fw::clip::replaceText("jl r4 after");
+    CHECK(tw.ok && !tw.wrote && tw.seq == held && GetClipboardSequenceNumber() == held);
+    CHECK(tw.before == std::optional<std::string>("jl r4 after"));
+    // Taken back with the text from that same open; the undo's own number.
+    tw = fw::clip::replaceText("jl r4 third");
+    DWORD undoSeq = 0;
+    CHECK(tw.ok && tw.wrote && fw::clip::undoWrite(tw.seq, &tw.before, &undoSeq) == fw::clip::Undo::done);
+    CHECK(undoSeq != 0 && undoSeq != tw.seq && undoSeq == GetClipboardSequenceNumber());
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r4 after"));
+    // No text before (files on the clipboard): nothing to put back; the
+    // undo empties it.
+    CHECK(fw::clip::writeFiles(paths));
+    tw = fw::clip::replaceText("jl r4 over files");
+    CHECK(tw.ok && tw.wrote && !tw.before);
+    CHECK(fw::clip::undoWrite(tw.seq, &tw.before, &undoSeq) == fw::clip::Undo::done && undoSeq != 0);
+    CHECK(!fw::clip::readText() && !fw::clip::hasFiles());
+    // Skipped: no number.
+    CHECK(fw::clip::writeText("jl r4 newer"));
+    CHECK(fw::clip::undoWrite(tw.seq, &tw.before, &undoSeq) == fw::clip::Undo::skipped && undoSeq == 0);
+    std::printf("  r4: write numbers read before CloseClipboard match the clipboard's after it; backup and write "
+                "in one open\n");
     // Files the same way.
     CHECK(fw::clip::writeFiles(paths, &seq) && seq != 0);
     CHECK(fw::clip::undoWrite(seq, nullptr) == fw::clip::Undo::done && !fw::clip::hasFiles());
