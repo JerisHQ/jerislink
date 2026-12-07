@@ -615,10 +615,10 @@ public:
         if (clientAudio) caps |= 0x04;
         // H2: this viewer reads a HOST_INFO behind the ACK (a Windows host
         // sends one only when asked; the macOS host ignores the bit).
-        caps         // H7b: this viewer sends MRC1 0x28 FRAME_SHOWN to a host whose
+        caps |= jl::hostinfo::kViewerCapHostInfo;
+        // H7b: this viewer sends MRC1 0x28 FRAME_SHOWN to a host whose
         // HOST_INFO has kCapFrameShown (frameShownTick); others ignore the bit.
         caps |= jl::hostinfo::kViewerCapFrameShown;
-|= jl::hostinfo::kViewerCapHostInfo;
         // 2026-11-30: this viewer reads MR02 capture times (A/V sync); a
         // host that does not know the bit ignores it.
         caps |= jl::hostinfo::kViewerCapCaptureTime;

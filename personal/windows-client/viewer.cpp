@@ -1,7 +1,4 @@
-    // fid: the MR02 frame id of the picture (0: unknown), for FRAME_SHOWN
-    // once paintToDc has put it on screen.
-    void present(IMFSample* sample, uint64_t fid) {
-        if (!sample || gWindowClosed) return;#include <winsock2.h>
+#include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
@@ -4889,7 +4886,9 @@ public:
     double avgPresentMs() const { return presented_ ? totalMs_ / double(presented_) : 0.0; }
     double maxPresentMs() const { return maxMs_; }
 
-    void present(IMFSample* sample) {
+    // fid: the MR02 frame id of the picture (0: unknown), for FRAME_SHOWN
+    // once paintToDc has put it on screen.
+    void present(IMFSample* sample, uint64_t fid) {
         if (!sample || gWindowClosed) return;
         ComPtr<IMFMediaBuffer> buffer;
         if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) {
