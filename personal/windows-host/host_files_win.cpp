@@ -220,6 +220,15 @@ bool writeText(const std::string& utf8) {
     });
 }
 
+bool clear() {
+    return onOwner<bool>(false, [] {
+        if (!openClipboard()) return false;
+        const bool ok = EmptyClipboard() != 0;
+        CloseClipboard();
+        return ok;
+    });
+}
+
 DWORD sequence() { return GetClipboardSequenceNumber(); }
 
 bool hasFiles() { return IsClipboardFormatAvailable(CF_HDROP) != 0; }
@@ -1421,29 +1430,58 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
     // process's token is not file work. The files stay where they landed.
     DWORD pid = 0;
     if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid, ctx_)) return shell;
+    // H7b r2 (review of #106 r2, item 3): the step that hands the folder
+    // to the shell runs inside openUnder, which checks right then (not
+    // before) that it may (host_main.cpp: the user's own desktop,
+    // unlocked, under the desktop gate's lock).
+    const auto under = [&](const std::function<void()>& open, const std::function<void()>& undo) -> const char* {
+        if (cfg_.openUnder) return cfg_.openUnder(open, undo);
+        open();
+        return nullptr;
+    };
     if (cfg_.openFolder) {
-        cfg_.openFolder(f.path);   // still held
+        if (const char* skipped = under([&] { cfg_.openFolder(f.path); }, [] {})) return skipped;  // still held
     } else if (ctx_.startsExplorer()) {
         // The agent (SYSTEM): Explorer started with the user's own
         // restricted token (SessionContext::startExplorer), not the shell
         // COM path. It hands the folder to the user's shell checked above
         // and ends; the folder stays held until then and 3 s more (at most
-        // 13 s), as openInUserShell does.
-        HANDLE process = nullptr;
+        // 13 s), as openInUserShell does. It is made suspended, and only
+        // its resume runs inside openUnder: held back, it is ended before
+        // any of it ran; when the input desktop moved while it was resumed,
+        // it is ended at once.
+        HANDLE process = nullptr, thread = nullptr;
         DWORD err = 0;
-        if (const char* failed = ctx_.startExplorer(f.path, process, err)) {
+        if (const char* failed = ctx_.startExplorer(f.path, process, thread, err)) {
             log(fmt("file.open_folder=failed transfer=%u step=%s err=%lu", transfer, failed, (unsigned long)err));
             return "open_failed";
         }
+        fsw::Handle p(process), t(thread);
+        DWORD resumed = 0;
+        const char* skipped = under([&] { resumed = ResumeThread(t.get()); },
+                                    [&] { TerminateProcess(p.get(), ERROR_CANCELLED); });
+        if (skipped) {
+            TerminateProcess(p.get(), ERROR_CANCELLED);  // held back: never ran
+            return skipped;
+        }
+        if (resumed == DWORD(-1)) {
+            err = GetLastError();
+            TerminateProcess(p.get(), ERROR_CANCELLED);
+            log(fmt("file.open_folder=failed transfer=%u step=resume err=%lu", transfer, (unsigned long)err));
+            return "open_failed";
+        }
         log(fmt("file.open_folder=started transfer=%u how=explorer pid=%lu", transfer,
-                (unsigned long)GetProcessId(process)));
-        std::thread([p = fsw::Handle(process), h = std::move(held)]() mutable {
+                (unsigned long)GetProcessId(p.get())));
+        std::thread([p = std::move(p), h = std::move(held)]() mutable {
             WaitForSingleObject(p.get(), 10000);
             Sleep(3000);
             h.reset();
         }).detach();
     } else {
-        openInUserShell(f.path, std::move(held), pid, log_, transfer);
+        // The user's own Explorer asked over COM on a thread of its own
+        // (not the agent's way, so never with the desktop gate on).
+        if (const char* skipped = under([&] { openInUserShell(f.path, std::move(held), pid, log_, transfer); }, [] {}))
+            return skipped;
     }
     return "ok";
 }

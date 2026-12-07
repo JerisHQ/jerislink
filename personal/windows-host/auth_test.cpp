@@ -1291,6 +1291,20 @@ struct HostRig {
                         while (c.sendChecked(life.get(), "video", 0x7F, big, -1, true) == CheckedSend::Sent) {
                         }
                         break;
+                    } else if (h.type == 0x7D) {
+                        // Test hook (H7b r2): a frame `under` holds back
+                        // before any byte went, then the same frame let
+                        // through; PONG carries both results.
+                        const CheckedSend held = c.sendCheckedUnder(
+                            life.get(), "clipboard", 0x7C, payload, [](const std::function<void()>&) { return false; });
+                        const CheckedSend sent =
+                            c.sendCheckedUnder(life.get(), "clipboard", 0x7C, payload, [](const std::function<void()>& w) {
+                                w();
+                                return true;
+                            });
+                        if (c.sendChecked(life.get(), "ping", 0x02, Bytes{uint8_t(held), uint8_t(sent)}, -1, true) !=
+                            CheckedSend::Sent)
+                            break;
                     }
                 }
                 c.finish(*ok, *token, *life);
@@ -1557,6 +1571,25 @@ static void testAuthOverLoopback(const Vector& v) {
 #endif
         CHECK(b.ping(9));
         h.waitServed(2);
+        if (gFailures) h.dump();
+    }
+
+    // H7b r2 (review of #106 r2, item 3): a send whose last check is made
+    // around each write (sendCheckedUnder). Held back before any byte:
+    // Withheld, nothing of it on the wire and the connection goes on as it
+    // was; let through: the whole frame.
+    {
+        HostRig h(v);
+        h.serveNext();
+        Viewer a;
+        CHECK(a.login(h.port, v.key, Channel::Control).has_value());
+        CHECK(sendAllBlocking(a.s, frame(0x7D, Bytes{1, 2, 3})));
+        uint8_t t = 0;
+        Bytes p;
+        CHECK(readFrame(a.s, t, p) == 1 && t == 0x7C && p == (Bytes{1, 2, 3}));  // only the one let through
+        CHECK(readFrame(a.s, t, p) == 1 && t == 0x02);
+        CHECK(p == (Bytes{uint8_t(CheckedSend::Withheld), uint8_t(CheckedSend::Sent)}));
+        CHECK(a.ping(4));
         if (gFailures) h.dump();
     }
 }

@@ -45,6 +45,7 @@
 // from a folder a user can write to would run that user's code.
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -600,13 +601,21 @@ public:
     }
     // A WM_WTSSESSION_CHANGE for this session (the WTS_* code). Every
     // event makes the last answer too old to count.
+    // H7b r2 (review of #106 r2, item 2): a lock and an unlock each start a
+    // new visit of the input desktop, whatever its name does (the lock
+    // screen and the desktop after the unlock can both be "Default"), so
+    // input waits for a frame captured after it (followInput).
     void event(unsigned long e) {
         ++seq_;
         if (e == kWtsSessionLock) {
             ++closings_;
             latched_ = true;
+            newVisit();
+            lockSeen_ = LockSeen::locked;
         } else if (e == kWtsSessionUnlock) {
             latched_ = false;
+            newVisit();
+            lockSeen_ = LockSeen::unlocked;
         }
     }
     // Ask the session now: never asked, an event since, the input desktop
@@ -623,6 +632,14 @@ public:
         answerSeq_ = seq_;
         asked_ = true;
         askedAtMs_ = nowMs;
+        // H7b r2 (item 2): a lock or an unlock that only the answers show
+        // (its event late, or the watch gone) starts a new visit too. Only
+        // a move between two known states: the first answer, and answers
+        // that cannot tell, start none.
+        const LockSeen now = lockedNow();
+        if (now == LockSeen::unknown) return;
+        if (lockSeen_ != LockSeen::unknown && now != lockSeen_) newVisit();
+        lockSeen_ = now;
     }
     // The input desktop now (`name`, "" when it could not be named):
     // open, or why not.
@@ -633,8 +650,7 @@ public:
             settling_ = true;
             // H7b r1 (review item 2): a new visit of the input desktop; no
             // frame of it was sent or shown yet.
-            ++epoch_;
-            proofFid_ = 0;
+            newVisit();
         }
         const GateWhy w = why(nowMs);
         if (w == GateWhy::open) settling_ = false;
@@ -679,10 +695,16 @@ public:
     // visit (epoch()), and input to it is refused (dropped, never kept for
     // later: whatever was typed or queued for the desktop before is gone)
     // until the newest session's viewer says it presented a frame captured
-    // on this visit: frameSent() names the first such frame, frameShown()
-    // takes the viewer's MRC1 FRAME_SHOWN. The viewer sends FRAME_SHOWN on
-    // the control connection its keys and clicks go on, so whatever it sent
-    // before reaches the host before the proof, and is refused. A viewer
+    // on this visit: frameSent() keeps the ids of such frames sent,
+    // frameShown() takes the viewer's MRC1 FRAME_SHOWN. Review of #106 r2
+    // (item 1): only the id of a frame this host sent, on this visit, while
+    // the connection the FRAME_SHOWN came on was the session's control
+    // login proves it; an id not sent (later or earlier), one of another
+    // visit, and one sent before that login prove nothing. A lock and an
+    // unlock are new visits too (event(), answer()). The viewer sends
+    // FRAME_SHOWN on the control connection its keys and clicks go on, so
+    // whatever it sent before reaches the host before the proof, and is
+    // refused. A viewer
     // that sends no FRAME_SHOWN (viewer(): an older one) gets H7a's rule
     // instead: input only while the gate is open (the user's own desktop,
     // unlocked, settled), none to a secure desktop.
@@ -697,58 +719,106 @@ public:
     }
 
     // The visit of the input desktop check() was last given: one more at
-    // each change of its name (from 1). A frame captured on that desktop
-    // during this visit carries it (frameSent); 0 is no visit.
+    // each change of its name, and (review of #106 r2, item 2) at each lock
+    // and unlock (from 1). A frame captured on that desktop during this
+    // visit carries it (frameSent); 0 is no visit.
     uint64_t epoch() const { return epoch_; }
 
+    // The frames sent on this visit that a FRAME_SHOWN may name: the
+    // newest this many (the viewer reports the newest frame it presented,
+    // every 50 ms at most; at 60 fps about 4 s of frames).
+    static constexpr size_t kSentKept = 256;
+
     // Whether the session `generation`'s viewer sends FRAME_SHOWN
-    // (VIDEO_CONFIG caps 0x20). A note for an older generation is ignored;
-    // a newer one starts with nothing shown.
-    void viewer(uint64_t generation, bool showsFrames) {
+    // (VIDEO_CONFIG caps 0x20), from its control connection `conn`. A note
+    // for an older generation, or (review of #106 r2, item 1) from a
+    // connection of this one that a later login replaced, is ignored; a
+    // newer generation starts with nothing shown or sent.
+    void viewer(uint64_t generation, uint64_t conn, bool showsFrames) {
         if (generation < generation_) return;
-        if (generation > generation_) shownEpoch_ = 0;
+        if (generation == generation_ && conn != conn_) return;
+        if (generation > generation_) {
+            shownEpoch_ = 0;
+            conn_ = conn;
+            clearSent();
+        }
         generation_ = generation;
         showsFrames_ = showsFrames;
     }
-    // A control login of the session `generation`. A new session (a
-    // takeover) is taken as one whose viewer sends no FRAME_SHOWN until its
-    // VIDEO_CONFIG says otherwise; the same session (the same viewer,
-    // reconnecting) keeps what its VIDEO_CONFIG said but proves the visit
-    // again on the new connection.
-    void login(uint64_t generation) {
+    // A control login of the session `generation`, on connection `conn`. A
+    // new session (a takeover) is taken as one whose viewer sends no
+    // FRAME_SHOWN until its VIDEO_CONFIG says otherwise; the same session
+    // (the same viewer, reconnecting) keeps what its VIDEO_CONFIG said but
+    // proves the visit again on the new connection, with a frame sent from
+    // now on (review of #106 r2, item 1).
+    void login(uint64_t generation, uint64_t conn) {
         if (generation < generation_) return;
         if (generation > generation_) showsFrames_ = false;
         generation_ = generation;
+        conn_ = conn;
         shownEpoch_ = 0;
+        clearSent();
     }
     bool showsFrames() const { return showsFrames_; }
 
     // Frame `fid` went to the session `generation`, captured on visit
-    // `epoch` (0: not on the input desktop). The first one of this visit
-    // (per session) is the one the viewer has to show. True: it is (once
-    // per visit and session, for the log).
+    // `epoch` (0: not on the input desktop). Kept for frameShown() while it
+    // is a frame of this visit sent to the newest session, and this visit
+    // is not proven yet. True for the first one kept since the visit or
+    // the login began (for the log).
     bool frameSent(uint64_t generation, uint64_t fid, uint64_t epoch) {
-        if (epoch == 0 || epoch != epoch_ || fid == 0) return false;
-        if (proofFid_ != 0 && proofGeneration_ == generation) return false;
-        proofFid_ = fid;
-        proofGeneration_ = generation;
+        if (epoch == 0 || epoch != epoch_ || fid == 0 || generation != generation_) return false;
+        if (shownEpoch_ == epoch_) return false;
+        sent_[sentCount_ % kSentKept] = fid;
+        ++sentCount_;
+        if (firstFid_ != 0) return false;
+        firstFid_ = fid;
         return true;
     }
 
-    // The viewer of the session `generation` presented frame `fid`. True
-    // when that proves this visit now (input goes in from here): the
-    // newest session's viewer, which sends FRAME_SHOWN, showed a frame sent
-    // to it no older than this visit's first.
-    bool frameShown(uint64_t generation, uint64_t fid) {
-        if (!showsFrames_ || generation != generation_ || shownEpoch_ == epoch_) return false;
-        if (proofFid_ == 0 || proofGeneration_ != generation || fid < proofFid_) return false;
+    // The viewer of the session `generation` presented frame `fid`, says
+    // its control connection `conn`. True when that proves this visit now
+    // (input goes in from here): the newest session's viewer, which sends
+    // FRAME_SHOWN, on the connection of its latest login, named a frame
+    // frameSent() kept (review of #106 r2, item 1: exactly one sent on this
+    // visit since that login; no other id, however it compares).
+    bool frameShown(uint64_t generation, uint64_t conn, uint64_t fid) {
+        if (!showsFrames_ || generation != generation_ || conn != conn_ || shownEpoch_ == epoch_) return false;
+        if (!wasSent(fid)) return false;
         shownEpoch_ = epoch_;
         return true;
     }
-    // This visit's first frame sent (0: none yet).
-    uint64_t proofFid() const { return proofFid_; }
+    // The first frame kept on this visit since the login (0: none yet).
+    uint64_t proofFid() const { return firstFid_; }
 
 private:
+    enum class LockSeen { unknown, locked, unlocked };
+    // The lock as the gate knows it now: a lock event that holds, else the
+    // last answer if it counts and tells (locked, or the lock screen up;
+    // unlocked with the lock screen gone).
+    LockSeen lockedNow() const {
+        if (latched_) return LockSeen::locked;
+        if (!asked_ || answerSeq_ != seq_) return LockSeen::unknown;
+        if (answer_ == SessionLock::locked || screen_ == LockScreen::shown) return LockSeen::locked;
+        if (answer_ == SessionLock::unlocked && screen_ == LockScreen::absent) return LockSeen::unlocked;
+        return LockSeen::unknown;
+    }
+    // A new visit: nothing of it sent or shown yet.
+    void newVisit() {
+        ++epoch_;
+        clearSent();
+    }
+    void clearSent() {
+        sentCount_ = 0;
+        firstFid_ = 0;
+    }
+    bool wasSent(uint64_t fid) const {
+        const size_t n = size_t(std::min<uint64_t>(sentCount_, kSentKept));
+        for (size_t i = 0; i < n; ++i)
+            if (sent_[i] == fid) return true;
+        return false;
+    }
+
     GateWhy why(uint64_t nowMs) const {
         if (events_ == Events::pending) return GateWhy::events_pending;
         if (events_ == Events::off) return GateWhy::events_off;
@@ -776,10 +846,13 @@ private:
     uint64_t changedAtMs_ = 0;
     // H7b r1: the input desktop's visit, and what proves it (followInput).
     uint64_t epoch_ = 1;
-    uint64_t generation_ = 0;     // the newest session viewer() heard of
+    LockSeen lockSeen_ = LockSeen::unknown;  // as of the last event or answer that told
+    uint64_t generation_ = 0;     // the newest session viewer() or login() heard of
+    uint64_t conn_ = 0;           // its control connection, as of its latest login
     bool showsFrames_ = false;    // its viewer sends FRAME_SHOWN
-    uint64_t proofFid_ = 0;       // this visit's first frame sent, to proofGeneration_
-    uint64_t proofGeneration_ = 0;
+    std::array<uint64_t, kSentKept> sent_{};  // frames kept (frameSent), a ring
+    uint64_t sentCount_ = 0;      // kept since the visit or the login began
+    uint64_t firstFid_ = 0;       // the first of them
     uint64_t shownEpoch_ = 0;     // the visit generation_'s viewer showed a frame of
     bool wasOpen_ = false;
     uint64_t closings_ = 0;

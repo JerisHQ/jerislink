@@ -71,6 +71,8 @@ HWND ownerWindow();
 // UTF-16. No line-end conversion (as the viewer).
 std::optional<std::string> readText();
 bool writeText(const std::string& utf8);
+// Empties the clipboard (H7b r2: a write taken back).
+bool clear();
 DWORD sequence();
 bool hasFiles();
 // CF_HDROP paths ({} when none).
@@ -190,6 +192,12 @@ struct DiskConfig {
     // Who would open it: nullptr (and its pid) when it may, else why not
     // (default desktopShellVerdict; tests set one).
     std::function<const char*(DWORD& pid)> shellCheck;
+    // H7b r2 (review of #106 r2, item 3): runs `open` (the step that hands
+    // the folder to the shell) at the one moment it may, or not at all:
+    // nullptr when it ran and stands, else why not (a "shell_" reason:
+    // nothing was opened, or `undo` ended what `open` started because the
+    // input desktop moved while it ran). Default: `open` at once.
+    std::function<const char*(const std::function<void()>& open, const std::function<void()>& undo)> openUnder;
     // Unix seconds for the ledger and its sweep (default the system clock;
     // tests move it on).
     std::function<int64_t()> now;
@@ -234,9 +242,11 @@ public:
     // above it can be renamed or replaced) while openFolder is called, and
     // only when the shell is fit (shellCheck). In the agent
     // (UserContext::startsExplorer) Explorer is started with the user's
-    // own restricted token instead of asking the shell over COM.
+    // own restricted token instead of asking the shell over COM: made
+    // suspended, and let run only inside openUnder (ended otherwise).
     // Returns "ok" or why not ("link", "not_folder", "other_folder",
-    // "missing", "busy", "failed"; "shell_elevated", "shell_unverified":
+    // "missing", "busy", "failed"; "shell_elevated", "shell_unverified",
+    // or openUnder's "shell_" reason:
     // nothing was opened, the folder is as it is; "open_failed": the
     // agent's Explorer did not start, file.open_folder=failed says why).
     const char* showFolder(const SentFolder& folder, uint32_t transfer);

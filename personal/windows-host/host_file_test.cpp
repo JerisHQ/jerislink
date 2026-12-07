@@ -2719,6 +2719,47 @@ void testShellVerdict() {
         printLog(log);
         CHECK(logHas(log, "file.reveal=refused transfer=611 reason=other_folder"));
     }
+
+    // H7b r2 (review of #106 r2, item 3): the step that hands the folder to
+    // the shell runs inside openUnder, which makes the last check right
+    // then. Held back: never opened, and skipped; let through, then the
+    // desktop moved: skipped as well (the agent's Explorer is ended at
+    // once; an injected open has nothing to undo); let through: opened.
+    struct Way {
+        const char* says;
+        bool opens;
+    };
+    uint32_t transfer = 620;
+    for (const Way w : {Way{"shell_not_user_desktop", false}, Way{"shell_desktop_changed", true},
+                        Way{nullptr, true}}) {
+        const std::wstring send = gRoot + L"\\send11-" + std::to_wstring(transfer);
+        CHECK(CreateDirectoryW(send.c_str(), nullptr));
+        std::vector<std::string> log;
+        int opened = 0, asked = 0;
+        fw::DiskConfig c = quietConfig(gRoot + L"\\inc", send);
+        c.openFolder = [&opened](const std::wstring&) { ++opened; };
+        c.shellCheck = shellFit;
+        c.openUnder = [&](const std::function<void()>& open, const std::function<void()>& undo) -> const char* {
+            ++asked;
+            if (w.opens) open();
+            if (w.says && w.opens) undo();
+            return w.says;
+        };
+        fw::Memory mem;
+        fw::Disk disk(user, mem, c, [] { return true; }, [&log](const std::string& s) { log.push_back(s); });
+        jf::UploadReceiver rx(disk, fw::sha256(), [] { return true; }, nullptr);
+        const auto out = upload(rx, transfer, wire::purpose::kSend, "s.txt", "under");
+        const auto* res = find<wire::Result>(out);
+        CHECK(res && res->status == wire::status::kOk);
+        printLog(log);
+        if (w.says)
+            CHECK(logHas(log, "file.send_open=skipped transfer=" + std::to_string(transfer) + " reason=" + w.says));
+        else
+            CHECK(logHas(log, "file.send_open=ok transfer=" + std::to_string(transfer)));
+        CHECK(readFileW(send + L"\\s.txt") == std::optional<std::string>("under"));
+        CHECK(asked == 1 && opened == (w.opens ? 1 : 0));
+        ++transfer;
+    }
 }
 
 int finish();

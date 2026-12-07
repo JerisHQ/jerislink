@@ -580,6 +580,42 @@ inline bool stillUserDesktop(const Stretch& stretch) {
     return openLocked(s, name, closings) && s.gate.stretch() == stretch;
 }
 
+// H7b r2 (review of #106 r2, item 3): clipboard and file work whose step
+// lands or leaves (the clipboard written, a text sent, Explorer let run)
+// does that step inside commitOnUserDesktop, not after an answer that may
+// be old by then. Under the gate's lock the input desktop is named and the
+// gate asked (the user's own desktop, unlocked, and in the stretch
+// `stretch` if given); only then does `commit()` run, still under the
+// lock, so a lock or unlock event (which takes the lock) comes before the
+// check (nothing is done) or after commit() returned. A switch or a lock
+// Windows has made but the gate has not heard of yet is looked for once
+// commit() returned: the input desktop named again and the session asked
+// again; if either moved, `changed`, and the caller takes back what it did
+// (or ends it). commit() takes none of the gate's locks. With the gate
+// off, commit() at once.
+enum class Commit { committed, withheld, changed };
+
+template <class F>
+Commit commitOnUserDesktop(const Stretch* stretch, F&& commit) {
+    State& s = state();
+    if (!s.on.load(std::memory_order_relaxed)) {
+        commit();
+        return Commit::committed;
+    }
+    std::lock_guard<std::mutex> g(s.m);
+    const std::wstring name = inputDesktopName();
+    uint64_t closings = 0;
+    if (!openLocked(s, name, closings)) return Commit::withheld;
+    const Stretch at = s.gate.stretch();
+    if (stretch && at != *stretch) return Commit::withheld;
+    commit();
+    const std::wstring after = inputDesktopName();
+    askLocked(s);
+    if (after == name && openLocked(s, after, closings) && s.gate.stretch() == at) return Commit::committed;
+    if (after != name) openLocked(s, after, closings);  // the gate hears of the switch (and logs it)
+    return Commit::changed;
+}
+
 inline bool following() {
     State& s = state();
     return s.on.load(std::memory_order_relaxed) && s.follow.load(std::memory_order_relaxed);
@@ -622,6 +658,14 @@ inline void logCloseLocked(State& s, const ThreadDesktop& t, const char* kind) {
 // 3): false (logged, `why` for the caller) when it could not; the capture
 // then does not open at all (no frame of a desktop that is not the input
 // one), and the caller tries again after its back-off.
+// H7b r2 (review of #106 r2, item 2): the visit of the input desktop the
+// capture thread opened on (LockGate::epoch(), followCaptureThread). Each
+// capture thread is new at each open, so this is its own.
+inline uint64_t& captureVisit() {
+    thread_local uint64_t visit = 0;
+    return visit;
+}
+
 inline bool followCaptureThread(std::string* why = nullptr) {
     if (!following()) return true;
     State& s = state();
@@ -629,10 +673,21 @@ inline bool followCaptureThread(std::string* why = nullptr) {
     DWORD err = 0;
     const bool ok = t.follow(std::wstring(), err);
     const std::wstring name = ok ? t.name : inputDesktopName();
+    // Named again for the gate: if it moved since follow(), threadLeft()
+    // sees that before the first grab.
+    const std::wstring input = ok ? inputDesktopName() : name;
     std::lock_guard<std::mutex> g(s.m);
     logFollowLocked(s, s.captureLogged, "capture", name, ok, err);
     logCloseLocked(s, t, "capture");
     if (!ok && why) *why = "desktop.follow_failed err=" + std::to_string(err);
+    if (ok) {
+        // H7b r2 (item 2): the visit this capture shows. Asked after the
+        // gate heard the desktop's name (a new name is a new visit), so a
+        // picture grabbed from here on is one of it.
+        uint64_t closings = 0;
+        openLocked(s, input, closings);
+        captureVisit() = s.gate.epoch();
+    }
     return ok;
 }
 
@@ -651,8 +706,21 @@ inline bool threadLeft(std::string& why) {
         why = "desktop.unknown from=" + (mine.empty() ? std::string("unknown") : ascii(mine));
         return true;
     }
-    if (now == mine) return false;
-    why = "desktop.switched from=" + (mine.empty() ? std::string("unknown") : ascii(mine)) + " to=" + ascii(now);
+    if (now != mine) {
+        why = "desktop.switched from=" + (mine.empty() ? std::string("unknown") : ascii(mine)) + " to=" + ascii(now);
+        return true;
+    }
+    // H7b r2 (review of #106 r2, item 2): the same desktop, but a new
+    // visit of it (a lock or an unlock; the lock screen and the desktop
+    // after it can both be "Default"): the capture opens again, so no
+    // picture grabbed on the visit before (DDA's staged copy included) is
+    // handed out as one of the new visit.
+    State& s = state();
+    std::lock_guard<std::mutex> g(s.m);
+    const uint64_t visit = s.gate.epoch();
+    if (visit == captureVisit()) return false;
+    why = "desktop.visit from=" + std::to_string(captureVisit()) + " to=" + std::to_string(visit) +
+          " desktop=" + ascii(now);
     return true;
 }
 
@@ -714,7 +782,11 @@ bool handOut(uint64_t closingsAtGrab, Publish&& publish) {
         std::lock_guard<std::mutex> g(s.m);
         uint64_t closingsNow = 0;
         openLocked(s, name, closingsNow);
-        if (name.empty() || threadDesktopName(threadDesktop()) != name) return false;
+        // H7b r2 (review of #106 r2, item 2): nor a picture grabbed on a
+        // visit before this one (a lock or an unlock since the capture
+        // opened; threadLeft() has it opened again).
+        if (name.empty() || threadDesktopName(threadDesktop()) != name || s.gate.epoch() != captureVisit())
+            return false;
         if (!publish(s.gate.epoch())) return false;
         countFrame(s);
         return true;
@@ -778,20 +850,22 @@ bool inject(Send&& send) {
 // the gate's lock; a no-op outside follow mode.
 
 // A control login of the session `generation` (a new viewer, or the same
-// one reconnecting): input waits for a frame shown on this connection.
-inline void viewerLogin(uint64_t generation) {
+// one reconnecting) on the connection `conn` (its own token): input waits
+// for a frame sent from now on and shown, said on this connection.
+inline void viewerLogin(uint64_t generation, uint64_t conn) {
     if (!following()) return;
     State& s = state();
     std::lock_guard<std::mutex> g(s.m);
-    s.gate.login(generation);
+    s.gate.login(generation, conn);
 }
 
-// The session's VIDEO_CONFIG: whether its viewer sends FRAME_SHOWN.
-inline void viewerShowsFrames(uint64_t generation, bool showsFrames) {
+// The session's VIDEO_CONFIG, on its control connection `conn`: whether
+// its viewer sends FRAME_SHOWN.
+inline void viewerShowsFrames(uint64_t generation, uint64_t conn, bool showsFrames) {
     if (!following()) return;
     State& s = state();
     std::lock_guard<std::mutex> g(s.m);
-    s.gate.viewer(generation, showsFrames);
+    s.gate.viewer(generation, conn, showsFrames);
 }
 
 // Frame `fid` went to the session `generation` (the encode loop, after
@@ -807,14 +881,16 @@ inline void frameSent(uint64_t generation, uint64_t fid, uint64_t visit) {
 }
 
 // The session `generation`'s viewer presented frame `fid` (MRC1
-// FRAME_SHOWN). When that proves this visit, input goes in from now on,
-// logged: "desktop.input proof=shown gen=<n> fid=<n> first=<n> visit=<n>".
-inline void frameShown(uint64_t generation, uint64_t fid) {
+// FRAME_SHOWN, on its control connection `conn`). When that proves this
+// visit (review of #106 r2, item 1: a frame sent on it, since that
+// connection's login), input goes in from now on, logged:
+// "desktop.input proof=shown gen=<n> fid=<n> first=<n> visit=<n>".
+inline void frameShown(uint64_t generation, uint64_t conn, uint64_t fid) {
     if (!following()) return;
     State& s = state();
     std::lock_guard<std::mutex> g(s.m);
     const uint64_t first = s.gate.proofFid();
-    if (s.gate.frameShown(generation, fid) && s.log)
+    if (s.gate.frameShown(generation, conn, fid) && s.log)
         s.log("desktop.input proof=shown gen=" + std::to_string(generation) + " fid=" + std::to_string(fid) +
               " first=" + std::to_string(first) + " visit=" + std::to_string(s.gate.epoch()) +
               " input_desktop=" + ascii(s.gate.desktop()));

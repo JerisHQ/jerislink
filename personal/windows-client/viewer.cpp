@@ -4945,18 +4945,25 @@ public:
         RECT fill{0, 0, cw, ch};
         FillRect(memDC_, &fill, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         std::lock_guard<std::mutex> lk(frameMu_);
+        // H7b: FRAME_SHOWN. Review of #106 r2 (item 2): the frame counts as
+        // shown only once it was drawn into the back buffer and that went
+        // to the window, both without error; not when the paint began.
+        uint64_t drawn = 0;
         if (frame_.hasPicture()) {
-            paintedFid_.store(pendingFid_, std::memory_order_relaxed);  // H7b: FRAME_SHOWN
             const int srcW = static_cast<int>(frame_.width());
             const int srcH = static_cast<int>(frame_.height());
             // The pointer maps through the same rectangle (sendAbsolutePointer).
             const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
             SetStretchBltMode(memDC_, COLORONCOLOR);
-            StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
+            const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
                 0, 0, srcW, srcH,
                 frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
+            // 0 (or GDI_ERROR): nothing drawn; a count, negative for a
+            // mirrored picture, otherwise.
+            if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) drawn = pendingFid_;
         }
-        BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY);
+        if (BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY) && drawn != 0)
+            paintedFid_.store(drawn, std::memory_order_relaxed);
     }
 
 private:

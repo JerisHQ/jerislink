@@ -604,6 +604,12 @@ const char* stoppedWhy(State& st, const jlh::auth::ConnLife& life) {
 // is still the same stretch of it (stillUserDesktop): a switch, a lock or
 // a closing of the gate since drops the step (a text from the viewer is
 // not written; a copy is read again once the user's desktop is back).
+// Review of #106 r2 (item 3): the write of a text from the viewer and the
+// send of a copy are themselves done under the desktop gate's lock, right
+// after that check (desktopgate::commitOnUserDesktop): nothing can move
+// between the check and the step. A switch Windows made meanwhile that
+// the gate hears of only after the write takes the write back (the text
+// there before, or an empty clipboard).
 const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
                            const std::shared_ptr<jlh::auth::ConnLife>& life, SOCKET c,
                            const std::vector<uint8_t>& hello) {
@@ -664,20 +670,37 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                 }
                 // H7b: nothing lands while the session is locked or another
                 // desktop takes the input (desktop_gate_win.hpp, userDesktop),
-                // and (review of #106 r1, item 4) the gate is asked again,
-                // right before the write, that nothing moved since.
+                // and (review of #106 r1, item 4) the gate is asked again
+                // that nothing moved since; review of #106 r2 (item 3): as
+                // the write itself, under the gate's lock.
                 jlh::desktopgate::Stretch held;
                 if (!jlh::desktopgate::userDesktop(&held)) {
                     logf("clipboard.rx_paused bytes=%zu reason=not_user_desktop", payload.size());
                     continue;
                 }
-                const bool same = clip::readText() == text;
-                if (!jlh::desktopgate::stillUserDesktop(held)) {
+                const std::optional<std::string> before = clip::readText();
+                const bool same = before == text;
+                bool wrote = false;
+                DWORD writeErr = 0;
+                const auto step = jlh::desktopgate::commitOnUserDesktop(&held, [&] {
+                    if (same) return;
+                    wrote = clip::writeText(text);
+                    if (!wrote) writeErr = GetLastError();
+                });
+                if (step == jlh::desktopgate::Commit::withheld) {
                     logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
                     continue;
                 }
-                if (!same && !clip::writeText(text)) {
-                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), GetLastError());
+                if (step == jlh::desktopgate::Commit::changed) {
+                    // Taken back: what was there before (text), else nothing.
+                    if (wrote && !(before ? clip::writeText(*before) : clip::clear()))
+                        logf("clipboard.rx_undo_failed bytes=%zu err=%lu", payload.size(), GetLastError());
+                    lastSeq = clip::sequence();
+                    logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=%d", payload.size(), wrote ? 1 : 0);
+                    continue;
+                }
+                if (!same && !wrote) {
+                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), (unsigned long)writeErr);
                     continue;
                 }
                 lastSeq = clip::sequence();
@@ -743,15 +766,23 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
             continue;
         }
         if (lastSent && *text == *lastSent) continue;
-        // Right before it is sent: still the same stretch of the user's
-        // desktop (it went with the gate's last answer; nothing since).
-        if (!jlh::desktopgate::stillUserDesktop(held)) {
+        // Still the same stretch of the user's desktop as it goes: review
+        // of #106 r2 (item 3), each write of the frame to the socket is
+        // done under the gate's lock right after that check
+        // (sendCheckedUnder, commitOnUserDesktop). Held back before any of
+        // it went: read again once the user's desktop is back. Once a write
+        // went it cannot be taken back, so a switch seen only after it
+        // counts as after the send.
+        const std::vector<uint8_t> out(text->begin(), text->end());
+        const auto sent = ac.sendCheckedUnder(
+            life.get(), "clipboard", jlh::kMsgClipboardText, out, [&](const std::function<void()>& write) {
+                return jlh::desktopgate::commitOnUserDesktop(&held, write) != jlh::desktopgate::Commit::withheld;
+            });
+        if (sent == jlh::auth::CheckedSend::Withheld) {
             lastSeq = seqBefore;  // read again once the user's desktop is back
             continue;
         }
-        const std::vector<uint8_t> out(text->begin(), text->end());
-        if (ac.sendChecked(life.get(), "clipboard", jlh::kMsgClipboardText, out) != jlh::auth::CheckedSend::Sent)
-            return "send_failed";
+        if (sent != jlh::auth::CheckedSend::Sent) return "send_failed";
         lastSent = text;
         st.files->update([](jlh::files::Shared::Stats& s) { ++s.clipSent; });
         logf("clipboard.tx bytes=%zu", out.size());
@@ -798,16 +829,48 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
     // clipboard (the viewer is told it failed) and no folder is opened for
     // a send or REVEAL (the files stay where they landed).
     fw::DiskConfig diskCfg;
+    // Review of #106 r2 (item 3): the paste's clipboard write and the step
+    // that lets Explorer open the folder run under the gate's lock, right
+    // after it is asked (desktopgate::commitOnUserDesktop); a switch it
+    // hears of only after the step takes it back (the clipboard emptied,
+    // Explorer ended).
     diskCfg.setClipboardFiles = [](const std::vector<std::wstring>& paths) -> DWORD {
         if (!jlh::desktopgate::userDesktop()) {
             logf("file.paste_clipboard=paused items=%zu reason=not_user_desktop", paths.size());
             return 0;
         }
-        return fw::clip::writeFiles(paths) ? fw::clip::sequence() : 0;
+        DWORD seq = 0;
+        const auto step = jlh::desktopgate::commitOnUserDesktop(nullptr, [&] {
+            if (fw::clip::writeFiles(paths)) seq = fw::clip::sequence();
+        });
+        if (step == jlh::desktopgate::Commit::withheld) {
+            logf("file.paste_clipboard=paused items=%zu reason=desktop_changed", paths.size());
+            return 0;
+        }
+        if (step == jlh::desktopgate::Commit::changed) {
+            if (seq != 0 && !fw::clip::clear())
+                logf("file.paste_clipboard=undo_failed items=%zu err=%lu", paths.size(), GetLastError());
+            logf("file.paste_clipboard=undone items=%zu reason=desktop_changed wrote=%d", paths.size(),
+                 seq != 0 ? 1 : 0);
+            return 0;
+        }
+        return seq;
     };
-    diskCfg.shellCheck = [&st](DWORD& pid) -> const char* {
-        if (!jlh::desktopgate::userDesktop()) return "shell_not_user_desktop";
+    // The stretch of the user's desktop the shell was checked in: the
+    // folder is opened only in that same one.
+    const auto shellHeld = std::make_shared<jlh::desktopgate::Stretch>();
+    diskCfg.shellCheck = [&st, shellHeld](DWORD& pid) -> const char* {
+        if (!jlh::desktopgate::userDesktop(shellHeld.get())) return "shell_not_user_desktop";
         return fw::desktopShellVerdict(pid, *st.user);
+    };
+    diskCfg.openUnder = [shellHeld](const std::function<void()>& open,
+                                    const std::function<void()>& undo) -> const char* {
+        const auto step = jlh::desktopgate::commitOnUserDesktop(shellHeld.get(), open);
+        if (step == jlh::desktopgate::Commit::committed) return nullptr;
+        if (step == jlh::desktopgate::Commit::withheld) return "shell_not_user_desktop";
+        undo();
+        logf("file.open_folder=undone reason=desktop_changed");
+        return "shell_desktop_changed";
     };
     fw::Disk disk(*st.user, *st.fileMemory, std::move(diskCfg), live, log);
     jf::UploadReceiver receiver(disk, fw::sha256(), live, log);
@@ -1170,11 +1233,14 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
     // H7b r1 (review of #106, item 2): and its input waits, in follow mode,
     // for a frame shown on this connection (the session's viewer as its
     // VIDEO_CONFIG says; a new session as an older viewer until then).
+    // Review of #106 r2 (item 1): a control login only (a ping line sends
+    // no FRAME_SHOWN), and the gate keeps this connection's token: only
+    // FRAME_SHOWN on it, for a frame sent from now on, counts.
+    const bool isControl = ok->channel == jlh::auth::Channel::Control;
     if (const auto gen = st.broker->announcedGeneration(owner)) {
         st.captureTimeOptIn.note(*gen, false);
-        jlh::desktopgate::viewerLogin(*gen);
+        if (isControl) jlh::desktopgate::viewerLogin(*gen, owner);
     }
-    const bool isControl = ok->channel == jlh::auth::Channel::Control;
     const char* role = jlh::auth::channelName(ok->channel);
     ++st.controlConnections;
     guard.established = true;
@@ -1258,7 +1324,7 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
                     st.captureTimeOptIn.note(*gen, d.captureTime);
                     captureTime = d.captureTime;
                     frameShown = d.frameShown && (hostCaps() & jlh::kHostCapFrameShown) != 0;
-                    jlh::desktopgate::viewerShowsFrames(*gen, frameShown);
+                    if (isControl) jlh::desktopgate::viewerShowsFrames(*gen, owner, frameShown);
                 }
             }
             logf("video.config peer=%s status=%u codec=h264 bitrate_mbps=%d flags=0x%02x size=%dx%d host_info=%s "
@@ -1286,7 +1352,8 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
             if (!isControl) break;
             const auto fid = jlh::frameShownId(payload.data(), payload.size());
             if (!fid) break;
-            if (const auto gen = st.broker->announcedGeneration(owner)) jlh::desktopgate::frameShown(*gen, *fid);
+            if (const auto gen = st.broker->announcedGeneration(owner))
+                jlh::desktopgate::frameShown(*gen, owner, *fid);
             break;
         }
         case jlh::kMsgKey:
