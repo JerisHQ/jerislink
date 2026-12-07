@@ -462,9 +462,12 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   the viewer names a frame the host sent it on that visit (one of the last
   256), on the control connection of the session's latest login; an id the
   host did not send, or sent before the visit began, proves nothing. A
-  frame counts as sent only once every one of its packets went (in its own
-  send or a NACK repair); a frame or repair from an earlier visit is dropped
-  at send time, never sent
+  frame counts as sent only once the socket took every one of its packets
+  (in its own send or a NACK repair; a packet a `--test-*` link drops never
+  counts); a frame or repair from an earlier visit is dropped at send time,
+  never sent: right before each packet's write, after the pacing wait, the
+  input desktop is named again under the gate's lock, and the packet is held
+  back when its visit is over or the name cannot be read
   (USAGE.md section 2a). Not input: it neither arms nor takes ownership. A
   host without cap 0x40 never gets it.
 - H2 development builds must be used in pairs: a host and a viewer from the
@@ -1114,8 +1117,12 @@ administrators may read is refused; the Send to pipe answers only a
 client it trusts and the client refuses a pipe the user owns. Elevated,
 the test writes the host's own ledger key in
 `HKLM\SOFTWARE\JerisLinkHost\Ledger` if there is none yet. The clipboard
-owner window is checked without touching the clipboard. By hand:
-`--clipboard` checks the real clipboard (it puts the text back),
+owner window is checked without touching the clipboard. `--clipboard`
+checks the real clipboard and puts the text back; CI runs it on the
+runner's own clipboard: the host's window owns its writes, a write's
+sequence number read before `CloseClipboard` is the clipboard's number
+after it, and an undo takes back only the host's own unchanged write,
+with the text read in that write's own `OpenClipboard`. By hand:
 `--reveal` lands three sends and lists the shell's windows: one the host's
 own way (opened and revealed only when the desktop shell is fit, else
 both skipped and no window), one told another process than the shell
