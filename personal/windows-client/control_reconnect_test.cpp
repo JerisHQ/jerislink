@@ -2137,7 +2137,8 @@ void prcR4ReadOnlyTests() {
 // H2: caps 0x08, this viewer reads a HOST_INFO behind the ACK (a Mac ignores it).
 // 2026-11-30: caps 0x10, it reads MR02 capture times (A/V sync; a host that
 // does not know the bit ignores it).
-const Bytes kRenegotiateRequest{1, 1, 0x01 | 0x04 | 0x08 | 0x10, 0, 0, 25};  // h264, h264 decoder, audio wanted, 25 Mbps
+// H7b: caps 0x20, it sends FRAME_SHOWN to a host that asks for it.
+const Bytes kRenegotiateRequest{1, 1, 0x01 | 0x04 | 0x08 | 0x10 | 0x20, 0, 0, 25};  // h264, h264 decoder, audio wanted, 25 Mbps
 
 void prcR5RenegotiateTest() {
     Secret sec;
