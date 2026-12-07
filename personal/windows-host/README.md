@@ -455,10 +455,15 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   that sets VIDEO_CONFIG caps 0x20 and saw HOST_INFO cap 0x40 sends the id
   of the newest frame it has put on screen, on the control connection its
   keys and clicks use, when that frame is newer than the last one sent or
-  the connection is new, at most every 50 ms. In follow mode the host lets
-  input onto a desktop it switched to only once the viewer showed a frame
-  captured there (USAGE.md section 2a). Not input: it neither arms nor
-  takes ownership. A host without cap 0x40 never gets it.
+  the connection is new, at most every 50 ms; a frame counts as put on
+  screen once it was drawn and presented without error. In follow mode,
+  after a desktop switch, a lock or an unlock (each a new desktop visit,
+  even when the desktop keeps its name), the host lets input in only once
+  the viewer names a frame the host sent it on that visit (one of the last
+  256), on the control connection of the session's latest login; an id the
+  host did not send, or sent before the visit began, proves nothing
+  (USAGE.md section 2a). Not input: it neither arms nor takes ownership. A
+  host without cap 0x40 never gets it.
 - H2 development builds must be used in pairs: a host and a viewer from the
   same build. Mixing an earlier H2 development viewer or host with this one
   is not supported. For example, a build with the early 8-byte 0x27
