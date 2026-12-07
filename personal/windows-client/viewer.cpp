@@ -2935,7 +2935,7 @@ static const wchar_t* waitDetail() {
     case vw::WaitStatus::connecting: return L"Waiting for the JerisLink host to answer.";
     case vw::WaitStatus::unreachable:
         return L"Check that the JerisLink host is running on that computer and that this PC can "
-               L"reach it (Tailscale on, same tailnet). Still trying…";
+               L"reach it (Tailscale on, same tailnet). Still trying\u2026";
     case vw::WaitStatus::waiting_picture: return L"The host answered; the first picture is on its way.";
     default: return L"";
     }
@@ -3479,7 +3479,7 @@ static void onFilePullNotice(WPARAM kind) {
     if (gChipMode == ChipMode::Running) return;
     switch (static_cast<N>(kind)) {
     case N::MacPermission:
-        gChipNotice = L"Mac blocked file access — click Allow on the Mac and copy again";
+        gChipNotice = L"Mac blocked file access \u2014 click Allow on the Mac and copy again";
         logLine("file.pull_notice=mac_permission");
         break;
     case N::PullFailed:
