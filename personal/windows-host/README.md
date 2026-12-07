@@ -461,7 +461,10 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   even when the desktop keeps its name), the host lets input in only once
   the viewer names a frame the host sent it on that visit (one of the last
   256), on the control connection of the session's latest login; an id the
-  host did not send, or sent before the visit began, proves nothing
+  host did not send, or sent before the visit began, proves nothing. A
+  frame counts as sent only once every one of its packets went (in its own
+  send or a NACK repair); a frame or repair from an earlier visit is dropped
+  at send time, never sent
   (USAGE.md section 2a). Not input: it neither arms nor takes ownership. A
   host without cap 0x40 never gets it.
 - H2 development builds must be used in pairs: a host and a viewer from the
