@@ -73,21 +73,22 @@
 // it, so a UAC prompt, the lock screen and the sign-in screen are shown on
 // the viewer and driven from it, as at the machine itself.
 //   - Capture: the capture thread sets itself to the input desktop
-//     (OpenInputDesktop, SetThreadDesktop: followCaptureThread) before it opens
-//     DDA or GDI, and before each grab compares the input desktop's name
-//     with its own (threadLeft); on a change it ends, as on DDA's
-//     ACCESS_LOST, and the capture that opens again does so on the new
-//     desktop (host_main.cpp). The gate is still asked and still logs, but
-//     hands every frame of the input desktop out (handOut), each tagged
-//     with its visit of that desktop. Review of #106 r1 (item 3): no frame
-//     while the capture thread could not follow, or while the input
-//     desktop cannot be named; the capture is opened again.
+//     (OpenInputDesktop with kCaptureAccess, SetThreadDesktop:
+//     followCaptureThread) before it opens DDA or GDI, and before each
+//     grab compares the input desktop's name with its own (threadLeft);
+//     on a change it ends, as on DDA's ACCESS_LOST, and the capture that
+//     opens again does so on the new desktop (host_main.cpp). The gate is
+//     still asked and still logs, but hands every frame of the input
+//     desktop out (handOut), each tagged with its visit of that desktop.
+//     Review of #106 r1 (item 3): no frame while the capture thread could
+//     not follow, or while the input desktop cannot be named; the capture
+//     is opened again.
 //   - Input: before each SendInput, under the gate's lock as before, the
-//     calling thread sets itself to the input desktop if it is not on it
-//     yet. Review of #106 r1 (item 2): at each change of the input
-//     desktop, input is refused (gate_refused counts it; nothing is kept
-//     for later) until the viewer says it presented a frame of the new one
-//     (MRC1 FRAME_SHOWN, on the control connection the input comes on;
+//     calling thread sets itself to the input desktop (kInputAccess) if it
+//     is not on it yet. Review of #106 r1 (item 2): at each change of the
+//     input desktop, input is refused (gate_refused counts it; nothing is
+//     kept for later) until the viewer says it presented a frame of the new
+//     one (MRC1 FRAME_SHOWN, on the control connection the input comes on;
 //     LockGate::followInput), so that keys and clicks meant for one
 //     desktop never land on the next: an Enter typed as a UAC prompt comes
 //     up does not answer it. A viewer without FRAME_SHOWN drives the
@@ -242,16 +243,36 @@ inline std::string localTime(uint64_t ft) {
     return b;
 }
 
-// H7b r1 (review item 1): the access follow() opens the input desktop
-// with, and nothing more. The capture thread reads the screen there (DDA,
-// GDI, the cursor: DESKTOP_READOBJECTS); the input thread moves the pointer
-// and injects (SetCursorPos: DESKTOP_WRITEOBJECTS; SendInput:
-// DESKTOP_JOURNALPLAYBACK). Neither thread hooks, makes windows or menus,
-// lists the desktop's windows or switches desktops (SwitchDesktop is never
-// called: whichever desktop Windows shows is followed), so no
-// DESKTOP_HOOKCONTROL, CREATEWINDOW, CREATEMENU, ENUMERATE or
-// SWITCHDESKTOP, and no DF_ALLOWOTHERACCOUNTHOOK (no hooks at all).
-constexpr ACCESS_MASK kFollowAccess = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK;
+// H7b r1 (review item 1): the access the input thread's follow() opens
+// the input desktop with, and nothing more: the thread moves the pointer and
+// injects (SetCursorPos: DESKTOP_WRITEOBJECTS; SendInput:
+// DESKTOP_JOURNALPLAYBACK) and reads (DESKTOP_READOBJECTS). It does not
+// hook, make windows or menus, list the desktop's windows or switch
+// desktops (SwitchDesktop is never called: whichever desktop Windows shows
+// is followed), so no DESKTOP_HOOKCONTROL, CREATEWINDOW, CREATEMENU,
+// ENUMERATE or SWITCHDESKTOP, and no DF_ALLOWOTHERACCOUNTHOOK.
+constexpr ACCESS_MASK kInputAccess = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK;
+
+// H7b, PR #106 hand test: the capture thread's. With kInputAccess the
+// agent's DuplicateOutput failed with E_ACCESSDENIED on real hardware, on
+// the user's desktop as on the UAC prompt (the thread was on the input
+// desktop: its follow() had just succeeded), and the capture fell back to
+// GDI; with GENERIC_ALL (and DF_ALLOWOTHERACCOUNTHOOK, the access before
+// review r1) DDA opened on the UAC prompt on the same machine. GENERIC_ALL
+// is what Microsoft's Desktop Duplication sample opens the input desktop
+// with for the thread that calls DuplicateOutput. A CI runner (a software
+// adapter) duplicates with every mask tried, as the user and as SYSTEM, so
+// no narrower mask can be shown to work on a real adapter there
+// (desktop_access_test.cpp). Safe: the handle only goes to
+// SetThreadDesktop (not inheritable, never duplicated, closed when the
+// thread leaves the desktop), and the capture thread only reads the screen
+// and the cursor: it does not hook, make windows, inject, switch desktops
+// or change the desktop's security. The agent runs as LocalSystem, which
+// the desktops' DACLs already grant full access (MAXIMUM_ALLOWED gives
+// SYSTEM the same mask), so this limits the handle, not the process: no
+// right is added. Still no DF_ALLOWOTHERACCOUNTHOOK, which would let other
+// accounts' processes hook into the agent.
+constexpr ACCESS_MASK kCaptureAccess = GENERIC_ALL;
 
 // H7b r1 (review item 3): desktop handles a CloseDesktop failed on (one
 // still in use: a thread that could not go back to the desktop it started
@@ -313,6 +334,7 @@ struct ThreadDesktop {
     HDESK original = nullptr;  // the thread's desktop before the first move (the system's: never closed)
     HDESK opened = nullptr;    // the desktop the thread is on, opened by follow()
     std::wstring name;         // its name
+    ACCESS_MASK access = 0;    // the access `opened` was asked with
     FollowLogged logged;       // an input thread's desktop.follow lines
     DWORD closeErr = 0;        // a close that failed in the last follow() (the handle is kept)
 
@@ -321,15 +343,16 @@ struct ThreadDesktop {
     ThreadDesktop& operator=(const ThreadDesktop&) = delete;
     ~ThreadDesktop();
 
-    // Puts this thread on the input desktop. `want`: the name it must have
+    // Puts this thread on the input desktop, opened with `mask`
+    // (kCaptureAccess or kInputAccess). `want`: the name it must have
     // ("" takes whichever it is). True: the thread is on it; false: `err`
     // says why (ERROR_INVALID_STATE: the input desktop is another one now).
-    bool follow(const std::wstring& want, DWORD& err) {
+    bool follow(const std::wstring& want, DWORD& err, ACCESS_MASK mask) {
         err = 0;
         closeErr = 0;
-        if (opened && !want.empty() && name == want) return true;
+        if (opened && access == mask && !want.empty() && name == want) return true;
         closeStaleDesktops();
-        HDESK d = OpenInputDesktop(0, FALSE, kFollowAccess);
+        HDESK d = OpenInputDesktop(0, FALSE, mask);
         if (!d) {
             err = GetLastError();
             return false;
@@ -340,7 +363,7 @@ struct ThreadDesktop {
             err = got.empty() ? ERROR_INVALID_NAME : ERROR_INVALID_STATE;
             return false;
         }
-        if (opened && got == name) {  // on it already ("" asked again)
+        if (opened && access == mask && got == name) {  // on it already ("" asked again)
             closeOrKeep(d, closeErr);
             return true;
         }
@@ -353,6 +376,7 @@ struct ThreadDesktop {
         // The thread is on `d` now; the desktop it left can be closed.
         if (opened) closeOrKeep(opened, closeErr);
         opened = d;
+        access = mask;
         name = std::move(got);
         return true;
     }
@@ -671,7 +695,7 @@ inline bool followCaptureThread(std::string* why = nullptr) {
     State& s = state();
     ThreadDesktop& t = threadDesktop();
     DWORD err = 0;
-    const bool ok = t.follow(std::wstring(), err);
+    const bool ok = t.follow(std::wstring(), err, kCaptureAccess);
     const std::wstring name = ok ? t.name : inputDesktopName();
     // Named again for the gate: if it moved since follow(), threadLeft()
     // sees that before the first grab.
@@ -836,7 +860,7 @@ bool inject(Send&& send) {
             if (in != service::FollowInput::on) return false;
             ThreadDesktop& t = threadDesktop();
             DWORD err = 0;
-            const bool ok = t.follow(name, err);
+            const bool ok = t.follow(name, err, kInputAccess);
             logFollowLocked(s, t.logged, "input", name, ok, err);
             logCloseLocked(s, t, "input");
             return ok;

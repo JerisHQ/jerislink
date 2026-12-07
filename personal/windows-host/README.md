@@ -1025,7 +1025,13 @@ Limits in H5:
   WinSta0\Default only in H7a. H7b: the agent's capture and input threads
   follow the input desktop (OpenInputDesktop, SetThreadDesktop) onto the
   UAC prompt, the lock screen and the sign-in screen (desktop_gate_win.hpp,
-  follow mode; SecureDesktop "pause" keeps the H7a gate).
+  follow mode; SecureDesktop "pause" keeps the H7a gate). The capture
+  thread opens it with GENERIC_ALL, as Microsoft's Desktop Duplication
+  sample does (with less, DuplicateOutput was refused on a real adapter
+  and the capture fell back to GDI); the input thread with only
+  DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS and DESKTOP_JOURNALPLAYBACK;
+  neither with DF_ALLOWOTHERACCOUNTHOOK. JerisLinkHostDesktopTest checks
+  both, as the user and (CI) as SYSTEM on the lock screen.
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for
@@ -1121,8 +1127,10 @@ owner window is checked without touching the clipboard. `--clipboard`
 checks the real clipboard and puts the text back; CI runs it on the
 runner's own clipboard: the host's window owns its writes, a write's
 sequence number read before `CloseClipboard` is the clipboard's number
-after it, and an undo takes back only the host's own unchanged write,
-with the text read in that write's own `OpenClipboard`. By hand:
+after it (a text write sets `CF_LOCALE`, `CF_TEXT` and `CF_OEMTEXT`
+itself, so the close adds none), and an undo takes back only the
+host's own unchanged write, with the text read in that write's own
+`OpenClipboard`. By hand:
 `--reveal` lands three sends and lists the shell's windows: one the host's
 own way (opened and revealed only when the desktop shell is fit, else
 both skipped and no window), one told another process than the shell

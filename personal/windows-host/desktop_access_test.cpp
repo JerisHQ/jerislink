@@ -8,9 +8,11 @@
 //    SetThreadDesktop and DuplicateOutput work on a fresh thread moved to
 //    the input desktop with it, and the access the handle was granted
 //    (NtQueryObject), for the record;
-//  - checks the capture thread's own path (desktop_gate_win.hpp,
-//    ThreadDesktop::follow): DuplicateOutput has to work on the desktop it
-//    moved to.
+//  - checks the agent's own paths (desktop_gate_win.hpp,
+//    ThreadDesktop::follow): the capture thread's, opened with
+//    kCaptureAccess, where DuplicateOutput has to work on the desktop it
+//    moved to, and the input thread's, opened with kInputAccess, which has
+//    to move there (its duplicate is printed only: input does not capture).
 // One duplication is opened and released per row, nothing is captured, no
 // input is sent.
 //
@@ -294,23 +296,42 @@ int runProbe(const char* who) {
     };
     for (const Row& r : rows) printRow(r.name, probe(r));
 
-    // The capture thread's own path: follow() (follow mode's capture
-    // thread, desktop_gate_win.hpp), then DDA on the desktop it moved to.
-    DWORD err = 0;
-    bool followed = false;
-    std::wstring name;
-    Dda viaFollow;
-    std::thread([&] {
-        jlh::desktopgate::ThreadDesktop& t = jlh::desktopgate::threadDesktop();
-        followed = t.follow(std::wstring(), err);
-        name = t.name;
-        if (followed) viaFollow = tryDuplicate();
-    }).join();
-    std::printf("  %-38s follow=%s err=%lu desktop=%s duplicate=0x%08lx%s\n", "capture thread (follow)",
-                followed ? "ok" : "fail", static_cast<unsigned long>(err), jlh::desktopgate::ascii(name).c_str(),
-                static_cast<unsigned long>(viaFollow.duplicate), SUCCEEDED(viaFollow.duplicate) ? " ok" : "");
-    CHECK(followed);
-    CHECK(SUCCEEDED(viaFollow.duplicate));
+    // The agent's own paths (desktop_gate_win.hpp, ThreadDesktop::follow),
+    // each on a fresh thread: the capture thread's (kCaptureAccess), which
+    // has to open DDA on the desktop it moved to, and the input thread's
+    // (kInputAccess), which only has to move there (its duplicate is
+    // printed for the record).
+    struct Path {
+        const char* name;
+        ACCESS_MASK mask;
+        bool needsDda;
+    };
+    const Path paths[] = {
+        {"capture thread (follow)", jlh::desktopgate::kCaptureAccess, true},
+        {"input thread (follow)", jlh::desktopgate::kInputAccess, false},
+    };
+    for (const Path& p : paths) {
+        DWORD err = 0;
+        bool followed = false;
+        ACCESS_MASK granted = 0;
+        std::wstring name;
+        Dda viaFollow;
+        std::thread([&] {
+            jlh::desktopgate::ThreadDesktop& t = jlh::desktopgate::threadDesktop();
+            followed = t.follow(std::wstring(), err, p.mask);
+            name = t.name;
+            if (followed) {
+                granted = grantedAccess(t.opened);
+                viaFollow = tryDuplicate();
+            }
+        }).join();
+        std::printf("  %-38s follow=%s err=%lu granted=0x%08lx desktop=%s duplicate=0x%08lx%s\n", p.name,
+                    followed ? "ok" : "fail", static_cast<unsigned long>(err), static_cast<unsigned long>(granted),
+                    jlh::desktopgate::ascii(name).c_str(), static_cast<unsigned long>(viaFollow.duplicate),
+                    SUCCEEDED(viaFollow.duplicate) ? " ok" : "");
+        CHECK(followed);
+        if (p.needsDda) CHECK(SUCCEEDED(viaFollow.duplicate));
+    }
 
     if (g_failed) {
         std::printf("JerisLinkHostDesktopTest (%s): %d of %d checks FAILED\n", who, g_failed, g_checks);
