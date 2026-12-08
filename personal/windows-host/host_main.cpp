@@ -3570,6 +3570,8 @@ void videoLoop(State& st) {
             // the gate off; desktop_gate_win.hpp). Read here, before logf,
             // as it takes the gate's lock.
             const std::string gateRecord = jlh::desktopgate::recordText();
+            // PR #106 hand test: the key trace, "on" or "off" (key_trace.hpp).
+            const char* keyTrace = st.input.pollKeyTrace();
             logf("stats size=%dx%d source=%dx%d capture_fps=%.1f sent_fps=%.1f mbps=%.2f keyframes=%llu "
                  "keyframe_requests=%llu enc_ms_avg=%.1f packets=%llu send_fail=%llu send_fail_total=%llu "
                  "send_err=%d control_conns=%d pings=%llu input=%llu input_fail=%llu input_ignored=%llu input_up_held=%llu "
@@ -3584,7 +3586,7 @@ void videoLoop(State& st) {
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
                  "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu "
-                 "key_hkl=0x%llx agent_hkl=0x%llx key_layout_differs=%u%s",
+                 "key_hkl=0x%llx agent_hkl=0x%llx key_layout_differs=%u key_trace=%s%s",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -3620,7 +3622,7 @@ void videoLoop(State& st) {
                  nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
                  (unsigned long long)jlh::desktopgate::framesOut(), (unsigned long long)st.input.keysIn(),
                  (unsigned long long)st.input.keysFailed(), (unsigned long long)st.input.keyLayout(),
-                 (unsigned long long)st.input.agentLayout(), unsigned(st.input.layoutDiffers()), gateRecord.c_str());
+                 (unsigned long long)st.input.agentLayout(), unsigned(st.input.layoutDiffers()), keyTrace, gateRecord.c_str());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
@@ -3828,6 +3830,17 @@ int main(int argc, char** argv) {
     st.opt = o;
     st.bitrateMbps = o.bitrateMbps;
     const auto logLine = [](const std::string& s) { logf("%s", s.c_str()); };
+    // PR #106 hand test: the key trace (key_trace.hpp). An administrator
+    // arms it with a value KeyTraceArm (any type) under the host's own
+    // registry key, which only administrators and SYSTEM may change; the
+    // host deletes the value as it arms, so one arm is one trace.
+    st.input.setKeyTrace(
+        [loc] {
+            jlh::config::Key k;
+            if (k.open(loc.hive, loc.path, KEY_SET_VALUE) != ERROR_SUCCESS) return false;
+            return RegDeleteValueW(k.get(), L"KeyTraceArm") == ERROR_SUCCESS;
+        },
+        logLine);
     const auto monoSeconds = [] {
         return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
     };

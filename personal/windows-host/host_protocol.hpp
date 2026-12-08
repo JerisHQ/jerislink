@@ -574,7 +574,7 @@ constexpr uint16_t Left = 0x25, Up = 0x26, Right = 0x27, Down = 0x28, Insert = 0
 constexpr uint16_t LWin = 0x5B, RWin = 0x5C, Numpad0 = 0x60, Numpad9 = 0x69;
 constexpr uint16_t Multiply = 0x6A, Add = 0x6B, Subtract = 0x6D, Decimal = 0x6E, Divide = 0x6F;
 constexpr uint16_t F1 = 0x70, F12 = 0x7B;
-constexpr uint16_t LShift = 0xA0, LControl = 0xA2, RControl = 0xA3, LMenu = 0xA4, RMenu = 0xA5;
+constexpr uint16_t LShift = 0xA0, RShift = 0xA1, LControl = 0xA2, RControl = 0xA3, LMenu = 0xA4, RMenu = 0xA5;
 constexpr uint16_t Oem1 = 0xBA, OemPlus = 0xBB, OemComma = 0xBC, OemMinus = 0xBD, OemPeriod = 0xBE;
 constexpr uint16_t Oem2 = 0xBF, Oem3 = 0xC0, Oem4 = 0xDB, Oem5 = 0xDC, Oem6 = 0xDD, Oem7 = 0xDE;
 }  // namespace vk
@@ -626,11 +626,13 @@ constexpr uint32_t Extended = 0x0001, KeyUp = 0x0002, ScanCode = 0x0008;
 // (`scan`, from the keyboard layout of the window that gets the key; 0 when
 // that layout has none) goes in wScan with it, never instead of it: no
 // KEYEVENTF_SCANCODE. With KEYEVENTF_SCANCODE alone Windows works the VK out
-// again from the scan code, and the key that lands is then up to whatever
-// layout and input state the receiving desktop has at that moment, not the
-// key the viewer sent. A hand test on the sign-in screen typed Shift+'='
-// ('+') and got '-' there, in two runs; '=' and '_' on the same two keys
-// were right. With the VK in wVk nothing has to be worked out again.
+// again from the scan code, so the key that lands would be up to the layout
+// the receiving desktop has at that moment; with the VK in wVk nothing has
+// to be worked out again.
+// PR #106 hand test: this did not change what the sign-in screen showed for
+// Shift+'=' ('+' came out '-' with KEYEVENTF_SCANCODE alone and with the VK
+// in, both layouts the same). Where that key turns is not known yet;
+// key_trace.hpp records what leaves this host for it.
 struct KeyInject {
     uint16_t vk = 0;
     uint16_t scan = 0;

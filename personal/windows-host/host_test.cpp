@@ -26,6 +26,7 @@
 #include "host_netq.hpp"      // H6: NACK cache, retransmit budget, ABR, test link
 #include "host_auth.hpp"      // H6: kTagBytes, the tag each MR02 datagram carries
 #include "host_service.hpp"   // H7a: the service's restart policy, option refusal, quoting, exe path trust
+#include "key_trace.hpp"      // PR #106 hand test: the key trace
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -41,6 +42,7 @@
 #include <mfapi.h>
 #include <objbase.h>
 #include <shellapi.h>  // H7a: CommandLineToArgvW
+#include "input_kind_win.hpp"  // review of e7647b3: a key's INPUT and the kind the gate logs
 #endif
 #include "keep_display.hpp"  // H7b: --keep-display
 
@@ -7837,6 +7839,244 @@ static void testServiceParentFolders() {
         CHECK(installFolders(p).empty());
 }
 
+// PR #106 hand test: the key trace (key_trace.hpp). Off until armed; once
+// armed, at most kMaxKeys lines or kMaxMs; a letter, digit, space or other
+// key shows its class only, punctuation and modifiers their VK, scan code
+// and flags (what tells Shift+'=' from '-').
+static void testKeyTrace() {
+    using jlh::KeyClass;
+    using jlh::KeyTrace;
+    namespace vk = jlh::vk;
+    CHECK(jlh::keyClass('A') == KeyClass::letter && jlh::keyClass('Z') == KeyClass::letter);
+    CHECK(jlh::keyClass('0') == KeyClass::digit && jlh::keyClass('9') == KeyClass::digit);
+    CHECK(jlh::keyClass(vk::Numpad0) == KeyClass::digit && jlh::keyClass(vk::Numpad9) == KeyClass::digit);
+    CHECK(jlh::keyClass(vk::Space) == KeyClass::space);
+    for (uint16_t v : {vk::Oem1, vk::OemPlus, vk::OemComma, vk::OemMinus, vk::OemPeriod, vk::Oem2, vk::Oem3, vk::Oem4,
+                       vk::Oem5, vk::Oem6, vk::Oem7, vk::Multiply, vk::Add, vk::Subtract, vk::Decimal, vk::Divide})
+        CHECK(jlh::keyClass(v) == KeyClass::punct);
+    for (uint16_t v : {vk::LShift, vk::RShift, vk::LControl, vk::RControl, vk::LMenu, vk::RMenu, vk::LWin, vk::RWin,
+                       vk::Capital})
+        CHECK(jlh::keyClass(v) == KeyClass::modifier);
+    for (uint16_t v : {vk::Return, vk::Back, vk::Tab, vk::Escape, vk::Left, vk::Delete, vk::F1, vk::F12})
+        CHECK(jlh::keyClass(v) == KeyClass::other);
+
+    // Every key this host presses: only punctuation and modifiers carry the key.
+    for (uint32_t s = 1; s < 0x10000; ++s) {
+        const uint16_t v = jlh::semanticToVk(uint16_t(s));
+        if (!v) continue;
+        const KeyClass c = jlh::keyClass(v);
+        const bool shows = c == KeyClass::punct || c == KeyClass::modifier;
+        CHECK(jlh::keyTraceShowsKey(c) == shows);
+        KeyTrace one;
+        one.arm(0);
+        KeyTrace::Event e;
+        e.vk = v;
+        e.scan = 0x1E;
+        e.down = true;
+        e.sent = true;
+        const std::string line = one.record(e, 1);
+        CHECK(!line.empty());
+        CHECK((line.find(" vk=") != std::string::npos) == shows);
+        CHECK((line.find(" scan=") != std::string::npos) == shows);
+        CHECK((line.find(" flags=") != std::string::npos) == shows);
+        CHECK(line.find(std::string(" cls=") + char(c)) != std::string::npos);
+    }
+
+    // Off: nothing, and nothing to end.
+    KeyTrace t;
+    KeyTrace::Event bb;
+    bb.vk = vk::OemPlus;
+    bb.scan = 0x0D;
+    bb.down = true;
+    bb.lshift = true;
+    bb.hkl = 0x4040404;
+    bb.sent = true;
+    CHECK(t.record(bb, 10).empty());
+    CHECK(t.expire(10).empty());
+    CHECK(std::string(t.state(10)) == "off");
+    CHECK(!t.live(10));
+
+    CHECK(t.arm(1000) == "key_trace.armed max_keys=64 max_ms=90000");
+    CHECK(std::string(t.state(1000)) == "on");
+    KeyTrace::Event a;
+    a.vk = 'A';
+    a.scan = 0x1E;
+    a.down = true;
+    a.hkl = 0x4040404;
+    a.sent = true;
+    CHECK(t.record(a, 1005) == "key_trace n=1 ms=5 down cls=L shift=- hkl=0x4040404 sent=1");
+    CHECK(t.record(bb, 1006) == "key_trace n=2 ms=6 down cls=P vk=0xbb scan=0x0d flags=0x0 shift=L hkl=0x4040404 sent=1");
+    KeyTrace::Event up;
+    up.vk = vk::LShift;
+    up.scan = 0x2A;
+    up.flags = jlh::keyflag::KeyUp;
+    up.down = false;
+    up.lshift = true;
+    up.rshift = true;
+    up.hkl = 0x4040404;
+    up.sent = true;
+    CHECK(t.record(up, 1007) == "key_trace n=3 ms=7 up cls=M vk=0xa0 scan=0x2a flags=0x2 shift=LR hkl=0x4040404 sent=1");
+    KeyTrace::Event refused;
+    refused.vk = '7';
+    refused.down = true;
+    refused.rshift = true;
+    CHECK(t.record(refused, 1008) == "key_trace n=4 ms=8 down cls=D shift=R hkl=0x0 sent=0");
+    CHECK(t.expire(1008).empty());
+
+    // Used up after kMaxKeys keys: the 65th is not written, the end is said once.
+    for (uint32_t i = 5; i <= KeyTrace::kMaxKeys; ++i) CHECK(!t.record(a, 1010).empty());
+    CHECK(std::string(t.state(1010)) == "off");
+    CHECK(t.record(a, 1011).empty());
+    CHECK(t.expire(1011) == "key_trace.off reason=keys n=64");
+    CHECK(t.expire(1012).empty());
+    CHECK(t.record(bb, 1013).empty());
+
+    // Armed again: counts from 1; ends by time, with or without keys.
+    CHECK(t.arm(200000) == "key_trace.armed max_keys=64 max_ms=90000");
+    CHECK(t.record(a, 200001) == "key_trace n=1 ms=1 down cls=L shift=- hkl=0x4040404 sent=1");
+    CHECK(!t.record(a, 200000 + KeyTrace::kMaxMs - 1).empty());
+    CHECK(t.record(a, 200000 + KeyTrace::kMaxMs).empty());
+    CHECK(std::string(t.state(200000 + KeyTrace::kMaxMs)) == "off");
+    CHECK(t.expire(200000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=2");
+    CHECK(t.arm(400000) == "key_trace.armed max_keys=64 max_ms=90000");
+    CHECK(t.expire(400000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=0");
+
+    // D0 set 2 ('!@#$%^&*()_+-=') through the viewer's keymap: 52 keys fit
+    // in one trace; the shifted digits show as digits, '+' as Shift then 0xBB.
+    {
+        namespace km = jl::keymap;
+        km::Translator tr;
+        tr.setPassthrough(true);
+        km::Held held;
+        std::vector<std::string> lines;
+        KeyTrace d0;
+        d0.arm(0);
+        bool shift = false;
+        uint64_t ms = 0;
+        auto viewerKey = [&](uint32_t v, bool down) {
+            if (v == km::vk::Shift) held.shift = down;
+            const km::Output out = down ? tr.keyDown(v, false, held) : tr.keyUp(v, held);
+            CHECK(out.handled && out.events.size() == 1);
+            for (const km::KeyEvent& ev : out.events) {
+                const uint16_t hv = jlh::semanticToVk(uint16_t(ev.semantic));
+                KeyTrace::Event e;
+                e.vk = hv;
+                e.down = ev.down;
+                e.flags = ev.down ? 0 : jlh::keyflag::KeyUp;
+                e.lshift = shift;  // as right before the key, as GetAsyncKeyState gives it
+                e.sent = true;
+                lines.push_back(d0.record(e, ++ms));
+                if (hv == vk::LShift) shift = ev.down;
+            }
+        };
+        for (const char* c = "!@#$%^&*()_+-="; *c; ++c) {
+            const char* digits = ")!@#$%^&*(";
+            const char* p = std::strchr(digits, *c);
+            uint32_t v = 0;
+            bool sh = true;
+            if (p) v = uint32_t('0' + (p - digits));
+            else if (*c == '_') v = km::vk::OemMinus;
+            else if (*c == '+') v = km::vk::OemPlus;
+            else if (*c == '-') { v = km::vk::OemMinus; sh = false; }
+            else if (*c == '=') { v = km::vk::OemPlus; sh = false; }
+            CHECK(v != 0);
+            if (sh) viewerKey(km::vk::Shift, true);
+            viewerKey(v, true);
+            viewerKey(v, false);
+            if (sh) viewerKey(km::vk::Shift, false);
+        }
+        CHECK(lines.size() == 52);
+        for (const std::string& l : lines) CHECK(!l.empty());
+        if (lines.size() == 52) {
+            // '+', after '_' (keys 41 to 44): keys 45 to 48.
+            CHECK(lines[44] == "key_trace n=45 ms=45 down cls=M vk=0xa0 scan=0x00 flags=0x0 shift=- hkl=0x0 sent=1");
+            CHECK(lines[45] == "key_trace n=46 ms=46 down cls=P vk=0xbb scan=0x00 flags=0x0 shift=L hkl=0x0 sent=1");
+            CHECK(lines[46] == "key_trace n=47 ms=47 up cls=P vk=0xbb scan=0x00 flags=0x2 shift=L hkl=0x0 sent=1");
+            CHECK(lines[47] == "key_trace n=48 ms=48 up cls=M vk=0xa0 scan=0x00 flags=0x2 shift=L hkl=0x0 sent=1");
+            CHECK(lines[1] == "key_trace n=2 ms=2 down cls=D shift=L hkl=0x0 sent=1");
+        }
+        CHECK(std::string(d0.state(ms)) == "on");
+    }
+}
+
+#ifdef _WIN32
+// Review of e7647b3 (item 1): the kind the desktop gate logs for a batch is
+// read before prepare, so a key's INPUT carries its up flag from the start
+// (input_kind_win.hpp, keyInput). A key up, a move and a button up are not
+// presses; a key down and a button down are.
+static void testSentInputKind() {
+    using jlh::service::SentInput;
+    for (uint32_t s = 1; s < 0x10000; ++s) {
+        const uint16_t v = jlh::semanticToVk(uint16_t(s));
+        if (!v) continue;
+        for (bool down : {true, false}) {
+            INPUT in = jlh::keyInput(v, down);
+            CHECK(in.type == INPUT_KEYBOARD && in.ki.wVk == v && in.ki.wScan == 0);
+            CHECK(bool(in.ki.dwFlags & KEYEVENTF_KEYUP) == !down);
+            CHECK(bool(in.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == jlh::isExtendedVk(v));
+            CHECK(!(in.ki.dwFlags & KEYEVENTF_SCANCODE));
+            CHECK(jlh::sentInputKind(&in, 1) == (down ? SentInput::key : SentInput::other));
+        }
+    }
+    // The INPUT as it used to start (no flags) reads as a press: what the
+    // review found.
+    INPUT blank{};
+    blank.type = INPUT_KEYBOARD;
+    CHECK(jlh::sentInputKind(&blank, 1) == SentInput::key);
+
+    // The Task Manager chord: its three downs are presses, its three ups not.
+    {
+        jlh::HeldInput held;
+        std::vector<SentInput> kinds;
+        const bool chord = jlh::taskManagerChord(held, [&](uint16_t v, bool down) {
+            const INPUT in = jlh::keyInput(v, down);
+            kinds.push_back(jlh::sentInputKind(&in, 1));
+            return true;
+        });
+        CHECK(chord);
+        CHECK(kinds.size() == 6);
+        for (size_t i = 0; i < kinds.size(); ++i) CHECK(kinds[i] == (i < 3 ? SentInput::key : SentInput::other));
+    }
+
+    // Mouse: a button down is a press, a button up, a move or a wheel turn not.
+    auto mouse = [](DWORD f) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = f;
+        return in;
+    };
+    for (DWORD f : {DWORD(MOUSEEVENTF_LEFTDOWN), DWORD(MOUSEEVENTF_RIGHTDOWN), DWORD(MOUSEEVENTF_MIDDLEDOWN)}) {
+        const INPUT in = mouse(f);
+        CHECK(jlh::sentInputKind(&in, 1) == SentInput::button);
+    }
+    for (DWORD f : {DWORD(MOUSEEVENTF_LEFTUP), DWORD(MOUSEEVENTF_RIGHTUP), DWORD(MOUSEEVENTF_MIDDLEUP),
+                    DWORD(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE), DWORD(MOUSEEVENTF_WHEEL), DWORD(MOUSEEVENTF_HWHEEL)}) {
+        const INPUT in = mouse(f);
+        CHECK(jlh::sentInputKind(&in, 1) == SentInput::other);
+    }
+    {
+        INPUT two[2] = {jlh::keyInput('A', false), jlh::keyInput('A', true)};
+        CHECK(jlh::sentInputKind(two, 2) == SentInput::key);
+        INPUT mixed[2] = {jlh::keyInput('A', true), mouse(MOUSEEVENTF_LEFTDOWN)};
+        CHECK(jlh::sentInputKind(mixed, 2) == SentInput::button);
+        CHECK(jlh::sentInputKind(nullptr, 0) == SentInput::other);
+    }
+
+    // Into the secure desktop's log: a key up there writes no line, so no
+    // "desktop.input sent=key" for a release (host_service.hpp).
+    {
+        jlh::service::SecureInputLog secure;
+        const INPUT shiftUp = jlh::keyInput(jlh::vk::LShift, false);
+        CHECK(secure.sent(L"Winlogon", 1, jlh::sentInputKind(&shiftUp, 1), 0).empty());
+        const INPUT plusUp = jlh::keyInput(jlh::vk::OemPlus, false);
+        CHECK(secure.sent(L"Winlogon", 1, jlh::sentInputKind(&plusUp, 1), 10).empty());
+        const INPUT plusDown = jlh::keyInput(jlh::vk::OemPlus, true);
+        CHECK(secure.sent(L"Winlogon", 1, jlh::sentInputKind(&plusDown, 1), 20) ==
+              "desktop.input sent=key desktop=Winlogon visit=1");
+    }
+}
+#endif
+
 int main() {
     testPacketizeRoundTrip();
     testCaptureTimePackets();
@@ -7854,6 +8094,10 @@ int main() {
     testDecodeInput();
     testKeysAgainstViewer();
     testTypedSymbolsAsVk();
+    testKeyTrace();
+#ifdef _WIN32
+    testSentInputKind();
+#endif
     testHostInfoOnlyWhenAsked();
     testHeldInput();
     testTaskManagerRelease();

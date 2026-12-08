@@ -1,6 +1,7 @@
 #include "input_win.hpp"
 
 #include "desktop_gate_win.hpp"
+#include "input_kind_win.hpp"
 
 #include <windows.h>
 
@@ -16,7 +17,7 @@ static_assert(vk::Back == VK_BACK && vk::Tab == VK_TAB && vk::Return == VK_RETUR
 static_assert(vk::LWin == VK_LWIN && vk::RWin == VK_RWIN && vk::Numpad0 == VK_NUMPAD0 && vk::Numpad9 == VK_NUMPAD9 &&
                   vk::Multiply == VK_MULTIPLY && vk::Add == VK_ADD && vk::Subtract == VK_SUBTRACT &&
                   vk::Decimal == VK_DECIMAL && vk::Divide == VK_DIVIDE && vk::F1 == VK_F1 && vk::F12 == VK_F12 &&
-                  vk::LShift == VK_LSHIFT && vk::LControl == VK_LCONTROL && vk::RControl == VK_RCONTROL &&
+                  vk::LShift == VK_LSHIFT && vk::RShift == VK_RSHIFT && vk::LControl == VK_LCONTROL && vk::RControl == VK_RCONTROL &&
                   vk::LMenu == VK_LMENU && vk::RMenu == VK_RMENU,
               "host_protocol.hpp VK constants");
 static_assert(vk::Oem1 == VK_OEM_1 && vk::OemPlus == VK_OEM_PLUS && vk::OemComma == VK_OEM_COMMA &&
@@ -48,16 +49,10 @@ bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError, Prepar
     // SendInput does not come back to this process while the lock is held.
     // PR #106 hand test: in follow mode the gate logs a press (a mouse
     // button down, a key down) that went to a secure desktop; it is told
-    // which of the two, never the button or the key.
-    service::SentInput kind = service::SentInput::other;
-    for (UINT i = 0; i < n; ++i) {
-        if (in[i].type == INPUT_MOUSE &&
-            (in[i].mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN)))
-            kind = service::SentInput::button;
-        else if (in[i].type == INPUT_KEYBOARD && !(in[i].ki.dwFlags & KEYEVENTF_KEYUP) &&
-                 kind == service::SentInput::other)
-            kind = service::SentInput::key;
-    }
+    // which of the two, never the button or the key. The kind is read here,
+    // before prepare: a key comes in with its VK and up flag already set
+    // (input_kind_win.hpp, keyInput).
+    const service::SentInput kind = sentInputKind(in, n);
     bool sent = false;
     DWORD err = 0;
     if (desktopgate::inject(
@@ -214,29 +209,79 @@ bool InputInjector::button(uint8_t b, bool down, HeldInput::Owner owner, HeldInp
 // (host_protocol.hpp, keyInject). This thread's own layout is not that one
 // on a secure desktop: the agent runs as SYSTEM, the sign-in screen has the
 // layout of whoever signs in.
+// The key trace (key_trace.hpp), when an administrator armed it, gets the
+// key as it went out, and the Shift keys' state on the input desktop right
+// before it.
 bool InputInjector::sendKeyVk(uint16_t v, bool down) {
-    INPUT in{};
-    in.type = INPUT_KEYBOARD;
-    return sendInputs(&in, 1, lastError_, [this, v, down](INPUT* p, UINT) {
+    const uint64_t now = GetTickCount64();
+    armKeyTrace(now);
+    const bool traced = traceLog_ && trace_.live(now);
+    INPUT in = keyInput(v, down);
+    KeyTrace::Event t;
+    t.vk = v;
+    t.down = down;
+    t.flags = in.ki.dwFlags;
+    const bool ok = sendInputs(&in, 1, lastError_, [this, v, down, traced, &t](INPUT* p, UINT) {
         const HKL target = keyTargetLayout();
         noteKeyLayout(target);
         const KeyInject k = keyInject(v, down, uint16_t(MapVirtualKeyExW(v, MAPVK_VK_TO_VSC, target)));
         p->ki.wVk = k.vk;
         p->ki.wScan = k.scan;
         p->ki.dwFlags = k.flags;
+        if (!traced) return;
+        t.scan = k.scan;
+        t.flags = k.flags;
+        t.hkl = hklValue(target);
+        t.lshift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+        t.rshift = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
     });
+    if (traced) {
+        t.sent = ok;
+        const uint64_t at = GetTickCount64();
+        const std::string line = trace_.record(t, at);
+        if (!line.empty()) traceLog_(line);
+        const std::string off = trace_.expire(at);
+        if (!off.empty()) traceLog_(off);
+    }
+    return ok;
+}
+
+void InputInjector::setKeyTrace(std::function<bool()> takeArm, std::function<void(const std::string&)> log) {
+    takeTraceArm_ = std::move(takeArm);
+    traceLog_ = std::move(log);
+}
+
+// At most once a second, from whichever thread comes first (a key going
+// out, the stats line); takeArm removes the arm, so only one of them gets it.
+void InputInjector::armKeyTrace(uint64_t nowMs) {
+    if (!takeTraceArm_ || !traceLog_) return;
+    uint64_t last = traceAskedMs_.load();
+    if (last && nowMs - last < 1000) return;
+    if (!traceAskedMs_.compare_exchange_strong(last, nowMs)) return;
+    if (takeTraceArm_()) traceLog_(trace_.arm(nowMs));
+}
+
+const char* InputInjector::pollKeyTrace() {
+    const uint64_t now = GetTickCount64();
+    armKeyTrace(now);
+    if (traceLog_) {
+        const std::string off = trace_.expire(now);
+        if (!off.empty()) traceLog_(off);
+    }
+    return trace_.state(now);
 }
 
 // Only layouts go in the log (the stats line), never a key: the layout the
 // keys went to, this thread's, and how many of the keys this host presses
 // have another scan code in the one than in the other (worked out over the
-// whole set when either layout changes, not over what was typed).
+// whole set when either layout changes, not over what was typed; 0 with
+// no look when the two are the same layout).
 void InputInjector::noteKeyLayout(void* layout) {
     const HKL target = static_cast<HKL>(layout);
     const HKL agent = GetKeyboardLayout(0);
     if (keyHkl_.load() == hklValue(target) && agentHkl_.load() == hklValue(agent)) return;
     uint32_t differs = 0;
-    for (uint32_t s = 1; s < 256; ++s) {
+    for (uint32_t s = 1; target != agent && s < 256; ++s) {
         const uint16_t v = semanticToVk(uint16_t(s));
         if (!v) continue;
         if (MapVirtualKeyW(v, MAPVK_VK_TO_VSC) != MapVirtualKeyExW(v, MAPVK_VK_TO_VSC, target)) ++differs;
