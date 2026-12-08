@@ -445,7 +445,11 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   not ask and gets the 10-byte ACK alone: nothing stays unread on its
   socket, so its read-only view still sees the host close the connection.
 - Keys (MRC1 0x10): the wire semantic is the Windows VK (modifiers 1-4 are
-  left Ctrl, Alt, Win, Shift), sent with SendInput as scan codes.
+  left Ctrl, Alt, Win, Shift), sent with SendInput by VK, with the scan
+  code the receiving window's keyboard layout has for it (no
+  KEYEVENTF_SCANCODE). The `stats` line shows that layout (`key_hkl`), the
+  agent's own (`agent_hkl`) and how many keys have another scan code in
+  the one than in the other (`key_layout_differs`); never a key.
 - Pointer: MRC1 0x20-0x25 and MRM1 0x24 (newest seq only), mapped from the
   picture onto the captured monitor in virtual-desktop coordinates; wheel
   and horizontal wheel as sent; left, right, middle buttons.

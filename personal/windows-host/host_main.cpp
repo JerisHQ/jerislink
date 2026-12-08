@@ -3583,7 +3583,8 @@ void videoLoop(State& st) {
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
-                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu%s",
+                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu "
+                 "key_hkl=0x%llx agent_hkl=0x%llx key_layout_differs=%u%s",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -3618,7 +3619,8 @@ void videoLoop(State& st) {
                  (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
                  nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
                  (unsigned long long)jlh::desktopgate::framesOut(), (unsigned long long)st.input.keysIn(),
-                 (unsigned long long)st.input.keysFailed(), gateRecord.c_str());
+                 (unsigned long long)st.input.keysFailed(), (unsigned long long)st.input.keyLayout(),
+                 (unsigned long long)st.input.agentLayout(), unsigned(st.input.layoutDiffers()), gateRecord.c_str());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();

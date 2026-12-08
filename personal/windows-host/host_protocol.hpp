@@ -617,6 +617,35 @@ inline bool isExtendedVk(uint16_t v) {
     }
 }
 
+// KEYEVENTF_* (no <windows.h>; input_win.cpp static_asserts them).
+namespace keyflag {
+constexpr uint32_t Extended = 0x0001, KeyUp = 0x0002, ScanCode = 0x0008;
+}
+
+// One KEYBDINPUT for key `v`. The VK always goes in wVk, and the scan code
+// (`scan`, from the keyboard layout of the window that gets the key; 0 when
+// that layout has none) goes in wScan with it, never instead of it: no
+// KEYEVENTF_SCANCODE. With KEYEVENTF_SCANCODE alone Windows works the VK out
+// again from the scan code, and the key that lands is then up to whatever
+// layout and input state the receiving desktop has at that moment, not the
+// key the viewer sent. A hand test on the sign-in screen typed Shift+'='
+// ('+') and got '-' there, in two runs; '=' and '_' on the same two keys
+// were right. With the VK in wVk nothing has to be worked out again.
+struct KeyInject {
+    uint16_t vk = 0;
+    uint16_t scan = 0;
+    uint32_t flags = 0;
+};
+
+inline KeyInject keyInject(uint16_t v, bool down, uint16_t scan) {
+    KeyInject k;
+    k.vk = v;
+    k.scan = scan;
+    if (isExtendedVk(v)) k.flags |= keyflag::Extended;
+    if (!down) k.flags |= keyflag::KeyUp;
+    return k;
+}
+
 // Keys and buttons this host has pressed and not released, and which
 // control connections hold them, so a viewer that goes away (connection
 // closed, viewer crashed) leaves nothing held.

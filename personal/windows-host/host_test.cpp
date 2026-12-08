@@ -639,6 +639,117 @@ static bool same(const std::vector<T>& v, std::initializer_list<T> want) {
     return v == std::vector<T>(want);
 }
 
+// Symbols typed the way a type-in tool types them (VkKeyScanW on a US
+// layout; per character Shift down, key down, key up, Shift up), through the
+// viewer's translator (Windows host: pass-through), the MRC1 key frame and the
+// host's decode, to the KEYBDINPUT the host sends. Every event carries its VK
+// and never KEYEVENTF_SCANCODE, so the receiving desktop does not work the key
+// out again from a scan code; Shift is down for exactly the characters that
+// need it; and a US layout reading those events types the same text back. A
+// hand test on the sign-in screen typed "_+-=" and got '-' for the '+'.
+static void testTypedSymbolsAsVk() {
+    namespace km = jl::keymap;
+    struct UsKey {
+        uint16_t vk;
+        bool shift;
+    };
+    static const char kShiftedDigits[] = ")!@#$%^&*(";
+    auto usKey = [](char c) -> UsKey {
+        if (c >= '0' && c <= '9') return {uint16_t(c), false};
+        const char* at = c ? std::strchr(kShiftedDigits, c) : nullptr;
+        if (at) return {uint16_t('0' + (at - kShiftedDigits)), true};
+        switch (c) {
+        case '-': return {jlh::vk::OemMinus, false};
+        case '_': return {jlh::vk::OemMinus, true};
+        case '=': return {jlh::vk::OemPlus, false};
+        case '+': return {jlh::vk::OemPlus, true};
+        default: CHECK(false); return {0, false};
+        }
+    };
+    auto usChar = [](uint16_t v, bool shift) -> char {
+        if (v >= '0' && v <= '9') return shift ? kShiftedDigits[v - '0'] : char(v);
+        if (v == jlh::vk::OemMinus) return shift ? '_' : '-';
+        if (v == jlh::vk::OemPlus) return shift ? '+' : '=';
+        return '?';
+    };
+    // What MapVirtualKeyExW gives on a US layout, for these keys.
+    auto usScan = [](uint16_t v) -> uint16_t {
+        if (v >= '1' && v <= '9') return uint16_t(0x02 + (v - '1'));
+        switch (v) {
+        case '0': return 0x0B;
+        case jlh::vk::OemMinus: return 0x0C;
+        case jlh::vk::OemPlus: return 0x0D;
+        case jlh::vk::LShift: return 0x2A;
+        default: return 0;
+        }
+    };
+    auto pack = [](bool down, uint16_t v) { return (uint32_t(down) << 16) | v; };
+
+    for (const char* text : {"_+-=", "!@#$%^&*()_+-=", "+_=-+", "-=_+", "++--==__", "0123456789"}) {
+        km::Translator t;
+        t.setPassthrough(true);
+        km::Held held;
+        std::vector<km::KeyEvent> wire;
+        auto viewerKey = [&](uint32_t key, bool down) {
+            if (key == km::vk::Shift) held.shift = down;
+            const km::Output out = down ? t.keyDown(key, false, held) : t.keyUp(key, held);
+            CHECK(out.handled && out.events.size() == 1);
+            wire.insert(wire.end(), out.events.begin(), out.events.end());
+        };
+        size_t shiftedChars = 0;
+        for (const char* c = text; *c; ++c) {
+            const UsKey k = usKey(*c);
+            if (k.shift) {
+                ++shiftedChars;
+                viewerKey(km::vk::Shift, true);
+            }
+            viewerKey(k.vk, true);
+            viewerKey(k.vk, false);
+            if (k.shift) viewerKey(km::vk::Shift, false);
+        }
+
+        std::string typed;
+        std::vector<uint32_t> sent;
+        bool shift = false;
+        for (const km::KeyEvent& ev : wire) {
+            const auto f = jlh::mrc1Frame(jlh::kMsgKey, {uint8_t(ev.down ? 1 : 0), uint8_t(ev.semantic >> 8),
+                                                         uint8_t(ev.semantic)});
+            const auto h = jlh::parseMrc1Header(f.data());
+            CHECK(h && f.size() == jlh::kMrc1HeaderBytes + h->length);
+            if (!h) continue;
+            const auto e = jlh::decodeInput(*h, f.data() + jlh::kMrc1HeaderBytes);
+            CHECK(e && e->kind == jlh::InputEvent::Kind::Key && e->down == ev.down && e->semantic == ev.semantic);
+            if (!e) continue;
+            const uint16_t v = jlh::semanticToVk(e->semantic);
+            const jlh::KeyInject in = jlh::keyInject(v, e->down, usScan(v));
+            CHECK(v != 0 && in.vk == v && in.scan == usScan(v));
+            CHECK(!(in.flags & jlh::keyflag::ScanCode) && !(in.flags & jlh::keyflag::Extended));
+            CHECK(bool(in.flags & jlh::keyflag::KeyUp) == !e->down);
+            sent.push_back(pack(e->down, in.vk));
+            if (in.vk == jlh::vk::LShift)
+                shift = e->down;
+            else if (e->down)
+                typed += usChar(in.vk, shift);
+        }
+        CHECK(typed == text);
+        CHECK(!shift);
+        CHECK(sent.size() == 2 * std::strlen(text) + 2 * shiftedChars);
+        if (std::strcmp(text, "!@#$%^&*()_+-=") == 0) CHECK(sent.size() == 52);
+        if (std::strcmp(text, "_+-=") == 0) {
+            const uint16_t S = jlh::vk::LShift, M = jlh::vk::OemMinus, P = jlh::vk::OemPlus;
+            CHECK(same(sent, {pack(true, S), pack(true, M), pack(false, M), pack(false, S),    // _
+                              pack(true, S), pack(true, P), pack(false, P), pack(false, S),    // +
+                              pack(true, M), pack(false, M), pack(true, P), pack(false, P)})); // - =
+        }
+    }
+
+    // The flags for the other kinds of key: extended keys keep the E0 flag.
+    const jlh::KeyInject left = jlh::keyInject(jlh::vk::Left, false, 0x4B);
+    CHECK(left.vk == jlh::vk::Left && left.scan == 0x4B && left.flags == (jlh::keyflag::Extended | jlh::keyflag::KeyUp));
+    const jlh::KeyInject a = jlh::keyInject('A', true, 0);
+    CHECK(a.vk == 'A' && a.scan == 0 && a.flags == 0);
+}
+
 static void testHeldInput() {
     using Up = jlh::HeldInput::Up;
     const jlh::HeldInput::Owner A = 1, B = 2, C = 3;
@@ -7742,6 +7853,7 @@ int main() {
     testHostInfo();
     testDecodeInput();
     testKeysAgainstViewer();
+    testTypedSymbolsAsVk();
     testHostInfoOnlyWhenAsked();
     testHeldInput();
     testTaskManagerRelease();

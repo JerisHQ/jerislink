@@ -24,10 +24,17 @@ static_assert(vk::Oem1 == VK_OEM_1 && vk::OemPlus == VK_OEM_PLUS && vk::OemComma
                   vk::Oem3 == VK_OEM_3 && vk::Oem4 == VK_OEM_4 && vk::Oem5 == VK_OEM_5 && vk::Oem6 == VK_OEM_6 &&
                   vk::Oem7 == VK_OEM_7,
               "host_protocol.hpp VK constants");
+static_assert(keyflag::Extended == KEYEVENTF_EXTENDEDKEY && keyflag::KeyUp == KEYEVENTF_KEYUP &&
+                  keyflag::ScanCode == KEYEVENTF_SCANCODE,
+              "host_protocol.hpp KEYEVENTF constants");
 
 namespace {
 
-bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
+// `prepare(in, n)` runs right before SendInput, on the thread that sends it:
+// in follow mode, after that thread moved onto the input desktop, so what
+// it reads (the foreground window, its keyboard layout) is that desktop's.
+template <class Prepare>
+bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError, Prepare&& prepare) {
     // H7a, review of #102 (item 4): nothing goes to a secure desktop (the
     // UAC prompt, the lock or sign-in screen) while the agent's gate is on;
     // the event counts as one Windows did not take. Review of #102 r2: asked
@@ -56,6 +63,7 @@ bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
     if (desktopgate::inject(
             [&] {
                 sent = true;
+                prepare(in, n);
                 if (SendInput(n, in, sizeof(INPUT)) == n) return true;
                 err = GetLastError();
                 return false;
@@ -65,6 +73,22 @@ bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
     lastError = sent ? err : ERROR_ACCESS_DENIED;
     return false;
 }
+
+bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
+    return sendInputs(in, n, lastError, [](INPUT*, UINT) {});
+}
+
+// The keyboard layout of the window that gets the keys: the foreground
+// window's thread on the calling thread's desktop (the input desktop when
+// it runs in prepare), else this thread's own.
+HKL keyTargetLayout() {
+    const HWND fg = GetForegroundWindow();
+    const DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const HKL h = tid ? GetKeyboardLayout(tid) : nullptr;
+    return h ? h : GetKeyboardLayout(0);
+}
+
+uint64_t hklValue(HKL h) { return uint64_t(reinterpret_cast<uintptr_t>(h)); }
 
 INPUT mouseInput(DWORD flags, LONG dx = 0, LONG dy = 0, DWORD data = 0) {
     INPUT in{};
@@ -186,19 +210,40 @@ bool InputInjector::button(uint8_t b, bool down, HeldInput::Owner owner, HeldInp
     return true;
 }
 
+// The VK as sent, with the scan code of the layout the receiving window has
+// (host_protocol.hpp, keyInject). This thread's own layout is not that one
+// on a secure desktop: the agent runs as SYSTEM, the sign-in screen has the
+// layout of whoever signs in.
 bool InputInjector::sendKeyVk(uint16_t v, bool down) {
     INPUT in{};
     in.type = INPUT_KEYBOARD;
-    const UINT scan = MapVirtualKeyW(v, MAPVK_VK_TO_VSC);
-    if (scan) {
-        in.ki.wScan = WORD(scan);
-        in.ki.dwFlags = KEYEVENTF_SCANCODE;
-    } else {
-        in.ki.wVk = v;  // no scan code in this layout: by VK
+    return sendInputs(&in, 1, lastError_, [this, v, down](INPUT* p, UINT) {
+        const HKL target = keyTargetLayout();
+        noteKeyLayout(target);
+        const KeyInject k = keyInject(v, down, uint16_t(MapVirtualKeyExW(v, MAPVK_VK_TO_VSC, target)));
+        p->ki.wVk = k.vk;
+        p->ki.wScan = k.scan;
+        p->ki.dwFlags = k.flags;
+    });
+}
+
+// Only layouts go in the log (the stats line), never a key: the layout the
+// keys went to, this thread's, and how many of the keys this host presses
+// have another scan code in the one than in the other (worked out over the
+// whole set when either layout changes, not over what was typed).
+void InputInjector::noteKeyLayout(void* layout) {
+    const HKL target = static_cast<HKL>(layout);
+    const HKL agent = GetKeyboardLayout(0);
+    if (keyHkl_.load() == hklValue(target) && agentHkl_.load() == hklValue(agent)) return;
+    uint32_t differs = 0;
+    for (uint32_t s = 1; s < 256; ++s) {
+        const uint16_t v = semanticToVk(uint16_t(s));
+        if (!v) continue;
+        if (MapVirtualKeyW(v, MAPVK_VK_TO_VSC) != MapVirtualKeyExW(v, MAPVK_VK_TO_VSC, target)) ++differs;
     }
-    if (isExtendedVk(v)) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-    if (!down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
-    return sendInputs(&in, 1, lastError_);
+    layoutDiffers_.store(differs);
+    agentHkl_.store(hklValue(agent));
+    keyHkl_.store(hklValue(target));
 }
 
 bool InputInjector::key(uint16_t semantic, bool down, HeldInput::Owner owner, HeldInput& held) {

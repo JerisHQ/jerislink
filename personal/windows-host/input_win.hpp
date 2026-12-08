@@ -1,8 +1,9 @@
 // JerisLink Windows host, H2: viewer input -> SendInput, and the cursor
 // shape the viewer draws.
 //
-// Keys go in as scan codes (KEYEVENTF_SCANCODE), so the host's own keyboard
-// layout turns them into characters, as a local keyboard would. The pointer
+// Keys go in as the VK the viewer sent, with the scan code the receiving
+// window's keyboard layout has for it (host_protocol.hpp, keyInject), so
+// that layout turns them into characters, as a local keyboard would. The pointer
 // is placed on the captured monitor with absolute virtual-desktop
 // coordinates. Only the input owner's frames go in, and everything it
 // pressed is released when it closes or a newer connection takes over
@@ -59,6 +60,12 @@ public:
     uint64_t keysFailed() const { return keysFailed_.load(); }
     // The GetLastError of the most recent SendInput that took nothing.
     unsigned long lastError() const { return lastError_.load(); }
+    // The keyboard layout (HKL) the last key went to, this process's own,
+    // and how many of the keys this host presses have another scan code in
+    // the one than in the other (0 until a key went in). Never a key.
+    uint64_t keyLayout() const { return keyHkl_.load(); }
+    uint64_t agentLayout() const { return agentHkl_.load(); }
+    uint32_t layoutDiffers() const { return layoutDiffers_.load(); }
 
 private:
     bool key(uint16_t semantic, bool down, HeldInput::Owner owner, HeldInput& held);
@@ -68,6 +75,7 @@ private:
     bool scroll(int dx, int dy);
     bool taskManager(HeldInput& held);
     bool sendKeyVk(uint16_t vk, bool down);
+    void noteKeyLayout(void* target);  // an HKL
     bool sendButton(uint8_t b, bool down);
     bool countUp(HeldInput::Up r);
     DesktopRect desktopLocked() const;
@@ -78,6 +86,8 @@ private:
     std::atomic<uint64_t> injected_{0}, failed_{0}, ignored_{0}, upsHeld_{0};
     std::atomic<uint64_t> keysIn_{0}, keysFailed_{0};
     std::atomic<unsigned long> lastError_{0};
+    std::atomic<uint64_t> keyHkl_{0}, agentHkl_{0};
+    std::atomic<uint32_t> layoutDiffers_{0};
 };
 
 // The global cursor's shape as a viewer code: a standard system cursor maps
