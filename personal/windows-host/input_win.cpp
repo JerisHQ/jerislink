@@ -213,8 +213,8 @@ bool InputInjector::button(uint8_t b, bool down, HeldInput::Owner owner, HeldInp
 // key as it went out, and the Shift keys' state on the input desktop right
 // before it.
 bool InputInjector::sendKeyVk(uint16_t v, bool down) {
-    const uint64_t now = GetTickCount64();
-    armKeyTrace(now);
+    armKeyTrace(GetTickCount64());
+    const uint64_t now = GetTickCount64();  // after the arm: a trace armed just now takes this key
     const bool traced = traceLog_ && trace_.live(now);
     INPUT in = keyInput(v, down);
     KeyTrace::Event t;
@@ -253,17 +253,17 @@ void InputInjector::setKeyTrace(std::function<bool()> takeArm, std::function<voi
 
 // At most once a second, from whichever thread comes first (a key going
 // out, the stats line); takeArm removes the arm, so only one of them gets it.
+// The trace starts at a clock read taken after takeArm (a registry read and
+// delete), not at the read that let this thread ask.
 void InputInjector::armKeyTrace(uint64_t nowMs) {
     if (!takeTraceArm_ || !traceLog_) return;
-    uint64_t last = traceAskedMs_.load();
-    if (last && nowMs - last < 1000) return;
-    if (!traceAskedMs_.compare_exchange_strong(last, nowMs)) return;
-    if (takeTraceArm_()) traceLog_(trace_.arm(nowMs));
+    if (!KeyTrace::askDue(traceAskedMs_, nowMs)) return;
+    if (takeTraceArm_()) traceLog_(trace_.arm(GetTickCount64()));
 }
 
 const char* InputInjector::pollKeyTrace() {
-    const uint64_t now = GetTickCount64();
-    armKeyTrace(now);
+    armKeyTrace(GetTickCount64());
+    const uint64_t now = GetTickCount64();  // after the arm, so a trace armed here is not ended at once
     if (traceLog_) {
         const std::string off = trace_.expire(now);
         if (!off.empty()) traceLog_(off);

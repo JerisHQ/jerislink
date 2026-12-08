@@ -7941,6 +7941,45 @@ static void testKeyTrace() {
     CHECK(t.arm(400000) == "key_trace.armed max_keys=64 max_ms=90000");
     CHECK(t.expire(400000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=0");
 
+    // Review of ba74583 (item 1): a clock read taken before another thread
+    // armed, used after the arm, is earlier than the arm. It counts as the
+    // arm's own time: the stats thread's expire does not end the new trace
+    // ("reason=time n=0"), a key thread's key still goes in at ms=0.
+    {
+        KeyTrace r;
+        CHECK(r.arm(500000) == "key_trace.armed max_keys=64 max_ms=90000");
+        CHECK(r.expire(499990).empty());
+        CHECK(r.live(499990));
+        CHECK(std::string(r.state(499990)) == "on");
+        CHECK(r.record(a, 499995) == "key_trace n=1 ms=0 down cls=L shift=- hkl=0x4040404 sent=1");
+        CHECK(r.record(a, 0) == "key_trace n=2 ms=0 down cls=L shift=- hkl=0x4040404 sent=1");
+        CHECK(r.record(a, 500003) == "key_trace n=3 ms=3 down cls=L shift=- hkl=0x4040404 sent=1");
+        CHECK(r.expire(500000 + KeyTrace::kMaxMs - 1).empty());
+        CHECK(r.expire(500000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=3");
+        // Armed again later, an old read still does not end it.
+        CHECK(r.arm(700000) == "key_trace.armed max_keys=64 max_ms=90000");
+        CHECK(r.expire(600000).empty());
+        CHECK(std::string(r.state(1)) == "on");
+    }
+
+    // The ask for an arm: at most once every kAskGapMs, and never with a
+    // clock read older than (or equal to) the last ask, which in unsigned
+    // arithmetic looked like a gap of nearly 2^64 ms and let it through.
+    {
+        std::atomic<uint64_t> asked{0};
+        CHECK(KeyTrace::askDue(asked, 5000));
+        CHECK(asked.load() == 5000);
+        CHECK(!KeyTrace::askDue(asked, 5000));
+        CHECK(!KeyTrace::askDue(asked, 5000 + KeyTrace::kAskGapMs - 1));
+        CHECK(!KeyTrace::askDue(asked, 4999));
+        CHECK(!KeyTrace::askDue(asked, 1));
+        CHECK(asked.load() == 5000);
+        CHECK(KeyTrace::askDue(asked, 5000 + KeyTrace::kAskGapMs));
+        CHECK(asked.load() == 6000);
+        CHECK(!KeyTrace::askDue(asked, 5999));
+        CHECK(asked.load() == 6000);
+    }
+
     // D0 set 2 ('!@#$%^&*()_+-=') through the viewer's keymap: 52 keys fit
     // in one trace; the shifted digits show as digits, '+' as Shift then 0xBB.
     {

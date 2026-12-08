@@ -19,6 +19,7 @@
 
 #include "host_protocol.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -59,6 +60,18 @@ class KeyTrace {
 public:
     static constexpr uint32_t kMaxKeys = 64;
     static constexpr uint64_t kMaxMs = 90000;
+    static constexpr uint64_t kAskGapMs = 1000;
+
+    // Whether a thread whose clock read is nowMs may ask for an arm now: at
+    // most once every kAskGapMs. Two threads ask (a key going out, the
+    // stats line), each with a clock read taken before it got here, so a
+    // read older than the last ask can come in after it: that one never
+    // asks, whatever the gap would say in unsigned arithmetic.
+    static bool askDue(std::atomic<uint64_t>& lastAsk, uint64_t nowMs) {
+        uint64_t last = lastAsk.load();
+        if (last && (nowMs <= last || nowMs - last < kAskGapMs)) return false;
+        return lastAsk.compare_exchange_strong(last, nowMs);
+    }
 
     // One key event this host sent, or tried to: the VK, the scan code and
     // flags it went with, whether Left or Right Shift was down on the input
@@ -100,7 +113,7 @@ public:
                           unsigned(e.flags));
         char line[192];
         std::snprintf(line, sizeof(line), "key_trace n=%u ms=%llu %s cls=%c%s shift=%s hkl=0x%llx sent=%d",
-                      unsigned(n_), (unsigned long long)(nowMs - armedAt_), e.down ? "down" : "up", char(c), key,
+                      unsigned(n_), (unsigned long long)sinceArmLocked(nowMs), e.down ? "down" : "up", char(c), key,
                       e.lshift ? (e.rshift ? "LR" : "L") : (e.rshift ? "R" : "-"), (unsigned long long)e.hkl,
                       e.sent ? 1 : 0);
         return line;
@@ -127,7 +140,12 @@ public:
     const char* state(uint64_t nowMs) { return live(nowMs) ? "on" : "off"; }
 
 private:
-    bool liveLocked(uint64_t nowMs) const { return on_ && n_ < kMaxKeys && nowMs - armedAt_ < kMaxMs; }
+    // The clock is read outside the lock, on more than one thread, so a time
+    // read just before another thread armed can come in after the arm. It
+    // counts as the arm's own time (0 ms), not as nearly 2^64 ms later, which
+    // would end a trace that just started.
+    uint64_t sinceArmLocked(uint64_t nowMs) const { return nowMs < armedAt_ ? 0 : nowMs - armedAt_; }
+    bool liveLocked(uint64_t nowMs) const { return on_ && n_ < kMaxKeys && sinceArmLocked(nowMs) < kMaxMs; }
 
     std::mutex m_;
     bool on_ = false;
