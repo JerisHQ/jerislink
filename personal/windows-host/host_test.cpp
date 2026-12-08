@@ -6625,6 +6625,29 @@ static void testServiceFollowMode() {
     CHECK(std::string(followInputName(FollowInput::settle)) == "settle");
     CHECK(std::string(followInputName(FollowInput::dropped)) == "dropped");
 
+    // The line for input that went to a secure desktop: a line per button
+    // press, keys one a second at most, nothing for the user's own desktop
+    // or for moves, and never what was pressed (the call is not even told).
+    {
+        SecureInputLog in;
+        CHECK(in.sent(L"Default", 1, SentInput::button, 0).empty());
+        CHECK(in.sent(L"default", 1, SentInput::key, 0).empty());
+        CHECK(in.sent(L"", 1, SentInput::button, 0).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::other, 100).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::button, 100) == "desktop.input sent=button desktop=Winlogon visit=3 n=1");
+        CHECK(in.sent(L"Winlogon", 3, SentInput::button, 150) == "desktop.input sent=button desktop=Winlogon visit=3 n=2");
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 200) == "desktop.input sent=key desktop=Winlogon visit=3");
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 700).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 1199).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 1200) == "desktop.input sent=key desktop=Winlogon visit=3");
+        // A new visit counts from 1 and logs its first key at once.
+        CHECK(in.sent(L"Winlogon", 4, SentInput::key, 1300) == "desktop.input sent=key desktop=Winlogon visit=4");
+        CHECK(in.sent(L"Winlogon", 4, SentInput::button, 1300) == "desktop.input sent=button desktop=Winlogon visit=4 n=1");
+        // A name with odd characters is written printable only.
+        CHECK(in.sent(L"Win logoné", 4, SentInput::button, 1400) ==
+              "desktop.input sent=button desktop=Win?logon? visit=4 n=2");
+    }
+
     // A UAC prompt, with a viewer that sends FRAME_SHOWN: nothing goes in
     // until it showed a frame of the prompt, however long the name stays;
     // a frame of the desktop before, or one sent before the switch, proves

@@ -563,6 +563,52 @@ inline const char* followInputName(FollowInput f) {
     return "dropped";
 }
 
+// H7b follow mode: a log line for input that went to a secure desktop (an
+// input desktop other than the user's own, normalDesktop: the UAC prompt,
+// the sign-in and lock credential screens), so that a hand test can match
+// a viewer's click to the host. What was pressed is never written. Each
+// mouse button press: "desktop.input sent=button desktop=<name> visit=<n>
+// n=<presses on this visit>". Keys: at most one line every kKeyLineMs,
+// "desktop.input sent=key desktop=<name> visit=<n>", with no count and no
+// key. Moves, wheel turns and releases: none.
+enum class SentInput { other, button, key };
+
+class SecureInputLog {
+public:
+    static constexpr uint64_t kKeyLineMs = 1000;
+
+    // `kind` went to the input desktop `desktop` on visit `visit`
+    // (LockGate::epoch) at `nowMs`: the line to log, or "" for none.
+    std::string sent(const std::wstring& desktop, uint64_t visit, SentInput kind, uint64_t nowMs) {
+        if (kind == SentInput::other || desktop.empty() || normalDesktop(desktop)) return {};
+        if (visit != visit_) {
+            visit_ = visit;
+            buttons_ = 0;
+            keyLogged_ = false;
+        }
+        const std::string where = " desktop=" + printable(desktop) + " visit=" + std::to_string(visit);
+        if (kind == SentInput::button) {
+            ++buttons_;
+            return "desktop.input sent=button" + where + " n=" + std::to_string(buttons_);
+        }
+        if (keyLogged_ && nowMs - keyAtMs_ < kKeyLineMs) return {};
+        keyLogged_ = true;
+        keyAtMs_ = nowMs;
+        return "desktop.input sent=key" + where;
+    }
+
+private:
+    static std::string printable(const std::wstring& w) {
+        std::string n;
+        for (wchar_t c : w) n.push_back(c > 0x20 && c < 0x7F ? char(c) : '?');
+        return n;
+    }
+    uint64_t visit_ = 0;
+    uint64_t buttons_ = 0;
+    uint64_t keyAtMs_ = 0;
+    bool keyLogged_ = false;
+};
+
 // The gate's state (desktop_gate_win.hpp keeps one, under its mutex; no
 // Windows calls here, so host_test drives it). Review of #102 r2: it fails
 // closed. It opens only when all of these hold, else check() says why not:

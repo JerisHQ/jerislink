@@ -14,13 +14,17 @@
 //    moved to, and the input thread's, opened with kInputAccess, which has
 //    to move there (its duplicate is printed only: input does not capture).
 // One duplication is opened and released per row, nothing is captured, no
-// input is sent.
+// input is sent. The first row, the thread's own desktop with no move,
+// also tries IDXGIOutput5::DuplicateOutput1 and names the adapter, for the
+// record: a hand test on a machine where DDA is denied reads from it
+// whether the denial needs a moved thread at all.
 //
 // Modes:
 //  (none)               as the user running it, on its own desktop. Exit 0:
 //                       passed, or skipped when DDA does not run on this
 //                       machine at all (the thread's own desktop, not
-//                       moved, cannot duplicate); 1: failed.
+//                       moved, cannot duplicate: the table is still
+//                       printed, with no checks); 1: failed.
 //  --as-system OUT TAG  run as SYSTEM in session 0 (a scheduled task): starts
 //                       this exe again with --child TAG the way the service
 //                       starts its agent (its own SYSTEM token moved to the
@@ -39,7 +43,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
@@ -73,9 +77,11 @@ void release(T*& p) {
 }
 
 struct Dda {
-    HRESULT device = E_FAIL;     // D3D11CreateDevice
-    HRESULT duplicate = E_FAIL;  // DuplicateOutput
-    bool found = false;          // an output attached to the desktop
+    HRESULT device = E_FAIL;      // D3D11CreateDevice
+    HRESULT duplicate = E_FAIL;   // DuplicateOutput
+    HRESULT duplicate1 = E_FAIL;  // IDXGIOutput5::DuplicateOutput1 (BGRA), for the record
+    bool found = false;           // an output attached to the desktop
+    std::string adapter;          // its adapter's description
 };
 
 // One duplication of the first output attached to the desktop, opened and
@@ -105,6 +111,17 @@ Dda tryDuplicate() {
                     out.duplicate = out1->DuplicateOutput(device, &dup);
                 release(dup);
                 release(out1);
+                // The same output through DuplicateOutput1, after the first
+                // duplication is released (one per output and process).
+                IDXGIOutput5* out5 = nullptr;
+                if (SUCCEEDED(out.device) && SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&out5)))) {
+                    const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+                    out.duplicate1 = out5->DuplicateOutput1(device, 0, UINT(sizeof formats / sizeof formats[0]), formats, &dup);
+                    release(dup);
+                }
+                release(out5);
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adapter->GetDesc1(&ad))) out.adapter = jlh::desktopgate::ascii(ad.Description);
                 release(ctx);
                 release(device);
             }
@@ -258,15 +275,12 @@ int runProbe(const char* who) {
     // The thread's own desktop, not moved: whether DDA runs here at all.
     Dda base;
     std::thread([&] { base = tryDuplicate(); }).join();
-    std::printf("  %-38s device=0x%08lx duplicate=0x%08lx%s\n", "thread not moved",
-                static_cast<unsigned long>(base.device), static_cast<unsigned long>(base.duplicate),
-                SUCCEEDED(base.duplicate) ? " ok" : "");
+    std::printf("  %-38s device=0x%08lx duplicate=0x%08lx%s duplicate1=0x%08lx adapter=\"%s\"\n",
+                "thread not moved", static_cast<unsigned long>(base.device),
+                static_cast<unsigned long>(base.duplicate), SUCCEEDED(base.duplicate) ? " ok" : "",
+                static_cast<unsigned long>(base.duplicate1), base.adapter.c_str());
     if (!base.found) {
         std::printf("SKIP: no output attached to the desktop\n");
-        return 0;
-    }
-    if (FAILED(base.duplicate) && !system) {
-        std::printf("SKIP: DDA does not run on this machine (DuplicateOutput fails on the thread's own desktop)\n");
         return 0;
     }
 
@@ -295,6 +309,13 @@ int runProbe(const char* who) {
         {"MAXIMUM_ALLOWED", 0, MAXIMUM_ALLOWED},
     };
     for (const Row& r : rows) printRow(r.name, probe(r));
+    // A user whose own desktop cannot duplicate gets the table above only,
+    // no checks: it tells a machine where DDA is denied even without a move
+    // from one where only a moved thread is denied.
+    if (FAILED(base.duplicate) && !system) {
+        std::printf("SKIP: DDA does not run on this machine (DuplicateOutput fails on the thread's own desktop)\n");
+        return 0;
+    }
 
     // The agent's own paths (desktop_gate_win.hpp, ThreadDesktop::follow),
     // each on a fresh thread: the capture thread's (kCaptureAccess), which
@@ -423,6 +444,9 @@ int launchAsSystem(const std::wstring& out, const std::wstring& tag) {
 }  // namespace
 
 int main() {
+    // Same DPI awareness as the host, so the duplication calls (DuplicateOutput1
+    // wants per-monitor awareness) see what the host sees.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 3;

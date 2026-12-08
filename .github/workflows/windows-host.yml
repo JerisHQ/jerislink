@@ -447,3 +447,11 @@ jobs:
           path: |
             personal/windows-host/build/Release/JerisLinkHost.exe
             personal/windows-host/build/Release/host-service-dev.ps1
+      # The desktop access test on its own, for a hand test on a machine where
+      # DDA is refused: it prints, per desktop and access mask, whether DDA
+      # opens, as the user and as SYSTEM (--as-system). Captures nothing,
+      # sends no input.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jerislink-windows-host-desktop-probe-unsigned
+          path: personal/windows-host/build/Release/JerisLinkHostDesktopTest.exe

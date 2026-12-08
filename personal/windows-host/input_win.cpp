@@ -39,14 +39,28 @@ bool sendInputs(INPUT* in, UINT n, std::atomic<unsigned long>& lastError) {
     // check waits until the events went in, and every SendInput after it
     // finds the gate closed. The agent installs no hook of its own, so
     // SendInput does not come back to this process while the lock is held.
+    // PR #106 hand test: in follow mode the gate logs a press (a mouse
+    // button down, a key down) that went to a secure desktop; it is told
+    // which of the two, never the button or the key.
+    service::SentInput kind = service::SentInput::other;
+    for (UINT i = 0; i < n; ++i) {
+        if (in[i].type == INPUT_MOUSE &&
+            (in[i].mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN)))
+            kind = service::SentInput::button;
+        else if (in[i].type == INPUT_KEYBOARD && !(in[i].ki.dwFlags & KEYEVENTF_KEYUP) &&
+                 kind == service::SentInput::other)
+            kind = service::SentInput::key;
+    }
     bool sent = false;
     DWORD err = 0;
-    if (desktopgate::inject([&] {
-            sent = true;
-            if (SendInput(n, in, sizeof(INPUT)) == n) return true;
-            err = GetLastError();
-            return false;
-        }))
+    if (desktopgate::inject(
+            [&] {
+                sent = true;
+                if (SendInput(n, in, sizeof(INPUT)) == n) return true;
+                err = GetLastError();
+                return false;
+            },
+            kind))
         return true;
     lastError = sent ? err : ERROR_ACCESS_DENIED;
     return false;

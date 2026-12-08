@@ -2816,6 +2816,11 @@ private:
         openDescribe_ = cap.describe();
         backend_ = cap.backend();
         const bool dda = backend_ == "dda";
+        // PR #106 hand test: DDA was refused (access denied, the user's own
+        // desktop included); the capture.open line says where this thread
+        // stood, so a log can tell the desktop, the session and the access.
+        if (!dda && openDescribe_.find("dda_unavailable=") != std::string::npos)
+            openDescribe_ += " " + jlh::desktopgate::ddaContext();
         // DDA waits in AcquireNextFrame for a change, one interval at most and
         // never over 100 ms, so stop() and a new session are seen soon. GDI
         // has no change signal: every pass grabs.

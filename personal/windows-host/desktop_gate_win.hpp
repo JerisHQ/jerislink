@@ -211,6 +211,7 @@ struct State {
     service::LockScreen loggedScreen = service::LockScreen::absent;
     service::FollowInput loggedInput = service::FollowInput::on;  // follow mode
     FollowLogged captureLogged;  // follow mode: the capture thread's moves
+    service::SecureInputLog secureInput;  // follow mode: input sent to a secure desktop
     std::function<void(const std::string&)> log;
     // What crossed the gate, in order (review of #104 r15; guarded by m).
     GateRecord record;
@@ -715,6 +716,28 @@ inline bool followCaptureThread(std::string* why = nullptr) {
     return ok;
 }
 
+// PR #106 hand test (DDA refused with access denied on every desktop,
+// the user's own included): where the calling capture thread stood when
+// it opened, for the capture.open line. The desktop it is on and the input
+// desktop, whether follow mode moved it (moved=1) and with what access,
+// the process's session and the console's. Nothing secret, nothing that
+// names the machine.
+inline std::string ddaContext() {
+    const ThreadDesktop& t = threadDesktop();
+    const std::wstring mine = threadDesktopName(t);
+    const std::wstring input = inputDesktopName();
+    DWORD session = DWORD(-1);
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) session = DWORD(-1);
+    char access[16];
+    std::snprintf(access, sizeof access, "0x%08lx", static_cast<unsigned long>(t.opened ? t.access : 0));
+    return "dda_context=\"thread_desktop=" + (mine.empty() ? std::string("unknown") : ascii(mine)) +
+           " input_desktop=" + (input.empty() ? std::string("unknown") : ascii(input)) +
+           " moved=" + (t.opened ? "1" : "0") + " access=" + access +
+           " session=" + std::to_string(long(session)) +
+           " console=" + std::to_string(long(WTSGetActiveConsoleSessionId())) +
+           " follow=" + (following() ? "1" : "0") + "\"";
+}
+
 // Follow mode, the capture thread before each grab: true when the input
 // desktop is no longer the one this thread is on, `why` for the log; the
 // capture is then opened again, on a new thread that follows the new one.
@@ -837,8 +860,12 @@ bool handOut(uint64_t closingsAtGrab, Publish&& publish) {
 // desktop, unlocked and settled, only. A desktop that switches between the
 // move and send() makes SendInput fail (the thread is no longer on the
 // input desktop), so nothing lands on a desktop it was not meant for.
+// PR #106 hand test: once send() went in on a secure desktop, a
+// desktop.input line says so (SecureInputLog: a line per button press,
+// keys a line a second at most), still under the lock; `kind` is all it
+// is told, never what was pressed.
 template <class Send>
-bool inject(Send&& send) {
+bool inject(Send&& send, service::SentInput kind = service::SentInput::other) {
     State& s = state();
     if (!s.on.load(std::memory_order_relaxed)) return send();
     const std::wstring name = inputDesktopName();
@@ -865,7 +892,12 @@ bool inject(Send&& send) {
             logCloseLocked(s, t, "input");
             return ok;
         },
-        send);
+        [&] {
+            if (!send()) return false;
+            const std::string line = s.secureInput.sent(name, s.gate.epoch(), kind, GetTickCount64());
+            if (!line.empty() && s.log) s.log(line);
+            return true;
+        });
 }
 
 // ---- H7b r1 (review of #106, item 2): FRAME_SHOWN, in follow mode.
