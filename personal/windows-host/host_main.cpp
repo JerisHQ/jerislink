@@ -104,6 +104,7 @@
 // H5: clipboard text and files, Send to (host_files_win.hpp says how).
 #include "host_files_win.hpp"
 #include "desktop_gate_win.hpp"    // H7a, review of #102 (item 4)
+#include "keep_display.hpp"        // H7b: ES_DISPLAY_REQUIRED while a viewer streams
 #include "host_service_win.hpp"  // H7a
 #include "../windows-client/send_to_win.hpp"
 #include <shellapi.h>  // CommandLineToArgvW
@@ -189,6 +190,8 @@ struct Options {
     // H6: NACK retransmit and ABR (each on unless turned off), and the
     // test-only lossy link (off unless given; jlh::netq::TestLink).
     bool nack = true, abr = true;
+    // H7b: the display stays on while a viewer streams (keep_display.hpp).
+    bool keepDisplay = true;
     double testDropPct = 0;
     int testLinkMbps = 0;
     // H7a: started by the service (host_service_win.hpp) in the console
@@ -302,9 +305,9 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
                 err = "--video-bench must be 1..120 seconds";
                 return false;
             }
-        } else if (k == "--nack" || k == "--abr") {
+        } else if (k == "--nack" || k == "--abr" || k == "--keep-display") {
             if (!val(v)) return false;
-            bool& on = k == "--nack" ? o.nack : o.abr;
+            bool& on = k == "--nack" ? o.nack : k == "--abr" ? o.abr : o.keepDisplay;
             if (v == "on") on = true;
             else if (v == "off") on = false;
             else { err = k + " takes on or off"; return false; }
@@ -3253,6 +3256,21 @@ void videoLoop(State& st) {
     };
     uint64_t nCaptureTimed = 0, nCaptureKnown = 0;
     double captureToSendMsSum = 0;
+    // H7b: ES_DISPLAY_REQUIRED while a session holds the stream
+    // (--keep-display, on by default), asked and given back on this thread
+    // only (keep_display.hpp). Logged: "display.keep held|released|FAIL".
+    jlh::display::KeepDisplay keepDisplay(o.keepDisplay);
+    const auto keepDisplayDo = [&](jlh::display::Request r, const char* reason) {
+        if (r == jlh::display::Request::none) return;
+        const EXECUTION_STATE before = jlh::display::apply(r);
+        const bool ok = before != 0;
+        keepDisplay.applied(r, ok);
+        if (ok)
+            logf("display.keep %s reason=%s", r == jlh::display::Request::hold ? "held" : "released", reason);
+        else
+            logf("display.keep FAIL request=%s err=%lu (the stream goes on)", jlh::display::requestName(r),
+                 (unsigned long)GetLastError());
+    };
 
     while (st.running) {
         if (o.seconds > 0 && msSinceStart() > int64_t(o.seconds) * 1000) break;
@@ -3260,6 +3278,7 @@ void videoLoop(State& st) {
         // (SessionBroker::current), and goes only to that viewer.
         sv.refresh(*st.broker);
         const bool active = sv.s != nullptr;
+        keepDisplayDo(keepDisplay.update(active), active ? "session" : "no_session");
         if (!active) {
             if (streaming) {
                 logf("stream.idle reason=no_session");
@@ -3607,6 +3626,7 @@ void videoLoop(State& st) {
             logFileStats(st);  // H5
         }
     }
+    keepDisplayDo(keepDisplay.stop(), "host_stop");
     if (pipe) pipe->stop();
     enc.close();
 }
@@ -3726,7 +3746,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: JerisLinkHost [--bind <tailnet ip>] [--fps N] [--bitrate Mbps] [--max-size WxH] "
                      "[--capture auto|dda|gdi] [--capture-output N|\\\\.\\DISPLAYn] [--gdi-captureblt on|off] [--log file] [--seconds N] "
-                     "[--snapshot file.bmp] [--no-audio]\n"
+                     "[--snapshot file.bmp] [--no-audio] [--keep-display on|off]\n"
                      "       JerisLinkHost --connection-settings\n"
                      "       JerisLinkHost --probe [--capture ...] [--capture-output ...] [--snapshot file.bmp]\n"
                      "       JerisLinkHost --video-bench N [--capture ...] [--capture-output ...] [--gdi-captureblt on|off] [--fps N] [--bitrate Mbps] "
@@ -3980,10 +4000,11 @@ int main(int argc, char** argv) {
     // voids every connection, a blacklisted address loses its own at once.
     static jlh::config::PolicyWatcher watcher(loc, [] { holder.tick(); });
     logf("listening control=tcp:%s:%u mrm1=udp:%s:%u video_to=<session viewer>:%u mode=%s auth=password "
-         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s nack=%s abr=%s",
+         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s nack=%s abr=%s keep_display=%s",
          st.bindIp.c_str(), unsigned(kControlPort), st.bindIp.c_str(), unsigned(kMrm1Port), unsigned(kVideoPort),
          plan.mode.c_str(), settings.whitelist.size(), o.fps, o.bitrateMbps, o.maxW, o.maxH,
-         o.audio ? "on_request" : "off", o.nack ? "on" : "off", o.abr ? "on" : "off");
+         o.audio ? "on_request" : "off", o.nack ? "on" : "off", o.abr ? "on" : "off",
+         o.keepDisplay ? "on" : "off");
     std::thread(controlListener, std::ref(st), ctl).detach();
     std::thread(mrm1Listener, std::ref(st), mrm1).detach();
     std::thread(resendLoop, std::ref(st)).detach();  // H6

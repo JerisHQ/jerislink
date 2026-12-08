@@ -42,6 +42,7 @@
 #include <objbase.h>
 #include <shellapi.h>  // H7a: CommandLineToArgvW
 #endif
+#include "keep_display.hpp"  // H7b: --keep-display
 
 #include <algorithm>
 #include <atomic>
@@ -6281,6 +6282,7 @@ static void testServiceOptionRefusal() {
     CHECK(!serviceOptionRefusal({}));
     CHECK(!serviceOptionRefusal({"--bind", "100.64.0.1", "--fps", "60", "--log", "C:\\x\\host.log", "--no-audio"}));
     CHECK(!serviceOptionRefusal({"--capture", "dda", "--capture-output", "0", "--nack", "off"}));
+    CHECK(!serviceOptionRefusal({"--keep-display", "off"}));  // H7b: the service passes it on to the agent
     const char* refused[] = {"--probe",       "--connection-settings", "--audio-probe",
                              "--video-bench", "--snapshot",            "--seconds",
                              "--send-to",     "--send-to-too-many",    "--install-send-to",
@@ -6599,6 +6601,85 @@ static void testServiceGateLock() {
         CHECK(g.check(L"Default", 1060) == GateWhy::lock_event && g.closings() == 3);
     }
 }
+
+// H7b: --keep-display. ES_DISPLAY_REQUIRED is asked once when a session
+// holds the stream (on only), given back once when none does or the host
+// stops; a takeover keeps it; a hold Windows refused is asked again only
+// in the next session.
+static void testKeepDisplay() {
+    using namespace jlh::display;
+    {
+        KeepDisplay k(true);  // the default
+        CHECK(k.on() && !k.held());
+        CHECK(k.update(false) == Request::none);
+        CHECK(k.update(true) == Request::hold);
+        k.applied(Request::hold, true);
+        CHECK(k.held());
+        CHECK(k.update(true) == Request::none);  // the same session, or a takeover
+        CHECK(k.update(true) == Request::none);
+        CHECK(k.update(false) == Request::release);
+        k.applied(Request::release, true);
+        CHECK(!k.held());
+        CHECK(k.update(false) == Request::none);
+        CHECK(k.update(true) == Request::hold);  // the next session
+        k.applied(Request::hold, true);
+        CHECK(k.stop() == Request::release);     // the host stops while one streams
+        k.applied(Request::release, true);
+        CHECK(!k.held() && k.stop() == Request::none);
+    }
+    {
+        KeepDisplay k(false);  // --keep-display off: never asks
+        CHECK(!k.on());
+        CHECK(k.update(true) == Request::none);
+        CHECK(k.update(false) == Request::none);
+        CHECK(k.update(true) == Request::none);
+        CHECK(!k.held() && k.stop() == Request::none);
+    }
+    {
+        KeepDisplay k(true);  // Windows refused the hold
+        CHECK(k.update(true) == Request::hold);
+        k.applied(Request::hold, false);
+        CHECK(!k.held());
+        CHECK(k.update(true) == Request::none);   // not asked again in this session
+        CHECK(k.update(false) == Request::none);  // nothing to give back
+        CHECK(k.update(true) == Request::hold);   // asked again in the next
+        k.applied(Request::hold, true);
+        CHECK(k.held());
+        // A release Windows refused still counts as given back: the thread
+        // asks nothing more of it.
+        CHECK(k.update(false) == Request::release);
+        k.applied(Request::release, false);
+        CHECK(!k.held() && k.stop() == Request::none);
+    }
+    CHECK(std::string(requestName(Request::hold)) == "hold");
+    CHECK(std::string(requestName(Request::release)) == "release");
+    CHECK(std::string(requestName(Request::none)) == "none");
+}
+
+#ifdef _WIN32
+// The real call on this thread: SetThreadExecutionState answers with the
+// thread's state before, so a hold then a release show what each set.
+static void testKeepDisplayWindows() {
+    using namespace jlh::display;
+    SetThreadExecutionState(ES_CONTINUOUS);  // nothing asked on this thread
+    CHECK(apply(Request::hold) == ES_CONTINUOUS);
+    CHECK(apply(Request::hold) == (ES_CONTINUOUS | ES_DISPLAY_REQUIRED));  // held
+    CHECK(apply(Request::release) == (ES_CONTINUOUS | ES_DISPLAY_REQUIRED));
+    CHECK(apply(Request::release) == ES_CONTINUOUS);  // given back
+    CHECK(apply(Request::none) == 0);
+    // The loop's own order on this thread, as videoLoop drives it.
+    KeepDisplay k(true);
+    Request r = k.update(true);
+    k.applied(r, apply(r) != 0);
+    CHECK(k.held());
+    r = k.update(false);
+    CHECK(r == Request::release);
+    const EXECUTION_STATE before = apply(r);
+    k.applied(r, before != 0);
+    CHECK(before == (ES_CONTINUOUS | ES_DISPLAY_REQUIRED) && !k.held());
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS) == ES_CONTINUOUS);
+}
+#endif
 
 // H7b: SecureDesktop's value (secureDesktopModeFrom), and follow mode's input
 // (LockGate::followInput). Review of #106 r1, item 2: whichever the input
@@ -7734,6 +7815,7 @@ int main() {
     testServiceNormalDesktop();
     testServiceGateLock();
     testServiceFollowMode();
+    testKeepDisplay();  // H7b: --keep-display
     testServiceStretch();
     testGateHandOut();
     testGateHandOutUnder();
@@ -7746,6 +7828,7 @@ int main() {
 #ifdef _WIN32
     testEncoderLoopback();
     testEncoderLiveBitrate();  // H6
+    testKeepDisplayWindows();  // H7b
 #endif
     if (gFailures) {
         std::printf("JerisLinkHostTest: %d failure(s)\n", gFailures);

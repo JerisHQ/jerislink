@@ -42,6 +42,7 @@ JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--gdi-captureblt on|off]
                   [--log host.log] [--seconds N] [--snapshot frame.bmp]
                   [--no-audio] [--nack on|off] [--abr on|off]
+                  [--keep-display on|off]
                   [--test-drop-pct P] [--test-link-mbps M]
 JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--capture-output ...]
                   [--snapshot frame.bmp]
@@ -129,6 +130,12 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   1000) are TEST ONLY and off unless given: they lose video packets on
   purpose so the repairs and ABR can be watched (see Network quality).
   Never leave them on a host in use.
+- `--keep-display on|off` (H7b, on by default): while a viewer session
+  holds the stream the host holds `ES_DISPLAY_REQUIRED`, so Windows does
+  not turn the display off for idle time under it (desktop duplication
+  can fail with access denied while the display is off), and gives it
+  back when no session is left. `off` never asks. Logs `display.keep
+  held|released|FAIL`; the listening line ends with `keep_display=`.
 - `--snapshot` writes the captured frame as BMP (after 10 s of streaming,
   or at once with `--probe`).
 - Exit codes: 64 bad arguments, 77 not elevated, 78 no password, or the
