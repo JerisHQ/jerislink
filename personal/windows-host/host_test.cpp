@@ -26,7 +26,6 @@
 #include "host_netq.hpp"      // H6: NACK cache, retransmit budget, ABR, test link
 #include "host_auth.hpp"      // H6: kTagBytes, the tag each MR02 datagram carries
 #include "host_service.hpp"   // H7a: the service's restart policy, option refusal, quoting, exe path trust
-#include "key_trace.hpp"      // PR #106 hand test: the key trace
 
 #include "../windows-client/h264_nal_summary.hpp"
 #include "../windows-client/host_info.hpp"
@@ -7839,203 +7838,204 @@ static void testServiceParentFolders() {
         CHECK(installFolders(p).empty());
 }
 
-// PR #106 hand test: the key trace (key_trace.hpp). Off until armed; once
-// armed, at most kMaxKeys lines or kMaxMs; a letter, digit, space or other
-// key shows its class only, punctuation and modifiers their VK, scan code
-// and flags (what tells Shift+'=' from '-').
-static void testKeyTrace() {
-    using jlh::KeyClass;
-    using jlh::KeyTrace;
+// PR #106: on the secure desktop, digits and punctuation go as the
+// characters a US layout types for them (KEYEVENTF_UNICODE), so the desktop's
+// own layout and input method cannot turn '+' into '-'; letters, Space, the
+// keys that are not characters, modifiers and shortcuts go as keys; a key's
+// up goes the way its down went (host_protocol.hpp, TypedKeys).
+static void testSecureDesktopChars() {
+    namespace km = jl::keymap;
     namespace vk = jlh::vk;
-    CHECK(jlh::keyClass('A') == KeyClass::letter && jlh::keyClass('Z') == KeyClass::letter);
-    CHECK(jlh::keyClass('0') == KeyClass::digit && jlh::keyClass('9') == KeyClass::digit);
-    CHECK(jlh::keyClass(vk::Numpad0) == KeyClass::digit && jlh::keyClass(vk::Numpad9) == KeyClass::digit);
-    CHECK(jlh::keyClass(vk::Space) == KeyClass::space);
-    for (uint16_t v : {vk::Oem1, vk::OemPlus, vk::OemComma, vk::OemMinus, vk::OemPeriod, vk::Oem2, vk::Oem3, vk::Oem4,
-                       vk::Oem5, vk::Oem6, vk::Oem7, vk::Multiply, vk::Add, vk::Subtract, vk::Decimal, vk::Divide})
-        CHECK(jlh::keyClass(v) == KeyClass::punct);
-    for (uint16_t v : {vk::LShift, vk::RShift, vk::LControl, vk::RControl, vk::LMenu, vk::RMenu, vk::LWin, vk::RWin,
-                       vk::Capital})
-        CHECK(jlh::keyClass(v) == KeyClass::modifier);
-    for (uint16_t v : {vk::Return, vk::Back, vk::Tab, vk::Escape, vk::Left, vk::Delete, vk::F1, vk::F12})
-        CHECK(jlh::keyClass(v) == KeyClass::other);
+    namespace keymod = jlh::keymod;
+    using jlh::usLayoutChar;
 
-    // Every key this host presses: only punctuation and modifiers carry the key.
+    // A US keyboard, key by key: the plain and the shifted character.
+    struct UsRow {
+        std::vector<uint16_t> vks;
+        const char* plain;
+        const char* shifted;
+    };
+    const UsRow rows[] = {
+        {{vk::Oem3, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', vk::OemMinus, vk::OemPlus},
+         "`1234567890-=", "~!@#$%^&*()_+"},
+        {{vk::Oem4, vk::Oem6, vk::Oem5}, "[]\\", "{}|"},
+        {{vk::Oem1, vk::Oem7}, ";'", ":\""},
+        {{vk::OemComma, vk::OemPeriod, vk::Oem2}, ",./", "<>?"},
+    };
+    std::map<char, std::pair<uint16_t, bool>> usKey;  // character -> key, Shift
+    for (const UsRow& r : rows) {
+        CHECK(r.vks.size() == std::strlen(r.plain) && r.vks.size() == std::strlen(r.shifted));
+        for (size_t i = 0; i < r.vks.size(); ++i) {
+            CHECK(usLayoutChar(r.vks[i], false) == uint8_t(r.plain[i]));
+            CHECK(usLayoutChar(r.vks[i], true) == uint8_t(r.shifted[i]));
+            CHECK(jlh::semanticToVk(r.vks[i]) == r.vks[i]);
+            usKey[r.plain[i]] = {r.vks[i], false};
+            usKey[r.shifted[i]] = {r.vks[i], true};
+        }
+    }
+    // Every printable ASCII character but the letters and the space.
+    for (int c = 0x21; c < 0x7F; ++c)
+        CHECK((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || usKey.count(char(c)) == 1);
+    CHECK(usKey.size() == 94 - 52);
+    // The numpad: operators whatever Shift; digits and the point only
+    // without it.
+    for (uint16_t d = 0; d < 10; ++d) {
+        CHECK(usLayoutChar(uint16_t(vk::Numpad0 + d), false) == '0' + d);
+        CHECK(usLayoutChar(uint16_t(vk::Numpad0 + d), true) == 0);
+    }
+    for (bool sh : {false, true}) {
+        CHECK(usLayoutChar(vk::Multiply, sh) == '*' && usLayoutChar(vk::Add, sh) == '+');
+        CHECK(usLayoutChar(vk::Subtract, sh) == '-' && usLayoutChar(vk::Divide, sh) == '/');
+    }
+    CHECK(usLayoutChar(vk::Decimal, false) == '.' && usLayoutChar(vk::Decimal, true) == 0);
+    // No character for any other key the host presses.
     for (uint32_t s = 1; s < 0x10000; ++s) {
         const uint16_t v = jlh::semanticToVk(uint16_t(s));
         if (!v) continue;
-        const KeyClass c = jlh::keyClass(v);
-        const bool shows = c == KeyClass::punct || c == KeyClass::modifier;
-        CHECK(jlh::keyTraceShowsKey(c) == shows);
-        KeyTrace one;
-        one.arm(0);
-        KeyTrace::Event e;
-        e.vk = v;
-        e.scan = 0x1E;
-        e.down = true;
-        e.sent = true;
-        const std::string line = one.record(e, 1);
-        CHECK(!line.empty());
-        CHECK((line.find(" vk=") != std::string::npos) == shows);
-        CHECK((line.find(" scan=") != std::string::npos) == shows);
-        CHECK((line.find(" flags=") != std::string::npos) == shows);
-        CHECK(line.find(std::string(" cls=") + char(c)) != std::string::npos);
+        const bool typed = (v >= '0' && v <= '9') || (v >= vk::Numpad0 && v <= vk::Numpad9) ||
+                           (v >= vk::Oem1 && v <= vk::Oem3) || (v >= vk::Oem4 && v <= vk::Oem7) ||
+                           v == vk::Multiply || v == vk::Add || v == vk::Subtract || v == vk::Decimal ||
+                           v == vk::Divide;
+        CHECK(typed == (usLayoutChar(v, false) != 0));
+        if (!typed) CHECK(usLayoutChar(v, true) == 0);
     }
+    for (uint16_t v : {uint16_t('A'), uint16_t('Z'), vk::Space, vk::Return, vk::Back, vk::Tab, vk::Escape,
+                       vk::Left, vk::Delete, vk::F1, vk::LShift, vk::LControl, vk::LMenu, vk::LWin, vk::Capital})
+        CHECK(usLayoutChar(v, false) == 0 && usLayoutChar(v, true) == 0);
 
-    // Off: nothing, and nothing to end.
-    KeyTrace t;
-    KeyTrace::Event bb;
-    bb.vk = vk::OemPlus;
-    bb.scan = 0x0D;
-    bb.down = true;
-    bb.lshift = true;
-    bb.hkl = 0x4040404;
-    bb.sent = true;
-    CHECK(t.record(bb, 10).empty());
-    CHECK(t.expire(10).empty());
-    CHECK(std::string(t.state(10)) == "off");
-    CHECK(!t.live(10));
-
-    CHECK(t.arm(1000) == "key_trace.armed max_keys=64 max_ms=90000");
-    CHECK(std::string(t.state(1000)) == "on");
-    KeyTrace::Event a;
-    a.vk = 'A';
-    a.scan = 0x1E;
-    a.down = true;
-    a.hkl = 0x4040404;
-    a.sent = true;
-    CHECK(t.record(a, 1005) == "key_trace n=1 ms=5 down cls=L shift=- hkl=0x4040404 sent=1");
-    CHECK(t.record(bb, 1006) == "key_trace n=2 ms=6 down cls=P vk=0xbb scan=0x0d flags=0x0 shift=L hkl=0x4040404 sent=1");
-    KeyTrace::Event up;
-    up.vk = vk::LShift;
-    up.scan = 0x2A;
-    up.flags = jlh::keyflag::KeyUp;
-    up.down = false;
-    up.lshift = true;
-    up.rshift = true;
-    up.hkl = 0x4040404;
-    up.sent = true;
-    CHECK(t.record(up, 1007) == "key_trace n=3 ms=7 up cls=M vk=0xa0 scan=0x2a flags=0x2 shift=LR hkl=0x4040404 sent=1");
-    KeyTrace::Event refused;
-    refused.vk = '7';
-    refused.down = true;
-    refused.rshift = true;
-    CHECK(t.record(refused, 1008) == "key_trace n=4 ms=8 down cls=D shift=R hkl=0x0 sent=0");
-    CHECK(t.expire(1008).empty());
-
-    // Used up after kMaxKeys keys: the 65th is not written, the end is said once.
-    for (uint32_t i = 5; i <= KeyTrace::kMaxKeys; ++i) CHECK(!t.record(a, 1010).empty());
-    CHECK(std::string(t.state(1010)) == "off");
-    CHECK(t.record(a, 1011).empty());
-    CHECK(t.expire(1011) == "key_trace.off reason=keys n=64");
-    CHECK(t.expire(1012).empty());
-    CHECK(t.record(bb, 1013).empty());
-
-    // Armed again: counts from 1; ends by time, with or without keys.
-    CHECK(t.arm(200000) == "key_trace.armed max_keys=64 max_ms=90000");
-    CHECK(t.record(a, 200001) == "key_trace n=1 ms=1 down cls=L shift=- hkl=0x4040404 sent=1");
-    CHECK(!t.record(a, 200000 + KeyTrace::kMaxMs - 1).empty());
-    CHECK(t.record(a, 200000 + KeyTrace::kMaxMs).empty());
-    CHECK(std::string(t.state(200000 + KeyTrace::kMaxMs)) == "off");
-    CHECK(t.expire(200000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=2");
-    CHECK(t.arm(400000) == "key_trace.armed max_keys=64 max_ms=90000");
-    CHECK(t.expire(400000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=0");
-
-    // Review of ba74583 (item 1): a clock read taken before another thread
-    // armed, used after the arm, is earlier than the arm. It counts as the
-    // arm's own time: the stats thread's expire does not end the new trace
-    // ("reason=time n=0"), a key thread's key still goes in at ms=0.
-    {
-        KeyTrace r;
-        CHECK(r.arm(500000) == "key_trace.armed max_keys=64 max_ms=90000");
-        CHECK(r.expire(499990).empty());
-        CHECK(r.live(499990));
-        CHECK(std::string(r.state(499990)) == "on");
-        CHECK(r.record(a, 499995) == "key_trace n=1 ms=0 down cls=L shift=- hkl=0x4040404 sent=1");
-        CHECK(r.record(a, 0) == "key_trace n=2 ms=0 down cls=L shift=- hkl=0x4040404 sent=1");
-        CHECK(r.record(a, 500003) == "key_trace n=3 ms=3 down cls=L shift=- hkl=0x4040404 sent=1");
-        CHECK(r.expire(500000 + KeyTrace::kMaxMs - 1).empty());
-        CHECK(r.expire(500000 + KeyTrace::kMaxMs) == "key_trace.off reason=time n=3");
-        // Armed again later, an old read still does not end it.
-        CHECK(r.arm(700000) == "key_trace.armed max_keys=64 max_ms=90000");
-        CHECK(r.expire(600000).empty());
-        CHECK(std::string(r.state(1)) == "on");
+    // Shortcuts and AltGr stay keys; either Shift shifts.
+    CHECK(jlh::secureChar(vk::OemPlus, 0) == '=');
+    CHECK(jlh::secureChar(vk::OemPlus, keymod::bit(vk::LShift)) == '+');
+    CHECK(jlh::secureChar(vk::OemPlus, keymod::bit(vk::RShift)) == '+');
+    for (uint16_t m : {vk::LControl, vk::RControl, vk::LMenu, vk::RMenu, vk::LWin, vk::RWin}) {
+        CHECK(keymod::bit(m) != 0);
+        CHECK(jlh::secureChar(vk::OemPlus, keymod::bit(m)) == 0);
+        CHECK(jlh::secureChar('1', uint8_t(keymod::bit(m) | keymod::bit(vk::LShift))) == 0);
     }
+    CHECK(keymod::bit('A') == 0 && keymod::bit(vk::Space) == 0);
 
-    // The ask for an arm: at most once every kAskGapMs, and never with a
-    // clock read older than (or equal to) the last ask, which in unsigned
-    // arithmetic looked like a gap of nearly 2^64 ms and let it through.
-    {
-        std::atomic<uint64_t> asked{0};
-        CHECK(KeyTrace::askDue(asked, 5000));
-        CHECK(asked.load() == 5000);
-        CHECK(!KeyTrace::askDue(asked, 5000));
-        CHECK(!KeyTrace::askDue(asked, 5000 + KeyTrace::kAskGapMs - 1));
-        CHECK(!KeyTrace::askDue(asked, 4999));
-        CHECK(!KeyTrace::askDue(asked, 1));
-        CHECK(asked.load() == 5000);
-        CHECK(KeyTrace::askDue(asked, 5000 + KeyTrace::kAskGapMs));
-        CHECK(asked.load() == 6000);
-        CHECK(!KeyTrace::askDue(asked, 5999));
-        CHECK(asked.load() == 6000);
-    }
+    // A character's KEYBDINPUT: no VK, the character in wScan, no scan
+    // code flag, no E0.
+    const jlh::KeyInject plusDown = jlh::charInject('+', true), plusUp = jlh::charInject('+', false);
+    CHECK(plusDown.vk == 0 && plusDown.scan == '+' && plusDown.flags == jlh::keyflag::Unicode);
+    CHECK(plusUp.vk == 0 && plusUp.scan == '+' && plusUp.flags == (jlh::keyflag::Unicode | jlh::keyflag::KeyUp));
 
-    // D0 set 2 ('!@#$%^&*()_+-=') through the viewer's keymap: 52 keys fit
-    // in one trace; the shifted digits show as digits, '+' as Shift then 0xBB.
-    {
-        namespace km = jl::keymap;
-        km::Translator tr;
-        tr.setPassthrough(true);
+    // Typed through the viewer (Windows preset, pass-through), the MRC1 key
+    // frame and the host's decode, to what the host sends: on the secure
+    // desktop the text comes out as characters, Shift as a key; elsewhere
+    // every event is the key, as before.
+    auto wireFor = [&](const char* text) {
+        km::Translator t;
+        t.setPassthrough(true);
         km::Held held;
-        std::vector<std::string> lines;
-        KeyTrace d0;
-        d0.arm(0);
-        bool shift = false;
-        uint64_t ms = 0;
-        auto viewerKey = [&](uint32_t v, bool down) {
-            if (v == km::vk::Shift) held.shift = down;
-            const km::Output out = down ? tr.keyDown(v, false, held) : tr.keyUp(v, held);
-            CHECK(out.handled && out.events.size() == 1);
-            for (const km::KeyEvent& ev : out.events) {
-                const uint16_t hv = jlh::semanticToVk(uint16_t(ev.semantic));
-                KeyTrace::Event e;
-                e.vk = hv;
-                e.down = ev.down;
-                e.flags = ev.down ? 0 : jlh::keyflag::KeyUp;
-                e.lshift = shift;  // as right before the key, as GetAsyncKeyState gives it
-                e.sent = true;
-                lines.push_back(d0.record(e, ++ms));
-                if (hv == vk::LShift) shift = ev.down;
+        std::vector<std::pair<uint16_t, bool>> out;  // host VK, down
+        auto viewerKey = [&](uint32_t key, bool down) {
+            if (key == km::vk::Shift) held.shift = down;
+            const km::Output o = down ? t.keyDown(key, false, held) : t.keyUp(key, held);
+            CHECK(o.handled && o.events.size() == 1);
+            for (const km::KeyEvent& ev : o.events) {
+                const auto f = jlh::mrc1Frame(jlh::kMsgKey, {uint8_t(ev.down ? 1 : 0), uint8_t(ev.semantic >> 8),
+                                                             uint8_t(ev.semantic)});
+                const auto h = jlh::parseMrc1Header(f.data());
+                const auto e = h ? jlh::decodeInput(*h, f.data() + jlh::kMrc1HeaderBytes) : std::nullopt;
+                CHECK(e && e->kind == jlh::InputEvent::Kind::Key);
+                if (e) out.push_back({jlh::semanticToVk(e->semantic), e->down});
             }
         };
-        for (const char* c = "!@#$%^&*()_+-="; *c; ++c) {
-            const char* digits = ")!@#$%^&*(";
-            const char* p = std::strchr(digits, *c);
-            uint32_t v = 0;
-            bool sh = true;
-            if (p) v = uint32_t('0' + (p - digits));
-            else if (*c == '_') v = km::vk::OemMinus;
-            else if (*c == '+') v = km::vk::OemPlus;
-            else if (*c == '-') { v = km::vk::OemMinus; sh = false; }
-            else if (*c == '=') { v = km::vk::OemPlus; sh = false; }
-            CHECK(v != 0);
-            if (sh) viewerKey(km::vk::Shift, true);
-            viewerKey(v, true);
-            viewerKey(v, false);
-            if (sh) viewerKey(km::vk::Shift, false);
+        for (const char* c = text; *c; ++c) {
+            const auto k = usKey.at(*c);
+            if (k.second) viewerKey(km::vk::Shift, true);
+            viewerKey(k.first, true);
+            viewerKey(k.first, false);
+            if (k.second) viewerKey(km::vk::Shift, false);
         }
-        CHECK(lines.size() == 52);
-        for (const std::string& l : lines) CHECK(!l.empty());
-        if (lines.size() == 52) {
-            // '+', after '_' (keys 41 to 44): keys 45 to 48.
-            CHECK(lines[44] == "key_trace n=45 ms=45 down cls=M vk=0xa0 scan=0x00 flags=0x0 shift=- hkl=0x0 sent=1");
-            CHECK(lines[45] == "key_trace n=46 ms=46 down cls=P vk=0xbb scan=0x00 flags=0x0 shift=L hkl=0x0 sent=1");
-            CHECK(lines[46] == "key_trace n=47 ms=47 up cls=P vk=0xbb scan=0x00 flags=0x2 shift=L hkl=0x0 sent=1");
-            CHECK(lines[47] == "key_trace n=48 ms=48 up cls=M vk=0xa0 scan=0x00 flags=0x2 shift=L hkl=0x0 sent=1");
-            CHECK(lines[1] == "key_trace n=2 ms=2 down cls=D shift=L hkl=0x0 sent=1");
+        return out;
+    };
+    for (const char* text : {"!@#$%^&*()_+-=", "!@#$%^&_+-=", "!@#$%^&*_+-=", "+_=-+", "`~[{]}\\|;:'\",<.>/?",
+                             "0123456789"}) {
+        const auto wire = wireFor(text);
+        for (bool secure : {true, false}) {
+            jlh::TypedKeys typed;
+            std::string chars, keyText;
+            size_t keyEvents = 0;
+            bool shift = false;
+            for (const auto& [v, down] : wire) {
+                const jlh::KeyInject k = typed.plan(v, down, secure, 0x11);
+                CHECK(!(k.flags & jlh::keyflag::ScanCode));
+                CHECK(bool(k.flags & jlh::keyflag::KeyUp) == !down);
+                if (k.flags & jlh::keyflag::Unicode) {
+                    CHECK(secure && v != vk::LShift && k.vk == 0);
+                    if (down) chars += char(k.scan);
+                } else {
+                    CHECK(k.vk == v && k.scan == 0x11);
+                    ++keyEvents;
+                    if (v == vk::LShift) shift = down;
+                    else if (down) keyText += char(usLayoutChar(v, shift));
+                }
+                typed.sent(v, down, k);
+            }
+            CHECK(typed.mods() == 0);
+            if (secure) {
+                CHECK(chars == text && keyText.empty());
+            } else {
+                CHECK(chars.empty() && keyText == text && keyEvents == wire.size());
+            }
+            if (secure && std::strcmp(text, "!@#$%^&*()_+-=") == 0) CHECK(wire.size() == 52 && keyEvents == 24);
         }
-        CHECK(std::string(d0.state(ms)) == "on");
     }
+
+    // The case from the hand test, event by event: Shift down (a key),
+    // '=' down and up (as '+'), Shift up (a key).
+    {
+        jlh::TypedKeys t;
+        auto step = [&](uint16_t v, bool down, bool secure) {
+            const jlh::KeyInject k = t.plan(v, down, secure, 0);
+            t.sent(v, down, k);
+            return k;
+        };
+        CHECK(step(vk::LShift, true, true).vk == vk::LShift && t.mods() == keymod::bit(vk::LShift));
+        const jlh::KeyInject d = step(vk::OemPlus, true, true);
+        CHECK(d.vk == 0 && d.scan == '+' && d.flags == jlh::keyflag::Unicode);
+        // Shift goes up first; the '=' key's up is still the '+' it typed,
+        // and still a character when the thread is off the secure desktop.
+        CHECK(step(vk::LShift, false, true).vk == vk::LShift && t.mods() == 0);
+        const jlh::KeyInject u = step(vk::OemPlus, false, false);
+        CHECK(u.vk == 0 && u.scan == '+' && u.flags == (jlh::keyflag::Unicode | jlh::keyflag::KeyUp));
+        // Its next up, with nothing down, is a key.
+        CHECK(step(vk::OemPlus, false, true).vk == vk::OemPlus);
+        // Letters and Space stay keys, with Shift too; so do shortcuts.
+        CHECK(step(vk::LShift, true, true).vk == vk::LShift);
+        CHECK(step('A', true, true).vk == 'A' && step('A', false, true).vk == 'A');
+        CHECK(step(vk::Space, true, true).vk == vk::Space && step(vk::Space, false, true).vk == vk::Space);
+        CHECK(step(vk::LShift, false, true).vk == vk::LShift);
+        CHECK(step(vk::LControl, true, true).vk == vk::LControl);
+        CHECK(step('1', true, true).vk == '1' && step('1', false, true).vk == '1');
+        CHECK(step(vk::LControl, false, true).vk == vk::LControl && t.mods() == 0);
+        CHECK(step(vk::Return, true, true).vk == vk::Return && step(vk::Return, false, true).vk == vk::Return);
+    }
+    // What Windows refused changes nothing: a down it did not take leaves
+    // the up a key; an up it did not take is tried again as the same
+    // character; a modifier it did not take is not counted as down.
+    {
+        jlh::TypedKeys t;
+        CHECK(t.plan(vk::OemMinus, true, true, 0).scan == '-');  // refused: no sent()
+        CHECK(t.plan(vk::OemMinus, false, true, 0).vk == vk::OemMinus);
+        const jlh::KeyInject d = t.plan(vk::OemMinus, true, true, 0);
+        t.sent(vk::OemMinus, true, d);
+        CHECK(t.plan(vk::OemMinus, false, true, 0).scan == '-');  // refused
+        const jlh::KeyInject u = t.plan(vk::OemMinus, false, false, 0);
+        CHECK(u.scan == '-' && (u.flags & jlh::keyflag::Unicode));
+        t.sent(vk::OemMinus, false, u);
+        CHECK(t.plan(vk::OemMinus, false, true, 0).vk == vk::OemMinus);
+        t.plan(vk::LControl, true, true, 0);  // refused
+        CHECK(t.mods() == 0 && t.plan(vk::OemMinus, true, true, 0).scan == '-');
+    }
+
+    // The secure desktop's name, any case; no other desktop.
+    using jlh::service::winlogonDesktop;
+    CHECK(winlogonDesktop(L"Winlogon") && winlogonDesktop(L"winlogon") && winlogonDesktop(L"WINLOGON"));
+    CHECK(!winlogonDesktop(L"Default") && !winlogonDesktop(L"") && !winlogonDesktop(L"Winlogon2") &&
+          !winlogonDesktop(L"Winlogo") && !winlogonDesktop(L"Screen-saver"));
 }
 
 #ifdef _WIN32
@@ -8133,7 +8133,7 @@ int main() {
     testDecodeInput();
     testKeysAgainstViewer();
     testTypedSymbolsAsVk();
-    testKeyTrace();
+    testSecureDesktopChars();
 #ifdef _WIN32
     testSentInputKind();
 #endif

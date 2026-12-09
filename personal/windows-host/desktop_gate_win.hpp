@@ -670,6 +670,11 @@ inline std::wstring threadDesktopName(const ThreadDesktop& t) {
     return d ? desktopName(d) : std::wstring();
 }
 
+// PR #106: true on a thread that follow mode moved onto the secure desktop
+// ("Winlogon"), so what it sends now goes there (input_win.cpp, sendKeyVk,
+// in desktopgate::inject's send).
+inline bool onSecureDesktop() { return following() && service::winlogonDesktop(threadDesktopName(threadDesktop())); }
+
 // With s.m held: a desktop handle the last follow() of `t` could not close
 // (kept, closeOrKeep) is logged.
 inline void logCloseLocked(State& s, const ThreadDesktop& t, const char* kind) {

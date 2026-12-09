@@ -401,6 +401,17 @@ S quoteArg(const S& a) {
 
 // ---- The desktop the agent shows and drives
 
+// A desktop's name against `lower` (lower case ASCII), ignoring case.
+inline bool desktopNamed(const std::wstring& name, const wchar_t* lower) {
+    size_t i = 0;
+    for (; i < name.size() && lower[i]; ++i) {
+        wchar_t c = name[i];
+        if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+        if (c != lower[i]) return false;
+    }
+    return i == name.size() && !lower[i];
+}
+
 // Review of #102 (item 4): the agent runs as SYSTEM, which may open the
 // secure desktops ("Winlogon": the UAC prompt, the sign-in screen, the lock
 // screen for a moment). H7a captures and injects only while the user's own
@@ -408,16 +419,11 @@ S quoteArg(const S& a) {
 // (LockGate, below); any other name, or "" (the input desktop could not be
 // opened), means no picture and no input. H7b and H7c decide the secure
 // desktops.
-inline bool normalDesktop(const std::wstring& inputDesktop) {
-    static const wchar_t kDefault[] = L"default";
-    if (inputDesktop.size() != sizeof(kDefault) / sizeof(kDefault[0]) - 1) return false;
-    for (size_t i = 0; i < inputDesktop.size(); ++i) {
-        wchar_t c = inputDesktop[i];
-        if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
-        if (c != kDefault[i]) return false;
-    }
-    return true;
-}
+inline bool normalDesktop(const std::wstring& inputDesktop) { return desktopNamed(inputDesktop, L"default"); }
+
+// The secure desktop: the sign-in screen, the lock screen's password box,
+// the UAC prompt.
+inline bool winlogonDesktop(const std::wstring& name) { return desktopNamed(name, L"winlogon"); }
 
 // Whether the console session is locked. The input desktop's name alone
 // does not tell: on Windows 11 the lock screen takes "Winlogon" only for a

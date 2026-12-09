@@ -3,7 +3,9 @@
 //
 // Keys go in as the VK the viewer sent, with the scan code the receiving
 // window's keyboard layout has for it (host_protocol.hpp, keyInject), so
-// that layout turns them into characters, as a local keyboard would. The pointer
+// that layout turns them into characters, as a local keyboard would; on the
+// secure desktop, digits and punctuation go as the characters themselves
+// (host_protocol.hpp, TypedKeys). The pointer
 // is placed on the captured monitor with absolute virtual-desktop
 // coordinates. Only the input owner's frames go in, and everything it
 // pressed is released when it closes or a newer connection takes over
@@ -16,13 +18,10 @@
 #pragma once
 
 #include "host_protocol.hpp"
-#include "key_trace.hpp"
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <mutex>
-#include <string>
 
 namespace jlh {
 
@@ -69,15 +68,9 @@ public:
     uint64_t keyLayout() const { return keyHkl_.load(); }
     uint64_t agentLayout() const { return agentHkl_.load(); }
     uint32_t layoutDiffers() const { return layoutDiffers_.load(); }
-
-    // The key trace (key_trace.hpp). `takeArm` is true once for each arm
-    // an administrator left (and removes it); `log` writes one line. Set
-    // once, before the first input frame. Asked at most once a second, here
-    // before a key goes out and from pollKeyTrace.
-    void setKeyTrace(std::function<bool()> takeArm, std::function<void(const std::string&)> log);
-    // For the stats line, each second: takes an arm that is waiting, logs
-    // the end of a trace, and says "on" or "off".
-    const char* pollKeyTrace();
+    // Key downs Windows took as a character on the secure desktop
+    // (TypedKeys). A count only, never which key.
+    uint64_t keysChar() const { return keysChar_.load(); }
 
 private:
     bool key(uint16_t semantic, bool down, HeldInput::Owner owner, HeldInput& held);
@@ -88,7 +81,6 @@ private:
     bool taskManager(HeldInput& held);
     bool sendKeyVk(uint16_t vk, bool down);
     void noteKeyLayout(void* target);  // an HKL
-    void armKeyTrace(uint64_t nowMs);
     bool sendButton(uint8_t b, bool down);
     bool countUp(HeldInput::Up r);
     DesktopRect desktopLocked() const;
@@ -97,14 +89,11 @@ private:
     DesktopRect desktop_{};
     bool haveDesktop_ = false;
     std::atomic<uint64_t> injected_{0}, failed_{0}, ignored_{0}, upsHeld_{0};
-    std::atomic<uint64_t> keysIn_{0}, keysFailed_{0};
+    std::atomic<uint64_t> keysIn_{0}, keysFailed_{0}, keysChar_{0};
     std::atomic<unsigned long> lastError_{0};
     std::atomic<uint64_t> keyHkl_{0}, agentHkl_{0};
     std::atomic<uint32_t> layoutDiffers_{0};
-    KeyTrace trace_;
-    std::function<bool()> takeTraceArm_;
-    std::function<void(const std::string&)> traceLog_;
-    std::atomic<uint64_t> traceAskedMs_{0};
+    TypedKeys typed_;
 };
 
 // The global cursor's shape as a viewer code: a standard system cursor maps

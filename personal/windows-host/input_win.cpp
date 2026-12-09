@@ -26,7 +26,7 @@ static_assert(vk::Oem1 == VK_OEM_1 && vk::OemPlus == VK_OEM_PLUS && vk::OemComma
                   vk::Oem7 == VK_OEM_7,
               "host_protocol.hpp VK constants");
 static_assert(keyflag::Extended == KEYEVENTF_EXTENDEDKEY && keyflag::KeyUp == KEYEVENTF_KEYUP &&
-                  keyflag::ScanCode == KEYEVENTF_SCANCODE,
+                  keyflag::Unicode == KEYEVENTF_UNICODE && keyflag::ScanCode == KEYEVENTF_SCANCODE,
               "host_protocol.hpp KEYEVENTF constants");
 
 namespace {
@@ -208,67 +208,25 @@ bool InputInjector::button(uint8_t b, bool down, HeldInput::Owner owner, HeldInp
 // The VK as sent, with the scan code of the layout the receiving window has
 // (host_protocol.hpp, keyInject). This thread's own layout is not that one
 // on a secure desktop: the agent runs as SYSTEM, the sign-in screen has the
-// layout of whoever signs in.
-// The key trace (key_trace.hpp), when an administrator armed it, gets the
-// key as it went out, and the Shift keys' state on the input desktop right
-// before it.
+// layout of whoever signs in. On the secure desktop the keys TypedKeys
+// knows go as characters instead (host_protocol.hpp, TypedKeys); whether
+// the thread is there is asked in prepare, after follow mode moved it.
 bool InputInjector::sendKeyVk(uint16_t v, bool down) {
-    armKeyTrace(GetTickCount64());
-    const uint64_t now = GetTickCount64();  // after the arm: a trace armed just now takes this key
-    const bool traced = traceLog_ && trace_.live(now);
     INPUT in = keyInput(v, down);
-    KeyTrace::Event t;
-    t.vk = v;
-    t.down = down;
-    t.flags = in.ki.dwFlags;
-    const bool ok = sendInputs(&in, 1, lastError_, [this, v, down, traced, &t](INPUT* p, UINT) {
+    KeyInject k;
+    const bool ok = sendInputs(&in, 1, lastError_, [this, v, down, &k](INPUT* p, UINT) {
         const HKL target = keyTargetLayout();
         noteKeyLayout(target);
-        const KeyInject k = keyInject(v, down, uint16_t(MapVirtualKeyExW(v, MAPVK_VK_TO_VSC, target)));
+        k = typed_.plan(v, down, desktopgate::onSecureDesktop(),
+                        uint16_t(MapVirtualKeyExW(v, MAPVK_VK_TO_VSC, target)));
         p->ki.wVk = k.vk;
         p->ki.wScan = k.scan;
         p->ki.dwFlags = k.flags;
-        if (!traced) return;
-        t.scan = k.scan;
-        t.flags = k.flags;
-        t.hkl = hklValue(target);
-        t.lshift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
-        t.rshift = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
     });
-    if (traced) {
-        t.sent = ok;
-        const uint64_t at = GetTickCount64();
-        const std::string line = trace_.record(t, at);
-        if (!line.empty()) traceLog_(line);
-        const std::string off = trace_.expire(at);
-        if (!off.empty()) traceLog_(off);
-    }
-    return ok;
-}
-
-void InputInjector::setKeyTrace(std::function<bool()> takeArm, std::function<void(const std::string&)> log) {
-    takeTraceArm_ = std::move(takeArm);
-    traceLog_ = std::move(log);
-}
-
-// At most once a second, from whichever thread comes first (a key going
-// out, the stats line); takeArm removes the arm, so only one of them gets it.
-// The trace starts at a clock read taken after takeArm (a registry read and
-// delete), not at the read that let this thread ask.
-void InputInjector::armKeyTrace(uint64_t nowMs) {
-    if (!takeTraceArm_ || !traceLog_) return;
-    if (!KeyTrace::askDue(traceAskedMs_, nowMs)) return;
-    if (takeTraceArm_()) traceLog_(trace_.arm(GetTickCount64()));
-}
-
-const char* InputInjector::pollKeyTrace() {
-    armKeyTrace(GetTickCount64());
-    const uint64_t now = GetTickCount64();  // after the arm, so a trace armed here is not ended at once
-    if (traceLog_) {
-        const std::string off = trace_.expire(now);
-        if (!off.empty()) traceLog_(off);
-    }
-    return trace_.state(now);
+    if (!ok) return false;
+    typed_.sent(v, down, k);
+    if (down && (k.flags & keyflag::Unicode)) ++keysChar_;
+    return true;
 }
 
 // Only layouts go in the log (the stats line), never a key: the layout the

@@ -15,7 +15,8 @@ namespace jlh {
 // no scan code yet). What reads the INPUT before it goes out, sentInputKind
 // below, then sees an up as an up. sendKeyVk's prepare step fills in the
 // scan code of the receiving window's layout right before SendInput, and
-// writes the VK and flags again from the same keyInject.
+// writes the VK and flags again (host_protocol.hpp, TypedKeys::plan: the
+// same keyInject, or on the secure desktop a character with no VK).
 // Review of e7647b3 (item 1): the INPUT used to start empty (flags 0), so
 // every key up went down as a press and a release logged
 // "desktop.input sent=key".

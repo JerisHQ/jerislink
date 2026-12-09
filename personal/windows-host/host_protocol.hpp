@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -619,7 +620,7 @@ inline bool isExtendedVk(uint16_t v) {
 
 // KEYEVENTF_* (no <windows.h>; input_win.cpp static_asserts them).
 namespace keyflag {
-constexpr uint32_t Extended = 0x0001, KeyUp = 0x0002, ScanCode = 0x0008;
+constexpr uint32_t Extended = 0x0001, KeyUp = 0x0002, Unicode = 0x0004, ScanCode = 0x0008;
 }
 
 // One KEYBDINPUT for key `v`. The VK always goes in wVk, and the scan code
@@ -628,11 +629,8 @@ constexpr uint32_t Extended = 0x0001, KeyUp = 0x0002, ScanCode = 0x0008;
 // KEYEVENTF_SCANCODE. With KEYEVENTF_SCANCODE alone Windows works the VK out
 // again from the scan code, so the key that lands would be up to the layout
 // the receiving desktop has at that moment; with the VK in wVk nothing has
-// to be worked out again.
-// PR #106 hand test: this did not change what the sign-in screen showed for
-// Shift+'=' ('+' came out '-' with KEYEVENTF_SCANCODE alone and with the VK
-// in, both layouts the same). Where that key turns is not known yet;
-// key_trace.hpp records what leaves this host for it.
+// to be worked out again. On the secure desktop some keys go as characters
+// instead (TypedKeys, below).
 struct KeyInject {
     uint16_t vk = 0;
     uint16_t scan = 0;
@@ -647,6 +645,123 @@ inline KeyInject keyInject(uint16_t v, bool down, uint16_t scan) {
     if (!down) k.flags |= keyflag::KeyUp;
     return k;
 }
+
+// One KEYBDINPUT that types character `ch` (KEYEVENTF_UNICODE, VK_PACKET):
+// no VK, the character in wScan. The window gets that character whatever
+// keyboard layout or input method its desktop has.
+inline KeyInject charInject(uint16_t ch, bool down) {
+    KeyInject k;
+    k.scan = ch;
+    k.flags = keyflag::Unicode;
+    if (!down) k.flags |= keyflag::KeyUp;
+    return k;
+}
+
+// The character a US layout types for key `v`, with Shift down or not; 0
+// for a key that types none here, which then goes as a key. The viewer
+// sends keys by their place on a US-shaped keyboard (semanticToVk), so this
+// is the character its user meant on a US keyboard. Only the keys whose
+// character does not depend on Caps Lock or Num Lock: the digit row, the
+// punctuation keys, the numpad's operators, and the numpad's digits and
+// decimal point without Shift (Shift turns those into navigation keys on a
+// keyboard). Letters, Space and every key that is not a character are not
+// here.
+inline uint16_t usLayoutChar(uint16_t v, bool shift) {
+    static const char kShiftedDigits[] = ")!@#$%^&*(";
+    if (v >= '0' && v <= '9') return uint16_t(shift ? kShiftedDigits[v - '0'] : char(v));
+    if (v >= vk::Numpad0 && v <= vk::Numpad9) return shift ? uint16_t(0) : uint16_t('0' + (v - vk::Numpad0));
+    struct Key {
+        uint16_t v;
+        char plain, shifted;  // 0: that one goes as a key
+    };
+    static const Key kKeys[] = {
+        {vk::Oem1, ';', ':'},      {vk::OemPlus, '=', '+'},  {vk::OemComma, ',', '<'}, {vk::OemMinus, '-', '_'},
+        {vk::OemPeriod, '.', '>'}, {vk::Oem2, '/', '?'},     {vk::Oem3, '`', '~'},     {vk::Oem4, '[', '{'},
+        {vk::Oem5, '\\', '|'},     {vk::Oem6, ']', '}'},     {vk::Oem7, '\'', '"'},    {vk::Multiply, '*', '*'},
+        {vk::Add, '+', '+'},       {vk::Subtract, '-', '-'}, {vk::Divide, '/', '/'},   {vk::Decimal, '.', 0},
+    };
+    for (const Key& k : kKeys)
+        if (k.v == v) return uint16_t(uint8_t(shift ? k.shifted : k.plain));
+    return 0;
+}
+
+// The modifier keys this host holds down, one bit each (TypedKeys::mods).
+namespace keymod {
+constexpr uint8_t Shift = 0x03, Control = 0x0C, Alt = 0x30, Win = 0xC0;
+inline uint8_t bit(uint16_t v) {
+    switch (v) {
+    case vk::LShift: return 0x01;
+    case vk::RShift: return 0x02;
+    case vk::LControl: return 0x04;
+    case vk::RControl: return 0x08;
+    case vk::LMenu: return 0x10;
+    case vk::RMenu: return 0x20;
+    case vk::LWin: return 0x40;
+    case vk::RWin: return 0x80;
+    default: return 0;
+    }
+}
+}  // namespace keymod
+
+// The character to send for a key down on the secure desktop, with modifier
+// keys `mods` (keymod) down; 0: send the key. With Control, Alt or Win down
+// the key is a shortcut (or AltGr), and goes as a key.
+inline uint16_t secureChar(uint16_t v, uint8_t mods) {
+    if (mods & uint8_t(keymod::Control | keymod::Alt | keymod::Win)) return 0;
+    return usLayoutChar(v, (mods & keymod::Shift) != 0);
+}
+
+// PR #106: the secure desktop (the sign-in, lock and UAC screens, Windows'
+// "Winlogon" desktop) has the machine's keyboard layout and input method
+// (the .DEFAULT user's), not the signed-in user's. A hand test with a
+// Chinese (Traditional) one there typed '-' for Shift+'=' sent as a key, VK
+// and scan code both right, while the same keys typed '+' on the user's
+// desktop. So there the keys usLayoutChar knows go as the character the
+// viewer's user meant (secureChar, charInject), which no layout or input
+// method on that desktop turns into another one; all the other keys go as
+// keys (keyInject). Letters stay keys: their case depends on Caps Lock,
+// which this host cannot read on that desktop (its thread gets no keyboard
+// input there), and the layouts that type Latin letters have them on the
+// same VKs.
+//
+// A key's up goes the way its down went: a down sent as a character keeps
+// that character for its up, wherever the up is sent. Only what Windows
+// took counts (sent()); a key or up Windows refused leaves things as they
+// were, for the retry.
+class TypedKeys {
+public:
+    // The KEYBDINPUT for key `v`; `secure`: the thread sends to the secure
+    // desktop now; `scan`: the scan code for keyInject.
+    KeyInject plan(uint16_t v, bool down, bool secure, uint16_t scan) const {
+        if (v < chars_.size()) {
+            if (!down) {
+                const uint16_t ch = chars_[v].load();
+                if (ch) return charInject(ch, false);
+            } else if (secure) {
+                const uint16_t ch = secureChar(v, mods_.load());
+                if (ch) return charInject(ch, true);
+            }
+        }
+        return keyInject(v, down, scan);
+    }
+    // Windows took `k`, planned for key `v`.
+    void sent(uint16_t v, bool down, const KeyInject& k) {
+        if (v >= chars_.size()) return;
+        if (k.flags & keyflag::Unicode) {
+            chars_[v].store(down ? k.scan : uint16_t(0));
+            return;
+        }
+        if (down) chars_[v].store(0);
+        const uint8_t b = keymod::bit(v);
+        if (down) mods_.fetch_or(b);
+        else mods_.fetch_and(uint8_t(~b));
+    }
+    uint8_t mods() const { return mods_.load(); }
+
+private:
+    std::array<std::atomic<uint16_t>, 256> chars_{};
+    std::atomic<uint8_t> mods_{0};
+};
 
 // Keys and buttons this host has pressed and not released, and which
 // control connections hold them, so a viewer that goes away (connection
