@@ -449,7 +449,17 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   code the receiving window's keyboard layout has for it (no
   KEYEVENTF_SCANCODE). The `stats` line shows that layout (`key_hkl`), the
   agent's own (`agent_hkl`) and how many keys have another scan code in
-  the one than in the other (`key_layout_differs`); never a key.
+  the one than in the other (`key_layout_differs`); never a key, and no
+  count of keys by kind. On the secure desktop (sign-in, lock and UAC
+  screens, H7b follow mode) the digit row, the punctuation keys, the
+  numpad operators and the numpad digits and decimal point (without
+  Shift) go instead as the character a US keyboard has for that VK with
+  the host's Shift state (KEYEVENTF_UNICODE), unless Ctrl, Alt or Win is
+  down; letters, Space, the other keys and shortcuts stay VKs, and a key
+  keeps the way its first down went until its up (TypedKeys). With a
+  viewer layout other than US those keys type the US character there,
+  and AltGr or dead-key characters cannot be typed there (USAGE.md,
+  Known limitations).
 - Pointer: MRC1 0x20-0x25 and MRM1 0x24 (newest seq only), mapped from the
   picture onto the captured monitor in virtual-desktop coordinates; wheel
   and horizontal wheel as sent; left, right, middle buttons.

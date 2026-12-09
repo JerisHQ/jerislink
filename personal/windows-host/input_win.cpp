@@ -225,7 +225,6 @@ bool InputInjector::sendKeyVk(uint16_t v, bool down) {
     });
     if (!ok) return false;
     typed_.sent(v, down, k);
-    if (down && (k.flags & keyflag::Unicode)) ++keysChar_;
     return true;
 }
 

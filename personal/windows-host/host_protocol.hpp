@@ -724,20 +724,24 @@ inline uint16_t secureChar(uint16_t v, uint8_t mods) {
 // input there), and the layouts that type Latin letters have them on the
 // same VKs.
 //
-// A key's up goes the way its down went: a down sent as a character keeps
-// that character for its up, wherever the up is sent. Only what Windows
-// took counts (sent()); a key or up Windows refused leaves things as they
-// were, for the retry.
+// A key keeps the way its first down went until its up: a key held down
+// as a key (a VK) goes as that key on every repeated down and on its up,
+// and a key held down as a character repeats that same character and has
+// it for its up, even when the desktop or the modifier keys changed in
+// between (a key pressed on the user's desktop and still held when the
+// secure desktop came up, Control let go while a digit is held). So every
+// VK down has a VK up and every character down a character up. Only what
+// Windows took counts (sent()); a key or up Windows refused leaves things
+// as they were, for the retry.
 class TypedKeys {
 public:
     // The KEYBDINPUT for key `v`; `secure`: the thread sends to the secure
     // desktop now; `scan`: the scan code for keyInject.
     KeyInject plan(uint16_t v, bool down, bool secure, uint16_t scan) const {
         if (v < chars_.size()) {
-            if (!down) {
-                const uint16_t ch = chars_[v].load();
-                if (ch) return charInject(ch, false);
-            } else if (secure) {
+            const uint16_t held = chars_[v].load();
+            if (held) return charInject(held, down);
+            if (down && secure && !keys_[v].load()) {
                 const uint16_t ch = secureChar(v, mods_.load());
                 if (ch) return charInject(ch, true);
             }
@@ -749,9 +753,11 @@ public:
         if (v >= chars_.size()) return;
         if (k.flags & keyflag::Unicode) {
             chars_[v].store(down ? k.scan : uint16_t(0));
+            keys_[v].store(false);
             return;
         }
-        if (down) chars_[v].store(0);
+        chars_[v].store(0);
+        keys_[v].store(down);
         const uint8_t b = keymod::bit(v);
         if (down) mods_.fetch_or(b);
         else mods_.fetch_and(uint8_t(~b));
@@ -759,7 +765,8 @@ public:
     uint8_t mods() const { return mods_.load(); }
 
 private:
-    std::array<std::atomic<uint16_t>, 256> chars_{};
+    std::array<std::atomic<uint16_t>, 256> chars_{};  // held as this character
+    std::array<std::atomic<bool>, 256> keys_{};       // held as a key (VK)
     std::atomic<uint8_t> mods_{0};
 };
 

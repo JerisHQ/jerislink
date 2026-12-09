@@ -8031,6 +8031,108 @@ static void testSecureDesktopChars() {
         CHECK(t.mods() == 0 && t.plan(vk::OemMinus, true, true, 0).scan == '-');
     }
 
+    // A key keeps the way its first down went until its up. Held as a key
+    // (pressed on the user's desktop, or with Control down) and repeated on
+    // the secure desktop or after Control went up: every repeat and the up
+    // are that key, so its VK down has a VK up. Held as a character and
+    // repeated off the secure desktop, or after Shift or Control changed:
+    // every repeat and the up are that same character.
+    {
+        using jlh::keyflag::Unicode;
+        using jlh::keyflag::KeyUp;
+        jlh::TypedKeys t;
+        auto step = [&](uint16_t v, bool down, bool secure) {
+            const jlh::KeyInject k = t.plan(v, down, secure, 0x22);
+            t.sent(v, down, k);
+            return k;
+        };
+        auto isKey = [](const jlh::KeyInject& k, uint16_t v, bool down) {
+            return k.vk == v && k.scan == 0x22 && !(k.flags & Unicode) && bool(k.flags & KeyUp) == !down;
+        };
+        auto isChar = [](const jlh::KeyInject& k, uint16_t ch, bool down) {
+            return k.vk == 0 && k.scan == ch && k.flags == (down ? Unicode : uint32_t(Unicode | KeyUp));
+        };
+        for (uint16_t v : {uint16_t('1'), vk::OemPlus, vk::Oem2, uint16_t(vk::Numpad0 + 5), vk::Add, vk::Decimal}) {
+            const uint16_t ch = usLayoutChar(v, false);
+            CHECK(ch != 0);
+            // Down on the user's desktop, repeats on the secure desktop.
+            CHECK(isKey(step(v, true, false), v, true));
+            for (int r = 0; r < 3; ++r) CHECK(isKey(step(v, true, true), v, true));
+            CHECK(isKey(step(v, false, true), v, false));
+            // Let go, the next down there is the character again.
+            CHECK(isChar(step(v, true, true), ch, true));
+            // Down as a character, repeats off the secure desktop.
+            for (int r = 0; r < 3; ++r) CHECK(isChar(step(v, true, false), ch, true));
+            CHECK(isChar(step(v, false, false), ch, false));
+            // Let go, a key again off the secure desktop.
+            CHECK(isKey(step(v, true, false), v, true) && isKey(step(v, false, false), v, false));
+        }
+        // Control down, '1' down (a key), Control up, '1' repeats: still
+        // the key; then Shift down and up while it repeats.
+        CHECK(isKey(step(vk::LControl, true, true), vk::LControl, true));
+        CHECK(isKey(step('1', true, true), '1', true));
+        CHECK(isKey(step(vk::LControl, false, true), vk::LControl, false) && t.mods() == 0);
+        CHECK(isKey(step('1', true, true), '1', true));
+        CHECK(isKey(step(vk::LShift, true, true), vk::LShift, true));
+        CHECK(isKey(step('1', true, true), '1', true));
+        CHECK(isKey(step(vk::LShift, false, true), vk::LShift, false));
+        CHECK(isKey(step('1', false, true), '1', false));
+        // '=' down as '=', then Shift and Control down while it repeats:
+        // still '=' (not '+', not a key), and its up is '='.
+        CHECK(isChar(step(vk::OemPlus, true, true), '=', true));
+        CHECK(isKey(step(vk::LShift, true, true), vk::LShift, true));
+        CHECK(isChar(step(vk::OemPlus, true, true), '=', true));
+        CHECK(isKey(step(vk::RControl, true, true), vk::RControl, true));
+        CHECK(isChar(step(vk::OemPlus, true, true), '=', true));
+        CHECK(isChar(step(vk::OemPlus, false, true), '=', false));
+        CHECK(isKey(step(vk::RControl, false, true), vk::RControl, false));
+        CHECK(isKey(step(vk::LShift, false, true), vk::LShift, false) && t.mods() == 0);
+
+        // Any order of downs, repeats and ups, on and off the secure
+        // desktop, with modifiers going down and up in between: an event
+        // for a held key goes the way its first down went, an up for a key
+        // not held is a key, and once all is let go nothing stays held.
+        const uint16_t keys[] = {uint16_t('1'), vk::OemPlus, uint16_t(vk::Numpad0 + 5), 'A', vk::LShift, vk::LControl, vk::RMenu};
+        enum class Held { None, Key, Char };
+        std::map<uint16_t, std::pair<Held, uint16_t>> model;
+        uint32_t seed = 0x2545F491u;
+        auto next = [&](uint32_t n) {
+            seed = seed * 1664525u + 1013904223u;
+            return (seed >> 8) % n;
+        };
+        size_t keyDowns = 0, keyUps = 0, charDowns = 0, charUps = 0;
+        auto check = [&](uint16_t v, bool down, bool secure) {
+            auto& [held, heldCh] = model[v];
+            const jlh::KeyInject k = step(v, down, secure);
+            if (held == Held::Key) {
+                CHECK(isKey(k, v, down));
+            } else if (held == Held::Char) {
+                CHECK(isChar(k, heldCh, down));
+            } else if (!down) {
+                CHECK(isKey(k, v, false));
+            }
+            if (k.flags & Unicode) {
+                if (down && held != Held::Char) ++charDowns;
+                if (!down && held == Held::Char) ++charUps;
+                held = down ? Held::Char : Held::None;
+                heldCh = down ? k.scan : 0;
+            } else {
+                if (down && held != Held::Key) ++keyDowns;
+                if (!down && held == Held::Key) ++keyUps;
+                held = down ? Held::Key : Held::None;
+            }
+        };
+        for (int i = 0; i < 4000; ++i) {
+            // Modifiers mostly up, so plenty of keys go down without them.
+            const uint16_t v = keys[next(sizeof(keys) / sizeof(keys[0]))];
+            check(v, keymod::bit(v) ? next(4) == 0 : next(3) != 0, next(2) != 0);
+        }
+        for (uint16_t v : keys) check(v, false, next(2) != 0);
+        for (uint16_t v : keys) CHECK(model[v].first == Held::None);
+        CHECK(keyDowns == keyUps && charDowns == charUps && keyDowns > 100 && charDowns > 100);
+        CHECK(t.mods() == 0);
+    }
+
     // The secure desktop's name, any case; no other desktop.
     using jlh::service::winlogonDesktop;
     CHECK(winlogonDesktop(L"Winlogon") && winlogonDesktop(L"winlogon") && winlogonDesktop(L"WINLOGON"));

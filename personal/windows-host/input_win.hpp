@@ -68,9 +68,6 @@ public:
     uint64_t keyLayout() const { return keyHkl_.load(); }
     uint64_t agentLayout() const { return agentHkl_.load(); }
     uint32_t layoutDiffers() const { return layoutDiffers_.load(); }
-    // Key downs Windows took as a character on the secure desktop
-    // (TypedKeys). A count only, never which key.
-    uint64_t keysChar() const { return keysChar_.load(); }
 
 private:
     bool key(uint16_t semantic, bool down, HeldInput::Owner owner, HeldInput& held);
@@ -89,7 +86,7 @@ private:
     DesktopRect desktop_{};
     bool haveDesktop_ = false;
     std::atomic<uint64_t> injected_{0}, failed_{0}, ignored_{0}, upsHeld_{0};
-    std::atomic<uint64_t> keysIn_{0}, keysFailed_{0}, keysChar_{0};
+    std::atomic<uint64_t> keysIn_{0}, keysFailed_{0};
     std::atomic<unsigned long> lastError_{0};
     std::atomic<uint64_t> keyHkl_{0}, agentHkl_{0};
     std::atomic<uint32_t> layoutDiffers_{0};
