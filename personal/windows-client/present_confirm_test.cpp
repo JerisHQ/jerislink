@@ -13,6 +13,20 @@
 // 5. The 32-bit present id wraps.
 // 6. A new swap chain (resetPresents) forgets the old ids but keeps what
 //    was confirmed.
+// Review of #106 r6 (item 1), a bounded wait for the statistics:
+// 7. named() moves once per newer present the statistics name (the same
+//    frame drawn again too), not on a read that names the same one again
+//    or one not recorded.
+// 8. Presents the statistics never name stall after ConfirmStall::kStallMs,
+//    not before; so do presents that could not be recorded at all.
+// 9. Statistics that lag a few presents behind but keep naming newer ones
+//    never stall, though a present is always pending.
+// 10. Statistics that worked and then stopped stall kStallMs after the
+//     last one they named.
+// 11. A hidden window (clear()) stops the clock; the next visible present
+//     starts it again.
+// 12. confirmRecovery(): only for a host that reads FRAME_SHOWN and only
+//     when stalled; the CPU presenter, or nothing for HEVC.
 #include "present_confirm.hpp"
 
 #include <cstdio>
@@ -105,6 +119,98 @@ void testNewSwapChain() {
     EXPECT(c.onStatistics(1) && c.confirmed() == 702);
 }
 
+void testNamedCounts() {
+    PresentConfirm c;
+    EXPECT(c.named() == 0);
+    c.onPresented(1, 10);
+    c.onPresented(2, 11);
+    EXPECT(c.onStatistics(1) && c.named() == 1);
+    EXPECT(!c.onStatistics(1) && c.named() == 1);   // the same one again
+    EXPECT(c.onStatistics(2) && c.named() == 2);
+    c.onPresented(3, 11);                            // the same frame drawn again
+    EXPECT(!c.onStatistics(3) && c.named() == 3);
+    c.onPresented(5, 12);
+    EXPECT(!c.onStatistics(4) && c.named() == 3);   // 4 not recorded (occluded)
+    c.resetPresents();                               // a new swap chain: ids from 0
+    c.onPresented(1, 13);
+    EXPECT(c.onStatistics(1) && c.named() == 4);
+}
+
+void testStallWhenNeverNamed() {
+    const double k = ConfirmStall::kStallMs;
+    PresentConfirm c;
+    ConfirmStall s;
+    EXPECT(!s.stalled(0.0) && !s.stalled(100000.0));  // nothing presented
+    double t = 1000.0;
+    for (uint32_t id = 1; t < 1000.0 + k + 100.0; ++id, t += 16.0) {
+        s.onPresent(t);
+        c.onPresented(id, 100 + id);
+        c.onStatistics(0);                        // the statistics name nothing of ours
+        s.onStatistics(c.named(), c.pending(), t);
+        EXPECT(s.stalled(t) == (t - 1000.0 >= k));
+    }
+    EXPECT(c.confirmed() == 0 && s.presentsWaiting() > 100);
+    EXPECT(s.waitedMs(t) >= k);
+    // GetLastPresentCount failing: nothing recorded, nothing named.
+    ConfirmStall u;
+    u.onPresent(0.0);
+    u.onStatistics(0, false, 10.0);
+    u.onPresent(16.0);
+    EXPECT(!u.stalled(k - 1.0) && u.stalled(k));
+}
+
+void testLaggingStatisticsDoNotStall() {
+    PresentConfirm c;
+    ConfirmStall s;
+    double t = 0.0;
+    bool stalled = false;
+    for (uint32_t id = 1; id < 1000; ++id, t += 16.0) {   // 16 s at 60 fps
+        s.onPresent(t);
+        c.onPresented(id, 1000 + id);
+        if (id > 3) c.onStatistics(id - 3);                 // three presents behind
+        s.onStatistics(c.named(), c.pending(), t);
+        stalled = stalled || s.stalled(t);
+    }
+    EXPECT(!stalled && c.pending() && c.confirmed() == 1000 + 996);
+}
+
+void testStatisticsStop() {
+    const double k = ConfirmStall::kStallMs;
+    PresentConfirm c;
+    ConfirmStall s;
+    s.onPresent(0.0);
+    c.onPresented(1, 1);
+    c.onStatistics(1);
+    s.onStatistics(c.named(), c.pending(), 20.0);   // named, nothing after it
+    EXPECT(!s.stalled(20.0 + k));                    // nothing owed
+    s.onPresent(500.0);
+    c.onPresented(2, 2);
+    s.onStatistics(c.named(), c.pending(), 510.0);  // read, 2 not named
+    s.onPresent(600.0);
+    c.onPresented(3, 3);
+    c.onStatistics(2);
+    s.onStatistics(c.named(), c.pending(), 620.0);  // 2 named, 3 pending
+    EXPECT(!s.stalled(620.0 + k - 1.0) && s.stalled(620.0 + k));
+}
+
+void testHiddenStopsClock() {
+    const double k = ConfirmStall::kStallMs;
+    ConfirmStall s;
+    s.onPresent(0.0);
+    s.clear();                         // minimized at 1000 ms
+    EXPECT(!s.stalled(1000.0 + 10 * k));
+    s.onPresent(50000.0);              // visible again
+    EXPECT(!s.stalled(50000.0 + k - 1.0) && s.stalled(50000.0 + k));
+}
+
+void testRecoveryPolicy() {
+    EXPECT(confirmRecovery(false, true, true) == ConfirmRecovery::none);    // host needs no proof
+    EXPECT(confirmRecovery(true, false, true) == ConfirmRecovery::none);    // statistics fine
+    EXPECT(confirmRecovery(true, true, true) == ConfirmRecovery::cpu);
+    EXPECT(confirmRecovery(true, true, false) == ConfirmRecovery::unavailable);  // HEVC
+    EXPECT(confirmRecovery(false, true, false) == ConfirmRecovery::none);
+}
+
 }  // namespace
 
 int main() {
@@ -114,6 +220,12 @@ int main() {
     testRepaintKeepsFrame();
     testWrap();
     testNewSwapChain();
+    testNamedCounts();
+    testStallWhenNeverNamed();
+    testLaggingStatisticsDoNotStall();
+    testStatisticsStop();
+    testHiddenStopsClock();
+    testRecoveryPolicy();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

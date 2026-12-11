@@ -59,6 +59,12 @@ public:
     // only queued, and a later present can replace it); 0: none yet. For
     // FRAME_SHOWN. Moves on in servicePresent() as the statistics catch up.
     uint64_t presentedFrameId() const;
+    // Review of #106 r6 (item 1): frames went to the visible window for
+    // jl::ConfirmStall::kStallMs and the frame statistics named none of
+    // them, so presentedFrameId() cannot move on (present_confirm.hpp).
+    bool confirmStalled() const;
+    // For the log: "waited_ms=.. presents=.. confirmed=..".
+    std::string confirmStallNote() const;
     // Times presenting stopped because the window was hidden.
     uint64_t hiddenPeriods() const;
     // Max frame latency in use (0 = no waitable object).

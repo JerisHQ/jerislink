@@ -46,9 +46,16 @@ public:
         if (!pending_) return false;
         bool newer = false;
         const Slot& s = slots_[statsPresentCount % kSlots];
-        if (s.used && s.id == statsPresentCount && s.fid != confirmed_) {
-            confirmed_ = s.fid;
-            newer = true;
+        if (s.used && s.id == statsPresentCount) {
+            if (!namedAny_ || after(statsPresentCount, lastNamed_)) {
+                namedAny_ = true;
+                lastNamed_ = statsPresentCount;
+                ++named_;
+            }
+            if (s.fid != confirmed_) {
+                confirmed_ = s.fid;
+                newer = true;
+            }
         }
         // Nothing recorded after the one on screen: nothing to wait for.
         if (!after(newestId_, statsPresentCount)) pending_ = false;
@@ -60,6 +67,10 @@ public:
     // A recorded present is newer than any the statistics named: worth
     // reading them again.
     bool pending() const { return pending_; }
+    // Review of #106 r6 (item 1): how many times the statistics named a
+    // recorded present newer than the one they named before (the same frame
+    // drawn again counts too). ConfirmStall reads it: the statistics move.
+    uint64_t named() const { return named_; }
 
     // A new swap chain: its present ids start again. What was confirmed
     // stays confirmed.
@@ -67,6 +78,8 @@ public:
         slots_ = {};
         newestId_ = 0;
         pending_ = false;
+        namedAny_ = false;
+        lastNamed_ = 0;
     }
 
 private:
@@ -82,6 +95,74 @@ private:
     uint32_t newestId_ = 0;
     bool pending_ = false;
     uint64_t confirmed_ = 0;
+    bool namedAny_ = false;
+    uint32_t lastNamed_ = 0;
+    uint64_t named_ = 0;
 };
+
+// Review of #106 r6 (item 1): a host in follow mode refuses all input, on
+// the user's own desktop too, until the viewer says it showed a frame of
+// the desktop now on screen. A presenter whose frame statistics never name
+// a present (GetFrameStatistics failing, GetLastPresentCount failing, or
+// statistics that do not move) would withhold FRAME_SHOWN for good. This
+// bounds the wait: frames went to a visible window and the statistics
+// named none of them for kStallMs. The viewer then moves to a presenter
+// whose frames it can confirm itself (confirmRecovery). The host's rule is
+// unchanged: input onto a new desktop (the sign-in screen, a UAC prompt)
+// still waits for a frame of it to be confirmed on screen.
+class ConfirmStall {
+public:
+    static constexpr double kStallMs = 3000.0;
+
+    // A present that returned S_OK and was not occluded, at `nowMs`,
+    // whether or not it could be recorded in PresentConfirm.
+    void onPresent(double nowMs) {
+        if (!waiting_) {
+            waiting_ = true;
+            sinceMs_ = nowMs;
+        }
+        ++presents_;
+    }
+    // After the statistics were read: `named` is PresentConfirm::named(),
+    // `pending` PresentConfirm::pending(). When they named a newer present,
+    // the presents up to it are accounted for and the clock starts again
+    // for those after it (if any).
+    void onStatistics(uint64_t named, bool pending, double nowMs) {
+        if (named == named_) return;
+        named_ = named;
+        waiting_ = pending;
+        sinceMs_ = nowMs;
+        presents_ = 0;
+    }
+    // The window cannot be seen (minimized, occluded) or the swap chain is
+    // gone: nothing it presented can reach the screen, and nothing is owed.
+    // The next visible present starts the clock again.
+    void clear() {
+        waiting_ = false;
+        presents_ = 0;
+    }
+    bool stalled(double nowMs) const { return waiting_ && nowMs - sinceMs_ >= kStallMs; }
+    // For the log.
+    double waitedMs(double nowMs) const { return waiting_ ? nowMs - sinceMs_ : 0.0; }
+    uint64_t presentsWaiting() const { return presents_; }
+
+private:
+    bool waiting_ = false;
+    double sinceMs_ = 0.0;
+    uint64_t named_ = 0;
+    uint64_t presents_ = 0;
+};
+
+// What the viewer does about a stalled confirmation (review of #106 r6,
+// item 1). Only for a host that reads FRAME_SHOWN: any other host needs
+// no confirmation, and keeps the hardware presenter. The CPU presenter
+// confirms a frame once BitBlt put it on the window. HEVC has no CPU path:
+// nothing to move to (a host that reads FRAME_SHOWN streams H.264).
+enum class ConfirmRecovery { none, cpu, unavailable };
+
+inline ConfirmRecovery confirmRecovery(bool hostReadsFrameShown, bool stalled, bool cpuPathAvailable) {
+    if (!hostReadsFrameShown || !stalled) return ConfirmRecovery::none;
+    return cpuPathAvailable ? ConfirmRecovery::cpu : ConfirmRecovery::unavailable;
+}
 
 }  // namespace jl

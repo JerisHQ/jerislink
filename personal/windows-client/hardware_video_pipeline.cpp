@@ -84,6 +84,9 @@ struct HardwareVideoPipeline::Impl {
     uint64_t renderedFid = 0;
     uint64_t presentedFid = 0;
     jl::PresentConfirm confirm;
+    // Review of #106 r6 (item 1): how long visible presents went without
+    // the statistics naming one (confirmStalled()).
+    jl::ConfirmStall stall;
     uint64_t confirmRecorded = 0;   // presents recorded with a frame id
     uint64_t confirmedFrames = 0;   // times presentedFid moved on
     bool presentCountFailLogged = false;
@@ -196,6 +199,7 @@ struct HardwareVideoPipeline::Impl {
         // A new swap chain counts presents from 0 again. presentedFid stays:
         // that frame was on screen.
         confirm.resetPresents();
+        stall.clear();
         if (latencyHandle) {
             CloseHandle(latencyHandle);
             latencyHandle = nullptr;
@@ -511,6 +515,7 @@ struct HardwareVideoPipeline::Impl {
         os.precision(1);
         if (hidden) {
             ++hiddenPeriods;
+            stall.clear();
             hiddenSinceMs = now;
             hiddenDropsAtStart = presenter->counters().hiddenDrops;
             os << "present.hidden=on reason=" << reason;
@@ -641,6 +646,7 @@ struct HardwareVideoPipeline::Impl {
             // Not visible: stop presenting until DXGI_PRESENT_TEST says
             // otherwise (updateHidden).
             ++occludedPresents;
+            stall.clear();
             if (!occluded) {
                 occluded = true;
                 occlusionTestMs = steadyNowMs();
@@ -650,6 +656,7 @@ struct HardwareVideoPipeline::Impl {
             // only queued, and the next present can replace it before a
             // vblank. presentedFid moves on only when the frame statistics
             // name this present (here or in servicePresent()).
+            stall.onPresent(steadyNowMs());
             notePresent();
             readFrameStatistics();
         }
@@ -698,6 +705,9 @@ struct HardwareVideoPipeline::Impl {
         }
         // Visible presents, none named by the statistics: FRAME_SHOWN is
         // withheld (fail-safe: the host keeps input refused in follow mode).
+        // Review of #106 r6 (item 1): for a host that reads it, the viewer
+        // moves to the CPU presenter once that lasts kStallMs
+        // (confirmStalled()).
         if (!confirmNoneLogged && confirmedFrames == 0 && confirmRecorded >= 120) {
             confirmNoneLogged = true;
             log("present.confirm=none presents=120 frame_shown=withheld");
@@ -730,6 +740,7 @@ struct HardwareVideoPipeline::Impl {
                 log(buf);
             }
         }
+        stall.onStatistics(confirm.named(), confirm.pending(), steadyNowMs());
         if (!qpcFreq || st.PresentCount == lastStatsPresentCount) return;
         lastStatsPresentCount = st.PresentCount;
         // SyncQPCTime is the vblank of PresentRefreshCount only when the
@@ -981,6 +992,17 @@ uint64_t HardwareVideoPipeline::latencyTimeouts() const { return impl_->presente
 uint64_t HardwareVideoPipeline::hiddenDrops() const { return impl_->presenter->counters().hiddenDrops; }
 uint64_t HardwareVideoPipeline::occludedPresents() const { return impl_->occludedPresents; }
 uint64_t HardwareVideoPipeline::presentedFrameId() const { return impl_->presentedFid; }
+bool HardwareVideoPipeline::confirmStalled() const {
+    return impl_->swapChain && impl_->stall.stalled(steadyNowMs());
+}
+std::string HardwareVideoPipeline::confirmStallNote() const {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "waited_ms=%.0f presents=%llu confirmed=%llu",
+                  impl_->stall.waitedMs(steadyNowMs()),
+                  static_cast<unsigned long long>(impl_->stall.presentsWaiting()),
+                  static_cast<unsigned long long>(impl_->confirmedFrames));
+    return buf;
+}
 uint64_t HardwareVideoPipeline::hiddenPeriods() const { return impl_->hiddenPeriods; }
 UINT HardwareVideoPipeline::maxFrameLatency() const { return impl_->maxFrameLatency; }
 void HardwareVideoPipeline::takeDisplayLatencyMs(std::vector<float>& out) {

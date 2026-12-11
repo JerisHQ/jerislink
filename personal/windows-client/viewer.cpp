@@ -28,6 +28,7 @@
 #include "clipboard_channel.hpp"
 #include "file_session.hpp"
 #include "hardware_video_pipeline.hpp"
+#include "present_confirm.hpp"
 #include "resource.h"
 #include "version.h"
 #include "viewer_options.hpp"
@@ -488,6 +489,9 @@ struct VideoInfoMailbox {
     UINT32 width = 0, height = 0;
     bool backendChanged = false;
     std::string backend, decoder, adapter;
+    // Review of #106 r6 (item 1): the video thread moved to the CPU path,
+    // which waits for a keyframe; the main thread asks the host for one.
+    bool keyframeWanted = false;
 };
 static VideoInfoMailbox gVideoInfo;
 
@@ -5606,7 +5610,12 @@ public:
 
         if (waitingForCpuKeyframe_) {
             if (!keyFrame) {
-                ++keyframeWaitDrops_;
+                // Review of #106 r6 (item 1): ask again now and then (the
+                // request is a datagram).
+                if (++keyframeWaitDrops_ % 30 == 0) {
+                    std::lock_guard<std::mutex> lk(gVideoInfo.mu);
+                    gVideoInfo.keyframeWanted = true;
+                }
                 return;
             }
             waitingForCpuKeyframe_ = false;
@@ -5695,14 +5704,19 @@ public:
     }
 
     // Hardware path only (the CPU path paints synchronously). Non-blocking.
-    void servicePresent() {
+    // hostReadsFrameShown: the host lets input onto a new desktop only after
+    // FRAME_SHOWN (review of #106 r6, item 1: a stalled confirmation is
+    // bounded, recoverConfirm()).
+    void servicePresent(bool hostReadsFrameShown) {
         if (!hardware_) return;
         try {
             hardware_->servicePresent();
         } catch (const std::exception& e) {
             logLine(std::string("gpu.runtime_failure reason=") + e.what());
             fallbackToCpu();
+            return;
         }
+        recoverConfirm(hostReadsFrameShown);
     }
     void repaint() {
         if (!hardware_) {
@@ -5880,7 +5894,28 @@ private:
         hardwarePresentMaxSaved_ = std::max(hardwarePresentMaxSaved_, hardware_->maxPresentMs());
     }
 
-    void fallbackToCpu() {
+    // Review of #106 r6 (item 1): the frame statistics named none of the
+    // frames presented for jl::ConfirmStall::kStallMs, so FRAME_SHOWN cannot
+    // move on and a host in follow mode would refuse input for good, on the
+    // user's own desktop too. Move to the CPU presenter, which confirms a
+    // frame once BitBlt put it on the window. The host's rule stays: input
+    // onto a new desktop waits for a confirmed frame of it. Once per
+    // pipeline: the CPU path does not come back here.
+    void recoverConfirm(bool hostReadsFrameShown) {
+        const jl::ConfirmRecovery r = jl::confirmRecovery(
+            hostReadsFrameShown, hardware_->confirmStalled(), codec_ != JerisVideoCodec::HEVC);
+        if (r == jl::ConfirmRecovery::none) return;
+        if (r == jl::ConfirmRecovery::unavailable) {
+            if (confirmStallLogged_) return;
+            confirmStallLogged_ = true;
+            logLine("present.confirm=stalled " + hardware_->confirmStallNote() + " recovery=none codec=hevc");
+            return;
+        }
+        logLine("present.confirm=stalled " + hardware_->confirmStallNote() + " recovery=cpu-gdi");
+        fallbackToCpu("present_confirm");
+    }
+
+    void fallbackToCpu(const char* reason = "runtime") {
         if (codec_ == JerisVideoCodec::HEVC) {
             throw std::runtime_error("HEVC hardware pipeline failed; CPU HEVC fallback is disabled");
         }
@@ -5889,12 +5924,13 @@ private:
         hardware_->abandon();
         hardware_.reset();
         ++fallbacks_;
-        logLine("gpu.fallback=cpu-gdi reason=runtime");
+        logLine(std::string("gpu.fallback=cpu-gdi reason=") + reason);
         startCpu();
         {
             // Applied to gConnectionInfo on the main thread.
             std::lock_guard<std::mutex> lk(gVideoInfo.mu);
             gVideoInfo.backendChanged = true;
+            gVideoInfo.keyframeWanted = true;
             gVideoInfo.backend = activeBackend();
             gVideoInfo.decoder = decoderName();
             gVideoInfo.adapter.clear();
@@ -5916,6 +5952,7 @@ private:
     std::unique_ptr<CpuPresenter> cpuPresenter_;
     std::unique_ptr<MfCpuDecoder> cpuDecoder_;
     bool waitingForCpuKeyframe_ = false;
+    bool confirmStallLogged_ = false;
     static constexpr int kCappedLines = 20;
     jl::h264::SliceLogBudget sliceLog_;
     int decodeErrorLines_ = 0;
@@ -5949,7 +5986,7 @@ public:
     }
     void resetForNewStream() override { video_.resetForNewStream(); }
     void repaint() override { video_.repaint(); }
-    void servicePresent() override { video_.servicePresent(); }
+    void servicePresent() override { video_.servicePresent(hostReadsFrameShown.load(std::memory_order_relaxed)); }
     bool presentPending() override { return video_.presentPending(); }
     HANDLE presentWaitHandle() override { return video_.presentWaitHandle(); }
     void onPresentWaitSignaled() override { video_.onPresentWaitSignaled(); }
@@ -5984,6 +6021,10 @@ public:
     // H7b: the MR02 frame id of the newest frame on screen; the main loop
     // tells the host (ControlChannel::frameShownTick).
     std::atomic<uint64_t> presentedFid{0};
+    // Review of #106 r6 (item 1): the host reads FRAME_SHOWN (set by the
+    // main loop from ControlChannel::frameShown()); a stalled confirmation
+    // then moves the video thread to the CPU presenter.
+    std::atomic<bool> hostReadsFrameShown{false};
 
 private:
     VideoPipeline& video_;
@@ -5994,7 +6035,7 @@ private:
 
 // Main thread: take what the video thread found (decoded size, CPU fallback).
 static void applyVideoInfo(HWND hwnd) {
-    bool size = false, backend = false;
+    bool size = false, backend = false, keyframe = false;
     UINT32 w = 0, h = 0;
     std::string be, dec, ad;
     {
@@ -6012,6 +6053,7 @@ static void applyVideoInfo(HWND hwnd) {
             ad = gVideoInfo.adapter;
             gVideoInfo.backendChanged = false;
         }
+        keyframe = std::exchange(gVideoInfo.keyframeWanted, false);
     }
     if (size) {
         gRemoteWidth = w;
@@ -6026,6 +6068,13 @@ static void applyVideoInfo(HWND hwnd) {
     }
     if (size || backend) updateViewerTitle(hwnd);
     if (size) overlayReposition();  // the menu bar offset follows the stream size
+    // Review of #106 r6 (item 1): the CPU path the video thread moved to
+    // waits for a keyframe; asked for from this thread, as the receiver's
+    // own requests are (hooks.requestKeyframe).
+    if (keyframe && gMouseMoveUdp) {
+        gMouseMoveUdp->requestKeyframe();
+        logLine("gpu.fallback_keyframe_request");
+    }
 }
 
 static std::vector<std::string> commandArgs(int argc, char** argv) {
@@ -7369,6 +7418,7 @@ static int appMain(int argc, char** argv) {
             // it, the newest frame on screen (MRC1 0x28 FRAME_SHOWN), from
             // this thread, on the connection keys and clicks go on: the
             // host lets input onto a desktop it switched to only after it.
+            videoSink.hostReadsFrameShown.store(gControl && gControl->frameShown(), std::memory_order_relaxed);
             if (gControl) gControl->frameShownTick(now, videoSink.presentedFid.load(std::memory_order_relaxed));
             if (audio && now - lastAudioRequest >= std::chrono::seconds(1)) {
                 // Keep-alive: the host stops capturing 3 s after the last request.
