@@ -267,6 +267,9 @@ Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bo
 // Review of #106 r11: a bitmap by its copy's size, the copy the same bitmap
 // (its own format, colour table and pixels; r10's copy was in the screen's
 // colour format).
+// Review of #106 r12: only a bitmap that is not a DIB section is copied,
+// and checked byte for byte (its BITMAP, dimension and bits); a DIB
+// section is refused (its V4 or V5 header cannot be read back).
 constexpr size_t kBackupMaxBytes = size_t(256) << 20;
 // Tests (review of #106 r8, item 1): SetClipboardData is not asked to put
 // `format` back from a backup, as if it had refused it (0: none).

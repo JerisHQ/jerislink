@@ -26,7 +26,9 @@
 // lands a send in a fresh folder under %TEMP% with nothing injected, so the
 // user's shell is asked to show it (a window opens on the desktop), then
 // lists the shell's windows with the process showing each and its
-// integrity level, and closes the one it opened.
+// integrity level, and closes the one it opened. --clip-owner <dib|mono>
+// <ready> <go> is a child of --clipboard: another process's copy of text
+// with a bitmap (review of #106 r12).
 
 #include "host_files.hpp"
 #ifdef _WIN32
@@ -3752,13 +3754,14 @@ void testClipboardRefusesPartialBackup() {
 // bitmap, enhanced metafile (its bits), metafile picture (the picture and
 // its metafile's bits) and palette (its entries), told as the backup tells
 // them before it copies them. A bitmap (review of #106 r11) by its copy's
-// size, the copy the same bitmap: a DIB section its bits and its colour
-// table (or colour masks), any other its bits, with room for its bits
-// once more while it is copied (read out, then copied in).
+// size, the copy the same bitmap: its bits. Review of #106 r12: only a
+// bitmap that is not a DIB section, with room for its bits twice more
+// while it is copied (read out, copied in, read back); a DIB section is
+// refused, so not counted.
 struct BackupBytes {
     size_t global = 0;  // formats in global memory
     size_t gdi = 0;     // bitmaps' copies, metafiles, metafile pictures, palettes
-    size_t room = 0;    // more while a bitmap that is not a DIB section is copied
+    size_t room = 0;    // more while a bitmap is copied
 };
 BackupBytes backupBytesNow() {
     BackupBytes b;
@@ -3779,15 +3782,7 @@ BackupBytes backupBytesNow() {
             const size_t bits = size_t(ds.dsBm.bmWidthBytes) * size_t(ds.dsBm.bmHeight);
             if (got == int(sizeof(BITMAP))) {
                 b.gdi += bits;
-                b.room += bits;
-            } else if (got == int(sizeof(ds))) {
-                const BITMAPINFOHEADER& bi = ds.dsBmih;
-                size_t extra = 0;
-                if (bi.biBitCount <= 8)
-                    extra = size_t(bi.biClrUsed ? bi.biClrUsed : 1u << bi.biBitCount) * sizeof(RGBQUAD);
-                else if (bi.biCompression == BI_BITFIELDS)
-                    extra = sizeof(ds.dsBitfields);
-                b.gdi += bits + extra;
+                b.room += 2 * bits;
             }
             break;
         }
@@ -3817,18 +3812,20 @@ BackupBytes backupBytesNow() {
 // bits a pixel and planes, its colour table (a DIB section of 8 bits a
 // pixel or fewer, each entry 0x00RRGGBB) and its pixels as it holds them
 // (a DIB section's from its own bits, this process's; any other's by
-// GetBitmapBits), none converted.
+// GetBitmapBits), none converted; and (review of #106 r12) its dimension.
 struct BitmapLook {
     bool read = false;
     bool dib = false;
     LONG width = 0, height = 0;
     WORD bits = 0, planes = 0;
+    SIZE dim{};
     std::vector<uint32_t> table;
     std::vector<uint8_t> pixels;
 };
 bool sameLook(const BitmapLook& a, const BitmapLook& b) {
     return a.read && b.read && a.dib == b.dib && a.width == b.width && a.height == b.height && a.bits == b.bits &&
-           a.planes == b.planes && a.table == b.table && a.pixels == b.pixels;
+           a.planes == b.planes && a.dim.cx == b.dim.cx && a.dim.cy == b.dim.cy && a.table == b.table &&
+           a.pixels == b.pixels;
 }
 BitmapLook lookAt(HANDLE h) {
     BitmapLook l;
@@ -3841,6 +3838,7 @@ BitmapLook lookAt(HANDLE h) {
     l.height = bm.bmHeight;
     l.bits = bm.bmBitsPixel;
     l.planes = bm.bmPlanes;
+    GetBitmapDimensionEx(static_cast<HBITMAP>(h), &l.dim);
     const size_t bytes = size_t(bm.bmWidthBytes) * size_t(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight) * bm.bmPlanes;
     if (bytes == 0) return l;
     l.pixels.resize(bytes);
@@ -3954,6 +3952,82 @@ HBITMAP dibWith(int w, int h, WORD bpp, const std::vector<RGBQUAD>& table,
     return dib;
 }
 
+// A 1-bit bitmap (not a DIB section), 128 x 64, each row 0xF0 repeated:
+// four 1 bits, four 0 bits (as a mask: 64 of each row's 128 pixels drawn,
+// 4096 in all).
+HBITMAP monoBitmap() {
+    const std::vector<uint8_t> rows(16 * 64, 0xF0);
+    return CreateBitmap(128, 64, 1, 1, rows.data());
+}
+// Review of #106 r12: a V5 header with colour data of its own, `w` x `h`,
+// 32 bits a pixel: BI_BITFIELDS with an alpha mask, a calibrated RGB
+// colour space (its end points and gamma) and a rendering intent.
+BITMAPV5HEADER v5Header(int w, int h) {
+    const auto fx = [](double v) { return FXPT2DOT30(v * double(1 << 30)); };
+    BITMAPV5HEADER v{};
+    v.bV5Size = sizeof(v);
+    v.bV5Width = w;
+    v.bV5Height = h;
+    v.bV5Planes = 1;
+    v.bV5BitCount = 32;
+    v.bV5Compression = BI_BITFIELDS;
+    v.bV5SizeImage = DWORD(w) * DWORD(h) * 4;
+    v.bV5RedMask = 0x00FF0000u;
+    v.bV5GreenMask = 0x0000FF00u;
+    v.bV5BlueMask = 0x000000FFu;
+    v.bV5AlphaMask = 0xFF000000u;
+    v.bV5CSType = LCS_CALIBRATED_RGB;
+    v.bV5Endpoints.ciexyzRed = {fx(0.4361), fx(0.2225), fx(0.0139)};
+    v.bV5Endpoints.ciexyzGreen = {fx(0.3851), fx(0.7169), fx(0.0971)};
+    v.bV5Endpoints.ciexyzBlue = {fx(0.1431), fx(0.0606), fx(0.7141)};
+    v.bV5GammaRed = 0x00023333u;  // 2.2 (16.16)
+    v.bV5GammaGreen = 0x00023333u;
+    v.bV5GammaBlue = 0x00023333u;
+    v.bV5Intent = LCS_GM_IMAGES;
+    return v;
+}
+// Pixel (x, y) of a V5 test bitmap: 0xAARRGGBB, half alpha.
+uint32_t v5Pixel(int x, int y) {
+    return 0x80000000u | (uint32_t((x * 4) & 0xFF) << 16) | (uint32_t((y * 8) & 0xFF) << 8) | 0x40u;
+}
+// Review of #106 r12: a DIB section made from v5Header(w, h), its pixels
+// v5Pixel.
+HBITMAP dibV5(int w, int h) {
+    BITMAPV5HEADER v = v5Header(w, h);
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO*>(&v), DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) return dib;
+    GdiFlush();
+    auto* px = static_cast<uint32_t*>(bits);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) px[size_t(y) * size_t(w) + size_t(x)] = v5Pixel(x, y);
+    return dib;
+}
+// Review of #106 r12: the handle the clipboard holds as `format` now
+// (null: none, or the clipboard could not be opened).
+HANDLE clipHandleNow(UINT format) {
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return nullptr;
+    const HANDLE h = GetClipboardData(format);
+    CloseClipboard();
+    return h;
+}
+// Review of #106 r12: two DIBSECTIONs as GetObjectW told them, the same
+// field by field.
+bool sameDibSection(const DIBSECTION& a, const DIBSECTION& b) {
+    const BITMAP& x = a.dsBm;
+    const BITMAP& y = b.dsBm;
+    return x.bmType == y.bmType && x.bmWidth == y.bmWidth && x.bmHeight == y.bmHeight &&
+           x.bmWidthBytes == y.bmWidthBytes && x.bmPlanes == y.bmPlanes && x.bmBitsPixel == y.bmBitsPixel &&
+           x.bmBits == y.bmBits && std::memcmp(&a.dsBmih, &b.dsBmih, sizeof(a.dsBmih)) == 0 &&
+           std::memcmp(a.dsBitfields, b.dsBitfields, sizeof(a.dsBitfields)) == 0 && a.dshSection == b.dshSection &&
+           a.dsOffset == b.dsOffset;
+}
+
 // Review of #106 r9: the backup's limit counts bitmaps, metafiles (with
 // the metafile picture Windows makes of an enhanced one) and palettes as
 // well as the formats in global memory, each before it is copied. A copy
@@ -3965,14 +4039,16 @@ HBITMAP dibWith(int w, int h, WORD bpp, const std::vector<RGBQUAD>& table,
 // together, the backup is taken (a write held back after the empty puts
 // it all back, none lost), and text and files are written.
 // Review of #106 r11: a bitmap's copy is the same bitmap. Put back, a
-// 1-bit bitmap is still 1 bit a pixel, the same kind (a DIB section or
-// not), with the same colour table and pixels, and as MaskBlt's mask
-// lets through what the source let through; an 8-bit display bitmap
-// (CF_DSPBITMAP, a DIB section) keeps its 8 bits a pixel, its colour
-// table and its pixels. Any change (bits a pixel, kind, table, pixels:
-// r10's copy, in the screen's colour format, changed the bits a pixel)
-// fails. A bitmap whose copy differs from it is refused, text and files,
-// before EmptyClipboard, the clipboard and the bitmap left as they were.
+// 1-bit bitmap is still 1 bit a pixel, not a DIB section, with the same
+// pixels, and as MaskBlt's mask lets through what the source let
+// through. Any change (bits a pixel, kind, pixels: r10's copy, in the
+// screen's colour format, changed the bits a pixel) fails. A bitmap whose
+// copy differs from it is refused, text and files, before EmptyClipboard,
+// the clipboard and the bitmap left as they were.
+// Review of #106 r12: the bitmaps here are not DIB sections (those are
+// refused: testClipboardDibSectionRefused), each put back byte for byte,
+// its dimension too (the 32-bit one has one of its own), and counted with
+// room for its bits three times while it is copied.
 void testClipboardGdiCountsInLimit() {
     int mays = 0, lands = 0;
     auto may = [&] {
@@ -4003,42 +4079,23 @@ void testClipboardGdiCountsInLimit() {
         const char* name;
         UINT kind;
         std::function<HANDLE()> make;
-        bool dib = false;  // a bitmap: a DIB section
-        WORD bits = 0;     // its bits a pixel
-        size_t colours = 0;  // its colour table's entries
-        int red = -2;      // as a mask: red pixels (-1: any but none or all; -2: not a mask)
+        WORD bits = 0;  // a bitmap (not a DIB section): its bits a pixel
+        int red = -2;   // as a mask: red pixels (-2: not a mask)
     };
-    // Each row 0xF0 repeated: four 1 bits, four 0 bits (as a mask: 64 of
-    // each row's 128 pixels drawn, 4096 in all).
-    const auto monoRows = [] () -> HANDLE {
-        const std::vector<uint8_t> rows(16 * 64, 0xF0);
-        return CreateBitmap(128, 64, 1, 1, rows.data());
-    };
+    const auto monoRows = [] () -> HANDLE { return monoBitmap(); };
     std::vector<Case> all;
-    all.push_back({"r9", "a 32-bit bitmap", CF_BITMAP,
+    all.push_back({"r9, r12", "a 32-bit bitmap with a dimension of its own", CF_BITMAP,
                    [] () -> HANDLE {
                        const std::vector<uint32_t> px(64 * 64, 0x336699u);
-                       return CreateBitmap(64, 64, 1, 32, px.data());
+                       HBITMAP b = CreateBitmap(64, 64, 1, 32, px.data());
+                       if (b && !SetBitmapDimensionEx(b, 169, 171, nullptr)) {
+                           DeleteObject(b);
+                           b = nullptr;
+                       }
+                       return b;
                    },
-                   false, 32, 0, -2});
-    all.push_back({"r11", "a 1-bit bitmap (a monochrome mask)", CF_BITMAP, monoRows, false, 1, 0, 4096});
-    // A 1-bit DIB section with two colours of its own, rows 0x33 and 0xCC
-    // in turn.
-    all.push_back({"r11", "a 1-bit DIB section with its own two colours", CF_BITMAP,
-                   [] () -> HANDLE {
-                       return dibWith(128, 64, 1, {RGBQUAD{0x60, 0x40, 0x20, 0}, RGBQUAD{0xA0, 0xC0, 0xE0, 0}},
-                                      [](int y, int) { return uint8_t(y % 2 ? 0xCC : 0x33); });
-                   },
-                   true, 1, 2, -1});
-    // A DIB section, 8 bits a pixel with a grey colour table, each pixel
-    // the grey 2 * x.
-    all.push_back({"r11", "an 8-bit display bitmap (CF_DSPBITMAP)", CF_DSPBITMAP,
-                   [] () -> HANDLE {
-                       std::vector<RGBQUAD> grey(256);
-                       for (int k = 0; k < 256; ++k) grey[k] = RGBQUAD{BYTE(k), BYTE(k), BYTE(k), 0};
-                       return dibWith(128, 64, 8, grey, [](int, int x) { return uint8_t(2 * x); });
-                   },
-                   true, 8, 256, -2});
+                   32, -2});
+    all.push_back({"r11", "a 1-bit bitmap (a monochrome mask)", CF_BITMAP, monoRows, 1, 4096});
     all.push_back({"r9", "an enhanced metafile", CF_ENHMETAFILE, [] () -> HANDLE {
                        HDC dc = CreateEnhMetaFileW(nullptr, nullptr, nullptr, nullptr);
                        if (!dc) return nullptr;
@@ -4065,8 +4122,7 @@ void testClipboardGdiCountsInLimit() {
             CHECK(h != nullptr);
             src = lookAt(h);
             if (c.red != -2) srcRed = redThroughMask(static_cast<HBITMAP>(h), int(src.width), int(src.height));
-            CHECK(src.read && src.dib == c.dib && src.bits == c.bits && src.planes == 1 &&
-                  src.table.size() == c.colours);
+            CHECK(src.read && !src.dib && src.bits == c.bits && src.planes == 1 && src.table.empty());
         }
         CHECK(h && copyTextWith(text, c.kind, h));
         const BackupBytes b = backupBytesNow();
@@ -4115,30 +4171,27 @@ void testClipboardGdiCountsInLimit() {
         bool backOk = back.withheld && !back.refused && back.restored != 0 && back.lost == 0 &&
                       back.formats == before.formats.size() && lands == 1 && clipKeeps(before, afterBack);
         if (isBitmap) {
-            // The same bitmap: any change in kind, bits a pixel, colour
-            // table or pixels fails; a mask lets through what its source
-            // did.
+            // The same bitmap: any change in kind, bits a pixel, dimension
+            // or pixels fails; a mask lets through what its source did.
             int red = -2;
             const BitmapLook now = clipBitmapNow(c.kind, c.red != -2, &red);
-            const bool same = sameLook(src, now) && now.dib == c.dib && now.bits == c.bits &&
-                              now.table.size() == c.colours;
+            const bool same = sameLook(src, now) && !now.dib && now.bits == c.bits;
             ++bitmaps;
             if (same) ++sameBitmaps;
             bool maskOk = true;
             if (c.red != -2) {
                 ++masks;
-                const int area = int(src.width * src.height);
-                maskOk = red == srcRed && (c.red >= 0 ? red == c.red : red > 0 && red < area);
+                maskOk = red == srcRed && red == c.red;
                 if (maskOk) ++sameMasks;
             }
             backOk = backOk && same && maskOk;
             const size_t samePixels = now.pixels == src.pixels ? now.pixels.size() : 0;
             std::printf("  %s: text with %s, limit %zu: backup taken; held back after the empty, all %zu formats "
-                        "put back, lost=%zu; the bitmap put back: %s, %u bits a pixel (was %u), %zu colours in its "
-                        "table (was %zu; the same: %s), %zu of %zu bytes of pixels the same",
+                        "put back, lost=%zu; the bitmap put back: %s, %u bits a pixel (was %u), dimension %ldx%ld "
+                        "(was %ldx%ld), %zu of %zu bytes of pixels the same",
                         c.review, c.name, both, back.formats, back.lost,
                         now.dib ? "a DIB section" : "not a DIB section", unsigned(now.bits), unsigned(src.bits),
-                        now.table.size(), src.table.size(), now.table == src.table ? "yes" : "no", samePixels,
+                        long(now.dim.cx), long(now.dim.cy), long(src.dim.cx), long(src.dim.cy), samePixels,
                         src.pixels.size());
             if (c.red != -2)
                 std::printf("; as a mask: %d red pixels (its source: %d)", red, srcRed);
@@ -4208,14 +4261,396 @@ void testClipboardGdiCountsInLimit() {
                 (unsigned long)seqAfter, unsigned(monoNow.bits), monoRed);
 
     const int cases = int(all.size());
-    CHECK(cases == 6 && refused == cases && putBack == cases && written == cases && bitmaps == 4 &&
-          sameBitmaps == 4 && masks == 2 && sameMasks == 2);
-    std::printf("  r9-r11: bitmaps (each copied as the same bitmap), metafiles and palettes counted in the backup's "
-                "limit: %d of %d refused over it, %d of %d taken and put back whole within it (%d of %d bitmaps the "
-                "same: kind, bits a pixel, colour table, pixels; %d of %d masks still masks), %d of %d written; a "
-                "copy that differs: %s\n",
+    CHECK(cases == 4 && refused == cases && putBack == cases && written == cases && bitmaps == 2 &&
+          sameBitmaps == 2 && masks == 1 && sameMasks == 1);
+    std::printf("  r9-r12: bitmaps (each copied as the same bitmap, byte for byte), metafiles and palettes counted in "
+                "the backup's limit: %d of %d refused over it, %d of %d taken and put back whole within it (%d of %d "
+                "bitmaps the same: kind, bits a pixel, dimension, pixels; %d of %d masks still masks), %d of %d "
+                "written; a copy that differs: %s\n",
                 refused, cases, putBack, cases, sameBitmaps, bitmaps, sameMasks, masks, written, cases,
                 differsRefused ? "refused" : "NOT refused");
+}
+
+// Review of #106 r12: a DIB section on the clipboard is refused, text and
+// files, before EmptyClipboard, whatever header it was made from: the
+// clipboard is left as it was (the same handle, formats, data, owner and
+// sequence number), and so is the DIB section (its DIBSECTION, colour
+// table and pixels, and as a mask what it lets through). The backup cannot
+// read back its full format (GetObjectW tells a BITMAPINFOHEADER and three
+// colour masks, not a V4 or V5 header's colour data), so no copy of it
+// could be checked whole; r11 copied the first two here. At the backup's
+// own limit: a 1-bit DIB section with two colours of its own, an 8-bit
+// display bitmap (CF_DSPBITMAP) with a grey colour table, and a DIB
+// section made from a V5 header with colour data (an alpha mask, a
+// calibrated colour space with its end points and gamma, an intent).
+void testClipboardDibSectionRefused() {
+    int mays = 0, lands = 0;
+    auto may = [&] {
+        ++mays;
+        return true;
+    };
+    auto land = [&](const std::function<void()>& set) {
+        ++lands;
+        set();
+        return true;
+    };
+    fw::clip::Landing yes;
+    yes.may = may;
+    yes.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> mine{std::wstring(self)};
+    struct Case {
+        const char* review;
+        const char* name;
+        UINT kind;
+        std::function<HBITMAP()> make;
+        WORD bits;
+        size_t colours;  // its colour table's entries
+        bool mask;       // checked as MaskBlt's mask too
+    };
+    std::vector<Case> all;
+    // Rows 0x33 and 0xCC in turn.
+    all.push_back({"r11", "a 1-bit DIB section with its own two colours", CF_BITMAP,
+                   [] {
+                       return dibWith(128, 64, 1, {RGBQUAD{0x60, 0x40, 0x20, 0}, RGBQUAD{0xA0, 0xC0, 0xE0, 0}},
+                                      [](int y, int) { return uint8_t(y % 2 ? 0xCC : 0x33); });
+                   },
+                   1, 2, true});
+    // Each pixel the grey 2 * x.
+    all.push_back({"r11", "an 8-bit display bitmap (CF_DSPBITMAP, a DIB section)", CF_DSPBITMAP,
+                   [] {
+                       std::vector<RGBQUAD> grey(256);
+                       for (int k = 0; k < 256; ++k) grey[k] = RGBQUAD{BYTE(k), BYTE(k), BYTE(k), 0};
+                       return dibWith(128, 64, 8, grey, [](int, int x) { return uint8_t(2 * x); });
+                   },
+                   8, 256, false});
+    all.push_back({"r12", "a DIB section made from a V5 header with colour data", CF_BITMAP,
+                   [] { return dibV5(64, 32); }, 32, 0, false});
+    fw::clip::backupLimitForTest(0);
+    int refused = 0;
+    for (const Case& c : all) {
+        HBITMAP h = c.make();
+        CHECK(h != nullptr);
+        if (!h) continue;
+        DIBSECTION ds{};
+        const bool isDib = GetObjectW(h, int(sizeof(ds)), &ds) == int(sizeof(ds));
+        const BitmapLook src = lookAt(h);
+        const int srcRed = c.mask ? redThroughMask(h, int(src.width), int(src.height)) : -2;
+        CHECK(isDib && src.read && src.dib && src.bits == c.bits && src.table.size() == c.colours);
+        CHECK(copyTextWith(L"jl r12 DIB section", c.kind, h));
+        const ClipPicture before = clipPicture(CF_DIBV5);
+        const DWORD seqBefore = GetClipboardSequenceNumber();
+        const HWND holder = GetClipboardOwner();
+        mays = lands = 0;
+        fw::clip::TextWrite tw;
+        fw::clip::landText("jl r12 refused", tw, may, land);
+        fw::clip::HeldBack held;
+        DWORD fseq = 1;
+        const bool wrote = fw::clip::writeFiles(mine, &fseq, yes, &held);
+        const ClipPicture after = clipPicture(CF_DIBV5);
+        const DWORD seqAfter = GetClipboardSequenceNumber();
+        int red = -2;
+        const BitmapLook now = clipBitmapNow(c.kind, c.mask, &red);
+        DIBSECTION dsNow{};
+        const bool sameDs =
+            GetObjectW(h, int(sizeof(dsNow)), &dsNow) == int(sizeof(dsNow)) && sameDibSection(ds, dsNow);
+        const bool sameHandle = clipHandleNow(c.kind) == h;
+        const bool ok = tw.refused && tw.uncopied == c.kind && !tw.ok && !tw.wrote && !tw.withheld && !tw.changed &&
+                        tw.restored == 0 && !wrote && fseq == 0 && held.refused && held.uncopied == c.kind &&
+                        !held.withheld && !held.wrote && held.restored == 0 && mays == 2 && lands == 0 &&
+                        clipKeeps(before, after) && before.formats == after.formats &&
+                        GetClipboardOwner() == holder && seqAfter == seqBefore && sameHandle && sameDs &&
+                        sameLook(src, now) && red == srcRed;
+        CHECK(ok);
+        if (ok) ++refused;
+        const size_t samePixels = now.pixels == src.pixels ? now.pixels.size() : 0;
+        std::printf("  %s: text with %s (%u bits a pixel, compression %lu, %zu colours): text and files refused "
+                    "before EmptyClipboard (format 0x%x, 0x%x), clipboard untouched (%zu formats, its handle the "
+                    "same: %s; number %lu -> %lu); the DIB section as it was: DIBSECTION the same: %s, %zu of %zu "
+                    "bytes of pixels the same",
+                    c.review, c.name, unsigned(src.bits), (unsigned long)ds.dsBmih.biCompression, src.table.size(),
+                    tw.uncopied, held.uncopied, before.formats.size(), sameHandle ? "yes" : "no",
+                    (unsigned long)seqBefore, (unsigned long)seqAfter, sameDs ? "yes" : "no", samePixels,
+                    src.pixels.size());
+        if (c.mask) std::printf("; as a mask: %d red pixels (before: %d)", red, srcRed);
+        std::printf("\n");
+    }
+    const int cases = int(all.size());
+    CHECK(cases == 3 && refused == cases);
+    std::printf("  r12: DIB sections (their full format cannot be read back) refused before EmptyClipboard, the "
+                "clipboard and the DIB section untouched: %d of %d\n",
+                refused, cases);
+}
+
+// Review of #106 r12: a DIB in global memory with colour data of its own
+// (CF_DIBV5: a V5 header with an alpha mask, a calibrated RGB colour space
+// with its end points and gamma, and an intent) is copied as bytes. A
+// write held back after EmptyClipboard puts it back byte for byte, its
+// colour data with it, and every other format (among them the bitmap and
+// the DIB Windows makes of it), none lost: text, then files. Were a form
+// Windows makes of it one the backup cannot copy (its bitmap a DIB
+// section), the write would be refused instead, the clipboard left as it
+// was; either passes, and the line says which, with the format.
+void testClipboardDibV5KeepsColour() {
+    int lands = 0;
+    auto may = [] { return true; };
+    auto withheld = [&](const std::function<void()>&) {
+        ++lands;
+        return fw::clip::Landed::withheld;
+    };
+    fw::clip::Landing no;
+    no.may = may;
+    no.land = withheld;
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> mine{std::wstring(self)};
+    const int w = 64, h = 32;
+    const BITMAPV5HEADER v5 = v5Header(w, h);
+    std::vector<uint8_t> block(sizeof(v5) + size_t(w) * size_t(h) * 4);
+    std::memcpy(block.data(), &v5, sizeof(v5));
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint32_t p = v5Pixel(x, y);
+            std::memcpy(block.data() + sizeof(v5) + (size_t(y) * size_t(w) + size_t(x)) * 4, &p, sizeof(p));
+        }
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, block.size());
+    if (g) {
+        if (void* p = GlobalLock(g)) {
+            std::memcpy(p, block.data(), block.size());
+            GlobalUnlock(g);
+        }
+    }
+    CHECK(g && copyTextWith(L"jl r12 V5 text", CF_DIBV5, g));
+    // The clipboard's CF_DIBV5 is the block, byte for byte.
+    const auto holdsBlock = [&](const ClipPicture& p) {
+        const auto it = p.data.find(CF_DIBV5);
+        return it != p.data.end() && it->second.size() >= block.size() &&
+               std::equal(block.begin(), block.end(), it->second.begin());
+    };
+    const auto headerOf = [](const ClipPicture& p) {
+        BITMAPV5HEADER v{};
+        const auto it = p.data.find(CF_DIBV5);
+        if (it != p.data.end() && it->second.size() >= sizeof(v)) std::memcpy(&v, it->second.data(), sizeof(v));
+        return v;
+    };
+    fw::clip::backupLimitForTest(0);
+    const ClipPicture before = clipPicture(CF_DIBV5);
+    const DWORD seqBefore = GetClipboardSequenceNumber();
+    const bool made = holdsBlock(before) &&
+                      std::find(before.formats.begin(), before.formats.end(), UINT(CF_BITMAP)) != before.formats.end();
+    CHECK(made);
+    lands = 0;
+    fw::clip::TextWrite tw;
+    fw::clip::landText("jl r12 V5 held back", tw, may, withheld);
+    const ClipPicture afterText = clipPicture(CF_DIBV5);
+    const bool textBack = tw.withheld && !tw.refused && tw.restored != 0 && tw.lost == 0 &&
+                          tw.formats == before.formats.size() && lands == 1 && clipKeeps(before, afterText);
+    const bool textRefused = tw.refused && tw.uncopied != 0 && !tw.withheld && tw.restored == 0 &&
+                             lands == 0 && clipKeeps(before, afterText) && before.formats == afterText.formats &&
+                             GetClipboardSequenceNumber() == seqBefore;
+    lands = 0;
+    const ClipPicture mid = clipPicture(CF_DIBV5);
+    fw::clip::HeldBack held;
+    DWORD fseq = 1;
+    const bool wrote = fw::clip::writeFiles(mine, &fseq, no, &held);
+    const ClipPicture afterFiles = clipPicture(CF_DIBV5);
+    const bool filesBack = !wrote && fseq == 0 && held.withheld && !held.refused && held.restored != 0 &&
+                           held.lost == 0 && held.formats == mid.formats.size() && lands == 1 &&
+                           clipKeeps(mid, afterFiles) && !fw::clip::hasFiles();
+    const bool filesRefused = !wrote && fseq == 0 && held.refused && held.uncopied == tw.uncopied && !held.withheld &&
+                              held.restored == 0 && lands == 0 && clipKeeps(mid, afterFiles) &&
+                              mid.formats == afterFiles.formats;
+    const BITMAPV5HEADER now = headerOf(afterFiles);
+    const bool colour = holdsBlock(afterText) && holdsBlock(afterFiles) && now.bV5CSType == v5.bV5CSType &&
+                        now.bV5AlphaMask == v5.bV5AlphaMask &&
+                        std::memcmp(&now.bV5Endpoints, &v5.bV5Endpoints, sizeof(v5.bV5Endpoints)) == 0 &&
+                        now.bV5GammaRed == v5.bV5GammaRed && now.bV5GammaGreen == v5.bV5GammaGreen &&
+                        now.bV5GammaBlue == v5.bV5GammaBlue && now.bV5Intent == v5.bV5Intent;
+    const bool putBack = textBack && filesBack;
+    const bool refused = textRefused && filesRefused;
+    CHECK(made && colour && (putBack || refused));
+    std::printf("  r12: text with a DIB in global memory with colour data (CF_DIBV5, %zu bytes: a V5 header, alpha "
+                "mask 0x%08lx, colour space %lu with end points and gamma 0x%08lx, intent %lu; %zu formats with "
+                "what Windows makes of it): a write held back after the empty: %s (text: formats=%zu lost=%zu "
+                "uncopied=0x%x; files: formats=%zu lost=%zu uncopied=0x%x); CF_DIBV5 the same byte for byte, its "
+                "colour data too: %s\n",
+                block.size(), (unsigned long)now.bV5AlphaMask, (unsigned long)now.bV5CSType,
+                (unsigned long)now.bV5GammaRed, (unsigned long)now.bV5Intent, before.formats.size(),
+                putBack   ? "all put back"
+                : refused ? "refused before EmptyClipboard, clipboard untouched"
+                          : "NEITHER put back nor refused",
+                tw.formats, tw.lost, tw.uncopied, held.formats, held.lost, held.uncopied, colour ? "yes" : "no");
+}
+
+// Review of #106 r12: the bitmap on the clipboard is another process's
+// (this test run again as --clip-owner), copied there with text. A DIB
+// section made from a V5 header with colour data: text and files refused
+// before EmptyClipboard (format CF_BITMAP), the clipboard left as it was
+// (the same handle, formats, data, owner and sequence number), and that
+// process finds its DIB section still there as it was (exit 0). A 1-bit
+// bitmap (not a DIB section): the backup copies it, and a write held back
+// after the empty puts everything back, none lost, the bitmap a copy byte
+// for byte: still 1 bit a pixel, not a DIB section, its 1024 bytes all
+// 0xF0, and as a mask 4096 red pixels.
+void testClipboardOtherProcess() {
+    int mays = 0, lands = 0;
+    auto may = [&] {
+        ++mays;
+        return true;
+    };
+    auto land = [&](const std::function<void()>& set) {
+        ++lands;
+        set();
+        return true;
+    };
+    auto withheld = [&](const std::function<void()>&) {
+        ++lands;
+        return fw::clip::Landed::withheld;
+    };
+    fw::clip::Landing yes;
+    yes.may = may;
+    yes.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> mine{std::wstring(self)};
+    fw::clip::backupLimitForTest(0);
+    int passed = 0;
+    for (const wchar_t* kindName : {L"dib", L"mono"}) {
+        const std::wstring kind(kindName);
+        const bool dib = kind == L"dib";
+        const std::wstring tag = std::to_wstring(GetCurrentProcessId()) + L"." + kind;
+        const std::wstring readyName = L"Local\\JerisLinkHostTest.ClipReady." + tag,
+                           goName = L"Local\\JerisLinkHostTest.ClipGo." + tag;
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
+        HANDLE go = CreateEventW(nullptr, TRUE, FALSE, goName.c_str());
+        CHECK(ready && go);
+        std::wstring cmd = L"\"" + std::wstring(self) + L"\" --clip-owner " + kind + L" " + readyName + L" " + goName;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const bool started = ready && go &&
+                             CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
+                                            &pi) != FALSE;
+        CHECK(started);
+        const bool set = started && WaitForSingleObject(ready, 15000) == WAIT_OBJECT_0;
+        CHECK(set);
+        bool ok = false;
+        size_t formats = 0;
+        DWORD seqBefore = 0, seqAfter = 0;
+        fw::clip::TextWrite tw;
+        fw::clip::HeldBack held;
+        BitmapLook now;
+        int red = -2;
+        bool sameHandle = false, allF0 = false;
+        if (set) {
+            const ClipPicture before = clipPicture();
+            formats = before.formats.size();
+            seqBefore = GetClipboardSequenceNumber();
+            const HWND holder = GetClipboardOwner();
+            const HANDLE theirs = clipHandleNow(CF_BITMAP);
+            mays = lands = 0;
+            if (dib) {
+                fw::clip::landText("jl r12 other process refused", tw, may, land);
+                DWORD fseq = 1;
+                const bool wrote = fw::clip::writeFiles(mine, &fseq, yes, &held);
+                const ClipPicture after = clipPicture();
+                seqAfter = GetClipboardSequenceNumber();
+                sameHandle = theirs != nullptr && clipHandleNow(CF_BITMAP) == theirs;
+                ok = tw.refused && tw.uncopied == CF_BITMAP && !tw.ok && !tw.wrote && !tw.withheld && !tw.changed &&
+                     tw.restored == 0 && !wrote && fseq == 0 && held.refused && held.uncopied == CF_BITMAP &&
+                     !held.withheld && !held.wrote && held.restored == 0 && mays == 2 && lands == 0 &&
+                     clipKeeps(before, after) && before.formats == after.formats && GetClipboardOwner() == holder &&
+                     seqAfter == seqBefore && sameHandle;
+            } else {
+                fw::clip::landText("jl r12 other process held back", tw, may, withheld);
+                const ClipPicture after = clipPicture();
+                seqAfter = GetClipboardSequenceNumber();
+                now = clipBitmapNow(CF_BITMAP, true, &red);
+                const HANDLE ours = clipHandleNow(CF_BITMAP);
+                sameHandle = theirs != nullptr && ours == theirs;
+                allF0 = now.pixels.size() == 1024 &&
+                        std::all_of(now.pixels.begin(), now.pixels.end(), [](uint8_t b) { return b == 0xF0; });
+                ok = theirs != nullptr && tw.withheld && !tw.refused && tw.restored != 0 && tw.restored == seqAfter &&
+                     tw.lost == 0 && tw.formats == formats && lands == 1 && clipKeeps(before, after) && now.read &&
+                     !now.dib && now.bits == 1 && now.planes == 1 && now.width == 128 && now.height == 64 && allF0 &&
+                     red == 4096 && ours != nullptr && !sameHandle;
+            }
+        }
+        if (go) SetEvent(go);
+        DWORD code = 99;
+        if (started) {
+            if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) {
+                TerminateProcess(pi.hProcess, 98);
+                WaitForSingleObject(pi.hProcess, 5000);
+            }
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (ready) CloseHandle(ready);
+        if (go) CloseHandle(go);
+        ok = ok && code == 0;
+        CHECK(ok);
+        if (ok) ++passed;
+        if (dib)
+            std::printf("  r12: text with another process's DIB section (made from a V5 header with colour data): "
+                        "text and files refused before EmptyClipboard (format 0x%x, 0x%x), clipboard untouched (%zu "
+                        "formats, its handle the same: %s; number %lu -> %lu); that process found its DIB section "
+                        "there as it was (exit %lu)\n",
+                        tw.uncopied, held.uncopied, formats, sameHandle ? "yes" : "no", (unsigned long)seqBefore,
+                        (unsigned long)seqAfter, (unsigned long)code);
+        else
+            std::printf("  r12: text with another process's 1-bit bitmap: backup taken; held back after the empty, "
+                        "all %zu formats put back, lost=%zu; the bitmap put back a copy (its handle new: %s): %s, %u "
+                        "bits a pixel, %zu bytes of pixels, all 0xF0: %s; as a mask %d red pixels (that process: "
+                        "exit %lu)\n",
+                        tw.formats, tw.lost, sameHandle ? "no" : "yes",
+                        now.dib ? "a DIB section" : "not a DIB section", unsigned(now.bits), now.pixels.size(),
+                        allF0 ? "yes" : "no", red, (unsigned long)code);
+    }
+    CHECK(passed == 2);
+    std::printf("  r12: another process's bitmap: %d of 2 as required (its DIB section refused, untouched; its "
+                "1-bit bitmap put back byte for byte)\n",
+                passed);
+}
+
+// --clip-owner <dib|mono> <ready event> <go event> (review of #106 r12): a
+// copy of text with a bitmap from this process, not the test's, set with
+// no window: a DIB section made from a V5 header with colour data (dib) or
+// a 1-bit bitmap, rows 0xF0 (mono). Sets `ready` once it is on the
+// clipboard, then waits for `go` (30 s). dib: exit 0 when the clipboard
+// still holds that DIB section, its number unmoved and its DIBSECTION and
+// pixels as they were; the clipboard is emptied before this process ends,
+// so no DIB section of a process that is gone is left on it. mono: exit 0
+// once told. Else: 2 (arguments), 3 (events), 4 (the bitmap), 5 (the
+// copy), 6 (no go), 7 (no longer on the clipboard), 8 (changed).
+int runClipOwnerChild(const std::wstring& kind, const std::wstring& ready, const std::wstring& go) {
+    const bool dib = kind == L"dib";
+    if (!dib && kind != L"mono") return 2;
+    HANDLE readyEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready.c_str());
+    HANDLE goEvent = OpenEventW(SYNCHRONIZE, FALSE, go.c_str());
+    if (!readyEvent || !goEvent) return 3;
+    HBITMAP h = dib ? dibV5(64, 32) : monoBitmap();
+    if (!h) return 4;
+    DIBSECTION ds{};
+    const int got = GetObjectW(h, int(sizeof(ds)), &ds);
+    const BitmapLook was = lookAt(h);
+    if (!was.read || (got == int(sizeof(ds))) != dib) return 4;
+    if (!copyTextWith(L"jl r12 another process's copy", CF_BITMAP, h)) return 5;
+    const DWORD seq = GetClipboardSequenceNumber();
+    SetEvent(readyEvent);
+    if (WaitForSingleObject(goEvent, 30000) != WAIT_OBJECT_0) return 6;
+    if (!dib) return 0;
+    const bool held = clipHandleNow(CF_BITMAP) == h && GetClipboardSequenceNumber() == seq;
+    DIBSECTION now{};
+    const bool same = held && GetObjectW(h, int(sizeof(now)), &now) == int(sizeof(now)) && sameDibSection(ds, now) &&
+                      sameLook(was, lookAt(h));
+    if (held && OpenClipboard(nullptr)) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    return !held ? 7 : !same ? 8 : 0;
 }
 
 // Review of #106 r8 (item 2): the backup reads every format and may wait
@@ -4666,6 +5101,9 @@ int runClipboard() {
     testFilePasteTakeoverWhileQueued();
     testClipboardRefusesPartialBackup();
     testClipboardGdiCountsInLimit();
+    testClipboardDibSectionRefused();
+    testClipboardDibV5KeepsColour();
+    testClipboardOtherProcess();
     testClipboardRecheckAfterBackup();
     testClipboardChangedTakesBack();
     // Files the same way.
@@ -5155,6 +5593,7 @@ int main() {
     }
     if (mode == L"--reveal" && args.size() == 2) return runReveal();
     if (mode == L"--ledger-key" && args.size() == 5) return runLedgerKeyChild(args[2], args[3], args[4]);
+    if (mode == L"--clip-owner" && args.size() == 5) return runClipOwnerChild(args[2], args[3], args[4]);
     if ((mode == L"--pipe-raw" || mode == L"--ask-host") && args.size() == 4) {
         DWORD error = 0;
         const jl::sendto::Reply r =

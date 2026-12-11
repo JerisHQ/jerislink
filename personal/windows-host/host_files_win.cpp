@@ -328,20 +328,23 @@ bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && set
 // would take the backup past kBackupMaxBytes.
 // Review of #106 r11: a bitmap's copy is the same bitmap, not one in the
 // screen's colour format (r10), so what is put back is what the clipboard
-// held: its bits a pixel, its colour table and its pixels, a monochrome
-// mask still a monochrome mask. A DIB section is copied as a DIB section
-// made from its own header, colour masks and colour table, its bits read
-// into it with GetDIBits in that same format; any other bitmap (device
-// dependent) with CreateBitmap at its own width, height and bits a pixel,
-// from the bits GetBitmapBits reads. Each is counted before it is made
-// (a DIB section: its bits and its colour table or masks; any other: its
-// bits, with room for them twice while it is made, read out and then
-// copied), read back once made and compared with the source (DIB section
-// or not, size, bits a pixel, planes, header, masks, colour table). A
-// bitmap that cannot be copied this way (more than one plane, a DIB
-// section compressed other than BI_RGB or BI_BITFIELDS, a colour table
-// that cannot be read) or whose copy differs or is bigger than counted is
-// refused, before EmptyClipboard, like any format the backup cannot copy.
+// held: its bits a pixel and its pixels, a monochrome mask still a
+// monochrome mask.
+// Review of #106 r12: only a bitmap that is not a DIB section (device
+// dependent) is copied: CreateBitmap at its own width, height and bits a
+// pixel, from the bits GetBitmapBits reads, its dimension set as its
+// source's. It is counted before it is made (its bits, with room for them
+// three times while it is made: read out, copied in, read back), then
+// read back and compared with its source byte for byte: its BITMAP (type,
+// size, row width, planes, bits a pixel), its dimension and all its bits.
+// A DIB section is refused. GetObjectW tells only its BITMAPINFOHEADER
+// and three colour masks, not the V4 or V5 header it may have been made
+// from (alpha mask, colour space, end points, gamma, intent, profile), and
+// its bits may be another process's, so a copy of one could not be checked
+// whole (r11 made one from a BITMAPINFOHEADER and did not compare its
+// bits). A bitmap that cannot be copied this way (a DIB section, more than
+// one plane) or whose copy differs or is bigger than counted is refused,
+// before EmptyClipboard, like any format the backup cannot copy.
 std::atomic<UINT> gFailRestore{0};  // failRestoreForTest
 std::atomic<size_t> gBackupLimit{kBackupMaxBytes};  // backupLimitForTest
 std::atomic<bool> gBitmapDiffers{false};  // bitmapCopyDiffersForTest
@@ -422,117 +425,50 @@ private:
         const size_t rows = bm.bmHeight < 0 ? size_t(0) - size_t(bm.bmHeight) : size_t(bm.bmHeight);
         return times(times(size_t(bm.bmWidthBytes), rows), bm.bmPlanes);
     }
-    // A DIB section's colour table (`table`, room for 256): how many
-    // entries it has (0: none, or not read).
-    static UINT colourTable(HBITMAP bmp, RGBQUAD* table) {
-        UINT n = 0;
-        if (HDC dc = CreateCompatibleDC(nullptr)) {
-            const HGDIOBJ was = SelectObject(dc, bmp);
-            if (was && was != HGDI_ERROR) {
-                n = GetDIBColorTable(dc, 0, 256, table);
-                SelectObject(dc, was);
-            }
-            DeleteDC(dc);
-        }
-        return n;
+    // Review of #106 r12: whether `h` is a bitmap that is not a DIB
+    // section, of one plane and a size told (`bm`: as GetObjectW tells
+    // it). A DIB section tells a DIBSECTION, or its bits; either: no.
+    static bool deviceBitmap(HBITMAP h, BITMAP& bm) {
+        DIBSECTION ds{};
+        if (GetObjectW(h, int(sizeof(ds)), &ds) != int(sizeof(BITMAP))) return false;
+        bm = ds.dsBm;
+        return bm.bmType == 0 && bm.bmBits == nullptr && bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidthBytes > 0 &&
+               bm.bmPlanes == 1 && bm.bmBitsPixel != 0;
     }
-    // Review of #106 r11: whether `out` is the same bitmap as `src` (`ds`,
-    // as GetObjectW told it: `got` bytes, a BITMAP or a DIBSECTION): the
-    // same kind, size, row width, planes and bits a pixel, and for a DIB
-    // section the same header, masks and colour table.
-    static bool sameAs(HBITMAP src, const DIBSECTION& ds, int got, HBITMAP out) {
-        DIBSECTION o{};
-        if (GetObjectW(out, int(sizeof(o)), &o) != got) return false;
-        const BITMAP& a = ds.dsBm;
-        const BITMAP& b = o.dsBm;
-        if (a.bmWidth != b.bmWidth || a.bmHeight != b.bmHeight || a.bmWidthBytes != b.bmWidthBytes ||
-            a.bmPlanes != b.bmPlanes || a.bmBitsPixel != b.bmBitsPixel)
-            return false;
-        if (got == int(sizeof(BITMAP))) return true;
-        const BITMAPINFOHEADER& x = ds.dsBmih;
-        const BITMAPINFOHEADER& y = o.dsBmih;
-        if (x.biWidth != y.biWidth || x.biHeight != y.biHeight || x.biBitCount != y.biBitCount ||
-            x.biCompression != y.biCompression ||
-            std::memcmp(ds.dsBitfields, o.dsBitfields, sizeof(o.dsBitfields)) != 0)
-            return false;
-        if (x.biBitCount > 8) return true;
-        RGBQUAD p[256]{}, q[256]{};
-        const UINT m = colourTable(src, p);
-        return m != 0 && colourTable(out, q) == m && std::memcmp(p, q, m * sizeof(RGBQUAD)) == 0;
-    }
-    // Review of #106 r11: a DIB section `src` (`ds`) made again from its own
-    // header, colour masks and colour table, its `bits` bytes of pixels read
-    // into the copy by GetDIBits in that same format, so none is converted.
-    // `n`: the bytes counted, its bits and its table or masks, checked
-    // against the limit before the copy is made (null: not made).
-    static HBITMAP sameDib(HBITMAP src, const DIBSECTION& ds, size_t bits, size_t& n, size_t bytes) {
-        const BITMAPINFOHEADER& h = ds.dsBmih;
-        const WORD bpp = h.biBitCount;
-        const bool masks = h.biCompression == BI_BITFIELDS && (bpp == 16 || bpp == 32);
-        if (h.biCompression != BI_RGB && !masks) return nullptr;
-        if (bpp != ds.dsBm.bmBitsPixel || h.biWidth != ds.dsBm.bmWidth ||
-            (h.biHeight != ds.dsBm.bmHeight && h.biHeight != -ds.dsBm.bmHeight))
-            return nullptr;
-        RGBQUAD table[256]{};
-        UINT colours = 0;
-        if (bpp <= 8) {
-            colours = colourTable(src, table);
-            if (colours == 0) return nullptr;
-        }
-        const size_t extra = masks ? sizeof(ds.dsBitfields) : colours * sizeof(RGBQUAD);
-        n = bits > SIZE_MAX - extra ? SIZE_MAX : bits + extra;
-        if (!fits(n, bytes)) return nullptr;
-        std::vector<uint8_t> info(sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD));
-        auto* bi = reinterpret_cast<BITMAPINFO*>(info.data());
-        bi->bmiHeader = h;
-        bi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi->bmiHeader.biClrUsed = colours;  // a table of its own (none past 8 bits a pixel)
-        bi->bmiHeader.biClrImportant = 0;
-        if (masks) std::memcpy(bi->bmiColors, ds.dsBitfields, sizeof(ds.dsBitfields));
-        if (colours != 0) std::memcpy(bi->bmiColors, table, colours * sizeof(RGBQUAD));
-        void* to = nullptr;
-        HBITMAP out = CreateDIBSection(nullptr, bi, DIB_RGB_COLORS, &to, nullptr, 0);
-        if (!out) return nullptr;
-        std::vector<uint8_t> form(info);  // GetDIBits writes into its header and table
-        const int rows = ds.dsBm.bmHeight;
-        HDC dc = CreateCompatibleDC(nullptr);
-        const bool ok = to && dc &&
-                        GetDIBits(dc, src, 0, UINT(rows), to, reinterpret_cast<BITMAPINFO*>(form.data()),
-                                  DIB_RGB_COLORS) == rows;
-        if (dc) DeleteDC(dc);
-        if (!ok) {
-            DeleteObject(out);
-            return nullptr;
-        }
-        return out;
-    }
-    // Review of #106 r11: `src` made again, the same bitmap (null: it cannot
-    // be, or would take the backup past its limit). `n`: the bytes counted
-    // for it, told before it is made (0: not told).
+    // Review of #106 r12: `src` made again, the same bitmap byte for byte
+    // (null: it cannot be, or would take the backup past its limit). Only a
+    // bitmap that is not a DIB section can be: a DIB section is refused.
+    // `n`: the bytes counted for it, told before it is made (0: not told).
     static HBITMAP sameBitmap(HBITMAP src, size_t& n, size_t bytes) {
         n = 0;
-        DIBSECTION ds{};
-        const int got = GetObjectW(src, int(sizeof(ds)), &ds);
-        if (got != int(sizeof(BITMAP)) && got != int(sizeof(ds))) return nullptr;
-        const BITMAP& bm = ds.dsBm;
-        if (bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidthBytes <= 0 || bm.bmPlanes != 1 || bm.bmBitsPixel == 0)
-            return nullptr;
+        BITMAP bm{};
+        if (!deviceBitmap(src, bm)) return nullptr;
         const size_t bits = times(size_t(bm.bmWidthBytes), size_t(bm.bmHeight));
-        HBITMAP out = nullptr;
-        if (got == int(sizeof(BITMAP))) {
-            // Device dependent: its bits as they are, read out, then copied
-            // in; room for both while it is made, its copy counted after.
-            n = bits;
-            if (!fits(times(bits, 2), bytes) || bits > size_t(LONG_MAX)) return nullptr;
-            const std::unique_ptr<uint8_t[]> raw(new (std::nothrow) uint8_t[bits]);
-            if (!raw || GetBitmapBits(src, LONG(bits), raw.get()) != LONG(bits)) return nullptr;
-            out = CreateBitmap(bm.bmWidth, bm.bmHeight, 1, bm.bmBitsPixel, raw.get());
-        } else {
-            out = sameDib(src, ds, bits, n, bytes);
-        }
-        if (out && (gBitmapDiffers.load() || !sameAs(src, ds, got, out))) {
+        // Its bits three times while it is made (read out, copied in, read
+        // back); its copy counted after.
+        n = bits;
+        if (!fits(times(bits, 3), bytes) || bits > size_t(LONG_MAX)) return nullptr;
+        const std::unique_ptr<uint8_t[]> from(new (std::nothrow) uint8_t[bits]);
+        const std::unique_ptr<uint8_t[]> back(new (std::nothrow) uint8_t[bits]);
+        SIZE dim{};
+        if (!from || !back || GetBitmapBits(src, LONG(bits), from.get()) != LONG(bits) ||
+            !GetBitmapDimensionEx(src, &dim))
+            return nullptr;
+        HBITMAP out = CreateBitmap(bm.bmWidth, bm.bmHeight, 1, bm.bmBitsPixel, from.get());
+        if (!out) return nullptr;
+        // Read back whole: its BITMAP, its dimension and every byte of it.
+        BITMAP o{};
+        SIZE outDim{};
+        const bool dimSet = (dim.cx == 0 && dim.cy == 0) || SetBitmapDimensionEx(out, dim.cx, dim.cy, nullptr);
+        const bool same = dimSet && deviceBitmap(out, o) && o.bmType == bm.bmType && o.bmWidth == bm.bmWidth &&
+                          o.bmHeight == bm.bmHeight && o.bmWidthBytes == bm.bmWidthBytes &&
+                          o.bmPlanes == bm.bmPlanes && o.bmBitsPixel == bm.bmBitsPixel &&
+                          GetBitmapDimensionEx(out, &outDim) && outDim.cx == dim.cx && outDim.cy == dim.cy &&
+                          GetBitmapBits(out, LONG(bits), back.get()) == LONG(bits) &&
+                          std::memcmp(from.get(), back.get(), bits) == 0 && !gBitmapDiffers.load();
+        if (!same) {
             DeleteObject(out);
-            out = nullptr;
+            return nullptr;
         }
         return out;
     }
@@ -550,6 +486,7 @@ private:
         case CF_BITMAP:
         case CF_DSPBITMAP: {
             // Review of #106 r11: the same bitmap, counted before it is made.
+            // Review of #106 r12: a DIB section is refused (sameBitmap).
             i.kind = Kind::bitmap;
             size_t n = 0;
             i.h = sameBitmap(static_cast<HBITMAP>(h), n, bytes);
