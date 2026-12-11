@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <climits>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -318,6 +319,11 @@ bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && set
 // put-back needs is made in take(), before EmptyClipboard; put() only
 // hands them to SetClipboardData, and counts each one it refuses
 // (`lost`), never silently.
+// Review of #106 r9: the limit counts every copy, not only global memory:
+// a bitmap (its rows by their width in bytes), an enhanced metafile or a
+// metafile picture's metafile (its bits), a palette (its entries), each
+// told before it is copied and refused when its size cannot be told or
+// would take the backup past kBackupMaxBytes.
 std::atomic<UINT> gFailRestore{0};  // failRestoreForTest
 std::atomic<size_t> gBackupLimit{kBackupMaxBytes};  // backupLimitForTest
 
@@ -380,30 +386,63 @@ private:
         HANDLE h = nullptr;  // ready for SetClipboardData; null once the clipboard has it
     };
 
-    // `i.h` set only when the copy is whole.
+    // Review of #106 r9: whether `n` bytes more keep the backup within its
+    // limit, every kind counted alike. 0: a size not told, so no.
+    static bool fits(size_t n, size_t bytes) {
+        const size_t limit = gBackupLimit.load();
+        return n != 0 && bytes <= limit && n <= limit - bytes;
+    }
+    // `a` times `b`, or SIZE_MAX when that does not fit in a size_t.
+    static size_t times(size_t a, size_t b) { return a != 0 && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
+    // The bytes a bitmap's copy holds: its rows by their width in bytes, by
+    // its planes (0: not told).
+    static size_t bitmapBytes(HANDLE h) {
+        BITMAP bm{};
+        if (GetObjectW(h, int(sizeof(bm)), &bm) != int(sizeof(bm))) return 0;
+        if (bm.bmWidthBytes <= 0 || bm.bmHeight == 0 || bm.bmPlanes == 0) return 0;
+        const size_t rows = bm.bmHeight < 0 ? size_t(0) - size_t(bm.bmHeight) : size_t(bm.bmHeight);
+        return times(times(size_t(bm.bmWidthBytes), rows), bm.bmPlanes);
+    }
+    // A copy made (`i.h`): its `n` bytes are counted.
+    static bool counted(const Item& i, size_t n, size_t& bytes) {
+        if (!i.h) return false;
+        bytes += n;
+        return true;
+    }
+
+    // `i.h` set only when the copy is whole. Its size is told and checked
+    // against the limit before it is made (review of #106 r9).
     static bool copy(Item& i, HANDLE h, size_t& bytes) {
         switch (i.format) {
         case CF_BITMAP:
-        case CF_DSPBITMAP:
+        case CF_DSPBITMAP: {
             i.kind = Kind::bitmap;
+            const size_t n = bitmapBytes(h);
+            if (!fits(n, bytes)) return false;
             i.h = CopyImage(h, IMAGE_BITMAP, 0, 0, 0);
-            return i.h != nullptr;
+            return counted(i, n, bytes);
+        }
         case CF_ENHMETAFILE:
-        case CF_DSPENHMETAFILE:
+        case CF_DSPENHMETAFILE: {
             i.kind = Kind::enhmeta;
+            const size_t n = GetEnhMetaFileBits(static_cast<HENHMETAFILE>(h), 0, nullptr);
+            if (!fits(n, bytes)) return false;
             i.h = CopyEnhMetaFileW(static_cast<HENHMETAFILE>(h), nullptr);
-            return i.h != nullptr;
+            return counted(i, n, bytes);
+        }
         case CF_PALETTE: {
             i.kind = Kind::palette;
-            WORD n = 0;
-            if (GetObjectW(h, int(sizeof(n)), &n) != int(sizeof(n)) || n == 0) return false;
-            std::vector<uint8_t> lp(sizeof(LOGPALETTE) + n * sizeof(PALETTEENTRY));
+            WORD entries = 0;
+            if (GetObjectW(h, int(sizeof(entries)), &entries) != int(sizeof(entries)) || entries == 0) return false;
+            const size_t n = sizeof(LOGPALETTE) + entries * sizeof(PALETTEENTRY);
+            if (!fits(n, bytes)) return false;
+            std::vector<uint8_t> lp(n);
             auto* pal = reinterpret_cast<LOGPALETTE*>(lp.data());
             pal->palVersion = 0x300;
-            pal->palNumEntries = n;
-            if (GetPaletteEntries(static_cast<HPALETTE>(h), 0, n, pal->palPalEntry) != n) return false;
+            pal->palNumEntries = entries;
+            if (GetPaletteEntries(static_cast<HPALETTE>(h), 0, entries, pal->palPalEntry) != entries) return false;
             i.h = CreatePalette(pal);
-            return i.h != nullptr;
+            return counted(i, n, bytes);
         }
         case CF_METAFILEPICT:
         case CF_DSPMETAFILEPICT: {
@@ -413,22 +452,23 @@ private:
             if (!p) return false;
             METAFILEPICT mp = *p;
             GlobalUnlock(h);
+            const UINT bits = GetMetaFileBitsEx(mp.hMF, 0, nullptr);
+            const size_t n = bits == 0 ? 0 : sizeof(mp) + size_t(bits);
+            if (!fits(n, bytes)) return false;
             mp.hMF = CopyMetaFileW(mp.hMF, nullptr);
             if (!mp.hMF) return false;
             i.h = globalCopy(&mp, sizeof(mp));
             if (!i.h) DeleteMetaFile(mp.hMF);
-            return i.h != nullptr;
+            return counted(i, n, bytes);
         }
         default: {
             const SIZE_T n = GlobalSize(h);
-            if (n == 0 || n > gBackupLimit.load() - bytes) return false;
+            if (!fits(n, bytes)) return false;
             const void* p = GlobalLock(h);
             if (!p) return false;
             i.h = globalCopy(p, n);
             GlobalUnlock(h);
-            if (!i.h) return false;
-            bytes += n;
-            return true;
+            return counted(i, n, bytes);
         }
         }
     }

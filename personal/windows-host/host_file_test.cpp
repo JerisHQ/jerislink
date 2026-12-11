@@ -3747,6 +3747,170 @@ void testClipboardRefusesPartialBackup() {
                 filesLostOne ? 1 : 0);
 }
 
+// What the backup counts toward its limit for what the clipboard holds now
+// (review of #106 r9): each format in global memory by its size, and each
+// bitmap (its rows by their width in bytes), enhanced metafile (its bits),
+// metafile picture (the picture and its metafile's bits) and palette (its
+// entries), told as the backup tells them before it copies them.
+struct BackupBytes {
+    size_t global = 0;  // formats in global memory
+    size_t gdi = 0;     // bitmaps, metafiles, metafile pictures, palettes
+};
+BackupBytes backupBytesNow() {
+    BackupBytes b;
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return b;
+    for (UINT f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) {
+        const HANDLE h = GetClipboardData(f);
+        if (!h) continue;
+        switch (f) {
+        case CF_BITMAP:
+        case CF_DSPBITMAP: {
+            BITMAP bm{};
+            if (GetObjectW(h, int(sizeof(bm)), &bm) == int(sizeof(bm)))
+                b.gdi += size_t(bm.bmWidthBytes) * size_t(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight) *
+                         size_t(bm.bmPlanes);
+            break;
+        }
+        case CF_ENHMETAFILE:
+        case CF_DSPENHMETAFILE: b.gdi += GetEnhMetaFileBits(static_cast<HENHMETAFILE>(h), 0, nullptr); break;
+        case CF_PALETTE: {
+            WORD n = 0;
+            if (GetObjectW(h, int(sizeof(n)), &n) == int(sizeof(n)))
+                b.gdi += sizeof(LOGPALETTE) + n * sizeof(PALETTEENTRY);
+            break;
+        }
+        case CF_METAFILEPICT:
+        case CF_DSPMETAFILEPICT:
+            if (const auto* p = static_cast<const METAFILEPICT*>(GlobalLock(h))) {
+                b.gdi += sizeof(METAFILEPICT) + GetMetaFileBitsEx(p->hMF, 0, nullptr);
+                GlobalUnlock(h);
+            }
+            break;
+        default: b.global += GlobalSize(h); break;
+        }
+    }
+    CloseClipboard();
+    return b;
+}
+
+// Review of #106 r9: the backup's limit counts bitmaps, metafiles (with
+// the metafile picture Windows makes of an enhanced one) and palettes as
+// well as the formats in global memory, each before it is copied. A copy
+// of long text with one of them, whose formats in global memory fit the
+// limit and whose bitmap, metafile or palette fits it too, but not the
+// two together, is refused, text and files, before EmptyClipboard: the
+// clipboard left as it was (its formats, data, owner and sequence number).
+// r8 counted global memory only, and wrote it. With the limit at the two
+// together, text and files are written.
+void testClipboardGdiCountsInLimit() {
+    int mays = 0, lands = 0;
+    auto may = [&] {
+        ++mays;
+        return true;
+    };
+    auto land = [&](const std::function<void()>& set) {
+        ++lands;
+        set();
+        return true;
+    };
+    fw::clip::Landing yes;
+    yes.may = may;
+    yes.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> mine{std::wstring(self)};
+    // Long enough that its forms in global memory (CF_UNICODETEXT, CF_TEXT,
+    // CF_OEMTEXT, CF_LOCALE) outweigh half of each GDI copy below.
+    const std::wstring text(8192, L'r');
+    int cases = 0, refused = 0, written = 0;
+    auto counts = [&](const char* name, UINT kind, const std::function<HANDLE()>& make) {
+        ++cases;
+        HANDLE h = make();
+        CHECK(h && copyTextWith(text, kind, h));
+        const BackupBytes b = backupBytesNow();
+        const size_t over = b.global + b.gdi / 2;  // each fits, not the two
+        const ClipPicture before = clipPicture();
+        const DWORD seqBefore = GetClipboardSequenceNumber();
+        const HWND holder = GetClipboardOwner();
+        bool ok = b.global != 0 && b.gdi != 0 && b.global <= over && b.gdi <= over && b.global + b.gdi > over &&
+                  std::find(before.formats.begin(), before.formats.end(), kind) != before.formats.end();
+        fw::clip::backupLimitForTest(over);
+        mays = lands = 0;
+        fw::clip::TextWrite tw;
+        fw::clip::landText("jl r9 refused", tw, may, land);
+        const ClipPicture afterText = clipPicture();
+        ok = ok && tw.refused && tw.uncopied != 0 && !tw.ok && !tw.wrote && !tw.withheld && !tw.changed &&
+             tw.restored == 0 && mays == 1 && lands == 0;
+        ok = ok && clipKeeps(before, afterText) && before.formats == afterText.formats &&
+             GetClipboardOwner() == holder;
+        fw::clip::HeldBack held;
+        DWORD fseq = 1;
+        const bool wrote = fw::clip::writeFiles(mine, &fseq, yes, &held);
+        const ClipPicture afterFiles = clipPicture();
+        const DWORD seqAfter = GetClipboardSequenceNumber();
+        ok = ok && !wrote && fseq == 0 && held.refused && held.uncopied == tw.uncopied && !held.withheld &&
+             !held.changed && !held.wrote && held.restored == 0 && mays == 2 && lands == 0;
+        ok = ok && clipKeeps(before, afterFiles) && before.formats == afterFiles.formats &&
+             GetClipboardOwner() == holder && !fw::clip::hasFiles() && seqAfter == seqBefore;
+        CHECK(ok);
+        if (ok) ++refused;
+        std::printf("  r9: text with %s: %zu bytes in global memory + %zu in GDI copies, limit %zu (each under it, "
+                    "not the two): text and files refused (crossed at format 0x%x), clipboard untouched (%zu "
+                    "formats; number %lu -> %lu)\n",
+                    name, b.global, b.gdi, over, tw.uncopied, before.formats.size(), (unsigned long)seqBefore,
+                    (unsigned long)seqAfter);
+        // The limit at the two together: written, text, then files.
+        fw::clip::backupLimitForTest(b.global + b.gdi);
+        lands = 0;
+        fw::clip::TextWrite fits;
+        fw::clip::landText("jl r9 fits", fits, may, land);
+        bool fit = fits.ok && fits.wrote && !fits.refused && fits.uncopied == 0 && lands == 1 &&
+                   fw::clip::readText() == std::optional<std::string>("jl r9 fits");
+        h = make();
+        CHECK(h && copyTextWith(text, kind, h));
+        const BackupBytes again = backupBytesNow();
+        fw::clip::backupLimitForTest(again.global + again.gdi);
+        fw::clip::HeldBack heldFits;
+        fseq = 0;
+        fit = fit && again.global == b.global && again.gdi == b.gdi &&
+              fw::clip::writeFiles(mine, &fseq, yes, &heldFits) && !heldFits.refused && fseq != 0 &&
+              fw::clip::readFiles() == mine;
+        fw::clip::backupLimitForTest(0);
+        CHECK(fit);
+        if (fit) ++written;
+        std::printf("  r9: text with %s, limit %zu (the two together): text and files written\n", name,
+                    b.global + b.gdi);
+    };
+    counts("a bitmap", CF_BITMAP, [] () -> HANDLE {
+        const std::vector<uint32_t> px(64 * 64, 0x336699u);
+        return CreateBitmap(64, 64, 1, 32, px.data());
+    });
+    counts("an enhanced metafile", CF_ENHMETAFILE, [] () -> HANDLE {
+        HDC dc = CreateEnhMetaFileW(nullptr, nullptr, nullptr, nullptr);
+        if (!dc) return nullptr;
+        for (int k = 0; k < 64; ++k) ::Rectangle(dc, k, k, k + 30, k + 40);
+        return CloseEnhMetaFile(dc);
+    });
+    counts("a palette", CF_PALETTE, [] () -> HANDLE {
+        std::vector<uint8_t> lp(sizeof(LOGPALETTE) + 256 * sizeof(PALETTEENTRY));
+        auto* pal = reinterpret_cast<LOGPALETTE*>(lp.data());
+        pal->palVersion = 0x300;
+        pal->palNumEntries = 256;
+        PALETTEENTRY* e = pal->palPalEntry;
+        for (int k = 0; k < 256; ++k) e[k] = PALETTEENTRY{BYTE(k), BYTE(255 - k), BYTE(k / 2), 0};
+        return CreatePalette(pal);
+    });
+    CHECK(cases == 3 && refused == 3 && written == 3);
+    std::printf("  r9: bitmaps, metafiles and palettes counted in the backup's limit: %d of %d refused over it, %d "
+                "of %d written within it\n",
+                refused, cases, written, cases);
+}
+
 // Review of #106 r8 (item 2): the backup reads every format and may wait
 // on a program that renders one late; a takeover or a lock meanwhile is
 // seen by the checks made again after it, before EmptyClipboard: nothing
@@ -4194,6 +4358,7 @@ int runClipboard() {
     testClipboardHeldBackKeepsAll();
     testFilePasteTakeoverWhileQueued();
     testClipboardRefusesPartialBackup();
+    testClipboardGdiCountsInLimit();
     testClipboardRecheckAfterBackup();
     testClipboardChangedTakesBack();
     // Files the same way.
