@@ -134,6 +134,9 @@ add_executable(JerislinkNalSummaryTest h264_nal_summary_test.cpp)
 # Console unit test for the CPU (GDI) presenter frame: layout and NV12 -> BGRA (cpu_frame.hpp).
 add_executable(JerislinkCpuFrameTest cpu_frame_test.cpp)
 
+# Console unit test for how the CPU (GDI) presenter scales the picture (picture_fit.hpp).
+add_executable(JerislinkPictureFitTest picture_fit_test.cpp)
+
 # Console golden test for the Windows -> Mac key mapping (keymap.hpp).
 add_executable(JerislinkKeymapTest keymap_test.cpp)
 

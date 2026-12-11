@@ -4954,13 +4954,37 @@ public:
             const int srcH = static_cast<int>(frame_.height());
             // The pointer maps through the same rectangle (sendAbsolutePointer).
             const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
-            SetStretchBltMode(memDC_, COLORONCOLOR);
+            // Drawn smaller than it is, nearest pixel (COLORONCOLOR) drops
+            // whole picture columns and a 1-pixel stroke with them (a '+'
+            // read as '-'); HALFTONE averages the pixels each one covers.
+            const jl::PictureScale scale = jl::pictureScale(r, srcW, srcH);
+            if (scale == jl::PictureScale::Average) {
+                SetStretchBltMode(memDC_, HALFTONE);
+                SetBrushOrgEx(memDC_, 0, 0, nullptr);  // required after setting HALFTONE
+            } else {
+                SetStretchBltMode(memDC_, COLORONCOLOR);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
             const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
                 0, 0, srcW, srcH,
                 frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
             // 0 (or GDI_ERROR): nothing drawn; a count, negative for a
             // mirrored picture, otherwise.
             if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) drawn = pendingFid_;
+            if (scale != loggedScale_ || r.w != loggedW_ || r.h != loggedH_ || srcW != loggedSrcW_ ||
+                srcH != loggedSrcH_) {
+                loggedScale_ = scale;
+                loggedW_ = r.w;
+                loggedH_ = r.h;
+                loggedSrcW_ = srcW;
+                loggedSrcH_ = srcH;
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                std::ostringstream os;
+                os << "present.scale=" << jl::pictureScaleName(scale) << " picture=" << srcW << "x" << srcH
+                   << " drawn=" << r.w << "x" << r.h << " stretch_ms=" << ms;
+                logLine(os.str());
+            }
         }
         if (BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY) && drawn != 0)
             paintedFid_.store(drawn, std::memory_order_relaxed);
@@ -5068,6 +5092,9 @@ private:
     uint64_t bufferDrops_ = 0;
     double totalMs_ = 0.0;
     double maxMs_ = 0.0;
+    // The scale and sizes last logged as present.scale (paint thread only).
+    jl::PictureScale loggedScale_ = jl::PictureScale::Nearest;
+    int loggedW_ = -1, loggedH_ = -1, loggedSrcW_ = -1, loggedSrcH_ = -1;
 };
 
 static void paintCpuFrame(HWND hwnd) {
