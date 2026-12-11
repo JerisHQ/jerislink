@@ -324,6 +324,14 @@ bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && set
 // metafile picture's metafile (its bits), a palette (its entries), each
 // told before it is copied and refused when its size cannot be told or
 // would take the backup past kBackupMaxBytes.
+// Review of #106 r10: a bitmap's copy is made here, not by CopyImage, in a
+// format known before it is made: a bitmap compatible with the screen
+// (CreateCompatibleBitmap: the screen's colour format), the source's width
+// and height, drawn in with BitBlt. What is counted is that copy's size
+// (rows of the width at the screen's bits a pixel, rounded up to 4 bytes),
+// not the source's: a 1-bit bitmap's copy on a 32-bit screen takes 32 times
+// its bytes. The copy made is read back, and one bigger than counted is
+// dropped and the write refused.
 std::atomic<UINT> gFailRestore{0};  // failRestoreForTest
 std::atomic<size_t> gBackupLimit{kBackupMaxBytes};  // backupLimitForTest
 
@@ -394,14 +402,50 @@ private:
     }
     // `a` times `b`, or SIZE_MAX when that does not fit in a size_t.
     static size_t times(size_t a, size_t b) { return a != 0 && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
-    // The bytes a bitmap's copy holds: its rows by their width in bytes, by
-    // its planes (0: not told).
+    // The bytes a bitmap holds: its rows by their width in bytes, by its
+    // planes (0: not told).
     static size_t bitmapBytes(HANDLE h) {
         BITMAP bm{};
         if (GetObjectW(h, int(sizeof(bm)), &bm) != int(sizeof(bm))) return 0;
         if (bm.bmWidthBytes <= 0 || bm.bmHeight == 0 || bm.bmPlanes == 0) return 0;
         const size_t rows = bm.bmHeight < 0 ? size_t(0) - size_t(bm.bmHeight) : size_t(bm.bmHeight);
         return times(times(size_t(bm.bmWidthBytes), rows), bm.bmPlanes);
+    }
+    // Review of #106 r10: the bytes a `w` x `h` bitmap compatible with
+    // `screen` takes, before it is made: rows of `w` at the screen's bits a
+    // pixel, rounded up to 4 bytes, by `h`, by its planes (0: not told).
+    static size_t screenBitmapBytes(HDC screen, LONG w, LONG h) {
+        const int bits = GetDeviceCaps(screen, BITSPIXEL);
+        const int planes = GetDeviceCaps(screen, PLANES);
+        if (w <= 0 || h <= 0 || bits <= 0 || planes <= 0) return 0;
+        const size_t rowBits = times(size_t(w), size_t(bits));
+        if (rowBits > SIZE_MAX - 31) return 0;
+        return times(times((rowBits + 31) / 32 * 4, size_t(h)), size_t(planes));
+    }
+    // `src` (`w` x `h`) drawn into a new bitmap compatible with `screen`
+    // (null: not made).
+    static HBITMAP screenBitmapCopy(HDC screen, HBITMAP src, LONG w, LONG h) {
+        HBITMAP out = CreateCompatibleBitmap(screen, w, h);
+        if (!out) return nullptr;
+        bool ok = false;
+        HDC from = CreateCompatibleDC(screen);
+        HDC to = CreateCompatibleDC(screen);
+        if (from && to) {
+            const HGDIOBJ wasFrom = SelectObject(from, src);
+            const HGDIOBJ wasTo = SelectObject(to, out);
+            const bool inFrom = wasFrom && wasFrom != HGDI_ERROR;
+            const bool inTo = wasTo && wasTo != HGDI_ERROR;
+            ok = inFrom && inTo && BitBlt(to, 0, 0, w, h, from, 0, 0, SRCCOPY);
+            if (inFrom) SelectObject(from, wasFrom);
+            if (inTo) SelectObject(to, wasTo);
+        }
+        if (from) DeleteDC(from);
+        if (to) DeleteDC(to);
+        if (!ok) {
+            DeleteObject(out);
+            return nullptr;
+        }
+        return out;
     }
     // A copy made (`i.h`): its `n` bytes are counted.
     static bool counted(const Item& i, size_t n, size_t& bytes) {
@@ -416,10 +460,20 @@ private:
         switch (i.format) {
         case CF_BITMAP:
         case CF_DSPBITMAP: {
+            // Review of #106 r10: the copy's size, not the source's.
             i.kind = Kind::bitmap;
-            const size_t n = bitmapBytes(h);
-            if (!fits(n, bytes)) return false;
-            i.h = CopyImage(h, IMAGE_BITMAP, 0, 0, 0);
+            BITMAP bm{};
+            if (GetObjectW(h, int(sizeof(bm)), &bm) != int(sizeof(bm))) return false;
+            const LONG height = bm.bmHeight == LONG_MIN ? 0 : bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
+            HDC screen = GetDC(nullptr);
+            if (!screen) return false;
+            const size_t n = screenBitmapBytes(screen, bm.bmWidth, height);
+            if (fits(n, bytes)) i.h = screenBitmapCopy(screen, static_cast<HBITMAP>(h), bm.bmWidth, height);
+            ReleaseDC(nullptr, screen);
+            if (i.h) {
+                const size_t made = bitmapBytes(i.h);
+                if (made == 0 || made > n) drop(i);  // not what was counted
+            }
             return counted(i, n, bytes);
         }
         case CF_ENHMETAFILE:

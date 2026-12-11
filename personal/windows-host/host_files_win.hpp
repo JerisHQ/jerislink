@@ -264,6 +264,8 @@ Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bo
 // The most a write's backup copies, all formats together (more: refused).
 // Review of #106 r9: bitmaps, metafiles and palettes count too, each by its
 // size told before it is copied (one whose size cannot be told: refused).
+// Review of #106 r10: a bitmap by its copy's size (a bitmap in the screen's
+// colour format), not its own.
 constexpr size_t kBackupMaxBytes = size_t(256) << 20;
 // Tests (review of #106 r8, item 1): SetClipboardData is not asked to put
 // `format` back from a backup, as if it had refused it (0: none).

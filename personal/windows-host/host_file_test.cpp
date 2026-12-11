@@ -3749,15 +3749,30 @@ void testClipboardRefusesPartialBackup() {
 
 // What the backup counts toward its limit for what the clipboard holds now
 // (review of #106 r9): each format in global memory by its size, and each
-// bitmap (its rows by their width in bytes), enhanced metafile (its bits),
-// metafile picture (the picture and its metafile's bits) and palette (its
-// entries), told as the backup tells them before it copies them.
+// bitmap, enhanced metafile (its bits), metafile picture (the picture and
+// its metafile's bits) and palette (its entries), told as the backup tells
+// them before it copies them. A bitmap (review of #106 r10) by its copy's
+// size, not its own: a bitmap compatible with the screen, the source's
+// width and height, rows at the screen's bits a pixel rounded up to 4 bytes.
 struct BackupBytes {
-    size_t global = 0;  // formats in global memory
-    size_t gdi = 0;     // bitmaps, metafiles, metafile pictures, palettes
+    size_t global = 0;        // formats in global memory
+    size_t gdi = 0;           // bitmaps' copies, metafiles, metafile pictures, palettes
+    size_t bitmapCopy = 0;    // the bitmaps' copies (in gdi)
+    size_t bitmapSource = 0;  // the bitmaps' own bytes (what r9 counted for them)
 };
+int screenBitsNow() {
+    HDC screen = GetDC(nullptr);
+    if (!screen) return 0;
+    const int bits = GetDeviceCaps(screen, BITSPIXEL) * GetDeviceCaps(screen, PLANES);
+    ReleaseDC(nullptr, screen);
+    return bits;
+}
+size_t bitmapOwnBytes(const BITMAP& bm) {
+    return size_t(bm.bmWidthBytes) * size_t(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight) * size_t(bm.bmPlanes);
+}
 BackupBytes backupBytesNow() {
     BackupBytes b;
+    const size_t screenBits = size_t(screenBitsNow());
     bool opened = false;
     for (int i = 0; i < 25 && !opened; ++i) {
         opened = OpenClipboard(nullptr) != FALSE;
@@ -3771,9 +3786,13 @@ BackupBytes backupBytesNow() {
         case CF_BITMAP:
         case CF_DSPBITMAP: {
             BITMAP bm{};
-            if (GetObjectW(h, int(sizeof(bm)), &bm) == int(sizeof(bm)))
-                b.gdi += size_t(bm.bmWidthBytes) * size_t(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight) *
-                         size_t(bm.bmPlanes);
+            if (GetObjectW(h, int(sizeof(bm)), &bm) == int(sizeof(bm))) {
+                const size_t copy = (size_t(bm.bmWidth) * screenBits + 31) / 32 * 4 *
+                                    size_t(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
+                b.gdi += copy;
+                b.bitmapCopy += copy;
+                b.bitmapSource += bitmapOwnBytes(bm);
+            }
             break;
         }
         case CF_ENHMETAFILE:
@@ -3798,6 +3817,40 @@ BackupBytes backupBytesNow() {
     return b;
 }
 
+// The bitmap the clipboard holds as `format` now (review of #106 r10): its
+// bits a pixel, its bytes, and its colour at `points`.
+struct BitmapNow {
+    int bits = 0;
+    size_t bytes = 0;
+    std::vector<COLORREF> colours;
+};
+BitmapNow bitmapNow(UINT format, const std::vector<POINT>& points) {
+    BitmapNow out;
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return out;
+    if (HANDLE h = GetClipboardData(format)) {
+        BITMAP bm{};
+        if (GetObjectW(h, int(sizeof(bm)), &bm) == int(sizeof(bm))) {
+            out.bits = bm.bmBitsPixel * bm.bmPlanes;
+            out.bytes = bitmapOwnBytes(bm);
+            if (HDC dc = CreateCompatibleDC(nullptr)) {
+                const HGDIOBJ was = SelectObject(dc, h);
+                if (was && was != HGDI_ERROR) {
+                    for (const POINT& p : points) out.colours.push_back(GetPixel(dc, p.x, p.y));
+                    SelectObject(dc, was);
+                }
+                DeleteDC(dc);
+            }
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
 // Review of #106 r9: the backup's limit counts bitmaps, metafiles (with
 // the metafile picture Windows makes of an enhanced one) and palettes as
 // well as the formats in global memory, each before it is copied. A copy
@@ -3806,7 +3859,13 @@ BackupBytes backupBytesNow() {
 // two together, is refused, text and files, before EmptyClipboard: the
 // clipboard left as it was (its formats, data, owner and sequence number).
 // r8 counted global memory only, and wrote it. With the limit at the two
-// together, text and files are written.
+// together, the backup is taken (a write held back after the empty puts
+// it all back, none lost), and text and files are written.
+// Review of #106 r10: a bitmap counts as its copy, a bitmap compatible with
+// the screen, not as itself: a 1-bit bitmap and an 8-bit display bitmap
+// (CF_DSPBITMAP, a DIB section), whose own bytes r9 counted and found under
+// the limit, are refused too. The copy put back is the screen's bits a
+// pixel, no bigger than counted, and shows what the source showed.
 void testClipboardGdiCountsInLimit() {
     int mays = 0, lands = 0;
     auto may = [&] {
@@ -3821,24 +3880,99 @@ void testClipboardGdiCountsInLimit() {
     fw::clip::Landing yes;
     yes.may = may;
     yes.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
+    auto withheld = [&](const std::function<void()>&) {
+        ++lands;
+        return fw::clip::Landed::withheld;
+    };
     wchar_t self[MAX_PATH + 1] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     const std::vector<std::wstring> mine{std::wstring(self)};
+    const int screenBits = screenBitsNow();
     // Long enough that its forms in global memory (CF_UNICODETEXT, CF_TEXT,
     // CF_OEMTEXT, CF_LOCALE) outweigh half of each GDI copy below.
     const std::wstring text(8192, L'r');
-    int cases = 0, refused = 0, written = 0;
-    auto counts = [&](const char* name, UINT kind, const std::function<HANDLE()>& make) {
-        ++cases;
-        HANDLE h = make();
-        CHECK(h && copyTextWith(text, kind, h));
+    struct Case {
+        const char* review;
+        const char* name;
+        UINT kind;
+        std::function<HANDLE()> make;
+        bool lowDepth = false;          // r9 counted it under the limit
+        std::vector<POINT> points;      // a bitmap: where its copy is looked at
+        std::vector<COLORREF> colours;  // and what it shows there
+    };
+    const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
+    std::vector<Case> all;
+    all.push_back({"r9", "a 32-bit bitmap", CF_BITMAP,
+                   [] () -> HANDLE {
+                       const std::vector<uint32_t> px(64 * 64, 0x336699u);
+                       return CreateBitmap(64, 64, 1, 32, px.data());
+                   },
+                   false, {{0, 0}, {63, 63}}, {RGB(0x33, 0x66, 0x99), RGB(0x33, 0x66, 0x99)}});
+    // Each row 0xF0 repeated: four 1 bits (white), four 0 bits (black).
+    all.push_back({"r10", "a 1-bit bitmap", CF_BITMAP,
+                   [] () -> HANDLE {
+                       const std::vector<uint8_t> rows(16 * 64, 0xF0);
+                       return CreateBitmap(128, 64, 1, 1, rows.data());
+                   },
+                   true, {{0, 0}, {4, 0}, {123, 63}, {127, 63}}, {white, black, white, black}});
+    // A DIB section, 8 bits a pixel with a grey colour table, each pixel
+    // the grey 2 * x.
+    all.push_back({"r10", "an 8-bit display bitmap (CF_DSPBITMAP)", CF_DSPBITMAP,
+                   [] () -> HANDLE {
+                       std::vector<uint8_t> info(sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD));
+                       auto* bi = reinterpret_cast<BITMAPINFO*>(info.data());
+                       bi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                       bi->bmiHeader.biWidth = 128;
+                       bi->bmiHeader.biHeight = 64;
+                       bi->bmiHeader.biPlanes = 1;
+                       bi->bmiHeader.biBitCount = 8;
+                       bi->bmiHeader.biCompression = BI_RGB;
+                       RGBQUAD* grey = bi->bmiColors;
+                       for (int k = 0; k < 256; ++k) grey[k] = RGBQUAD{BYTE(k), BYTE(k), BYTE(k), 0};
+                       void* bits = nullptr;
+                       HBITMAP dib = CreateDIBSection(nullptr, bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                       if (!dib || !bits) return dib;
+                       GdiFlush();
+                       auto* px = static_cast<uint8_t*>(bits);
+                       for (int y = 0; y < 64; ++y)
+                           for (int x = 0; x < 128; ++x) px[y * 128 + x] = uint8_t(2 * x);
+                       return dib;
+                   },
+                   true, {{0, 0}, {64, 10}, {127, 63}}, {RGB(0, 0, 0), RGB(128, 128, 128), RGB(254, 254, 254)}});
+    all.push_back({"r9", "an enhanced metafile", CF_ENHMETAFILE, [] () -> HANDLE {
+                       HDC dc = CreateEnhMetaFileW(nullptr, nullptr, nullptr, nullptr);
+                       if (!dc) return nullptr;
+                       for (int k = 0; k < 64; ++k) ::Rectangle(dc, k, k, k + 30, k + 40);
+                       return CloseEnhMetaFile(dc);
+                   }});
+    all.push_back({"r9", "a palette", CF_PALETTE, [] () -> HANDLE {
+                       std::vector<uint8_t> lp(sizeof(LOGPALETTE) + 256 * sizeof(PALETTEENTRY));
+                       auto* pal = reinterpret_cast<LOGPALETTE*>(lp.data());
+                       pal->palVersion = 0x300;
+                       pal->palNumEntries = 256;
+                       PALETTEENTRY* e = pal->palPalEntry;
+                       for (int k = 0; k < 256; ++k) e[k] = PALETTEENTRY{BYTE(k), BYTE(255 - k), BYTE(k / 2), 0};
+                       return CreatePalette(pal);
+                   }});
+    int refused = 0, putBack = 0, written = 0, lowDepth = 0, lowRefused = 0;
+    for (const Case& c : all) {
+        HANDLE h = c.make();
+        BITMAP src{};
+        const bool isBitmap = c.kind == CF_BITMAP || c.kind == CF_DSPBITMAP;
+        if (isBitmap) CHECK(h && GetObjectW(h, int(sizeof(src)), &src) == int(sizeof(src)));
+        CHECK(h && copyTextWith(text, c.kind, h));
         const BackupBytes b = backupBytesNow();
         const size_t over = b.global + b.gdi / 2;  // each fits, not the two
+        const size_t r9Count = b.global + (b.gdi - b.bitmapCopy) + b.bitmapSource;
         const ClipPicture before = clipPicture();
         const DWORD seqBefore = GetClipboardSequenceNumber();
         const HWND holder = GetClipboardOwner();
         bool ok = b.global != 0 && b.gdi != 0 && b.global <= over && b.gdi <= over && b.global + b.gdi > over &&
-                  std::find(before.formats.begin(), before.formats.end(), kind) != before.formats.end();
+                  std::find(before.formats.begin(), before.formats.end(), c.kind) != before.formats.end();
+        if (c.lowDepth) {
+            ++lowDepth;
+            ok = ok && b.bitmapSource < b.bitmapCopy && r9Count <= over;  // r9 would have written it
+        }
         fw::clip::backupLimitForTest(over);
         mays = lands = 0;
         fw::clip::TextWrite tw;
@@ -3859,56 +3993,83 @@ void testClipboardGdiCountsInLimit() {
              GetClipboardOwner() == holder && !fw::clip::hasFiles() && seqAfter == seqBefore;
         CHECK(ok);
         if (ok) ++refused;
-        std::printf("  r9: text with %s: %zu bytes in global memory + %zu in GDI copies, limit %zu (each under it, "
-                    "not the two): text and files refused (crossed at format 0x%x), clipboard untouched (%zu "
-                    "formats; number %lu -> %lu)\n",
-                    name, b.global, b.gdi, over, tw.uncopied, before.formats.size(), (unsigned long)seqBefore,
-                    (unsigned long)seqAfter);
-        // The limit at the two together: written, text, then files.
-        fw::clip::backupLimitForTest(b.global + b.gdi);
+        if (ok && c.lowDepth) ++lowRefused;
+        if (isBitmap)
+            std::printf("  %s: text with %s (%u bits a pixel, %zu bytes; its copy at the screen's %d: %zu): "
+                        "%zu bytes in global memory + %zu in GDI copies, limit %zu (each under it, not the two; r9 "
+                        "counted %zu): text and files refused (crossed at format 0x%x), clipboard untouched (%zu "
+                        "formats; number %lu -> %lu)\n",
+                        c.review, c.name, unsigned(src.bmBitsPixel), b.bitmapSource, screenBits, b.bitmapCopy,
+                        b.global, b.gdi, over, r9Count, tw.uncopied, before.formats.size(), (unsigned long)seqBefore,
+                        (unsigned long)seqAfter);
+        else
+            std::printf("  %s: text with %s: %zu bytes in global memory + %zu in GDI copies, limit %zu (each under it, "
+                        "not the two): text and files refused (crossed at format 0x%x), clipboard untouched (%zu "
+                        "formats; number %lu -> %lu)\n",
+                        c.review, c.name, b.global, b.gdi, over, tw.uncopied, before.formats.size(),
+                        (unsigned long)seqBefore, (unsigned long)seqAfter);
+
+        // The limit at the two together: the backup is taken. A write held
+        // back after the empty puts it all back; a bitmap's copy is then on
+        // the clipboard, to be looked at.
+        const size_t both = b.global + b.gdi;
+        fw::clip::backupLimitForTest(both);
+        lands = 0;
+        fw::clip::TextWrite back;
+        fw::clip::landText("jl r10 held back", back, may, withheld);
+        const ClipPicture afterBack = clipPicture();
+        bool backOk = back.withheld && !back.refused && back.restored != 0 && back.lost == 0 &&
+                      back.formats == before.formats.size() && lands == 1 && clipKeeps(before, afterBack);
+        BitmapNow copy;
+        if (isBitmap) {
+            copy = bitmapNow(c.kind, c.points);
+            // The colours drawn are exact at 24 bits a pixel or more.
+            backOk = backOk && copy.bits == screenBits && copy.bytes != 0 && copy.bytes <= b.bitmapCopy &&
+                     (screenBits < 24 || copy.colours == c.colours);
+        }
+        CHECK(backOk);
+        if (backOk) ++putBack;
+        if (isBitmap) {
+            int same = 0;
+            for (size_t k = 0; k < c.points.size() && k < copy.colours.size(); ++k)
+                if (copy.colours[k] == c.colours[k]) ++same;
+            std::printf("  %s: text with %s, limit %zu (the two together): backup taken; held back after the empty, "
+                        "all %zu formats put back, lost=%zu; the bitmap put back: %d bits a pixel, %zu bytes (counted "
+                        "%zu), %d of %zu pixels as drawn\n",
+                        c.review, c.name, both, back.formats, back.lost, copy.bits, copy.bytes, b.bitmapCopy, same,
+                        c.points.size());
+        }
+
+        // Written, text, then files.
+        h = c.make();
+        CHECK(h && copyTextWith(text, c.kind, h));
+        const BackupBytes again = backupBytesNow();
+        fw::clip::backupLimitForTest(again.global + again.gdi);
         lands = 0;
         fw::clip::TextWrite fits;
         fw::clip::landText("jl r9 fits", fits, may, land);
-        bool fit = fits.ok && fits.wrote && !fits.refused && fits.uncopied == 0 && lands == 1 &&
+        bool fit = again.global == b.global && again.gdi == b.gdi && fits.ok && fits.wrote && !fits.refused &&
+                   fits.uncopied == 0 && lands == 1 &&
                    fw::clip::readText() == std::optional<std::string>("jl r9 fits");
-        h = make();
-        CHECK(h && copyTextWith(text, kind, h));
-        const BackupBytes again = backupBytesNow();
-        fw::clip::backupLimitForTest(again.global + again.gdi);
+        h = c.make();
+        CHECK(h && copyTextWith(text, c.kind, h));
         fw::clip::HeldBack heldFits;
         fseq = 0;
-        fit = fit && again.global == b.global && again.gdi == b.gdi &&
-              fw::clip::writeFiles(mine, &fseq, yes, &heldFits) && !heldFits.refused && fseq != 0 &&
+        fit = fit && fw::clip::writeFiles(mine, &fseq, yes, &heldFits) && !heldFits.refused && fseq != 0 &&
               fw::clip::readFiles() == mine;
         fw::clip::backupLimitForTest(0);
         CHECK(fit);
         if (fit) ++written;
-        std::printf("  r9: text with %s, limit %zu (the two together): text and files written\n", name,
-                    b.global + b.gdi);
-    };
-    counts("a bitmap", CF_BITMAP, [] () -> HANDLE {
-        const std::vector<uint32_t> px(64 * 64, 0x336699u);
-        return CreateBitmap(64, 64, 1, 32, px.data());
-    });
-    counts("an enhanced metafile", CF_ENHMETAFILE, [] () -> HANDLE {
-        HDC dc = CreateEnhMetaFileW(nullptr, nullptr, nullptr, nullptr);
-        if (!dc) return nullptr;
-        for (int k = 0; k < 64; ++k) ::Rectangle(dc, k, k, k + 30, k + 40);
-        return CloseEnhMetaFile(dc);
-    });
-    counts("a palette", CF_PALETTE, [] () -> HANDLE {
-        std::vector<uint8_t> lp(sizeof(LOGPALETTE) + 256 * sizeof(PALETTEENTRY));
-        auto* pal = reinterpret_cast<LOGPALETTE*>(lp.data());
-        pal->palVersion = 0x300;
-        pal->palNumEntries = 256;
-        PALETTEENTRY* e = pal->palPalEntry;
-        for (int k = 0; k < 256; ++k) e[k] = PALETTEENTRY{BYTE(k), BYTE(255 - k), BYTE(k / 2), 0};
-        return CreatePalette(pal);
-    });
-    CHECK(cases == 3 && refused == 3 && written == 3);
-    std::printf("  r9: bitmaps, metafiles and palettes counted in the backup's limit: %d of %d refused over it, %d "
-                "of %d written within it\n",
-                refused, cases, written, cases);
+        std::printf("  %s: text with %s, limit %zu (the two together): text and files written\n", c.review, c.name,
+                    both);
+    }
+    const int cases = int(all.size());
+    CHECK(cases == 5 && refused == cases && putBack == cases && written == cases && lowDepth == 2 &&
+          lowRefused == 2);
+    std::printf("  r9/r10: bitmaps (as their copies), metafiles and palettes counted in the backup's limit: %d of %d "
+                "refused over it (%d of %d low-depth or display bitmaps r9 let through), %d of %d taken and put back "
+                "whole within it, %d of %d written\n",
+                refused, cases, lowRefused, lowDepth, putBack, cases, written, cases);
 }
 
 // Review of #106 r8 (item 2): the backup reads every format and may wait
