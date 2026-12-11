@@ -690,11 +690,18 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                 // Review of #106 r4 (item 3): the text the clipboard held
                 // before (put back by an undo), the check that it holds
                 // this text already, the write and the write's sequence
-                // number are one OpenClipboard (clip::replaceText), so a
-                // program's copy just before or after it is never taken
-                // for the host's.
+                // number belong to one clipboard state, so a program's
+                // copy just before or after it is never taken for the
+                // host's. Review of #106 r5 (item 2): the text before is
+                // read with no gate lock (GetClipboardData can wait on a
+                // program that renders late, and frames and input waited
+                // with it); under the lock the desktop is asked again and
+                // the write lands only while the clipboard's sequence
+                // number is still the one read with that text
+                // (clip::landText, replaceTextIfUnchanged).
                 clip::TextWrite w;
-                const auto step = jlh::desktopgate::commitOnUserDesktop(&held, [&] { w = clip::replaceText(text); });
+                const auto step = clip::landText(
+                    text, w, [&](auto&& write) { return jlh::desktopgate::commitOnUserDesktop(&held, write); });
                 if (step == jlh::desktopgate::Commit::withheld) {
                     logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
                     continue;
@@ -722,6 +729,12 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     else if (w.wrote) lastSeq = w.seq;
                     logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=%d", payload.size(),
                          w.wrote ? 1 : 0);
+                    continue;
+                }
+                if (w.stale) {
+                    // Copied again between each read and its write: that
+                    // copy stays, and this text does not land.
+                    logf("clipboard.rx_failed bytes=%zu reason=clipboard_changed", payload.size());
                     continue;
                 }
                 if (!w.ok) {

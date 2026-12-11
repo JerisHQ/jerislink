@@ -316,6 +316,49 @@ TextWrite replaceText(const std::string& utf8) {
     });
 }
 
+TextBefore readTextBefore() {
+    return onOwner<TextBefore>(TextBefore{}, [] {
+        TextBefore out;
+        if (!openClipboard()) {
+            out.err = GetLastError();
+            return out;
+        }
+        out.text = textWhileOpen();
+        out.seq = GetClipboardSequenceNumber();
+        out.ok = true;
+        CloseClipboard();
+        return out;
+    });
+}
+
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before) {
+    TextWrite w;
+    const std::wstring text = fsw::widen(utf8);
+    if (text.empty() && !utf8.empty()) return w;
+    return onOwner<TextWrite>(w, [&] {
+        TextWrite out;
+        if (!openClipboard()) {
+            out.err = GetLastError();
+            return out;
+        }
+        if (GetClipboardSequenceNumber() != before.seq) {
+            out.stale = true;
+            CloseClipboard();
+            return out;
+        }
+        out.before = before.text;
+        if (out.before == utf8) {
+            out.ok = true;
+        } else {
+            out.ok = out.wrote = putTextWhileOpen(text);
+            if (!out.ok) out.err = GetLastError();
+        }
+        if (out.ok) out.seq = GetClipboardSequenceNumber();
+        CloseClipboard();
+        return out;
+    });
+}
+
 DWORD sequence() { return GetClipboardSequenceNumber(); }
 
 bool hasFiles() { return IsClipboardFormatAvailable(CF_HDROP) != 0; }

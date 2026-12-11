@@ -54,8 +54,10 @@ public:
     uint64_t hiddenDrops() const;
     // Present() calls that returned DXGI_STATUS_OCCLUDED.
     uint64_t occludedPresents() const;
-    // H7b: the MR02 frame id of the newest frame a present put on screen
-    // (not while occluded); 0: none yet. For FRAME_SHOWN.
+    // H7b: the MR02 frame id of the newest frame DXGI frame statistics
+    // say reached the screen (review r5 item 1: a successful Present() is
+    // only queued, and a later present can replace it); 0: none yet. For
+    // FRAME_SHOWN. Moves on in servicePresent() as the statistics catch up.
     uint64_t presentedFrameId() const;
     // Times presenting stopped because the window was hidden.
     uint64_t hiddenPeriods() const;

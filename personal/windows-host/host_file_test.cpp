@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -2726,6 +2727,235 @@ void testClipboardUndoMatches() {
     CHECK(!fw::clip::undoMatches(nullptr, nullptr, 41, 41));
 }
 
+// A program that copies text with delayed rendering: it owns the clipboard
+// with CF_UNICODETEXT announced but no data, and renders it only when a
+// reader asks (WM_RENDERFORMAT), after `delayMs`. While it renders it
+// tries `gate` (the stand-in for the desktop gate's lock) to see whether
+// the reader holds it.
+class LateRenderer {
+public:
+    LateRenderer(std::string text, DWORD delayMs, std::mutex* gate)
+        : text_(std::move(text)), delayMs_(delayMs), gate_(gate) {}
+    ~LateRenderer() { stop(); }
+
+    bool start() {
+        thread_ = std::thread([this] { run(); });
+        std::unique_lock<std::mutex> g(m_);
+        cv_.wait(g, [this] { return ready_; });
+        return hwnd_ != nullptr && copied_;
+    }
+    void stop() {
+        if (!thread_.joinable()) return;
+        if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        thread_.join();
+    }
+    int renders() const { return renders_.load(); }
+    // Renders during which `gate` was free (try_lock took it).
+    int rendersGateFree() const { return gateFree_.load(); }
+
+private:
+    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<LateRenderer*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (msg == WM_RENDERFORMAT && self && wp == CF_UNICODETEXT) {
+            self->render();
+            return 0;
+        }
+        if (msg == WM_RENDERALLFORMATS && self) {
+            if (OpenClipboard(h)) {
+                if (GetClipboardOwner() == h) self->render();
+                CloseClipboard();
+            }
+            return 0;
+        }
+        if (msg == WM_CLOSE) {
+            DestroyWindow(h);
+            return 0;
+        }
+        if (msg == WM_DESTROY) {
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    void render() {
+        Sleep(delayMs_);
+        if (gate_ && gate_->try_lock()) {
+            gate_->unlock();
+            ++gateFree_;
+        }
+        const std::wstring w = jlh::fsw::widen(text_);
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+        if (g) {
+            if (void* p = GlobalLock(g)) {
+                std::memcpy(p, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+                GlobalUnlock(g);
+                if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+            } else {
+                GlobalFree(g);
+            }
+        }
+        ++renders_;
+    }
+
+    void run() {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"JerisLinkTestLateRenderer";
+        RegisterClassW(&wc);  // a second start finds it registered
+        HWND h = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        bool copied = false;
+        if (h) {
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            for (int i = 0; i < 25 && !copied; ++i) {
+                if (OpenClipboard(h)) {
+                    // No data: the owner renders it when asked.
+                    const bool emptied = EmptyClipboard() != FALSE;
+                    SetClipboardData(CF_UNICODETEXT, nullptr);
+                    CloseClipboard();
+                    copied = emptied && GetClipboardOwner() == h && IsClipboardFormatAvailable(CF_UNICODETEXT);
+                } else {
+                    Sleep(20);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> g(m_);
+            hwnd_ = h;
+            copied_ = copied;
+            ready_ = true;
+        }
+        cv_.notify_all();
+        if (!h) return;
+        MSG m;
+        while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
+    }
+
+    std::string text_;
+    DWORD delayMs_;
+    std::mutex* gate_;
+    std::thread thread_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool ready_ = false;
+    bool copied_ = false;
+    HWND hwnd_ = nullptr;
+    std::atomic<int> renders_{0}, gateFree_{0};
+};
+
+// Review of #106 r5 (item 2): the text the clipboard held is read with no
+// gate lock, so a program that renders late holds up only the clipboard
+// thread; under the lock, the write lands only while the sequence number
+// is still the one read with that text.
+void testClipboardLateRender() {
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    std::mutex gate;
+    constexpr DWORD kRenderMs = 400;
+    // A commit that holds `gate` while f runs, as commitOnUserDesktop
+    // holds the gate's lock; it counts its calls and the longest hold.
+    int commits = 0;
+    double heldMax = 0.0;
+    auto commit = [&](auto&& f) {
+        std::lock_guard<std::mutex> g(gate);
+        ++commits;
+        const auto t0 = Clock::now();
+        f();
+        heldMax = std::max(heldMax, ms(Clock::now() - t0));
+        return 7;  // passed through: landText returns the last commit's answer
+    };
+
+    // The two steps by hand: the backup and the number from one open, then
+    // the write while the number is unchanged.
+    CHECK(fw::clip::writeText("jl r5 before"));
+    fw::clip::TextBefore b = fw::clip::readTextBefore();
+    CHECK(b.ok && b.seq == GetClipboardSequenceNumber() && b.text == std::optional<std::string>("jl r5 before"));
+    fw::clip::TextWrite tw = fw::clip::replaceTextIfUnchanged("jl r5 after", b);
+    CHECK(tw.ok && tw.wrote && !tw.stale && tw.seq != 0 && tw.seq == GetClipboardSequenceNumber());
+    CHECK(tw.before == std::optional<std::string>("jl r5 before"));
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r5 after"));
+    // The same text: nothing written.
+    b = fw::clip::readTextBefore();
+    const DWORD same = GetClipboardSequenceNumber();
+    tw = fw::clip::replaceTextIfUnchanged("jl r5 after", b);
+    CHECK(tw.ok && !tw.wrote && !tw.stale && tw.seq == same && GetClipboardSequenceNumber() == same);
+    // A copy between the read and the write: nothing written, that copy
+    // stays (its text is not the backup the read took).
+    b = fw::clip::readTextBefore();
+    CHECK(fw::clip::writeText("jl r5 copied between"));
+    const DWORD between = GetClipboardSequenceNumber();
+    tw = fw::clip::replaceTextIfUnchanged("jl r5 lost", b);
+    CHECK(!tw.ok && !tw.wrote && tw.stale && tw.seq == 0);
+    CHECK(GetClipboardSequenceNumber() == between &&
+          fw::clip::readText() == std::optional<std::string>("jl r5 copied between"));
+    // landText starts over after such a copy: the second read takes the
+    // newer text as the backup.
+    commits = 0;
+    bool copiedOnce = false;
+    int step = fw::clip::landText("jl r5 landed", tw, [&](auto&& f) {
+        if (!copiedOnce) {
+            copiedOnce = true;
+            fw::clip::writeText("jl r5 copy in the gap");
+        }
+        return commit(f);
+    });
+    CHECK(step == 7 && commits == 2 && tw.ok && tw.wrote && !tw.stale);
+    CHECK(tw.before == std::optional<std::string>("jl r5 copy in the gap"));
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r5 landed"));
+    // A copy in every gap: after `tries` the newer copy stays, stale.
+    commits = 0;
+    int n = 0;
+    step = fw::clip::landText("jl r5 never", tw, [&](auto&& f) {
+        fw::clip::writeText("jl r5 busy " + std::to_string(++n));
+        return commit(f);
+    }, 3);
+    CHECK(step == 7 && commits == 3 && tw.stale && !tw.ok && !tw.wrote);
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r5 busy 3"));
+
+    // The late renderer. Before (r4, replaceText under the lock): the read
+    // waits for the render with the lock held.
+    double oldHeld = 0.0, oldTotal = 0.0;
+    int oldFree = -1;
+    {
+        LateRenderer late("jl r5 late old", kRenderMs, &gate);
+        CHECK(late.start());
+        heldMax = 0.0;
+        const auto t0 = Clock::now();
+        commit([&] { tw = fw::clip::replaceText("jl r5 over late old"); });
+        oldTotal = ms(Clock::now() - t0);
+        oldHeld = heldMax;
+        oldFree = late.rendersGateFree();
+        CHECK(late.renders() == 1 && tw.ok && tw.wrote && tw.before == std::optional<std::string>("jl r5 late old"));
+        late.stop();
+    }
+    // After (landText): the render happens with the lock free, and the
+    // lock is held only for the write.
+    double newHeld = 0.0, newTotal = 0.0;
+    int newFree = -1, newCommits = 0;
+    {
+        LateRenderer late("jl r5 late new", kRenderMs, &gate);
+        CHECK(late.start());
+        heldMax = 0.0;
+        commits = 0;
+        const auto t0 = Clock::now();
+        step = fw::clip::landText("jl r5 over late new", tw, commit);
+        newTotal = ms(Clock::now() - t0);
+        newHeld = heldMax;
+        newFree = late.rendersGateFree();
+        newCommits = commits;
+        CHECK(step == 7 && late.renders() == 1 && newFree == 1);
+        CHECK(tw.ok && tw.wrote && !tw.stale && tw.before == std::optional<std::string>("jl r5 late new"));
+        CHECK(fw::clip::readText() == std::optional<std::string>("jl r5 over late new"));
+        CHECK(newHeld < kRenderMs / 2.0);
+        late.stop();
+    }
+    CHECK(oldFree == 0 && oldHeld >= kRenderMs * 0.9);
+    std::printf("  r5: a %lu ms late render: r4 held the gate lock %.1f ms (call %.1f ms, render saw it free: %d); "
+                "now %.1f ms (call %.1f ms, render saw it free: %d, commits %d)\n",
+                (unsigned long)kRenderMs, oldHeld, oldTotal, oldFree, newHeld, newTotal, newFree, newCommits);
+}
+
 // --clipboard: the real clipboard of this session.
 int runClipboard() {
     const auto before = fw::clip::readText();
@@ -2899,6 +3129,7 @@ int runClipboard() {
     CHECK(fw::clip::undoWrite(tw.seq, &tw.before, &undoSeq) == fw::clip::Undo::skipped && undoSeq == 0);
     std::printf("  r4: write numbers read before CloseClipboard match the clipboard's after it; backup and write "
                 "in one open\n");
+    testClipboardLateRender();
     // Files the same way.
     CHECK(fw::clip::writeFiles(paths, &seq) && seq != 0);
     CHECK(fw::clip::undoWrite(seq, nullptr) == fw::clip::Undo::done && !fw::clip::hasFiles());

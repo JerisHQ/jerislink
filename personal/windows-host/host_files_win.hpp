@@ -84,8 +84,52 @@ struct TextWrite {
     DWORD seq = 0;       // the sequence number as the clipboard held it (0 when not ok)
     DWORD err = 0;       // GetLastError on the owner thread when not ok
     std::optional<std::string> before;  // its text just before (nullopt: none)
+    bool stale = false;  // replaceTextIfUnchanged: copied since readTextBefore, nothing written
 };
 TextWrite replaceText(const std::string& utf8);
+// Review of #106 r5 (item 2): replaceText in two steps, so the wait for a
+// late renderer happens outside the desktop gate's lock. GetClipboardData
+// waits while the program that copied renders its text (delayed
+// rendering: WM_RENDERFORMAT is sent to that program); with the gate's
+// lock held, frames and input waited with it. readTextBefore() reads the
+// text, then the sequence number (a late render moves it), in one
+// OpenClipboard and with no lock of the gate's. replaceTextIfUnchanged()
+// runs under the gate's lock: in one OpenClipboard, while the number is
+// still `before.seq` (nothing copied or cleared since, so `before.text` is
+// still what the clipboard holds), the same-text check, the write and the
+// write's number, as replaceText. When it moved, nothing is written and
+// `stale` is set. It reads no clipboard data, so no program is asked to
+// render; EmptyClipboard still sends the old owner WM_DESTROYCLIPBOARD, as
+// every clipboard write does.
+struct TextBefore {
+    bool ok = false;  // opened and read
+    DWORD seq = 0;    // the sequence number after the read, in the same open
+    DWORD err = 0;    // GetLastError on the owner thread when not ok
+    std::optional<std::string> text;  // CF_UNICODETEXT as UTF-8 (nullopt: none)
+};
+TextBefore readTextBefore();
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before);
+// The viewer's text onto the clipboard, the gate asked at the write:
+// readTextBefore() with no gate lock, then `commit(f)` runs f under the
+// gate's lock, or not at all (desktopgate::commitOnUserDesktop), and f is
+// replaceTextIfUnchanged(). A copy between the two (stale) starts it over,
+// at most `tries` times in all; a stale `w` after the last is left as it
+// is (nothing written). Returns what the last commit() returned.
+template <class CommitFn>
+auto landText(const std::string& utf8, TextWrite& w, CommitFn&& commit, int tries = 3) {
+    for (int i = 1;; ++i) {
+        w = TextWrite{};
+        const TextBefore before = readTextBefore();  // may wait on a late renderer
+        const auto step = commit([&] {
+            if (before.ok) {
+                w = replaceTextIfUnchanged(utf8, before);
+            } else {
+                w.err = before.err;
+            }
+        });
+        if (!w.stale || i >= tries) return step;
+    }
+}
 DWORD sequence();
 bool hasFiles();
 // CF_HDROP paths ({} when none).
