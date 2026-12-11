@@ -834,6 +834,76 @@ static void testVoidRetiresOwner() {
     }
 }
 
+// Review of #106 r6 (item 3): the same rule for a viewer's clipboard write
+// (VoidFence; host_main.cpp has onVoid call voided(), as it retires the
+// input owner). A write already past its check when a takeover comes lands
+// before the takeover returns, so before the new viewer's AUTH_OK. A write
+// of the old viewer that reaches its check after the takeover (its read
+// was slow: a program that renders late) does nothing. A policy change or
+// a block waits on the fence as a takeover does.
+static void testVoidFence() {
+    using jlh::auth::VoidFence;
+    SessionBroker b(portableTags(), {});
+    VoidFence fence;
+    b.onVoid([&] { fence.voided(); });
+    const auto pol = b.policyGeneration();
+    const auto a = b.admit("100.64.0.1", Channel::Control, keyOf(1), sidOf(1), std::nullopt, false, pol, {});
+    const auto clipA =
+        b.admit("100.64.0.1", Channel::Clipboard, std::nullopt, std::nullopt, sidOf(1), false, pol, {});
+    CHECK(a.refused == SessionBroker::Refusal::None && clipA.refused == SessionBroker::Refusal::None);
+    const auto liveA = [&] { return b.live(clipA.token); };
+    std::mutex om;
+    std::vector<std::string> order;
+    auto note = [&](const char* s) {
+        std::lock_guard<std::mutex> g(om);
+        order.push_back(s);
+    };
+    std::atomic<bool> inside{false}, voidCalling{false}, voidDone{false};
+    bool voidDoneDuringWrite = true, wrote = false;
+    std::thread tw([&] {
+        wrote = fence.whileLive(liveA, [&] {
+            inside = true;
+            while (!voidCalling) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the takeover has every chance to run
+            voidDoneDuringWrite = voidDone.load();
+            note("write");
+        });
+    });
+    while (!inside) std::this_thread::yield();
+    SessionBroker::Admitted nb;
+    std::thread tv([&] {
+        voidCalling = true;
+        nb = b.admit("100.64.0.2", Channel::Control, keyOf(2), sidOf(2), std::nullopt, false, pol, {});
+        note("takeover");
+        voidDone = true;
+    });
+    tw.join();
+    tv.join();
+    CHECK(wrote && !voidDoneDuringWrite && nb.refused == SessionBroker::Refusal::None && fence.voids() == 1);
+    {
+        std::lock_guard<std::mutex> g(om);
+        CHECK(order.size() == 2 && order[0] == "write" && order[1] == "takeover");
+    }
+    // The old viewer's next write, checked after the takeover: nothing.
+    bool called = false;
+    CHECK(!fence.whileLive(liveA, [&] { called = true; }) && !called);
+    // The new viewer's clipboard connection writes.
+    const auto clipB =
+        b.admit("100.64.0.2", Channel::Clipboard, std::nullopt, std::nullopt, sidOf(2), false, pol, {});
+    CHECK(clipB.refused == SessionBroker::Refusal::None);
+    CHECK(fence.whileLive([&] { return b.live(clipB.token); }, [&] { called = true; }) && called);
+    // A policy change voids it, through the fence.
+    b.voidAll(CloseReason::Policy, true);
+    CHECK(fence.voids() == 2);
+    called = false;
+    CHECK(!fence.whileLive([&] { return b.live(clipB.token); }, [&] { called = true; }) && !called);
+    b.flushClosesForTest();
+    b.end(a.token);
+    b.end(clipA.token);
+    b.end(nb.token);
+    b.end(clipB.token);
+}
+
 static void testUdpChecks(const std::vector<Vector>& vs) {
     // The vector tags are over the raw bytes; a sealed datagram sets the
     // flag first and the tag covers it (udp_tag.hpp).
@@ -2846,6 +2916,7 @@ int main(int argc, char** argv) {
     testBroker();
     testAnnouncedGeneration();
     testVoidRetiresOwner();
+    testVoidFence();
     testUdpChecks(vs);
     testVideoSealedSize(vs.front());
     testFailureLog();

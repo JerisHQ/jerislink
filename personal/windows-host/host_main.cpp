@@ -469,6 +469,10 @@ struct State {
     std::atomic<uint64_t> inputTakeovers{0}, inputDropped{0}, inputUpRetried{0};
     // H3: input owners retired because the broker voided them.
     std::atomic<uint64_t> inputOwnerVoided{0};
+    // Review of #106 r6 (item 3): a viewer's clipboard write lands only
+    // while its connection is live, checked under this fence, and every
+    // void waits for one already past that check (SessionBroker::onVoid).
+    jlh::auth::VoidFence clipboardFence;
     // r9: owners that went quiet (expire), frames dropped while an up was
     // owed, UDP moves from another socket than the owner's or while an up
     // was owed.
@@ -618,7 +622,12 @@ const char* stoppedWhy(State& st, const jlh::auth::ConnLife& life) {
 // after that check (desktopgate::commitOnUserDesktop): nothing can move
 // between the check and the step. A switch Windows made meanwhile that
 // the gate hears of only after the write takes the write back (the text
-// there before, or an empty clipboard).
+// there before, or an empty clipboard). Review of #106 r6 (items 2 and
+// 3): for a write that step is the setting of the text, on the clipboard's
+// thread; emptying the clipboard comes just before it with no lock held,
+// and a switch, a lock or a void in between puts the text before back in
+// the same open. The connection is asked again at that step, under the
+// clipboard fence a takeover waits on (State::clipboardFence).
 const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
                            const std::shared_ptr<jlh::auth::ConnLife>& life, SOCKET c,
                            const std::vector<uint8_t>& hello) {
@@ -695,18 +704,60 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                 // host's. Review of #106 r5 (item 2): the text before is
                 // read with no gate lock (GetClipboardData can wait on a
                 // program that renders late, and frames and input waited
-                // with it); under the lock the desktop is asked again and
-                // the write lands only while the clipboard's sequence
-                // number is still the one read with that text
-                // (clip::landText, replaceTextIfUnchanged).
+                // with it); the write lands only while the clipboard's
+                // sequence number is still the one read with that text
+                // (clip::landText, replaceTextIfUnchanged). Review of #106
+                // r6 (items 2 and 3): the checks are made at the write
+                // itself, on the clipboard's thread with the clipboard
+                // open, and only around steps that wait on nothing
+                // (clip::Landing), so no gate lock is held while the write
+                // waits its turn, the clipboard or the old owner. Before
+                // EmptyClipboard and again around the text being set: the
+                // connection still live (a viewer that took over during
+                // the read leaves this one's text out), then the desktop.
+                // The second is made under the clipboard fence, which every
+                // void takes before it returns (State::clipboardFence): a
+                // write past it lands before a takeover's AUTH_OK, and none
+                // starts after.
+                bool voided = false;
+                auto gate = jlh::desktopgate::Commit::committed;
                 clip::TextWrite w;
-                const auto step = clip::landText(
-                    text, w, [&](auto&& write) { return jlh::desktopgate::commitOnUserDesktop(&held, write); });
-                if (step == jlh::desktopgate::Commit::withheld) {
-                    logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
+                clip::landText(
+                    text, w,
+                    [&] {
+                        if (life->revoked()) {
+                            voided = true;
+                            return false;
+                        }
+                        return jlh::desktopgate::stillUserDesktop(held);
+                    },
+                    [&](const std::function<void()>& set) {
+                        bool ran = false;
+                        const bool live = st.clipboardFence.whileLive([&] { return !life->revoked(); }, [&] {
+                            gate = jlh::desktopgate::commitOnUserDesktop(&held, [&] {
+                                set();
+                                ran = true;
+                            });
+                        });
+                        if (!live) voided = true;
+                        return ran;
+                    });
+                if (w.withheld) {
+                    if (w.restored != 0) {
+                        // Emptied, then held back: the text before went back
+                        // in the same open. The host's own number (item 3).
+                        lastSeq = w.restored;
+                        logf("clipboard.rx_undone bytes=%zu reason=%s wrote=0 restored=1", payload.size(),
+                             voided ? "voided" : "desktop_changed");
+                    }
+                    if (voided) {
+                        ac.resetPeer();
+                        return "voided";
+                    }
+                    if (w.restored == 0) logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
                     continue;
                 }
-                if (step == jlh::desktopgate::Commit::changed) {
+                if (gate == jlh::desktopgate::Commit::changed) {
                     // Taken back: what was there before (text), else nothing.
                     // Review of #106 r3 (item 3): only while the clipboard
                     // still holds this write (its owner the host's window,
@@ -871,17 +922,30 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
     // that lets Explorer open the folder run under the gate's lock, right
     // after it is asked (desktopgate::commitOnUserDesktop); a switch it
     // hears of only after the step takes it back (the clipboard emptied,
-    // Explorer ended).
+    // Explorer ended). Review of #106 r6 (item 2): as the clipboard's text,
+    // the write is checked at the write itself, on the clipboard's thread
+    // (clip::Landing), and the gate's lock is taken there only around the
+    // files being set: never held while the write waits its turn (that
+    // thread may be waiting on a program that renders late, for another
+    // session) or while the old owner hears of EmptyClipboard. The
+    // clipboard's thread takes the gate's lock; nothing that holds it
+    // waits on that thread.
     diskCfg.setClipboardFiles = [](const std::vector<std::wstring>& paths) -> DWORD {
         if (!jlh::desktopgate::userDesktop()) {
             logf("file.paste_clipboard=paused items=%zu reason=not_user_desktop", paths.size());
             return 0;
         }
         DWORD seq = 0;
-        bool wrote = false;
-        const auto step =
-            jlh::desktopgate::commitOnUserDesktop(nullptr, [&] { wrote = fw::clip::writeFiles(paths, &seq); });
-        if (step == jlh::desktopgate::Commit::withheld) {
+        bool withheld = false;
+        auto step = jlh::desktopgate::Commit::committed;
+        fw::clip::Landing landing;
+        landing.may = [] { return jlh::desktopgate::userDesktop(); };
+        landing.land = [&](const std::function<void()>& set) {
+            step = jlh::desktopgate::commitOnUserDesktop(nullptr, set);
+            return step != jlh::desktopgate::Commit::withheld;
+        };
+        const bool wrote = fw::clip::writeFiles(paths, &seq, landing, &withheld);
+        if (withheld || step == jlh::desktopgate::Commit::withheld) {
             logf("file.paste_clipboard=paused items=%zu reason=desktop_changed", paths.size());
             return 0;
         }
@@ -3910,8 +3974,11 @@ int main(int argc, char** argv) {
     // A void (a takeover, a password or whitelist change, a block) retires
     // a voided input owner at once: its keys and buttons go up, its MRM1
     // socket is unbound, and an injection of it already past its check
-    // finishes before the void returns (InputClaims::retire).
+    // finishes before the void returns (InputClaims::retire). Review of
+    // #106 r6 (item 3): so does a clipboard write of a voided viewer that
+    // passed its check, and none starts after (VoidFence).
     broker.onVoid([] {
+        st.clipboardFence.voided();
         bool retired = false;
         const size_t n = st.claims.retire([](uint64_t o) { return st.broker->live(o); },
                                           [](uint16_t v) { return st.input.upKey(v); },

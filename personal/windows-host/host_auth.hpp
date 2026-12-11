@@ -1542,6 +1542,42 @@ private:
     std::thread worker_;
 };
 
+// Review of #106 r6 (item 3): the Mac r11 whileLive rule (InputClaims's
+// frameIfLive and retire, for input) for a step of a connection that is
+// not input: a viewer's text written to the clipboard. whileLive() asks
+// live() (the connection still in the broker's epoch) and does the step
+// under one lock; voided(), run from SessionBroker::onVoid, takes that
+// lock. So a step that passed its check before a void (a takeover, a
+// password or whitelist change, a block) has finished before the void
+// returns, before a takeover's AUTH_OK goes out, and none starts after.
+// Lock order: this lock, then what live() and the step take (the broker's
+// m_, the desktop gate's); onVoid runs under the broker's orderM_ and
+// takes only this.
+class VoidFence {
+public:
+    // f() runs only while live() holds, both under this lock. True when it ran.
+    template <class Live, class F>
+    bool whileLive(Live&& live, F&& f) {
+        std::lock_guard<std::mutex> g(m_);
+        if (!live()) return false;
+        f();
+        return true;
+    }
+    // A void happened: returns once no step is between its check and its end.
+    void voided() {
+        std::lock_guard<std::mutex> g(m_);
+        ++voids_;
+    }
+    uint64_t voids() {
+        std::lock_guard<std::mutex> g(m_);
+        return voids_;
+    }
+
+private:
+    std::mutex m_;
+    uint64_t voids_ = 0;
+};
+
 // H3 r2 (Pepper's review r1, item 2): one video frame's packets to the
 // session generation `gen` belongs to. `pace(i)` runs before packet i,
 // outside the gate; packet i then goes out only while `gen` is still the

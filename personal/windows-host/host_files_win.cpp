@@ -16,8 +16,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <thread>
 
 namespace jlh::fileswin {
@@ -80,9 +82,23 @@ namespace {
 
 constexpr UINT kRunOnOwner = WM_APP + 1;
 
+// One job for the owner thread (Owner::run): posted, and waited for.
+struct OwnerJob {
+    const std::function<void()>* f = nullptr;
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+};
+
 LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kRunOnOwner) {
-        (*reinterpret_cast<const std::function<void()>*>(lp))();
+        auto* job = reinterpret_cast<OwnerJob*>(lp);
+        (*job->f)();
+        // Notified with the lock held: the caller cannot see `done` and
+        // free the job before this is through with it.
+        std::lock_guard<std::mutex> g(job->m);
+        job->done = true;
+        job->cv.notify_one();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -92,7 +108,15 @@ LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // pumps messages for the whole run. Windows sends the owner
 // WM_DESTROYCLIPBOARD and, for delayed formats, WM_RENDERFORMAT; the host
 // renders nothing late (every SetClipboardData has its data), so the
-// default handling is right. Every clipboard call is sent to this thread.
+// default handling is right. Every clipboard call is run on this thread.
+// Review of #106 r6 (item 2): a call is posted to the thread's queue and
+// the caller waits for it there, holding none of the host's locks (the
+// desktop gate's is never held while a call waits its turn). Posted, not
+// sent: a thread that waits on a SendMessage of its own (GetClipboardData
+// sending WM_RENDERFORMAT to a program that renders late, EmptyClipboard
+// sending WM_DESTROYCLIPBOARD) still runs messages sent to it meanwhile,
+// so a sent call could run inside another call's open clipboard. Posted
+// calls run one after the other, from the thread's own loop.
 class Owner {
 public:
     static Owner& get() {
@@ -100,15 +124,20 @@ public:
         return *o;
     }
     HWND hwnd() const { return hwnd_; }
-    // Runs `f` on the owner thread (now, when called there). False when
-    // there is no owner window.
+    // Runs `f` on the owner thread (now, when called there) and returns
+    // once it ran. False when there is no owner window or the call could
+    // not be posted.
     bool run(const std::function<void()>& f) {
         if (!hwnd_) return false;
         if (GetCurrentThreadId() == thread_) {
             f();
             return true;
         }
-        SendMessageW(hwnd_, kRunOnOwner, 0, reinterpret_cast<LPARAM>(&f));
+        OwnerJob job;
+        job.f = &f;
+        if (!PostMessageW(hwnd_, kRunOnOwner, 0, reinterpret_cast<LPARAM>(&job))) return false;
+        std::unique_lock<std::mutex> g(job.m);
+        job.cv.wait(g, [&] { return job.done; });
         return true;
     }
 
@@ -250,8 +279,11 @@ UINT localeCodePage(LCID locale, LCTYPE what, UINT fallback) {
 // left out: the write still holds, the close adds that form and moves the
 // number, and the write's number then never matches, so nothing of it is
 // undone (undoWrite skips).
-bool putTextWhileOpen(const std::wstring& text) {
-    if (!EmptyClipboard()) return false;
+bool putTextWhileOpen(const std::wstring& text);
+// Review of #106 r6 (item 2): the second half of putTextWhileOpen, on a
+// clipboard this open has emptied. SetClipboardData with the data in hand
+// sends no message and waits on no program.
+bool setTextWhileOpen(const std::wstring& text) {
     HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
     if (!h || !SetClipboardData(CF_UNICODETEXT, h)) {
         if (h) GlobalFree(h);
@@ -266,6 +298,8 @@ bool putTextWhileOpen(const std::wstring& text) {
     putNarrowWhileOpen(CF_OEMTEXT, localeCodePage(locale, LOCALE_IDEFAULTCODEPAGE, CP_OEMCP), text);
     return true;
 }
+
+bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && setTextWhileOpen(text); }
 
 }  // namespace
 
@@ -332,9 +366,15 @@ TextBefore readTextBefore() {
 }
 
 TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before) {
+    return replaceTextIfUnchanged(utf8, before, Landing{});
+}
+
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before, const Landing& landing) {
     TextWrite w;
     const std::wstring text = fsw::widen(utf8);
     if (text.empty() && !utf8.empty()) return w;
+    // What goes back when land() says no once the clipboard is emptied.
+    const std::wstring back = before.text ? fsw::widen(*before.text) : std::wstring();
     return onOwner<TextWrite>(w, [&] {
         TextWrite out;
         if (!openClipboard()) {
@@ -348,12 +388,51 @@ TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& befo
         }
         out.before = before.text;
         if (out.before == utf8) {
-            out.ok = true;
-        } else {
-            out.ok = out.wrote = putTextWhileOpen(text);
-            if (!out.ok) out.err = GetLastError();
+            // Already there: nothing is written, the checks still answer.
+            const auto held = [&] {
+                out.ok = true;
+                out.seq = GetClipboardSequenceNumber();
+            };
+            bool ran = true;
+            if (landing.land) ran = landing.land(held);
+            else held();
+            out.withheld = !ran;
+            CloseClipboard();
+            return out;
         }
-        if (out.ok) out.seq = GetClipboardSequenceNumber();
+        if (landing.may && !landing.may()) {
+            out.withheld = true;  // nothing touched
+            CloseClipboard();
+            return out;
+        }
+        // Review of #106 r6 (item 2): with none of the checks' locks held:
+        // the old owner gets WM_DESTROYCLIPBOARD here and may take its time.
+        if (!EmptyClipboard()) {
+            out.err = GetLastError();
+            CloseClipboard();
+            return out;
+        }
+        bool set = false;
+        DWORD err = 0;
+        const auto put = [&] {
+            set = setTextWhileOpen(text);
+            if (set) out.seq = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+            else err = GetLastError();
+        };
+        bool ran = true;
+        if (landing.land) ran = landing.land(put);
+        else put();
+        if (!ran) {
+            // A switch, a lock or a void since may(): the text before goes
+            // back in this same open (nobody saw the clipboard empty), as
+            // an undo would put it back; none before: it stays empty.
+            out.withheld = true;
+            if (before.text) setTextWhileOpen(back);
+            out.restored = GetClipboardSequenceNumber();
+        } else {
+            out.ok = out.wrote = set;
+            if (!set) out.err = err;
+        }
         CloseClipboard();
         return out;
     });
@@ -389,6 +468,11 @@ std::vector<std::wstring> readFiles() {
 }
 
 bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut) {
+    return writeFiles(paths, seqOut, Landing{});
+}
+
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing, bool* withheld) {
+    if (withheld) *withheld = false;
     if (paths.empty()) return false;
     size_t chars = 1;   // the closing NUL
     for (const auto& p : paths) chars += p.size() + 1;
@@ -405,19 +489,32 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut) {
     const DWORD effect = DROPEFFECT_COPY;
     return onOwner<bool>(false, [&] {
         if (!openClipboard()) return false;
-        bool ok = false;
-        if (EmptyClipboard()) {
-            if (HGLOBAL h = globalCopy(buf.data(), buf.size())) {
-                ok = SetClipboardData(CF_HDROP, h) != nullptr;
-                if (!ok) GlobalFree(h);
-            }
-            if (ok && effectFormat) {
-                if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
-                    if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
-                }
-            }
+        if (landing.may && !landing.may()) {
+            if (withheld) *withheld = true;  // nothing touched
+            CloseClipboard();
+            return false;
         }
-        if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();  // before CloseClipboard (item 3)
+        bool ok = false;
+        // Review of #106 r6 (item 2): with none of the checks' locks held.
+        if (EmptyClipboard()) {
+            // SetClipboardData with the data in hand waits on no program.
+            const auto put = [&] {
+                if (HGLOBAL h = globalCopy(buf.data(), buf.size())) {
+                    ok = SetClipboardData(CF_HDROP, h) != nullptr;
+                    if (!ok) GlobalFree(h);
+                }
+                if (ok && effectFormat) {
+                    if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
+                        if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
+                    }
+                }
+                if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();  // before CloseClipboard (item 3)
+            };
+            bool ran = true;
+            if (landing.land) ran = landing.land(put);
+            else put();
+            if (!ran && withheld) *withheld = true;  // left empty
+        }
         CloseClipboard();
         return ok;
     });

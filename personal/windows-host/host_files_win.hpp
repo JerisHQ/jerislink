@@ -85,6 +85,13 @@ struct TextWrite {
     DWORD err = 0;       // GetLastError on the owner thread when not ok
     std::optional<std::string> before;  // its text just before (nullopt: none)
     bool stale = false;  // replaceTextIfUnchanged: copied since readTextBefore, nothing written
+    // Review of #106 r6: a check of the Landing said no; the text did not
+    // land (not ok, not wrote).
+    bool withheld = false;
+    // When that was land(), after EmptyClipboard: `before` went back in
+    // the same open (none: it stays empty), and this is the sequence
+    // number that left. 0: the clipboard was not touched.
+    DWORD restored = 0;
 };
 TextWrite replaceText(const std::string& utf8);
 // Review of #106 r5 (item 2): replaceText in two steps, so the wait for a
@@ -93,14 +100,12 @@ TextWrite replaceText(const std::string& utf8);
 // rendering: WM_RENDERFORMAT is sent to that program); with the gate's
 // lock held, frames and input waited with it. readTextBefore() reads the
 // text, then the sequence number (a late render moves it), in one
-// OpenClipboard and with no lock of the gate's. replaceTextIfUnchanged()
-// runs under the gate's lock: in one OpenClipboard, while the number is
-// still `before.seq` (nothing copied or cleared since, so `before.text` is
-// still what the clipboard holds), the same-text check, the write and the
-// write's number, as replaceText. When it moved, nothing is written and
-// `stale` is set. It reads no clipboard data, so no program is asked to
-// render; EmptyClipboard still sends the old owner WM_DESTROYCLIPBOARD, as
-// every clipboard write does.
+// OpenClipboard and with no lock of the gate's. replaceTextIfUnchanged():
+// in one OpenClipboard, while the number is still `before.seq` (nothing
+// copied or cleared since, so `before.text` is still what the clipboard
+// holds), the same-text check, the write and the write's number, as
+// replaceText. When it moved, nothing is written and `stale` is set. It
+// reads no clipboard data, so no program is asked to render.
 struct TextBefore {
     bool ok = false;  // opened and read
     DWORD seq = 0;    // the sequence number after the read, in the same open
@@ -108,26 +113,50 @@ struct TextBefore {
     std::optional<std::string> text;  // CF_UNICODETEXT as UTF-8 (nullopt: none)
 };
 TextBefore readTextBefore();
+// Review of #106 r6 (items 2 and 3): the checks a write of the viewer's
+// text makes at its commit (the host's: the desktop gate and the
+// connection still live, VoidFence). They run on the owner thread inside
+// replaceTextIfUnchanged's open, once the number was found unchanged, so
+// nothing that waits is done under them: not the wait for the owner
+// thread's turn, not OpenClipboard's retries while a program holds the
+// clipboard, not EmptyClipboard (which sends the old owner
+// WM_DESTROYCLIPBOARD). Unset: yes.
+struct Landing {
+    // Before EmptyClipboard. False: nothing is touched (`withheld`).
+    std::function<bool()> may;
+    // Around the text being set (SetClipboardData with the data in hand,
+    // which waits on nothing) and its number read: runs set() under its
+    // checks, or not at all. True when set() ran. When it did not, after
+    // the clipboard was emptied, `before` goes back in that same open
+    // (`withheld`, `restored`). Also asked, around nothing, when the
+    // clipboard holds the text already.
+    std::function<bool(const std::function<void()>& set)> land;
+};
 TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before);
-// The viewer's text onto the clipboard, the gate asked at the write:
-// readTextBefore() with no gate lock, then `commit(f)` runs f under the
-// gate's lock, or not at all (desktopgate::commitOnUserDesktop), and f is
-// replaceTextIfUnchanged(). A copy between the two (stale) starts it over,
-// at most `tries` times in all; a stale `w` after the last is left as it
-// is (nothing written). Returns what the last commit() returned.
-template <class CommitFn>
-auto landText(const std::string& utf8, TextWrite& w, CommitFn&& commit, int tries = 3) {
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before, const Landing& landing);
+// The viewer's text onto the clipboard: readTextBefore(), then
+// replaceTextIfUnchanged() with `may` and `land` as its Landing. The
+// calling thread holds nothing while either waits for the owner thread or
+// for the clipboard. A copy between the two (stale) starts it over, at
+// most `tries` times in all; a stale `w` after the last is left as it is
+// (nothing written). `gap` (tests) runs on the calling thread between each
+// read and its write.
+template <class MayFn, class LandFn>
+void landText(const std::string& utf8, TextWrite& w, MayFn&& may, LandFn&& land, int tries = 3,
+              const std::function<void()>& gap = nullptr) {
+    Landing l;
+    l.may = [&] { return bool(may()); };
+    l.land = [&](const std::function<void()>& set) { return bool(land(set)); };
     for (int i = 1;; ++i) {
         w = TextWrite{};
         const TextBefore before = readTextBefore();  // may wait on a late renderer
-        const auto step = commit([&] {
-            if (before.ok) {
-                w = replaceTextIfUnchanged(utf8, before);
-            } else {
-                w.err = before.err;
-            }
-        });
-        if (!w.stale || i >= tries) return step;
+        if (!before.ok) {
+            w.err = before.err;
+            return;
+        }
+        if (gap) gap();
+        w = replaceTextIfUnchanged(utf8, before, l);
+        if (!w.stale || i >= tries) return;
     }
 }
 DWORD sequence();
@@ -136,6 +165,15 @@ bool hasFiles();
 std::vector<std::wstring> readFiles();
 // CF_HDROP plus "Preferred DropEffect" = copy. `seqOut` as writeText's.
 bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut = nullptr);
+// Review of #106 r6 (item 2): writeFiles with the checks of the write
+// (Landing) made at the write, on the clipboard's thread with the
+// clipboard open: may() before EmptyClipboard (no: nothing touched),
+// land() around the files being set. No lock of the caller's is held
+// while the write waits its turn or the old owner. land() saying no after
+// the empty leaves the clipboard empty, as the undo of a paste does.
+// `withheld` (if given): true when either said no (false returned).
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing,
+                bool* withheld = nullptr);
 
 // H7b r3 (review of #106 r3, item 3): takes back one write of the host's
 // (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and
