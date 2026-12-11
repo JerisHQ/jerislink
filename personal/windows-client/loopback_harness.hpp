@@ -306,11 +306,17 @@ std::wstring viewerLogPath() { return gTestDir + L"\\jerislink-viewer.log"; }
 // A directory under %TEMP% that did not exist before (CreateDirectoryW fails
 // on one that does), made the viewer's TEMP and TMP: GetTempPathA() in the
 // viewer reads TMP, then TEMP, and the viewer inherits this environment.
+// The user's temp path is read once, before the first call changes TMP and
+// TEMP: a later call (one viewer per mode in the CPU scale bench) would
+// otherwise nest under, or after removeTestDir() fail on, the last test dir.
 bool makeTestDir(const wchar_t* prefix) {
-    wchar_t b[MAX_PATH + 2]{};
-    const DWORD n = GetTempPathW(DWORD(sizeof(b) / sizeof(b[0])), b);
-    if (n == 0 || n >= sizeof(b) / sizeof(b[0])) return false;
-    const std::wstring base = std::wstring(b, n) + prefix +
+    static const std::wstring userTemp = [] {
+        wchar_t b[MAX_PATH + 2]{};
+        const DWORD n = GetTempPathW(DWORD(sizeof(b) / sizeof(b[0])), b);
+        return (n == 0 || n >= sizeof(b) / sizeof(b[0])) ? std::wstring() : std::wstring(b, n);
+    }();
+    if (userTemp.empty()) return false;
+    const std::wstring base = userTemp + prefix +
                               std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     for (int i = 0; i < 100; ++i) {
         const std::wstring dir = base + L"-" + std::to_wstring(i);
