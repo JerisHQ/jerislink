@@ -47,6 +47,7 @@
 #include "h264_nal_summary.hpp"
 #include "cpu_frame.hpp"
 #include "picture_fit.hpp"
+#include "picture_scale.hpp"
 #include "keymap.hpp"
 #include "key_holdback.hpp"
 #include "udp_tag.hpp"
@@ -4827,21 +4828,73 @@ static void optOutOfPowerThrottling() {
             (ok ? "" : " error=" + std::to_string(GetLastError())));
 }
 
+// How the CPU presenter draws the picture smaller than it is (--cpu-scale,
+// review of #106 r5, item 3). Area: averaged on the video thread into a
+// picture the drawn size (jl::AreaScaler), which WM_PAINT copies 1:1.
+// Halftone: StretchDIBits HALFTONE inside WM_PAINT with frameMu_ held, as r4
+// did (26.7 ms for 1920x1080 -> 1793x1008 in the lab, on the UI thread).
+// Nearest: COLORONCOLOR, cheap but drops 1-pixel strokes (a '+' read as '-').
+// At its own size or larger every mode draws nearest pixel in WM_PAINT.
+enum class CpuScaleMode { Area, Halftone, Nearest };
+
+static CpuScaleMode cpuScaleModeFromString(const std::string& s) {
+    if (s == "halftone") return CpuScaleMode::Halftone;
+    if (s == "nearest") return CpuScaleMode::Nearest;
+    return CpuScaleMode::Area;
+}
+
+static const char* cpuScaleModeName(CpuScaleMode m) {
+    switch (m) {
+    case CpuScaleMode::Halftone: return "halftone";
+    case CpuScaleMode::Nearest: return "nearest";
+    default: return "area";
+    }
+}
+
+// The CPU presenter's timings for the stats line and SUMMARY: pictures
+// WM_PAINT put on the window (each converted frame once), the longest
+// WM_PAINT and the longest video-thread scale, in microseconds. The *Win
+// maxima are reset by each stats line.
+struct CpuPaintStats {
+    std::atomic<uint64_t> painted{0};
+    std::atomic<uint32_t> paintUsWin{0}, paintUsAll{0};
+    std::atomic<uint32_t> scaleUsWin{0}, scaleUsAll{0};
+};
+static CpuPaintStats gCpuStats;
+
+static void raiseMaxUs(std::atomic<uint32_t>& m, double ms) {
+    const uint32_t v = static_cast<uint32_t>(std::min(ms * 1000.0, 4.0e9));
+    uint32_t cur = m.load(std::memory_order_relaxed);
+    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+
+// Area mode: WM_PAINT found no picture scaled to the window's size (the
+// window was resized since). Main thread only; the main loop asks the video
+// thread for one (CpuPresenter::rescale) and WM_PAINT draws nearest pixel
+// until it is there.
+static bool gCpuRescaleRequested = false;
+
 class CpuPresenter {
 public:
     // srcW x srcH is only the starting size (the default or negotiated one).
     // The decoder's output type sets the real picture through setLayout().
-    CpuPresenter(HWND hwnd, UINT32 srcW, UINT32 srcH, UINT32 outW, UINT32 outH)
-        : hwnd_(hwnd), outW_(outW), outH_(outH) {
+    CpuPresenter(HWND hwnd, UINT32 srcW, UINT32 srcH, UINT32 outW, UINT32 outH, CpuScaleMode mode)
+        : hwnd_(hwnd), outW_(outW), outH_(outH), mode_(mode) {
         std::memset(&bmi_, 0, sizeof(bmi_));
         bmi_.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi_.bmiHeader.biPlanes = 1;
         bmi_.bmiHeader.biBitCount = 32;
         bmi_.bmiHeader.biCompression = BI_RGB;
+        scaledBmi_ = bmi_;
         applyLayout(jl::Nv12Layout{srcW, srcH, srcW, srcH});
         gCpuPresenter = this;
         ensureBackBuffer(static_cast<int>(outW_), static_cast<int>(outH_));
         logLine("present.path=cpu-nv12-gdi-doublebuffer");
+        logLine(std::string("present.cpu_scale=") + cpuScaleModeName(mode_) +
+                (mode_ == CpuScaleMode::Area
+                     ? std::string(" simd=") + (jl::AreaScaler::simdAvailable() ? "sse2" : "none")
+                     : std::string()));
     }
 
     ~CpuPresenter() {
@@ -4861,6 +4914,9 @@ public:
             std::lock_guard<std::mutex> lk(frameMu_);
             resized = applyLayout(layout);
         }
+        // The old picture is gone (nothing drawn until the next convert):
+        // hands over "not scaled" so WM_PAINT stops drawing it too.
+        if (resized && mode_ == CpuScaleMode::Area) scaleForWindow();
         std::ostringstream os;
         os << "cpu.nv12_layout stride=" << layout.stride << " storageHeight=" << layout.storageHeight
            << " picture=" << layout.width << "x" << layout.height << "+" << layout.offsetX << "+"
@@ -4915,11 +4971,13 @@ public:
                 return;
             }
             pendingFid_ = fid;
+            pendingSeq_ = ++convertedSeq_;
             if (presented_ == 0) logFirstFrameStats(data, curLen);
             // The BMP is a picture of the Mac screen: debug mode only.
             if (presented_ == 0 && debugMode()) dumpFirstFrameBmp();
         }
         buffer->Unlock();
+        if (mode_ == CpuScaleMode::Area) scaleForWindow();
         drawFrame();
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();
@@ -4934,7 +4992,16 @@ public:
         }
     }
 
+    // Video thread (VideoPipeline::repaint): area mode, WM_PAINT found no
+    // picture scaled to the window's size. Scales the newest frame again.
+    void rescale() {
+        if (mode_ != CpuScaleMode::Area || gWindowClosed) return;
+        scaleForWindow();
+        drawFrame();
+    }
+
     void paintToDc(HDC dc) {
+        const auto paintStart = std::chrono::steady_clock::now();
         RECT client{};
         GetClientRect(hwnd_, &client);
         const int cw = std::max<LONG>(1, client.right - client.left);
@@ -4944,50 +5011,25 @@ public:
 
         RECT fill{0, 0, cw, ch};
         FillRect(memDC_, &fill, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        std::lock_guard<std::mutex> lk(frameMu_);
         // H7b: FRAME_SHOWN. Review of #106 r2 (item 2): the frame counts as
         // shown only once it was drawn into the back buffer and that went
         // to the window, both without error; not when the paint began.
-        uint64_t drawn = 0;
-        if (frame_.hasPicture()) {
-            const int srcW = static_cast<int>(frame_.width());
-            const int srcH = static_cast<int>(frame_.height());
-            // The pointer maps through the same rectangle (sendAbsolutePointer).
-            const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
-            // Drawn smaller than it is, nearest pixel (COLORONCOLOR) drops
-            // whole picture columns and a 1-pixel stroke with them (a '+'
-            // read as '-'); HALFTONE averages the pixels each one covers.
-            const jl::PictureScale scale = jl::pictureScale(r, srcW, srcH);
-            if (scale == jl::PictureScale::Average) {
-                SetStretchBltMode(memDC_, HALFTONE);
-                SetBrushOrgEx(memDC_, 0, 0, nullptr);  // required after setting HALFTONE
-            } else {
-                SetStretchBltMode(memDC_, COLORONCOLOR);
-            }
-            const auto t0 = std::chrono::steady_clock::now();
-            const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
-                0, 0, srcW, srcH,
-                frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
-            // 0 (or GDI_ERROR): nothing drawn; a count, negative for a
-            // mirrored picture, otherwise.
-            if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) drawn = pendingFid_;
-            if (scale != loggedScale_ || r.w != loggedW_ || r.h != loggedH_ || srcW != loggedSrcW_ ||
-                srcH != loggedSrcH_) {
-                loggedScale_ = scale;
-                loggedW_ = r.w;
-                loggedH_ = r.h;
-                loggedSrcW_ = srcW;
-                loggedSrcH_ = srcH;
-                const double ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0).count();
-                std::ostringstream os;
-                os << "present.scale=" << jl::pictureScaleName(scale) << " picture=" << srcW << "x" << srcH
-                   << " drawn=" << r.w << "x" << r.h << " stretch_ms=" << ms;
-                logLine(os.str());
+        uint64_t drawn = 0, drawnSeq = 0;
+        if (!drawScaled(cw, ch, drawn, drawnSeq)) {
+            std::lock_guard<std::mutex> lk(frameMu_);
+            drawFromFrame(cw, ch, drawn, drawnSeq);
+        }
+        if (BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY) && drawnSeq != 0) {
+            if (drawn != 0) paintedFid_.store(drawn, std::memory_order_relaxed);
+            if (drawnSeq != paintedSeq_) {
+                paintedSeq_ = drawnSeq;
+                gCpuStats.painted.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY) && drawn != 0)
-            paintedFid_.store(drawn, std::memory_order_relaxed);
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - paintStart).count();
+        raiseMaxUs(gCpuStats.paintUsWin, ms);
+        raiseMaxUs(gCpuStats.paintUsAll, ms);
     }
 
 private:
@@ -4997,6 +5039,134 @@ private:
         bmi_.bmiHeader.biWidth = static_cast<LONG>(layout.width);
         bmi_.bmiHeader.biHeight = -static_cast<LONG>(layout.height);
         return resized;
+    }
+
+    // Video thread, area mode: scales the newest frame to the size WM_PAINT
+    // draws it in and hands it over. frame_ is written on this thread only,
+    // so it is read here without frameMu_ (WM_PAINT only reads it as well).
+    // Drawn at its own size or larger, or with no picture, it hands over
+    // "not scaled" and WM_PAINT draws frame_ itself.
+    void scaleForWindow() {
+        work_.scaled = false;
+        RECT client{};
+        if (frame_.hasPicture() && GetClientRect(hwnd_, &client)) {
+            const int cw = std::max<LONG>(1, client.right - client.left);
+            const int ch = std::max<LONG>(1, client.bottom - client.top);
+            const int srcW = static_cast<int>(frame_.width());
+            const int srcH = static_cast<int>(frame_.height());
+            // The rectangle WM_PAINT and the pointer use (sendAbsolutePointer).
+            const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
+            if (jl::pictureScale(r, srcW, srcH) == jl::PictureScale::Average &&
+                scaler_.prepare(srcW, srcH, r.w, r.h)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                work_.px.resize(static_cast<size_t>(r.w) * static_cast<size_t>(r.h) * 4);
+                scaler_.scale(frame_.bgra().data(), static_cast<size_t>(srcW) * 4, work_.px.data(),
+                              static_cast<size_t>(r.w) * 4);
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                raiseMaxUs(gCpuStats.scaleUsWin, ms);
+                raiseMaxUs(gCpuStats.scaleUsAll, ms);
+                work_.scaled = true;
+                work_.w = r.w;
+                work_.h = r.h;
+                work_.srcW = srcW;
+                work_.srcH = srcH;
+                work_.fid = pendingFid_;
+                work_.seq = pendingSeq_;
+                if (r.w != scaleLoggedW_ || r.h != scaleLoggedH_ || srcW != scaleLoggedSrcW_ ||
+                    srcH != scaleLoggedSrcH_) {
+                    scaleLoggedW_ = r.w;
+                    scaleLoggedH_ = r.h;
+                    scaleLoggedSrcW_ = srcW;
+                    scaleLoggedSrcH_ = srcH;
+                    std::ostringstream os;
+                    os << "present.scale=area picture=" << srcW << "x" << srcH << " drawn=" << r.w << "x"
+                       << r.h << " scale_ms=" << ms << " thread=video";
+                    logLine(os.str());
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(scaledMu_);
+        std::swap(work_, ready_);
+        readyFresh_ = true;
+    }
+
+    // Paint thread, area mode: takes the newest picture the video thread
+    // handed over and copies it 1:1 when it was made for this window size.
+    // False: the caller draws from frame_.
+    bool drawScaled(int cw, int ch, uint64_t& drawn, uint64_t& drawnSeq) {
+        if (mode_ != CpuScaleMode::Area) return false;
+        {
+            std::lock_guard<std::mutex> lk(scaledMu_);
+            if (readyFresh_) {
+                std::swap(ready_, ui_);
+                readyFresh_ = false;
+            }
+        }
+        if (!ui_.scaled) return false;
+        const jl::FitRect r = jl::fitPicture(cw, ch, ui_.srcW, ui_.srcH);
+        if (r.w != ui_.w || r.h != ui_.h) return false;  // resized since; drawFromFrame asks again
+        scaledBmi_.bmiHeader.biWidth = static_cast<LONG>(ui_.w);
+        scaledBmi_.bmiHeader.biHeight = -static_cast<LONG>(ui_.h);
+        SetStretchBltMode(memDC_, COLORONCOLOR);
+        const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h, 0, 0, ui_.w, ui_.h, ui_.px.data(),
+                                        &scaledBmi_, DIB_RGB_COLORS, SRCCOPY);
+        if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) {
+            drawn = ui_.fid;
+            drawnSeq = ui_.seq;
+        }
+        return true;
+    }
+
+    // Paint thread, frameMu_ held: draws frame_ itself. Halftone mode
+    // averages here, as r4 did. Otherwise nearest pixel: exact at the
+    // picture's own size or larger, and in area mode drawn smaller only
+    // until the video thread has a picture of the new size.
+    void drawFromFrame(int cw, int ch, uint64_t& drawn, uint64_t& drawnSeq) {
+        if (!frame_.hasPicture()) return;
+        const int srcW = static_cast<int>(frame_.width());
+        const int srcH = static_cast<int>(frame_.height());
+        // The pointer maps through the same rectangle (sendAbsolutePointer).
+        const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
+        // Drawn smaller than it is, nearest pixel (COLORONCOLOR) drops
+        // whole picture columns and a 1-pixel stroke with them (a '+'
+        // read as '-'); HALFTONE averages the pixels each one covers.
+        const bool smaller = jl::pictureScale(r, srcW, srcH) == jl::PictureScale::Average;
+        const bool halftone = smaller && mode_ == CpuScaleMode::Halftone;
+        const bool stopgap = smaller && mode_ == CpuScaleMode::Area;
+        if (stopgap) gCpuRescaleRequested = true;
+        if (halftone) {
+            SetStretchBltMode(memDC_, HALFTONE);
+            SetBrushOrgEx(memDC_, 0, 0, nullptr);  // required after setting HALFTONE
+        } else {
+            SetStretchBltMode(memDC_, COLORONCOLOR);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
+            0, 0, srcW, srcH,
+            frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
+        // 0 (or GDI_ERROR): nothing drawn; a count, negative for a
+        // mirrored picture, otherwise.
+        if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) {
+            drawn = pendingFid_;
+            drawnSeq = pendingSeq_;
+        }
+        const char* name = halftone ? "halftone" : "nearest";
+        if (name != loggedName_ || stopgap != loggedStopgap_ || r.w != loggedW_ || r.h != loggedH_ ||
+            srcW != loggedSrcW_ || srcH != loggedSrcH_) {
+            loggedName_ = name;
+            loggedStopgap_ = stopgap;
+            loggedW_ = r.w;
+            loggedH_ = r.h;
+            loggedSrcW_ = srcW;
+            loggedSrcH_ = srcH;
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::ostringstream os;
+            os << "present.scale=" << name << " picture=" << srcW << "x" << srcH << " drawn=" << r.w << "x"
+               << r.h << " stretch_ms=" << ms << " thread=paint" << (stopgap ? " until=rescaled" : "");
+            logLine(os.str());
+        }
     }
 
     void ensureBackBuffer(int width, int height) {
@@ -5084,17 +5254,42 @@ private:
     HBITMAP oldBitmap_ = nullptr;
     int backW_ = 0;
     int backH_ = 0;
-    std::mutex frameMu_;  // frame_, bmi_ and pendingFid_
+    std::mutex frameMu_;  // frame_, bmi_, pendingFid_ and pendingSeq_ (written on the video thread)
     jl::Nv12ToBgra frame_;
     uint64_t pendingFid_ = 0;                 // the frame id of frame_
+    uint64_t pendingSeq_ = 0;                 // frame_'s convert (1, 2, ...; 0: none)
+    uint64_t convertedSeq_ = 0;               // video thread
     std::atomic<uint64_t> paintedFid_{0};    // H7b: of the newest frame painted to the window
+    uint64_t paintedSeq_ = 0;                 // paint thread: the convert last counted as painted
     uint64_t presented_ = 0;
     uint64_t bufferDrops_ = 0;
     double totalMs_ = 0.0;
     double maxMs_ = 0.0;
-    // The scale and sizes last logged as present.scale (paint thread only).
-    jl::PictureScale loggedScale_ = jl::PictureScale::Nearest;
+    // The draw and sizes last logged as present.scale (paint thread only).
+    const char* loggedName_ = nullptr;
+    bool loggedStopgap_ = false;
     int loggedW_ = -1, loggedH_ = -1, loggedSrcW_ = -1, loggedSrcH_ = -1;
+
+    // Area mode. The video thread scales into work_ and swaps it with
+    // ready_; WM_PAINT swaps the newest ready_ into ui_ and copies that.
+    // scaledMu_ guards ready_ and readyFresh_ only (pointer swaps), so
+    // WM_PAINT never waits for a convert or a scale.
+    struct Scaled {
+        std::vector<uint8_t> px;  // w x h top-down BGRA
+        bool scaled = false;      // false: WM_PAINT draws frame_ itself
+        int w = 0, h = 0;
+        int srcW = 0, srcH = 0;   // the picture it was made from
+        uint64_t fid = 0, seq = 0;
+    };
+    CpuScaleMode mode_ = CpuScaleMode::Area;
+    jl::AreaScaler scaler_;  // video thread
+    Scaled work_;            // video thread
+    Scaled ready_;           // scaledMu_
+    bool readyFresh_ = false;  // scaledMu_
+    std::mutex scaledMu_;
+    Scaled ui_;              // paint thread
+    BITMAPINFO scaledBmi_{};  // paint thread
+    int scaleLoggedW_ = -1, scaleLoggedH_ = -1, scaleLoggedSrcW_ = -1, scaleLoggedSrcH_ = -1;  // video thread
 };
 
 static void paintCpuFrame(HWND hwnd) {
@@ -5361,8 +5556,9 @@ class VideoPipeline {
 public:
     VideoPipeline(HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
                   const std::string& requestedBackend, const std::string& codecName,
-                  const std::string& presentMode)
-        : hwnd_(hwnd), width_(width), height_(height), fps_(fps),
+                  const std::string& presentMode,
+                  const std::string& cpuScale = "area")
+        : hwnd_(hwnd), width_(width), height_(height), fps_(fps), cpuScale_(cpuScaleModeFromString(cpuScale)),
           requestedBackend_(requestedBackend), codec_(jerisVideoCodecFromString(codecName)) {
         logLine("video.backend.requested=" + requestedBackend_);
         logLine(std::string("video.codec=") + jerisVideoCodecName(codec_));
@@ -5509,7 +5705,10 @@ public:
         }
     }
     void repaint() {
-        if (!hardware_) return;
+        if (!hardware_) {
+            if (cpuPresenter_) cpuPresenter_->rescale();
+            return;
+        }
         try {
             hardware_->repaint();
         } catch (const std::exception& e) {
@@ -5655,7 +5854,7 @@ private:
     void startCpu() {
         gHardwarePresenterActive = false;
         cpuPresenter_ = std::make_unique<CpuPresenter>(
-            hwnd_, width_, height_, width_, height_);
+            hwnd_, width_, height_, width_, height_, cpuScale_);
         cpuDecoder_ = std::make_unique<MfCpuDecoder>(*cpuPresenter_, width_, height_, fps_, codec_);
         logLine("decoder.d3d11_aware=NO");
         logLine("video.backend.active=cpu-gdi");
@@ -5707,6 +5906,7 @@ private:
     UINT32 width_ = 0;
     UINT32 height_ = 0;
     UINT32 fps_ = 0;
+    CpuScaleMode cpuScale_ = CpuScaleMode::Area;
     UINT32 reportedW_ = width_, reportedH_ = height_;  // last size sent to the main thread
     UINT32 spsW_ = 0, spsH_ = 0;  // newest SPS picture size (H.264), the CPU path's crop hint
     std::string requestedBackend_;
@@ -6854,7 +7054,7 @@ static int appMain(int argc, char** argv) {
         std::unique_ptr<VideoPipeline> video;
         try {
             video = std::make_unique<VideoPipeline>(
-                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode);
+                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale);
         } catch (const std::exception& e) {
             if (effectiveCodec != "hevc" || !control) throw;
             logLine(std::string("video.hevc_init_failed reason=") + e.what());
@@ -6869,7 +7069,7 @@ static int appMain(int argc, char** argv) {
             logLine("video.fallback_selected codec=h264 bitrate_mbps=" +
                     std::to_string(effectiveBitrateMbps));
             video = std::make_unique<VideoPipeline>(
-                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode);
+                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale);
         }
 
         // From here a lost control connection (and its AUTH) is re-made off
@@ -7093,6 +7293,7 @@ static int appMain(int argc, char** argv) {
         jl::PresentedFpsSampler presentedFps;
         // Present counters at the previous stats line (window deltas).
         uint64_t prevDecoded = 0, prevPresented = 0, prevBusyDrops = 0, prevBusyRetries = 0;
+        uint64_t prevCpuPainted = 0;  // gCpuStats.painted at the last stats line
         uint64_t prevHiddenDrops = 0, prevOccluded = 0;
         bool loggedStartupInput = false;
         auto firstPacket = start;
@@ -7361,8 +7562,9 @@ static int appMain(int argc, char** argv) {
             pumpMessages();
             markPhase(jl::IterPhase::Pump);
             if (gWindowClosed) break;
-            if (gHardwareRepaintRequested) {
+            if (gHardwareRepaintRequested || gCpuRescaleRequested) {
                 gHardwareRepaintRequested = false;
+                gCpuRescaleRequested = false;
                 videoWorker.requestRepaint();
             }
             applyVideoInfo(hwnd);
@@ -7463,6 +7665,7 @@ static int appMain(int argc, char** argv) {
                 takeVideoSamples(videoWorker);
                 const uint64_t decodedNow = videoSink.decoded.load();
                 const uint64_t presentedNow = videoSink.presented.load();
+                const uint64_t cpuPaintedNow = gCpuStats.painted.load();
                 const uint64_t busyDropsNow = videoSink.busyDrops.load();
                 const uint64_t busyRetriesNow = videoSink.busyRetries.load();
                 const uint64_t hiddenDropsNow = videoSink.hiddenDrops.load();
@@ -7530,8 +7733,12 @@ static int appMain(int argc, char** argv) {
                      << " loop_modal_ms=" << gModal.takeWindowMs()
                      << " capture_timed_frames=" << (st.framesCaptureTimed - prevCaptureTimed)
                      << " av_sync_skew_ms=" << avSync.lastSkewMs()
-                     << " av_sync_extra_ms=" << avSync.extraMs();
+                     << " av_sync_extra_ms=" << avSync.extraMs()
+                     << " cpu_painted_fps=" << static_cast<double>(cpuPaintedNow - prevCpuPainted) / windowSec
+                     << " cpu_paint_ms_max=" << gCpuStats.paintUsWin.exchange(0) / 1000.0
+                     << " cpu_scale_ms_max=" << gCpuStats.scaleUsWin.exchange(0) / 1000.0;
                 prevCaptureTimed = st.framesCaptureTimed;
+                prevCpuPainted = cpuPaintedNow;
                 logLine(line.str());
                 gInputDeliveryWindowMaxMs = 0.0;
                 decodeWindowMs.clear();
@@ -7658,6 +7865,10 @@ static int appMain(int argc, char** argv) {
                 << " present_avg_ms=" << video->avgPresentMs()
                 << " present_max_ms=" << video->maxPresentMs()
                 << " non_dxgi_drops=" << video->nonDxgiDrops()
+                << " cpu_scale=" << o.cpuScale
+                << " cpu_painted_frames=" << gCpuStats.painted.load()
+                << " cpu_paint_ms_max=" << gCpuStats.paintUsAll.load() / 1000.0
+                << " cpu_scale_ms_max=" << gCpuStats.scaleUsAll.load() / 1000.0
                 << " stale_incomplete_dropped=" << rst.incompleteDropped
                 << " strict_recovery_events=" << rst.strictRecoveryEvents
                 << " late_frames_dropped=" << rst.lateFramesDropped

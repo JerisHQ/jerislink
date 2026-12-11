@@ -121,6 +121,13 @@ int main() {
         CHECK(resolveLaunch({"--present-mode", "waitable1"}, typicalSaved(), "", tailnet).options.presentMode == "waitable1");
         CHECK(resolveLaunch({"--present-mode", "vsync"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
     }
+    // --cpu-scale: area is the default, halftone and nearest still parse.
+    {
+        CHECK(resolveLaunch({}, typicalSaved(), "", tailnet).options.cpuScale == "area");
+        CHECK(resolveLaunch({"--cpu-scale", "halftone"}, typicalSaved(), "", tailnet).options.cpuScale == "halftone");
+        CHECK(resolveLaunch({"--cpu-scale", "nearest"}, typicalSaved(), "", tailnet).options.cpuScale == "nearest");
+        CHECK(resolveLaunch({"--cpu-scale", "bilinear"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
+    }
     // IPv4 validation.
     {
         CHECK(isIPv4("192.0.2.25"));

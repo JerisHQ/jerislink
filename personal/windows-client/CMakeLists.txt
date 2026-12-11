@@ -137,6 +137,9 @@ add_executable(JerislinkCpuFrameTest cpu_frame_test.cpp)
 # Console unit test for how the CPU (GDI) presenter scales the picture (picture_fit.hpp).
 add_executable(JerislinkPictureFitTest picture_fit_test.cpp)
 
+# Console unit test for the CPU presenter's area-average scaler (picture_scale.hpp): weights, accuracy, SSE2 = scalar, 1-pixel strokes.
+add_executable(JerislinkPictureScaleTest picture_scale_test.cpp)
+
 # Console unit test for which presented frame DXGI frame statistics confirm, for FRAME_SHOWN (present_confirm.hpp).
 add_executable(JerislinkPresentConfirmTest present_confirm_test.cpp)
 
@@ -213,3 +216,13 @@ add_executable(JerislinkRotationLoopbackTest rotation_loopback_test.cpp ../windo
 target_compile_definitions(JerislinkRotationLoopbackTest PRIVATE UNICODE _UNICODE NOMINMAX
     _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(JerislinkRotationLoopbackTest PRIVATE ${JERISLINK_LIBS})
+
+# Windows bench for the CPU presenter drawing the picture smaller (review of
+# #106 r5, item 3): each --cpu-scale mode of the real viewer against the
+# loopback fake host sending real H.264 1920x1080 at 60 fps; painted fps,
+# input latency, paint and scale times, and the 1-pixel '+' kept. Timings
+# are printed, not checked. CI passes it the Jerislink.exe it built.
+add_executable(JerislinkCpuScaleBench cpu_scale_bench.cpp ../windows-host/encoder_mf.cpp)
+target_compile_definitions(JerislinkCpuScaleBench PRIVATE UNICODE _UNICODE NOMINMAX
+    _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(JerislinkCpuScaleBench PRIVATE ${JERISLINK_LIBS})
