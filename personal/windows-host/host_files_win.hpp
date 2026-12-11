@@ -88,13 +88,27 @@ struct TextWrite {
     // Review of #106 r6: a check of the Landing said no; the text did not
     // land (not ok, not wrote).
     bool withheld = false;
-    // When that was land(), after EmptyClipboard: what the clipboard held
-    // went back in the same open, every format of it (review of #106 r7,
-    // item 1), and this is the sequence number that left. 0: the clipboard
-    // was not touched.
+    // Review of #106 r8 (item 3): land() set the text, then found the
+    // desktop changed (Landed::changed). The text was taken back in the
+    // same open, before CloseClipboard (no program saw it): the clipboard
+    // emptied again and what it held put back. Not ok; `wrote` says it had
+    // been written.
+    bool changed = false;
+    // Review of #106 r8 (item 1): the backup could not copy every format
+    // the clipboard held (`uncopied`, the first that failed), so nothing
+    // was touched: not emptied, not written.
+    bool refused = false;
+    UINT uncopied = 0;
+    // When the clipboard was emptied and the write did not stay (withheld
+    // after the empty, changed, or the write failed): what it held went
+    // back in the same open, every format of it (review of #106 r7, item
+    // 1), and this is the sequence number that left. 0: not put back (the
+    // clipboard was not touched, or it could not be emptied again: `err`).
     DWORD restored = 0;
-    // Formats of it that could not be copied, so did not go back (owner
-    // display, private and GDI object ranges, data that could not be had).
+    // The formats the backup held (all of what the clipboard held), and
+    // of them those SetClipboardData would not take back (review of #106
+    // r8, item 1: recorded, never left out silently).
+    size_t formats = 0;
     size_t lost = 0;
 };
 TextWrite replaceText(const std::string& utf8);
@@ -125,17 +139,38 @@ TextBefore readTextBefore();
 // thread's turn, not OpenClipboard's retries while a program holds the
 // clipboard, not EmptyClipboard (which sends the old owner
 // WM_DESTROYCLIPBOARD). Unset: yes.
+// What land() did with set(): not run (`withheld`), run (`landed`), or
+// run and then found the desktop changed (`changed`: desktopgate::Commit),
+// so the write is taken back.
+enum class Landed { withheld, landed, changed };
+inline Landed asLanded(bool ran) { return ran ? Landed::landed : Landed::withheld; }
+inline Landed asLanded(Landed l) { return l; }
+// A commit's answer as land()'s: `C` is an enum with committed, withheld
+// and changed (desktopgate::Commit).
+template <class C>
+Landed landedOf(C c) {
+    if (c == C::committed) return Landed::landed;
+    if (c == C::changed) return Landed::changed;
+    return Landed::withheld;
+}
 struct Landing {
-    // Before EmptyClipboard. False: nothing is touched (`withheld`).
+    // Before the backup, and again after it, right before EmptyClipboard
+    // (review of #106 r8, item 2: the backup may wait on a program that
+    // renders late, and a takeover or a lock may come meanwhile). False:
+    // nothing is touched (`withheld`).
     std::function<bool()> may;
     // Around the text being set (SetClipboardData with the data in hand,
     // which waits on nothing) and its number read: runs set() under its
-    // checks, or not at all. True when set() ran. When it did not, after
-    // the clipboard was emptied, what it held goes back in that same open,
-    // every format (`withheld`, `restored`; review of #106 r7, item 1: it
-    // is copied right before EmptyClipboard, only when land is set). Also
-    // asked, around nothing, when the clipboard holds the text already.
-    std::function<bool(const std::function<void()>& set)> land;
+    // checks, or not at all. Also asked, around nothing, when the clipboard
+    // holds the text already. When land is set, all the clipboard holds is
+    // copied before EmptyClipboard, into handles ready to set again
+    // (review of #106 r7 and r8, item 1); a format that cannot be copied
+    // refuses the write, nothing touched (`refused`). Then, in that same
+    // open, before CloseClipboard: set() not run (withheld), run and the
+    // desktop changed (changed, review of #106 r8, item 3), or run and
+    // failed: the clipboard is emptied of the write and the backup put
+    // back (`restored`, `lost`).
+    std::function<Landed(const std::function<void()>& set)> land;
 };
 TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before);
 TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before, const Landing& landing);
@@ -151,7 +186,7 @@ void landText(const std::string& utf8, TextWrite& w, MayFn&& may, LandFn&& land,
               const std::function<void()>& gap = nullptr) {
     Landing l;
     l.may = [&] { return bool(may()); };
-    l.land = [&](const std::function<void()>& set) { return bool(land(set)); };
+    l.land = [&](const std::function<void()>& set) { return asLanded(land(set)); };
     for (int i = 1;; ++i) {
         w = TextWrite{};
         const TextBefore before = readTextBefore();  // may wait on a late renderer
@@ -177,27 +212,40 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut = nullptr)
 // while the write waits its turn or the old owner. Review of #106 r7
 // (item 1): land() saying no after the empty puts back what the clipboard
 // held, every format, in the same open (as replaceTextIfUnchanged).
+// Review of #106 r8: the backup whole or nothing touched (`refused`),
+// may() again after it, and `changed` taken back in the same open, as
+// for text (Landing). True only when the files stay on the clipboard;
+// `seqOut` then gets their number (also when changed could not be taken
+// back: they are still there).
+// Review of #106 r8: what TextWrite says of the same steps, for files.
 struct HeldBack {
     bool withheld = false;  // may() or land() said no (false returned)
-    DWORD restored = 0;     // land(): put back; the number that left (0: not touched)
-    size_t lost = 0;        // formats that could not be put back (TextWrite::lost)
+    bool changed = false;   // set, then the desktop changed: taken back (TextWrite::changed)
+    bool wrote = false;     // the files were set (with changed: then taken back)
+    bool refused = false;   // the backup was not complete: nothing touched (TextWrite::refused)
+    UINT uncopied = 0;      // the first format it could not copy
+    DWORD restored = 0;     // put back; the number that left (0: not put back)
+    size_t formats = 0;     // formats the backup held
+    size_t lost = 0;        // of them, those not taken back (TextWrite::lost)
 };
 bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing,
                 HeldBack* held = nullptr);
 // Review of #106 r7 (item 2): the checks of a write from a viewer's
 // connection, for a paste's files as serveClipboard makes them for its
-// text (r6, item 3). may(), before EmptyClipboard: the connection still
-// live (`live`), then `desk` (the desktop gate). land(), around the
-// files being set: under `fence` (VoidFence: every void takes it before
-// it returns) the connection again, then `commit` runs set() under the
-// gate's lock (commitOnUserDesktop) and says whether it ran. `voided` (if
-// given) is set when the connection was found void. So a takeover while
-// the write waits its turn on the clipboard's thread leaves the old
-// viewer's files out, before or after the empty, and a write already past
-// the fence lands before the takeover's AUTH_OK.
-template <class Fence>
-Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bool()> desk,
-                      std::function<bool(const std::function<void()>&)> commit, bool* voided = nullptr) {
+// text (r6, item 3). may(), before the backup and again before
+// EmptyClipboard (r8, item 2): the connection still live (`live`), then
+// `desk` (the desktop gate). land(), around the files being set: under
+// `fence` (VoidFence: every void takes it before it returns) the
+// connection again, then `commit` runs set() under the gate's lock
+// (commitOnUserDesktop) and says what came of it (bool: ran; or Landed:
+// r8, item 3, `changed` takes the files back). `voided` (if given) is set
+// when the connection was found void. So a takeover while the write waits
+// its turn on the clipboard's thread, or its backup waits on a program,
+// leaves the old viewer's files out, before or after the empty, and a
+// write already past the fence lands before the takeover's AUTH_OK.
+template <class Fence, class CommitFn>
+Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bool()> desk, CommitFn commit,
+                      bool* voided = nullptr) {
     Landing l;
     l.may = [live, desk, voided] {
         if (!live()) {
@@ -207,12 +255,17 @@ Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bo
         return desk();
     };
     l.land = [&fence, live, commit, voided](const std::function<void()>& set) {
-        bool ran = false;
-        if (!fence.whileLive(live, [&] { ran = commit(set); }) && voided) *voided = true;
-        return ran;
+        Landed out = Landed::withheld;
+        if (!fence.whileLive(live, [&] { out = asLanded(commit(set)); }) && voided) *voided = true;
+        return out;
     };
     return l;
 }
+// The most a write's backup copies, all formats together (more: refused).
+constexpr size_t kBackupMaxBytes = size_t(256) << 20;
+// Tests (review of #106 r8, item 1): SetClipboardData is not asked to put
+// `format` back from a backup, as if it had refused it (0: none).
+void failRestoreForTest(UINT format);
 
 // H7b r3 (review of #106 r3, item 3): takes back one write of the host's
 // (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and

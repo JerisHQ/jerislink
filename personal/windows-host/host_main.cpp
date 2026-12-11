@@ -718,9 +718,14 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                 // The second is made under the clipboard fence, which every
                 // void takes before it returns (State::clipboardFence): a
                 // write past it lands before a takeover's AUTH_OK, and none
-                // starts after.
+                // starts after. Review of #106 r8: the backup of what the
+                // clipboard holds is whole before anything is emptied, or
+                // the text is refused (item 1); the checks are made again
+                // after it, since it may wait on a program (item 2); a
+                // desktop change found once the text was set takes it back
+                // in that same open, the clipboard as it was, every format
+                // (item 3), so the text is never seen there.
                 bool voided = false;
-                auto gate = jlh::desktopgate::Commit::committed;
                 clip::TextWrite w;
                 clip::landText(
                     text, w,
@@ -732,55 +737,41 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                         return jlh::desktopgate::stillUserDesktop(held);
                     },
                     [&](const std::function<void()>& set) {
-                        bool ran = false;
+                        auto gate = jlh::desktopgate::Commit::withheld;
                         const bool live = st.clipboardFence.whileLive([&] { return !life->revoked(); }, [&] {
-                            gate = jlh::desktopgate::commitOnUserDesktop(&held, [&] {
-                                set();
-                                ran = true;
-                            });
+                            gate = jlh::desktopgate::commitOnUserDesktop(&held, set);
                         });
                         if (!live) voided = true;
-                        return ran;
+                        return clip::landedOf(gate);
                     });
-                if (w.withheld) {
+                // Put back after an empty: the host's own number (r4, item
+                // 3), not a copy to send.
+                if (w.restored != 0) lastSeq = w.restored;
+                if (w.refused) {
+                    logf("clipboard.rx_refused bytes=%zu reason=backup_incomplete format=0x%x", payload.size(),
+                         w.uncopied);
+                    continue;
+                }
+                if (w.withheld || w.changed) {
+                    const char* why = voided ? "voided" : "desktop_changed";
                     if (w.restored != 0) {
-                        // Emptied, then held back: what the clipboard held
-                        // went back in the same open, every format (review
-                        // of #106 r7, item 1). The host's own number (item 3).
-                        lastSeq = w.restored;
-                        logf("clipboard.rx_undone bytes=%zu reason=%s wrote=0 restored=1 lost=%zu", payload.size(),
-                             voided ? "voided" : "desktop_changed", w.lost);
+                        logf("clipboard.rx_undone bytes=%zu reason=%s wrote=%d restored=1 formats=%zu lost=%zu",
+                             payload.size(), why, w.wrote ? 1 : 0, w.formats, w.lost);
+                    } else if (w.changed && w.wrote) {
+                        // Not emptied again: the text is still there, the
+                        // host's own write (r4, item 3).
+                        lastSeq = w.seq;
+                        logf("clipboard.rx_undo_failed bytes=%zu err=%lu", payload.size(), (unsigned long)w.err);
+                    } else if (w.changed) {
+                        logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=0 restored=0",
+                             payload.size());
                     }
                     if (voided) {
                         ac.resetPeer();
                         return "voided";
                     }
-                    if (w.restored == 0) logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
-                    continue;
-                }
-                if (gate == jlh::desktopgate::Commit::changed) {
-                    // Taken back: what was there before (text), else nothing.
-                    // Review of #106 r3 (item 3): only while the clipboard
-                    // still holds this write (its owner the host's window,
-                    // its sequence number the one the write left), checked
-                    // and undone in one OpenClipboard (clip::undoWrite).
-                    // Anything copied since, here or by anyone, stays.
-                    DWORD undoSeq = 0;
-                    const clip::Undo u = w.wrote ? clip::undoWrite(w.seq, &w.before, &undoSeq) : clip::Undo::done;
-                    if (u == clip::Undo::skipped) {
-                        // The user's own copy: lastSeq stays, so it goes to
-                        // the viewer as any copy does.
-                        logf("clipboard.rx_undo_skipped bytes=%zu reason=clipboard_changed", payload.size());
-                        continue;
-                    }
-                    if (u == clip::Undo::failed)
-                        logf("clipboard.rx_undo_failed bytes=%zu", payload.size());
-                    // Item 3: the host's own numbers, never the clipboard's
-                    // number now (a copy since then still goes out).
-                    if (undoSeq != 0) lastSeq = undoSeq;
-                    else if (w.wrote) lastSeq = w.seq;
-                    logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=%d", payload.size(),
-                         w.wrote ? 1 : 0);
+                    if (w.withheld && w.restored == 0)
+                        logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
                     continue;
                 }
                 if (w.stale) {
@@ -790,7 +781,8 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     continue;
                 }
                 if (!w.ok) {
-                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), (unsigned long)w.err);
+                    logf("clipboard.rx_failed bytes=%zu err=%lu restored=%d lost=%zu", payload.size(),
+                         (unsigned long)w.err, w.restored != 0 ? 1 : 0, w.lost);
                     continue;
                 }
                 lastSeq = w.seq;
@@ -938,6 +930,10 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
     // clipboard's thread leaves this one's files out. Review of #106 r7
     // (item 1): held back after the empty, what the clipboard held goes
     // back, every format, and its number is the host's own (not announced).
+    // Review of #106 r8: as the text: a whole backup or nothing touched
+    // (item 1), the checks again after it (item 2), and a desktop change
+    // found once the files were set takes them back in that same open, the
+    // clipboard as it was (item 3).
     diskCfg.setClipboardFiles = [&st, life](const std::vector<std::wstring>& paths) -> DWORD {
         if (life->revoked()) {
             logf("file.paste_clipboard=paused items=%zu reason=voided", paths.size());
@@ -950,43 +946,37 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
         DWORD seq = 0;
         bool voided = false;
         fw::clip::HeldBack held;
-        auto step = jlh::desktopgate::Commit::committed;
         const fw::clip::Landing landing = fw::clip::viewerLanding(
             st.clipboardFence, [life] { return !life->revoked(); }, [] { return jlh::desktopgate::userDesktop(); },
-            [&step](const std::function<void()>& set) {
-                step = jlh::desktopgate::commitOnUserDesktop(nullptr, set);
-                return step != jlh::desktopgate::Commit::withheld;
+            [](const std::function<void()>& set) {
+                return fw::clip::landedOf(jlh::desktopgate::commitOnUserDesktop(nullptr, set));
             },
             &voided);
         const bool wrote = fw::clip::writeFiles(paths, &seq, landing, &held);
-        if (held.withheld || step == jlh::desktopgate::Commit::withheld) {
+        // Put back after an empty: the host's own number, not announced.
+        if (held.restored != 0) st.fileMemory->noteOwnWrite(held.restored);
+        if (held.refused) {
+            logf("file.paste_clipboard=refused items=%zu reason=backup_incomplete format=0x%x", paths.size(),
+                 held.uncopied);
+            return 0;
+        }
+        if (held.withheld || held.changed) {
             const char* why = voided ? "voided" : "desktop_changed";
             if (held.restored != 0) {
-                st.fileMemory->noteOwnWrite(held.restored);
-                logf("file.paste_clipboard=undone items=%zu reason=%s wrote=0 restored=1 lost=%zu", paths.size(), why,
-                     held.lost);
+                logf("file.paste_clipboard=undone items=%zu reason=%s wrote=%d restored=1 formats=%zu lost=%zu",
+                     paths.size(), why, held.wrote ? 1 : 0, held.formats, held.lost);
+            } else if (held.changed) {
+                // Not emptied again: the files are still there, the host's
+                // own write.
+                if (seq != 0) st.fileMemory->noteOwnWrite(seq);
+                logf("file.paste_clipboard=undo_failed items=%zu", paths.size());
             } else {
                 logf("file.paste_clipboard=paused items=%zu reason=%s", paths.size(), why);
             }
             return 0;
         }
-        if (step == jlh::desktopgate::Commit::changed) {
-            // Review of #106 r3 (item 3): emptied only while the clipboard
-            // still holds this write (owner and sequence number, in one
-            // OpenClipboard: clip::undoWrite); a copy made since stays.
-            // Review of #106 r4 (item 3): `seq` is read before the write's
-            // CloseClipboard, so it is this write's number.
-            const auto u = wrote ? fw::clip::undoWrite(seq, nullptr) : fw::clip::Undo::done;
-            if (u == fw::clip::Undo::skipped) {
-                logf("file.paste_clipboard=undo_skipped items=%zu reason=clipboard_changed", paths.size());
-                return 0;
-            }
-            if (u == fw::clip::Undo::failed)
-                logf("file.paste_clipboard=undo_failed items=%zu", paths.size());
-            logf("file.paste_clipboard=undone items=%zu reason=desktop_changed wrote=%d", paths.size(),
-                 wrote ? 1 : 0);
-            return 0;
-        }
+        if (!wrote && held.restored != 0)
+            logf("file.paste_clipboard=failed items=%zu restored=1 lost=%zu", paths.size(), held.lost);
         return wrote ? seq : 0;
     };
     // The stretch of the user's desktop the shell was checked in: the

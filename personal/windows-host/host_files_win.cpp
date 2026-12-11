@@ -302,17 +302,24 @@ bool setTextWhileOpen(const std::wstring& text) {
 bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && setTextWhileOpen(text); }
 
 // Review of #106 r7 (item 1): everything the clipboard holds, every
-// format, copied with the clipboard open, so that a write its Landing
-// holds back after EmptyClipboard puts it all back in that same open:
-// what the clipboard held before the write, in the order it held it.
-// Data in global memory (text, files, DIBs, registered formats) is copied
-// as bytes; bitmaps, metafiles and palettes as copies of their own. Formats
-// with no data of their own to copy are lost (`lost`): owner display (its
-// owner draws it), the private range (handles only their owner reads) and
-// the GDI object range (objects of a kind not known here), and any format
-// whose data could not be had or was past kSavedMaxBytes in all. Reading a
+// format, copied with the clipboard open, so that a write that does not
+// stay once EmptyClipboard ran puts it all back in that same open: what
+// the clipboard held before the write, in the order it held it. Data in
+// global memory (text, files, DIBs, registered formats) is copied as
+// bytes; bitmaps, metafiles and palettes as copies of their own. Reading a
 // format a program renders late asks that program to render it
 // (GetClipboardData), with none of the host's locks held.
+// Review of #106 r8 (item 1): the backup is whole or the write does not
+// start. A format with no data of its own to copy (owner display: its
+// owner draws it; the private range: handles only their owner reads; the
+// GDI object range: objects of a kind not known here), data that could
+// not be had or copied, or more than kBackupMaxBytes in all: take() says
+// no, at the first such format, and nothing is emptied. Every handle the
+// put-back needs is made in take(), before EmptyClipboard; put() only
+// hands them to SetClipboardData, and counts each one it refuses
+// (`lost`), never silently.
+std::atomic<UINT> gFailRestore{0};  // failRestoreForTest
+
 class Saved {
 public:
     Saved() = default;
@@ -322,65 +329,69 @@ public:
         for (Item& i : items_) drop(i);
     }
 
-    // The clipboard is open.
-    void take() {
+    // The clipboard is open. True when every format was copied; false at
+    // the first that could not be (`uncopied`; 0: the formats could not
+    // be listed).
+    bool take() {
         size_t bytes = 0;
-        for (UINT f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) {
+        UINT f = 0;
+        for (;;) {
+            SetLastError(ERROR_SUCCESS);
+            f = EnumClipboardFormats(f);
+            if (f == 0) return GetLastError() == ERROR_SUCCESS;  // the end, or a failure
             Item i;
             i.format = f;
-            if (f == CF_OWNERDISPLAY || (f >= CF_PRIVATEFIRST && f <= CF_PRIVATELAST) ||
-                (f >= CF_GDIOBJFIRST && f <= CF_GDIOBJLAST)) {
-                ++lost_;
-                continue;
-            }
-            const HANDLE h = GetClipboardData(f);
+            const bool copyable = f != CF_OWNERDISPLAY && !(f >= CF_PRIVATEFIRST && f <= CF_PRIVATELAST) &&
+                                  !(f >= CF_GDIOBJFIRST && f <= CF_GDIOBJLAST);
+            const HANDLE h = copyable ? GetClipboardData(f) : nullptr;
             if (!h || !copy(i, h, bytes)) {
-                ++lost_;
-                continue;
+                uncopied_ = f;
+                return false;
             }
-            items_.push_back(std::move(i));
+            items_.push_back(i);
         }
     }
 
     // The clipboard is open and emptied: each format back, in its order.
+    // Only SetClipboardData, with handles made in take(): one it refuses
+    // is counted in lost() and freed with the backup.
     void put() {
+        const UINT fail = gFailRestore.load();
         for (Item& i : items_) {
-            HANDLE h = hand(i);
-            if (!h) {
-                ++lost_;
-                continue;
-            }
-            if (!SetClipboardData(i.format, h)) {
-                release(i.kind, h);
+            if (!i.h) continue;
+            if (i.format != fail && SetClipboardData(i.format, i.h)) {
+                i.h = nullptr;  // the clipboard's now
+            } else {
                 ++lost_;
             }
         }
     }
 
+    size_t formats() const { return items_.size(); }
+    UINT uncopied() const { return uncopied_; }
     size_t lost() const { return lost_; }
 
 private:
-    static constexpr size_t kSavedMaxBytes = size_t(256) << 20;
     enum class Kind { bytes, bitmap, enhmeta, metapict, palette };
     struct Item {
         UINT format = 0;
         Kind kind = Kind::bytes;
-        std::vector<uint8_t> data;  // bytes; metapict: its METAFILEPICT
-        HANDLE gdi = nullptr;       // bitmap, enhmeta, palette; metapict: its HMETAFILE
+        HANDLE h = nullptr;  // ready for SetClipboardData; null once the clipboard has it
     };
 
+    // `i.h` set only when the copy is whole.
     static bool copy(Item& i, HANDLE h, size_t& bytes) {
         switch (i.format) {
         case CF_BITMAP:
         case CF_DSPBITMAP:
             i.kind = Kind::bitmap;
-            i.gdi = CopyImage(h, IMAGE_BITMAP, 0, 0, 0);
-            return i.gdi != nullptr;
+            i.h = CopyImage(h, IMAGE_BITMAP, 0, 0, 0);
+            return i.h != nullptr;
         case CF_ENHMETAFILE:
         case CF_DSPENHMETAFILE:
             i.kind = Kind::enhmeta;
-            i.gdi = CopyEnhMetaFileW(static_cast<HENHMETAFILE>(h), nullptr);
-            return i.gdi != nullptr;
+            i.h = CopyEnhMetaFileW(static_cast<HENHMETAFILE>(h), nullptr);
+            return i.h != nullptr;
         case CF_PALETTE: {
             i.kind = Kind::palette;
             WORD n = 0;
@@ -390,8 +401,8 @@ private:
             pal->palVersion = 0x300;
             pal->palNumEntries = n;
             if (GetPaletteEntries(static_cast<HPALETTE>(h), 0, n, pal->palPalEntry) != n) return false;
-            i.gdi = CreatePalette(pal);
-            return i.gdi != nullptr;
+            i.h = CreatePalette(pal);
+            return i.h != nullptr;
         }
         case CF_METAFILEPICT:
         case CF_DSPMETAFILEPICT: {
@@ -401,78 +412,48 @@ private:
             if (!p) return false;
             METAFILEPICT mp = *p;
             GlobalUnlock(h);
-            i.gdi = CopyMetaFileW(mp.hMF, nullptr);
-            if (!i.gdi) return false;
-            mp.hMF = nullptr;
-            i.data.assign(reinterpret_cast<const uint8_t*>(&mp), reinterpret_cast<const uint8_t*>(&mp) + sizeof(mp));
-            return true;
+            mp.hMF = CopyMetaFileW(mp.hMF, nullptr);
+            if (!mp.hMF) return false;
+            i.h = globalCopy(&mp, sizeof(mp));
+            if (!i.h) DeleteMetaFile(mp.hMF);
+            return i.h != nullptr;
         }
         default: {
             const SIZE_T n = GlobalSize(h);
-            if (n == 0 || n > kSavedMaxBytes - bytes) return false;
+            if (n == 0 || n > kBackupMaxBytes - bytes) return false;
             const void* p = GlobalLock(h);
             if (!p) return false;
-            i.data.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+            i.h = globalCopy(p, n);
             GlobalUnlock(h);
+            if (!i.h) return false;
             bytes += n;
             return true;
         }
         }
     }
 
-    // A handle for SetClipboardData (the clipboard owns it once set); the
-    // item keeps nothing it hands over.
-    static HANDLE hand(Item& i) {
+    // What an item still holds (not taken by the clipboard).
+    static void drop(Item& i) {
+        if (!i.h) return;
         switch (i.kind) {
-        case Kind::bytes: return globalCopy(i.data.data(), i.data.size());
+        case Kind::bytes: GlobalFree(i.h); break;
         case Kind::metapict: {
-            METAFILEPICT mp;
-            std::memcpy(&mp, i.data.data(), sizeof(mp));
-            mp.hMF = static_cast<HMETAFILE>(i.gdi);
-            HGLOBAL g = globalCopy(&mp, sizeof(mp));
-            if (g) i.gdi = nullptr;  // the METAFILEPICT holds it now
-            return g;
-        }
-        default: {
-            HANDLE h = i.gdi;
-            i.gdi = nullptr;
-            return h;
-        }
-        }
-    }
-
-    // A handed-over handle SetClipboardData refused.
-    static void release(Kind k, HANDLE h) {
-        switch (k) {
-        case Kind::bytes: GlobalFree(h); break;
-        case Kind::metapict: {
-            if (const auto* p = static_cast<const METAFILEPICT*>(GlobalLock(h))) {
+            if (const auto* p = static_cast<const METAFILEPICT*>(GlobalLock(i.h))) {
                 DeleteMetaFile(p->hMF);
-                GlobalUnlock(h);
+                GlobalUnlock(i.h);
             }
-            GlobalFree(h);
+            GlobalFree(i.h);
             break;
         }
         case Kind::bitmap:
-        case Kind::palette: DeleteObject(h); break;
-        case Kind::enhmeta: DeleteEnhMetaFile(static_cast<HENHMETAFILE>(h)); break;
+        case Kind::palette: DeleteObject(i.h); break;
+        case Kind::enhmeta: DeleteEnhMetaFile(static_cast<HENHMETAFILE>(i.h)); break;
         }
-    }
-
-    // What an item still holds (not handed over).
-    static void drop(Item& i) {
-        if (!i.gdi) return;
-        switch (i.kind) {
-        case Kind::bitmap:
-        case Kind::palette: DeleteObject(i.gdi); break;
-        case Kind::enhmeta: DeleteEnhMetaFile(static_cast<HENHMETAFILE>(i.gdi)); break;
-        case Kind::metapict: DeleteMetaFile(static_cast<HMETAFILE>(i.gdi)); break;
-        case Kind::bytes: break;
-        }
-        i.gdi = nullptr;
+        i.h = nullptr;
     }
 
     std::vector<Item> items_;
+    UINT uncopied_ = 0;
     size_t lost_ = 0;
 };
 
@@ -545,6 +526,81 @@ TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& befo
     return replaceTextIfUnchanged(utf8, before, Landing{});
 }
 
+namespace {
+
+// The steps every write a Landing can hold back takes, the clipboard open
+// (replaceTextIfUnchanged and writeFiles): the first check, the backup,
+// the check again, EmptyClipboard, then `set` under land() and, when the
+// write did not stay, the backup put back before CloseClipboard.
+struct Steps {
+    bool withheld = false, changed = false, refused = false, emptied = false, ran = false;
+    UINT uncopied = 0;
+    DWORD restored = 0, err = 0;
+    size_t formats = 0, lost = 0;
+};
+
+// `set` returns whether the write is on the clipboard.
+Steps writeWhileOpen(const Landing& landing, const std::function<bool()>& set) {
+    Steps out;
+    if (landing.may && !landing.may()) {
+        out.withheld = true;  // nothing touched
+        return out;
+    }
+    Saved saved;
+    if (landing.land) {
+        // Review of #106 r7 (item 1): what goes back if the write does not
+        // stay: all of it, every format. Review of #106 r8 (item 1): only
+        // a whole backup lets the write start.
+        if (!saved.take()) {
+            out.refused = true;  // nothing touched
+            out.uncopied = saved.uncopied();
+            return out;
+        }
+        out.formats = saved.formats();
+        // Review of #106 r8 (item 2): the backup may have waited on a
+        // program that renders late; a takeover or a lock meanwhile is
+        // seen here, before anything is emptied.
+        if (landing.may && !landing.may()) {
+            out.withheld = true;  // nothing touched
+            return out;
+        }
+    }
+    // Review of #106 r6 (item 2): with none of the checks' locks held: the
+    // old owner gets WM_DESTROYCLIPBOARD here and may take its time.
+    if (!EmptyClipboard()) {
+        out.err = GetLastError();
+        return out;
+    }
+    out.emptied = true;
+    bool ok = false;
+    const auto put = [&] {
+        out.ran = true;
+        ok = set();
+        if (!ok) out.err = GetLastError();
+    };
+    Landed l = Landed::landed;
+    if (landing.land) l = landing.land(put);
+    else put();
+    if (!landing.land || (l == Landed::landed && ok)) return out;
+    // The write does not stay: held back (set() never ran: the clipboard
+    // is still empty), taken back (review of #106 r8, item 3: the desktop
+    // changed once it was set) or failed part-way. What set() put there
+    // leaves, and what the clipboard held goes back, in this same open:
+    // nobody saw the clipboard empty or the write on it.
+    out.withheld = l == Landed::withheld;
+    out.changed = l == Landed::changed;
+    if (out.ran && !EmptyClipboard()) {
+        out.err = GetLastError();  // the write is still there: restored stays 0
+        return out;
+    }
+    saved.put();
+    out.lost = saved.lost();
+    out.restored = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+    return out;
+}
+
+}  // namespace
+
 TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before, const Landing& landing) {
     TextWrite w;
     const std::wstring text = fsw::widen(utf8);
@@ -563,55 +619,40 @@ TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& befo
         out.before = before.text;
         if (out.before == utf8) {
             // Already there: nothing is written, the checks still answer.
+            // Changed: nothing of this call's to take back.
             const auto held = [&] {
                 out.ok = true;
                 out.seq = GetClipboardSequenceNumber();
             };
-            bool ran = true;
-            if (landing.land) ran = landing.land(held);
+            Landed l = Landed::landed;
+            if (landing.land) l = landing.land(held);
             else held();
-            out.withheld = !ran;
+            out.withheld = l == Landed::withheld;
+            out.changed = l == Landed::changed;
+            if (l != Landed::landed) {
+                out.ok = false;
+                out.seq = 0;
+            }
             CloseClipboard();
             return out;
         }
-        if (landing.may && !landing.may()) {
-            out.withheld = true;  // nothing touched
-            CloseClipboard();
-            return out;
-        }
-        // Review of #106 r7 (item 1): what goes back if land() says no
-        // once the clipboard is emptied: all of it, every format.
-        Saved saved;
-        if (landing.land) saved.take();
-        // Review of #106 r6 (item 2): with none of the checks' locks held:
-        // the old owner gets WM_DESTROYCLIPBOARD here and may take its time.
-        if (!EmptyClipboard()) {
-            out.err = GetLastError();
-            CloseClipboard();
-            return out;
-        }
-        bool set = false;
-        DWORD err = 0;
-        const auto put = [&] {
-            set = setTextWhileOpen(text);
-            if (set) out.seq = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
-            else err = GetLastError();
-        };
-        bool ran = true;
-        if (landing.land) ran = landing.land(put);
-        else put();
-        if (!ran) {
-            // A switch, a lock or a void since may(): what the clipboard
-            // held goes back in this same open (nobody saw it empty), every
-            // format of it (review of #106 r7, item 1), not only its text.
-            out.withheld = true;
-            saved.put();
-            out.lost = saved.lost();
-            out.restored = GetClipboardSequenceNumber();
-        } else {
-            out.ok = out.wrote = set;
-            if (!set) out.err = err;
-        }
+        DWORD seq = 0;
+        const Steps st = writeWhileOpen(landing, [&] {
+            if (!setTextWhileOpen(text)) return false;
+            seq = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+            return true;
+        });
+        out.withheld = st.withheld;
+        out.changed = st.changed;
+        out.refused = st.refused;
+        out.uncopied = st.uncopied;
+        out.restored = st.restored;
+        out.formats = st.formats;
+        out.lost = st.lost;
+        out.err = st.err;
+        out.wrote = st.ran && seq != 0;
+        out.ok = out.wrote && st.restored == 0 && !st.changed;
+        out.seq = out.ok || (st.changed && st.restored == 0) ? seq : 0;
         CloseClipboard();
         return out;
     });
@@ -652,6 +693,7 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut) {
 
 bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing, HeldBack* held) {
     if (held) *held = HeldBack{};
+    if (seqOut) *seqOut = 0;
     if (paths.empty()) return false;
     size_t chars = 1;   // the closing NUL
     for (const auto& p : paths) chars += p.size() + 1;
@@ -668,43 +710,40 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Lan
     const DWORD effect = DROPEFFECT_COPY;
     return onOwner<bool>(false, [&] {
         if (!openClipboard()) return false;
-        if (landing.may && !landing.may()) {
-            if (held) held->withheld = true;  // nothing touched
-            CloseClipboard();
-            return false;
-        }
-        bool ok = false;
-        // Review of #106 r7 (item 1): as for text, all of what the
-        // clipboard holds goes back if land() says no after the empty.
-        Saved saved;
-        if (landing.land) saved.take();
-        // Review of #106 r6 (item 2): with none of the checks' locks held.
-        if (EmptyClipboard()) {
+        DWORD seq = 0;
+        // As replaceTextIfUnchanged (writeWhileOpen): review of #106 r6
+        // (item 2), r7 (item 1) and r8 (items 1 to 3).
+        const Steps st = writeWhileOpen(landing, [&] {
             // SetClipboardData with the data in hand waits on no program.
-            const auto put = [&] {
-                if (HGLOBAL h = globalCopy(buf.data(), buf.size())) {
-                    ok = SetClipboardData(CF_HDROP, h) != nullptr;
-                    if (!ok) GlobalFree(h);
-                }
-                if (ok && effectFormat) {
-                    if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
-                        if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
-                    }
-                }
-                if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();  // before CloseClipboard (item 3)
-            };
-            bool ran = true;
-            if (landing.land) ran = landing.land(put);
-            else put();
-            if (!ran) {
-                saved.put();
-                if (held) {
-                    held->withheld = true;
-                    held->lost = saved.lost();
-                    held->restored = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+            HGLOBAL h = globalCopy(buf.data(), buf.size());
+            if (!h) return false;
+            if (!SetClipboardData(CF_HDROP, h)) {
+                GlobalFree(h);
+                return false;
+            }
+            if (effectFormat) {
+                if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
+                    if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
                 }
             }
+            seq = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+            return true;
+        });
+        const bool wrote = st.ran && seq != 0;
+        const bool ok = wrote && st.restored == 0 && !st.changed;
+        if (held) {
+            held->withheld = st.withheld;
+            held->changed = st.changed;
+            held->wrote = wrote;
+            held->refused = st.refused;
+            held->uncopied = st.uncopied;
+            held->restored = st.restored;
+            held->formats = st.formats;
+            held->lost = st.lost;
         }
+        // Changed and not taken back (EmptyClipboard failed): the files
+        // are still there, under this number.
+        if (seqOut) *seqOut = ok || (st.changed && st.restored == 0) ? seq : 0;
         CloseClipboard();
         return ok;
     });
@@ -734,6 +773,8 @@ Undo undoWrite(DWORD seq, const std::optional<std::string>* before, DWORD* seqOu
         return out;
     });
 }
+
+void failRestoreForTest(UINT format) { gFailRestore = format; }
 
 }  // namespace clip
 

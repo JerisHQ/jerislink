@@ -2733,10 +2733,18 @@ void testClipboardUndoMatches() {
 // reader asks (WM_RENDERFORMAT), after `delayMs`. While it renders it
 // tries `gate` (the stand-in for the desktop gate's lock) to see whether
 // the reader holds it.
+// Review of #106 r8: with `late` set, the text is copied with its data
+// and `late` alone is announced with none: rendered when asked
+// (lateBytes(), unless `renderLate` is false: then nothing is set, and
+// the reader gets no data), after `onRender` ran on this program's
+// thread. CF_OWNERDISPLAY is never asked for.
 class LateRenderer {
 public:
-    LateRenderer(std::string text, DWORD delayMs, std::mutex* gate)
-        : text_(std::move(text)), delayMs_(delayMs), gate_(gate) {}
+    LateRenderer(std::string text, DWORD delayMs, std::mutex* gate, UINT late = 0, bool renderLate = true,
+                 std::function<void()> onRender = nullptr)
+        : text_(std::move(text)), delayMs_(delayMs), gate_(gate), late_(late), renderLate_(renderLate),
+          onRender_(std::move(onRender)) {}
+    static std::vector<uint8_t> lateBytes() { return {'j', 'l', ' ', 'r', '8', 0, 'l', 'a', 't', 'e'}; }
     ~LateRenderer() { stop(); }
 
     bool start() {
@@ -2750,6 +2758,7 @@ public:
         if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         thread_.join();
     }
+    // Renders answered (with or without data).
     int renders() const { return renders_.load(); }
     // Renders begun (a reader asked; the render may still be waiting).
     int renderStarted() const { return started_.load(); }
@@ -2760,13 +2769,13 @@ public:
 private:
     static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<LateRenderer*>(GetWindowLongPtrW(h, GWLP_USERDATA));
-        if (msg == WM_RENDERFORMAT && self && wp == CF_UNICODETEXT) {
-            self->render();
+        if (msg == WM_RENDERFORMAT && self && UINT(wp) == (self->late_ ? self->late_ : UINT(CF_UNICODETEXT))) {
+            self->render(true);
             return 0;
         }
         if (msg == WM_RENDERALLFORMATS && self) {
             if (OpenClipboard(h)) {
-                if (GetClipboardOwner() == h) self->render();
+                if (GetClipboardOwner() == h) self->render(false);
                 CloseClipboard();
             }
             return 0;
@@ -2782,12 +2791,34 @@ private:
         return DefWindowProcW(h, msg, wp, lp);
     }
 
-    void render() {
+    static HGLOBAL global(const void* p, size_t n) {
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n);
+        if (!g) return nullptr;
+        if (void* d = GlobalLock(g)) {
+            std::memcpy(d, p, n);
+            GlobalUnlock(g);
+            return g;
+        }
+        GlobalFree(g);
+        return nullptr;
+    }
+
+    void render(bool asked) {
         ++started_;
+        if (asked && onRender_) onRender_();
         Sleep(delayMs_);
         if (gate_ && gate_->try_lock()) {
             gate_->unlock();
             ++gateFree_;
+        }
+        if (late_) {
+            const std::vector<uint8_t> b = lateBytes();
+            if (renderLate_ && late_ != CF_OWNERDISPLAY) {
+                HGLOBAL g = global(b.data(), b.size());
+                if (g && !SetClipboardData(late_, g)) GlobalFree(g);
+            }
+            ++renders_;
+            return;
         }
         const std::wstring w = jlh::fsw::widen(text_);
         HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
@@ -2817,9 +2848,19 @@ private:
                 if (OpenClipboard(h)) {
                     // No data: the owner renders it when asked.
                     const bool emptied = EmptyClipboard() != FALSE;
-                    SetClipboardData(CF_UNICODETEXT, nullptr);
+                    bool set = true;
+                    if (late_) {
+                        const std::wstring w = jlh::fsw::widen(text_);
+                        HGLOBAL g = global(w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+                        set = g && SetClipboardData(CF_UNICODETEXT, g);
+                        if (g && !set) GlobalFree(g);
+                        SetClipboardData(late_, nullptr);
+                    } else {
+                        SetClipboardData(CF_UNICODETEXT, nullptr);
+                    }
                     CloseClipboard();
-                    copied = emptied && GetClipboardOwner() == h && IsClipboardFormatAvailable(CF_UNICODETEXT);
+                    copied = emptied && set && GetClipboardOwner() == h &&
+                             IsClipboardFormatAvailable(late_ ? late_ : UINT(CF_UNICODETEXT));
                 } else {
                     Sleep(20);
                 }
@@ -2840,6 +2881,9 @@ private:
     std::string text_;
     DWORD delayMs_;
     std::mutex* gate_;
+    UINT late_;
+    bool renderLate_;
+    std::function<void()> onRender_;
     std::thread thread_;
     std::mutex m_;
     std::condition_variable cv_;
@@ -2914,7 +2958,8 @@ void testClipboardLateRender() {
     fw::clip::landText("jl r5 landed", tw, may, land, 3, [&] {
         if (gaps++ == 0) fw::clip::writeText("jl r5 copy in the gap");
     });
-    CHECK(gaps == 2 && mays == 1 && commits == 1 && tw.ok && tw.wrote && !tw.stale && !tw.withheld);
+    // may() before the backup and again after it (review of #106 r8, item 2).
+    CHECK(gaps == 2 && mays == 2 && commits == 1 && tw.ok && tw.wrote && !tw.stale && !tw.withheld);
     CHECK(tw.before == std::optional<std::string>("jl r5 copy in the gap"));
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r5 landed"));
     // A copy in every gap: after `tries` the newer copy stays, stale.
@@ -2995,7 +3040,8 @@ void testClipboardLanding() {
     // Both yes: written.
     CHECK(fw::clip::writeText("jl r6 before"));
     fw::clip::landText("jl r6 one", tw, may, land);
-    CHECK(tw.ok && tw.wrote && !tw.withheld && tw.restored == 0 && mays == 1 && lands == 1);
+    // may() before the backup and again after it (review of #106 r8, item 2).
+    CHECK(tw.ok && tw.wrote && !tw.withheld && tw.restored == 0 && mays == 2 && lands == 1);
     CHECK(tw.seq == GetClipboardSequenceNumber() && fw::clip::readText() == std::optional<std::string>("jl r6 one"));
     // may() no: nothing touched, land() not asked.
     mays = lands = 0;
@@ -3011,7 +3057,7 @@ void testClipboardLanding() {
     mayAnswer = true;
     landAnswer = false;
     fw::clip::landText("jl r6 three", tw, may, land);
-    CHECK(tw.withheld && !tw.ok && !tw.wrote && mays == 1 && lands == 1);
+    CHECK(tw.withheld && !tw.ok && !tw.wrote && mays == 2 && lands == 1);
     CHECK(tw.restored != 0 && tw.restored != seq && tw.restored == GetClipboardSequenceNumber());
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 one"));
     // No text before (files): r6 left it empty; r7 (item 1) puts the
@@ -3038,7 +3084,7 @@ void testClipboardLanding() {
     // both yes, written.
     fw::clip::Landing fl;
     fl.may = may;
-    fl.land = land;
+    fl.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
     const std::vector<std::wstring> files{std::wstring(self)};
     CHECK(fw::clip::writeText("jl r6 under files"));
     seq = GetClipboardSequenceNumber();
@@ -3053,12 +3099,12 @@ void testClipboardLanding() {
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 under files"));
     mayAnswer = true;
     landAnswer = false;
-    CHECK(!fw::clip::writeFiles(files, &fseq, fl, &held) && held.withheld && fseq == 0 && mays == 2 && lands == 1);
+    CHECK(!fw::clip::writeFiles(files, &fseq, fl, &held) && held.withheld && fseq == 0 && mays == 3 && lands == 1);
     CHECK(held.restored != 0 && held.restored != seq && held.restored == GetClipboardSequenceNumber() &&
           held.lost == 0);
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 under files") && !fw::clip::hasFiles());
     landAnswer = true;
-    CHECK(fw::clip::writeFiles(files, &fseq, fl, &held) && !held.withheld && held.restored == 0 && mays == 3 &&
+    CHECK(fw::clip::writeFiles(files, &fseq, fl, &held) && !held.withheld && held.restored == 0 && mays == 5 &&
           lands == 2);
     CHECK(fseq != 0 && fseq == GetClipboardSequenceNumber() && fw::clip::readFiles() == files);
     CHECK(onOwner);
@@ -3121,7 +3167,7 @@ void testClipboardConcurrentReadWrite() {
     CHECK(renderBegun && late && late->renders() == 1 && late->rendersGateFree() == 1);
     CHECK(readBack == std::optional<std::string>("jl r6 late"));
     // The render moved the number: the write read again, once.
-    CHECK(gaps == 2 && mays == 1 && lands == 1 && afterRead);
+    CHECK(gaps == 2 && mays == 2 && lands == 1 && afterRead);  // may(): before and after the backup (r8)
     CHECK(tw.ok && tw.wrote && !tw.stale && !tw.withheld && tw.before == std::optional<std::string>("jl r6 late"));
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 write"));
     CHECK(heldMax < kRenderMs / 2.0 && total >= kRenderMs * 0.9);
@@ -3303,6 +3349,31 @@ bool copyRich(UINT own, const std::vector<uint8_t>& ownBytes) {
     return ok;
 }
 
+// What the clipboard holds now: its formats in order, and the data of
+// those the r7 and r8 tests copy (and `extra`, if given).
+struct ClipPicture {
+    std::vector<UINT> formats;
+    std::map<UINT, std::vector<uint8_t>> data;
+};
+ClipPicture clipPicture(UINT extra = 0) {
+    const UINT own = RegisterClipboardFormatW(L"JerisLinkTestRich");
+    const UINT effect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    ClipPicture p;
+    p.formats = clipFormatsNow();
+    for (UINT f : {UINT(CF_UNICODETEXT), UINT(CF_TEXT), UINT(CF_LOCALE), own, UINT(CF_BITMAP), UINT(CF_DIB),
+                   UINT(CF_ENHMETAFILE), UINT(CF_HDROP), effect})
+        p.data[f] = clipDataNow(f);
+    if (extra) p.data[extra] = clipDataNow(extra);
+    return p;
+}
+// Every format `before` held is in `after`, with the same data.
+bool clipKeeps(const ClipPicture& before, const ClipPicture& after) {
+    bool all = !before.formats.empty();
+    for (UINT f : before.formats)
+        all = all && std::find(after.formats.begin(), after.formats.end(), f) != after.formats.end();
+    return all && before.data == after.data;
+}
+
 // Review of #106 r7 (item 1): a write its last check (land()) holds back
 // after EmptyClipboard puts back all the clipboard held, every format, for
 // text (replaceTextIfUnchanged) and files (writeFiles) alike: a program's
@@ -3325,30 +3396,15 @@ void testClipboardHeldBackKeepsAll() {
     };
     fw::clip::Landing no;
     no.may = may;
-    no.land = land;
+    no.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
     wchar_t self[MAX_PATH + 1] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     const std::vector<std::wstring> mine{std::wstring(self)};
     const std::vector<std::wstring> theirs{std::wstring(self) + L".r7-paste"};
     // Every format there before is there again, with the same data.
-    struct Picture {
-        std::vector<UINT> formats;
-        std::map<UINT, std::vector<uint8_t>> data;
-    };
-    auto picture = [&] {
-        Picture p;
-        p.formats = clipFormatsNow();
-        for (UINT f : {UINT(CF_UNICODETEXT), UINT(CF_TEXT), UINT(CF_LOCALE), own, UINT(CF_BITMAP), UINT(CF_DIB),
-                       UINT(CF_ENHMETAFILE), UINT(CF_HDROP), effect})
-            p.data[f] = clipDataNow(f);
-        return p;
-    };
-    auto keeps = [&](const Picture& before, const Picture& after) {
-        bool all = !before.formats.empty();
-        for (UINT f : before.formats)
-            all = all && std::find(after.formats.begin(), after.formats.end(), f) != after.formats.end();
-        return all && before.data == after.data;
-    };
+    using Picture = ClipPicture;
+    auto picture = [] { return clipPicture(); };
+    const auto keeps = clipKeeps;
     int cases = 0, kept = 0;
     size_t formats = 0;
     // Text over a rich copy.
@@ -3393,7 +3449,7 @@ void testClipboardHeldBackKeepsAll() {
     ++cases;
     CHECK(tw.withheld && tw.restored != 0 && tw.lost == 0 && !tw.before && fw::clip::readFiles() == mine);
     if (keeps(files, picture())) ++kept;
-    CHECK(cases == 4 && kept == 4 && mays == 4 && lands == 4);
+    CHECK(cases == 4 && kept == 4 && mays == 8 && lands == 4);  // may(): before and after the backup (r8)
     std::printf("  r7: held back after the empty, all put back: %d of %d writes (text and files), a rich copy of "
                 "%zu formats, files with their drop effect\n",
                 kept, cases, formats);
@@ -3405,9 +3461,11 @@ void testClipboardHeldBackKeepsAll() {
 // host's own (clip::viewerLanding, as serveFiles makes them; the desktop
 // gate is left out): its file connection is asked before EmptyClipboard,
 // found void, and nothing of the paste lands, nothing is emptied. Then a
-// takeover between that check and the files being set: under the fence the
-// connection is asked again, the files are held back, and what the
-// clipboard held goes back. The takeovers do not wait on the clipboard.
+// takeover between the last check before EmptyClipboard (review of #106
+// r8, item 2: the second, after the backup) and the files being set: under
+// the fence the connection is asked again, the files are held back, and
+// what the clipboard held goes back. The takeovers do not wait on the
+// clipboard.
 void testFilePasteTakeoverWhileQueued() {
     namespace au = jlh::auth;
     using Clock = std::chrono::steady_clock;
@@ -3477,7 +3535,7 @@ void testFilePasteTakeoverWhileQueued() {
     CHECK(GetClipboardOwner() == late.hwnd());
     late.stop();
 
-    // 2. The takeover between may() and the files being set.
+    // 2. The takeover between the last may() and the files being set.
     const auto fileB = b.admit("100.64.0.2", au::Channel::File, std::nullopt, std::nullopt, s2, false, pol, {});
     CHECK(fileB.refused == au::SessionBroker::Refusal::None && b.live(fileB.token));
     const std::vector<std::wstring> before{std::wstring(self)};
@@ -3490,9 +3548,10 @@ void testFilePasteTakeoverWhileQueued() {
     const fw::clip::Landing between = fw::clip::viewerLanding(
         fence, [&] { return b.live(fileB.token); },
         [&] {
-            ++desks;
-            // On the clipboard's thread, the clipboard open: a third
-            // viewer takes over right after the check of the connection.
+            // On the clipboard's thread, the clipboard open, at the check
+            // after the backup (r8, item 2): a third viewer takes over
+            // right after the check of the connection.
+            if (++desks < 2) return true;
             const auto t1 = Clock::now();
             nc = b.admit("100.64.0.3", au::Channel::Control, k3, s3, std::nullopt, false, pol, {});
             lateTakeoverMs = ms(Clock::now() - t1);
@@ -3506,7 +3565,7 @@ void testFilePasteTakeoverWhileQueued() {
         &voidedB);
     wrote = fw::clip::writeFiles({std::wstring(self) + L".r7-viewer-b"}, &seq, between, &held);
     CHECK(nc && nc->refused == au::SessionBroker::Refusal::None && fence.voids() == 2 && !b.live(fileB.token));
-    CHECK(voidedB && desks == 1 && commits == 0);
+    CHECK(voidedB && desks == 2 && commits == 0);
     CHECK(!wrote && seq == 0 && held.withheld && held.restored != 0 && held.restored != seqBefore &&
           held.lost == 0);
     CHECK(held.restored == GetClipboardSequenceNumber() && fw::clip::readFiles() == before);
@@ -3520,6 +3579,439 @@ void testFilePasteTakeoverWhileQueued() {
     b.end(nb.token);
     b.end(fileB.token);
     if (nc) b.end(nc->token);
+}
+
+// A copy from this thread with no window: text, then `extra` with `h`.
+bool copyTextWith(const std::wstring& t, UINT extra, HANDLE h) {
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return false;
+    bool ok = EmptyClipboard() != FALSE;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+    if (g) {
+        if (void* p = GlobalLock(g)) {
+            std::memcpy(p, t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(g);
+        }
+    }
+    ok = ok && g && SetClipboardData(CF_UNICODETEXT, g);
+    ok = ok && SetClipboardData(extra, h);
+    CloseClipboard();
+    return ok;
+}
+
+// `p` with `format` taken out (what a put-back that lost it leaves).
+ClipPicture withoutFormat(ClipPicture p, UINT format) {
+    p.formats.erase(std::remove(p.formats.begin(), p.formats.end(), format), p.formats.end());
+    if (p.data.count(format)) p.data[format].clear();
+    return p;
+}
+
+// Review of #106 r8 (item 1): a write that could be held back (its
+// Landing's land() set) starts only with a whole backup of what the
+// clipboard holds. A format the backup cannot copy refuses the write
+// before EmptyClipboard, land() never asked: the clipboard is left as it
+// was (its owner, formats and data), for text and files alike. The
+// formats: the private range, the GDI object range, owner display, a late
+// format its program renders with no data, and more than kBackupMaxBytes.
+// A format SetClipboardData will not take back when the backup is put back
+// is counted (`lost`), the others all back.
+void testClipboardRefusesPartialBackup() {
+    int mays = 0, lands = 0;
+    auto may = [&] {
+        ++mays;
+        return true;
+    };
+    auto land = [&](const std::function<void()>& set) {
+        ++lands;
+        set();
+        return true;
+    };
+    fw::clip::Landing yes;
+    yes.may = may;
+    yes.land = [&](const std::function<void()>& set) { return fw::clip::asLanded(land(set)); };
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> files{std::wstring(self) + L".r8-refused"};
+    const UINT lateFmt = RegisterClipboardFormatW(L"JerisLinkTestLate");
+    const UINT bigFmt = RegisterClipboardFormatW(L"JerisLinkTestBig");
+    int cases = 0, refused = 0;
+    // What the clipboard holds now is refused, text then files; `holder`
+    // still owns it after.
+    auto refuses = [&](const char* name, UINT expect, HWND holder) {
+        ++cases;
+        const ClipPicture before = clipPicture();
+        const DWORD seqBefore = GetClipboardSequenceNumber();
+        mays = lands = 0;
+        fw::clip::TextWrite tw;
+        fw::clip::landText("jl r8 refused", tw, may, land);
+        const ClipPicture afterText = clipPicture();
+        bool ok = tw.refused && tw.uncopied == expect && !tw.ok && !tw.wrote && !tw.withheld && !tw.changed &&
+                  tw.restored == 0 && mays == 1 && lands == 0;
+        ok = ok && clipKeeps(before, afterText) && before.formats == afterText.formats &&
+             GetClipboardOwner() == holder;
+        fw::clip::HeldBack held;
+        DWORD fseq = 1;
+        const bool wrote = fw::clip::writeFiles(files, &fseq, yes, &held);
+        const ClipPicture afterFiles = clipPicture();
+        ok = ok && !wrote && fseq == 0 && held.refused && held.uncopied == expect && !held.withheld &&
+             !held.changed && !held.wrote && held.restored == 0 && mays == 2 && lands == 0;
+        ok = ok && clipKeeps(before, afterFiles) && before.formats == afterFiles.formats &&
+             GetClipboardOwner() == holder && !fw::clip::hasFiles();
+        CHECK(ok);
+        if (ok) ++refused;
+        std::printf("  r8: %s (format 0x%x): text and files refused, clipboard untouched (%zu formats, owner "
+                    "kept; number %lu -> %lu)\n",
+                    name, expect, before.formats.size(), (unsigned long)seqBefore,
+                    (unsigned long)GetClipboardSequenceNumber());
+    };
+    // The private range: handles only their owner reads.
+    HGLOBAL priv = GlobalAlloc(GMEM_MOVEABLE, 16);
+    CHECK(priv && copyTextWith(L"jl r8 private", CF_PRIVATEFIRST, priv));
+    refuses("private format", CF_PRIVATEFIRST, nullptr);
+    CHECK(fw::clip::writeText("jl r8 cleared"));
+    if (priv) GlobalFree(priv);  // Windows frees no private-range data
+    // The GDI object range: a GDI object, or (as SetClipboardData's
+    // documentation has it) global memory, whichever it takes. Left to the
+    // clipboard: at most 16 bytes or one brush, for the test's run.
+    HBRUSH brush = CreateSolidBrush(RGB(1, 2, 3));
+    bool gdiSet = brush && copyTextWith(L"jl r8 gdi object", CF_GDIOBJFIRST, brush);
+    if (!gdiSet) {
+        if (brush) DeleteObject(brush);
+        HGLOBAL gdiMem = GlobalAlloc(GMEM_MOVEABLE, 16);
+        gdiSet = gdiMem && copyTextWith(L"jl r8 gdi object", CF_GDIOBJFIRST, gdiMem);
+    }
+    CHECK(gdiSet);
+    refuses("GDI object format", CF_GDIOBJFIRST, nullptr);
+    // Owner display: its owner draws it.
+    {
+        LateRenderer od("jl r8 owner display", 0, nullptr, CF_OWNERDISPLAY, false);
+        CHECK(od.start());
+        refuses("owner display", CF_OWNERDISPLAY, od.hwnd());
+        CHECK(od.renderStarted() == 0);
+        od.stop();
+    }
+    // A late format its program renders with no data.
+    {
+        LateRenderer none("jl r8 rendered empty", 0, nullptr, lateFmt, false);
+        CHECK(none.start());
+        refuses("late format rendered with no data", lateFmt, none.hwnd());
+        CHECK(none.renderStarted() == 2 && none.renders() == 2);  // once for each write
+        none.stop();
+    }
+    // More than the backup's limit.
+    HGLOBAL big = GlobalAlloc(GMEM_MOVEABLE, fw::clip::kBackupMaxBytes + 1);
+    CHECK(big && copyTextWith(L"jl r8 big", bigFmt, big));
+    refuses("over the backup's limit", bigFmt, nullptr);
+    CHECK(fw::clip::writeText("jl r8 cleared"));  // frees it
+    CHECK(cases == 5 && refused == 5);
+
+    // The put-back: SetClipboardData refuses one format. Counted; the
+    // others all back. Text, then files.
+    const UINT own = RegisterClipboardFormatW(L"JerisLinkTestRich");
+    const std::vector<uint8_t> ownBytes{'j', 'l', 0, 8, 0xFE, 'r', '8'};
+    fw::clip::Landing no;
+    no.may = may;
+    no.land = [&](const std::function<void()>&) {
+        ++lands;
+        return fw::clip::Landed::withheld;
+    };
+    CHECK(copyRich(own, ownBytes));
+    ClipPicture rich = clipPicture();
+    fw::clip::failRestoreForTest(own);
+    fw::clip::TextWrite tw;
+    fw::clip::landText("jl r8 one lost", tw, no.may, no.land);
+    ClipPicture after = clipPicture();
+    CHECK(tw.withheld && tw.restored != 0 && tw.restored == GetClipboardSequenceNumber() && tw.lost == 1 &&
+          tw.formats == rich.formats.size());
+    const bool textLostOne = std::find(after.formats.begin(), after.formats.end(), own) == after.formats.end() &&
+                             clipKeeps(withoutFormat(rich, own), after);
+    CHECK(textLostOne && fw::clip::readText() == std::optional<std::string>("jl r7 rich text"));
+    CHECK(copyRich(own, ownBytes));
+    rich = clipPicture();
+    fw::clip::HeldBack held;
+    DWORD fseq = 1;
+    CHECK(!fw::clip::writeFiles(files, &fseq, no, &held) && fseq == 0);
+    fw::clip::failRestoreForTest(0);
+    after = clipPicture();
+    CHECK(held.withheld && held.restored != 0 && held.lost == 1 && held.formats == rich.formats.size());
+    const bool filesLostOne = std::find(after.formats.begin(), after.formats.end(), own) == after.formats.end() &&
+                              clipKeeps(withoutFormat(rich, own), after) && !fw::clip::hasFiles();
+    CHECK(filesLostOne);
+    std::printf("  r8: backup not whole: %d of %d refused before EmptyClipboard; put-back refused for 1 of %zu "
+                "formats: lost=%zu (text), lost=%zu (files) recorded, the others back: %d/%d\n",
+                refused, cases, rich.formats.size(), tw.lost, held.lost, textLostOne ? 1 : 0,
+                filesLostOne ? 1 : 0);
+}
+
+// Review of #106 r8 (item 2): the backup reads every format and may wait
+// on a program that renders one late; a takeover or a lock meanwhile is
+// seen by the checks made again after it, before EmptyClipboard: nothing
+// of the old viewer's lands and nothing is emptied (the program still owns
+// the clipboard, with its text and its late format as it rendered it).
+// Text with the checks as serveClipboard makes them, files with
+// clip::viewerLanding as serveFiles makes them; the desktop gate is a
+// stand-in that says no once "locked". r7 checked only before the backup,
+// so such a write emptied the clipboard, then put it back.
+void testClipboardRecheckAfterBackup() {
+    namespace au = jlh::auth;
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    au::SessionBroker b(
+        [](const au::Key&) -> std::shared_ptr<const au::UdpTags> { return std::make_shared<NoUdpTags>(); }, {});
+    au::VoidFence fence;
+    b.onVoid([&] { fence.voided(); });
+    au::Key k1, k2, k3;
+    k1.fill(1);
+    k2.fill(2);
+    k3.fill(3);
+    au::SessionId s1, s2, s3;
+    s1.fill(1);
+    s2.fill(2);
+    s3.fill(3);
+    const auto pol = b.policyGeneration();
+    const auto a = b.admit("100.64.0.1", au::Channel::Control, k1, s1, std::nullopt, false, pol, {});
+    const auto clipA = b.admit("100.64.0.1", au::Channel::Clipboard, std::nullopt, std::nullopt, s1, false, pol, {});
+    CHECK(a.refused == au::SessionBroker::Refusal::None && clipA.refused == au::SessionBroker::Refusal::None);
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const UINT lateFmt = RegisterClipboardFormatW(L"JerisLinkTestLate");
+    const std::vector<uint8_t> lb = LateRenderer::lateBytes();
+    constexpr DWORD kRenderMs = 300;
+    std::atomic<bool> locked{false};
+    struct Case {
+        bool voided = false;
+        int mays = 0, desks = 0, lands = 0, renders = 0;
+        bool heldBack = false;   // withheld, nothing written, nothing put back
+        bool untouched = false;  // the program's: owner, text, late format as rendered
+    };
+    auto untouched = [&](const LateRenderer& late, const char* copied) {
+        const std::vector<uint8_t> d = clipDataNow(lateFmt);
+        return GetClipboardOwner() == late.hwnd() && fw::clip::readText() == std::optional<std::string>(copied) &&
+               d.size() >= lb.size() && std::equal(lb.begin(), lb.end(), d.begin()) && !fw::clip::hasFiles();
+    };
+    auto textCase = [&](uint64_t token, const char* copied, const std::function<void()>& during) {
+        Case c;
+        locked = false;
+        LateRenderer late(copied, kRenderMs, nullptr, lateFmt, true, during);
+        CHECK(late.start());
+        const auto live = [&] { return b.live(token); };
+        CHECK(live());  // as the frame came in
+        fw::clip::TextWrite tw;
+        fw::clip::landText(
+            "jl r8 old viewer", tw,
+            [&] {
+                ++c.mays;
+                if (!live()) {
+                    c.voided = true;
+                    return false;
+                }
+                ++c.desks;
+                return !locked.load();
+            },
+            [&](const std::function<void()>& set) {
+                ++c.lands;
+                bool ran = false;
+                if (!fence.whileLive(live, [&] {
+                        set();
+                        ran = true;
+                    }))
+                    c.voided = true;
+                return ran;
+            });
+        c.heldBack = tw.withheld && !tw.ok && !tw.wrote && tw.restored == 0 && !tw.refused && !tw.changed;
+        c.untouched = untouched(late, copied);
+        c.renders = late.renders();
+        late.stop();
+        return c;
+    };
+    auto filesCase = [&](uint64_t token, const char* copied, const std::function<void()>& during) {
+        Case c;
+        locked = false;
+        LateRenderer late(copied, kRenderMs, nullptr, lateFmt, true, during);
+        CHECK(late.start());
+        CHECK(b.live(token));  // as the paste's upload finished
+        const fw::clip::Landing l = fw::clip::viewerLanding(
+            fence, [&b, token] { return b.live(token); },
+            [&] {
+                ++c.desks;
+                return !locked.load();
+            },
+            [&](const std::function<void()>& set) {
+                ++c.lands;
+                set();
+                return true;
+            },
+            &c.voided);
+        fw::clip::HeldBack held;
+        DWORD seq = 1;
+        const bool wrote = fw::clip::writeFiles({std::wstring(self) + L".r8-old-viewer"}, &seq, l, &held);
+        c.heldBack = !wrote && seq == 0 && held.withheld && !held.wrote && held.restored == 0 && !held.refused &&
+                     !held.changed;
+        c.untouched = untouched(late, copied);
+        c.renders = late.renders();
+        late.stop();
+        return c;
+    };
+    int passed = 0;
+    // 1. Text, a takeover during the backup.
+    std::optional<au::SessionBroker::Admitted> nb, nc;
+    double takeoverText = -1.0, takeoverFiles = -1.0;
+    Case c = textCase(clipA.token, "jl r8 renderer text takeover", [&] {
+        const auto t0 = Clock::now();
+        nb = b.admit("100.64.0.2", au::Channel::Control, k2, s2, std::nullopt, false, pol, {});
+        takeoverText = ms(Clock::now() - t0);
+    });
+    bool ok = nb && nb->refused == au::SessionBroker::Refusal::None && !b.live(clipA.token) && fence.voids() == 1;
+    ok = ok && c.voided && c.mays == 2 && c.desks == 1 && c.lands == 0 && c.renders == 1 && c.heldBack &&
+         c.untouched && takeoverText < kRenderMs / 2.0;
+    CHECK(ok);
+    if (ok) ++passed;
+    // 2. Text, a lock during the backup.
+    const auto clipB = b.admit("100.64.0.2", au::Channel::Clipboard, std::nullopt, std::nullopt, s2, false, pol, {});
+    CHECK(clipB.refused == au::SessionBroker::Refusal::None);
+    c = textCase(clipB.token, "jl r8 renderer text lock", [&] { locked = true; });
+    ok = !c.voided && c.mays == 2 && c.desks == 2 && c.lands == 0 && c.renders == 1 && c.heldBack && c.untouched &&
+         b.live(clipB.token);
+    CHECK(ok);
+    if (ok) ++passed;
+    // 3. Files, a lock during the backup.
+    const auto fileB = b.admit("100.64.0.2", au::Channel::File, std::nullopt, std::nullopt, s2, false, pol, {});
+    CHECK(fileB.refused == au::SessionBroker::Refusal::None);
+    c = filesCase(fileB.token, "jl r8 renderer files lock", [&] { locked = true; });
+    ok = !c.voided && c.desks == 2 && c.lands == 0 && c.renders == 1 && c.heldBack && c.untouched &&
+         b.live(fileB.token);
+    CHECK(ok);
+    if (ok) ++passed;
+    // 4. Files, a takeover during the backup.
+    c = filesCase(fileB.token, "jl r8 renderer files takeover", [&] {
+        const auto t0 = Clock::now();
+        nc = b.admit("100.64.0.3", au::Channel::Control, k3, s3, std::nullopt, false, pol, {});
+        takeoverFiles = ms(Clock::now() - t0);
+    });
+    ok = nc && nc->refused == au::SessionBroker::Refusal::None && !b.live(fileB.token) && fence.voids() == 2;
+    ok = ok && c.voided && c.desks == 1 && c.lands == 0 && c.renders == 1 && c.heldBack && c.untouched &&
+         takeoverFiles < kRenderMs / 2.0;
+    CHECK(ok);
+    if (ok) ++passed;
+    std::printf("  r8: takeover or lock while the backup waited on a %lu ms late render: held back at the check "
+                "after it, nothing emptied (the program's text and late format kept, it still the owner): %d of 4 "
+                "(text and files; takeovers took %.1f and %.1f ms)\n",
+                (unsigned long)kRenderMs, passed, takeoverText, takeoverFiles);
+    b.flushClosesForTest();
+    b.end(a.token);
+    b.end(clipA.token);
+    b.end(clipB.token);
+    b.end(fileB.token);
+    if (nb) b.end(nb->token);
+    if (nc) b.end(nc->token);
+}
+
+// Review of #106 r8 (item 3): land() sets the write, then finds the
+// desktop changed (desktopgate::Commit::changed, as landedOf maps it for
+// the host). In that same open, before CloseClipboard, the write is taken
+// back: the clipboard emptied again and all it held put back, every
+// format, for text (replaceTextIfUnchanged) and files (writeFiles, through
+// clip::viewerLanding as serveFiles builds it): over a rich copy, files
+// over files, text over files. No program can see the write: the clipboard
+// is never closed with it on. r7 took text back as text only and files by
+// emptying, each in a second open after the write was out.
+void testClipboardChangedTakesBack() {
+    const HWND owner = fw::clip::ownerWindow();
+    enum class GateAnswer { committed, withheld, changed };  // desktopgate::Commit's names
+    CHECK(fw::clip::landedOf(GateAnswer::committed) == fw::clip::Landed::landed);
+    CHECK(fw::clip::landedOf(GateAnswer::withheld) == fw::clip::Landed::withheld);
+    CHECK(fw::clip::landedOf(GateAnswer::changed) == fw::clip::Landed::changed);
+    const UINT own = RegisterClipboardFormatW(L"JerisLinkTestRich");
+    const std::vector<uint8_t> ownBytes{'j', 'l', 0, 8, 0xFE, 'c', 'h', 'g'};
+    int mays = 0, lands = 0;
+    auto may = [&] {
+        ++mays;
+        return true;
+    };
+    auto changed = [&](const std::function<void()>& set) {
+        ++lands;
+        set();
+        return fw::clip::landedOf(GateAnswer::changed);
+    };
+    jlh::auth::VoidFence fence;
+    const fw::clip::Landing filesChanged = fw::clip::viewerLanding(
+        fence, [] { return true; },
+        [&] {
+            ++mays;
+            return true;
+        },
+        changed);
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> mine{std::wstring(self)};
+    const std::vector<std::wstring> theirs{std::wstring(self) + L".r8-changed"};
+    int cases = 0, kept = 0;
+    // 1. Text over a rich copy.
+    CHECK(copyRich(own, ownBytes));
+    ClipPicture rich = clipPicture();
+    const size_t formats = rich.formats.size();
+    DWORD seq = GetClipboardSequenceNumber();
+    fw::clip::TextWrite tw;
+    fw::clip::landText("jl r8 changed", tw, may, changed);
+    ++cases;
+    CHECK(tw.changed && tw.wrote && !tw.ok && !tw.withheld && tw.seq == 0 && tw.restored != 0 && tw.restored != seq);
+    CHECK(tw.restored == GetClipboardSequenceNumber() && tw.lost == 0 && tw.formats == formats &&
+          GetClipboardOwner() == owner);
+    if (clipKeeps(rich, clipPicture())) ++kept;
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r7 rich text"));
+    // 2. Files over a rich copy.
+    CHECK(copyRich(own, ownBytes));
+    rich = clipPicture();
+    seq = GetClipboardSequenceNumber();
+    fw::clip::HeldBack held;
+    DWORD fseq = 1;
+    CHECK(!fw::clip::writeFiles(theirs, &fseq, filesChanged, &held));
+    ++cases;
+    CHECK(held.changed && held.wrote && !held.withheld && fseq == 0 && held.restored != 0 && held.restored != seq);
+    CHECK(held.restored == GetClipboardSequenceNumber() && held.lost == 0 && held.formats == rich.formats.size() &&
+          !fw::clip::hasFiles());
+    if (clipKeeps(rich, clipPicture())) ++kept;
+    // 3. Files over files.
+    CHECK(fw::clip::writeFiles(mine));
+    const ClipPicture files = clipPicture();
+    CHECK(!fw::clip::writeFiles(theirs, &fseq, filesChanged, &held));
+    ++cases;
+    CHECK(held.changed && held.wrote && held.restored != 0 && held.lost == 0 && fw::clip::readFiles() == mine);
+    if (clipKeeps(files, clipPicture())) ++kept;
+    // 4. Text over files.
+    fw::clip::landText("jl r8 changed over files", tw, may, changed);
+    ++cases;
+    CHECK(tw.changed && tw.wrote && tw.restored != 0 && tw.lost == 0 && !tw.before &&
+          fw::clip::readFiles() == mine && !fw::clip::readText());
+    if (clipKeeps(files, clipPicture())) ++kept;
+    // 5. The text already there: nothing written, nothing to take back.
+    CHECK(fw::clip::writeText("jl r8 same"));
+    seq = GetClipboardSequenceNumber();
+    fw::clip::landText("jl r8 same", tw, may, changed);
+    const bool sameUntouched = tw.changed && !tw.wrote && !tw.ok && tw.restored == 0 &&
+                               GetClipboardSequenceNumber() == seq &&
+                               fw::clip::readText() == std::optional<std::string>("jl r8 same");
+    CHECK(sameUntouched);
+    // 6. On the way back SetClipboardData refuses one format: counted.
+    CHECK(copyRich(own, ownBytes));
+    rich = clipPicture();
+    fw::clip::failRestoreForTest(own);
+    fw::clip::landText("jl r8 changed, one lost", tw, may, changed);
+    fw::clip::failRestoreForTest(0);
+    const ClipPicture partial = clipPicture();
+    const bool lostOne = tw.changed && tw.restored != 0 && tw.lost == 1 && tw.formats == rich.formats.size() &&
+                         clipKeeps(withoutFormat(rich, own), partial) &&
+                         std::find(partial.formats.begin(), partial.formats.end(), own) == partial.formats.end();
+    CHECK(lostOne && fw::clip::readText() == std::optional<std::string>("jl r7 rich text"));
+    CHECK(cases == 4 && kept == 4 && lands == 6 && mays == 10);
+    std::printf("  r8: desktop changed once the write was set: taken back in the same open, all put back: %d of %d "
+                "(text and files, a rich copy of %zu formats, files); text already there: untouched %d; one format "
+                "refused on the way back: lost=%zu recorded\n",
+                kept, cases, formats, sameUntouched ? 1 : 0, tw.lost);
 }
 
 // --clipboard: the real clipboard of this session.
@@ -3701,6 +4193,9 @@ int runClipboard() {
     testClipboardTakeoverDuringRender();
     testClipboardHeldBackKeepsAll();
     testFilePasteTakeoverWhileQueued();
+    testClipboardRefusesPartialBackup();
+    testClipboardRecheckAfterBackup();
+    testClipboardChangedTakesBack();
     // Files the same way.
     CHECK(fw::clip::writeFiles(paths, &seq) && seq != 0);
     CHECK(fw::clip::undoWrite(seq, nullptr) == fw::clip::Undo::done && !fw::clip::hasFiles());
