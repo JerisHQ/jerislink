@@ -88,10 +88,14 @@ struct TextWrite {
     // Review of #106 r6: a check of the Landing said no; the text did not
     // land (not ok, not wrote).
     bool withheld = false;
-    // When that was land(), after EmptyClipboard: `before` went back in
-    // the same open (none: it stays empty), and this is the sequence
-    // number that left. 0: the clipboard was not touched.
+    // When that was land(), after EmptyClipboard: what the clipboard held
+    // went back in the same open, every format of it (review of #106 r7,
+    // item 1), and this is the sequence number that left. 0: the clipboard
+    // was not touched.
     DWORD restored = 0;
+    // Formats of it that could not be copied, so did not go back (owner
+    // display, private and GDI object ranges, data that could not be had).
+    size_t lost = 0;
 };
 TextWrite replaceText(const std::string& utf8);
 // Review of #106 r5 (item 2): replaceText in two steps, so the wait for a
@@ -127,9 +131,10 @@ struct Landing {
     // Around the text being set (SetClipboardData with the data in hand,
     // which waits on nothing) and its number read: runs set() under its
     // checks, or not at all. True when set() ran. When it did not, after
-    // the clipboard was emptied, `before` goes back in that same open
-    // (`withheld`, `restored`). Also asked, around nothing, when the
-    // clipboard holds the text already.
+    // the clipboard was emptied, what it held goes back in that same open,
+    // every format (`withheld`, `restored`; review of #106 r7, item 1: it
+    // is copied right before EmptyClipboard, only when land is set). Also
+    // asked, around nothing, when the clipboard holds the text already.
     std::function<bool(const std::function<void()>& set)> land;
 };
 TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before);
@@ -169,11 +174,45 @@ bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut = nullptr)
 // (Landing) made at the write, on the clipboard's thread with the
 // clipboard open: may() before EmptyClipboard (no: nothing touched),
 // land() around the files being set. No lock of the caller's is held
-// while the write waits its turn or the old owner. land() saying no after
-// the empty leaves the clipboard empty, as the undo of a paste does.
-// `withheld` (if given): true when either said no (false returned).
+// while the write waits its turn or the old owner. Review of #106 r7
+// (item 1): land() saying no after the empty puts back what the clipboard
+// held, every format, in the same open (as replaceTextIfUnchanged).
+struct HeldBack {
+    bool withheld = false;  // may() or land() said no (false returned)
+    DWORD restored = 0;     // land(): put back; the number that left (0: not touched)
+    size_t lost = 0;        // formats that could not be put back (TextWrite::lost)
+};
 bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing,
-                bool* withheld = nullptr);
+                HeldBack* held = nullptr);
+// Review of #106 r7 (item 2): the checks of a write from a viewer's
+// connection, for a paste's files as serveClipboard makes them for its
+// text (r6, item 3). may(), before EmptyClipboard: the connection still
+// live (`live`), then `desk` (the desktop gate). land(), around the
+// files being set: under `fence` (VoidFence: every void takes it before
+// it returns) the connection again, then `commit` runs set() under the
+// gate's lock (commitOnUserDesktop) and says whether it ran. `voided` (if
+// given) is set when the connection was found void. So a takeover while
+// the write waits its turn on the clipboard's thread leaves the old
+// viewer's files out, before or after the empty, and a write already past
+// the fence lands before the takeover's AUTH_OK.
+template <class Fence>
+Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bool()> desk,
+                      std::function<bool(const std::function<void()>&)> commit, bool* voided = nullptr) {
+    Landing l;
+    l.may = [live, desk, voided] {
+        if (!live()) {
+            if (voided) *voided = true;
+            return false;
+        }
+        return desk();
+    };
+    l.land = [&fence, live, commit, voided](const std::function<void()>& set) {
+        bool ran = false;
+        if (!fence.whileLive(live, [&] { ran = commit(set); }) && voided) *voided = true;
+        return ran;
+    };
+    return l;
+}
 
 // H7b r3 (review of #106 r3, item 3): takes back one write of the host's
 // (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and

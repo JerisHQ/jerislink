@@ -625,8 +625,8 @@ const char* stoppedWhy(State& st, const jlh::auth::ConnLife& life) {
 // there before, or an empty clipboard). Review of #106 r6 (items 2 and
 // 3): for a write that step is the setting of the text, on the clipboard's
 // thread; emptying the clipboard comes just before it with no lock held,
-// and a switch, a lock or a void in between puts the text before back in
-// the same open. The connection is asked again at that step, under the
+// and a switch, a lock or a void in between puts what the clipboard held
+// back in the same open (review of #106 r7, item 1: every format of it). The connection is asked again at that step, under the
 // clipboard fence a takeover waits on (State::clipboardFence).
 const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
                            const std::shared_ptr<jlh::auth::ConnLife>& life, SOCKET c,
@@ -744,11 +744,12 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     });
                 if (w.withheld) {
                     if (w.restored != 0) {
-                        // Emptied, then held back: the text before went back
-                        // in the same open. The host's own number (item 3).
+                        // Emptied, then held back: what the clipboard held
+                        // went back in the same open, every format (review
+                        // of #106 r7, item 1). The host's own number (item 3).
                         lastSeq = w.restored;
-                        logf("clipboard.rx_undone bytes=%zu reason=%s wrote=0 restored=1", payload.size(),
-                             voided ? "voided" : "desktop_changed");
+                        logf("clipboard.rx_undone bytes=%zu reason=%s wrote=0 restored=1 lost=%zu", payload.size(),
+                             voided ? "voided" : "desktop_changed", w.lost);
                     }
                     if (voided) {
                         ac.resetPeer();
@@ -929,24 +930,44 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
     // thread may be waiting on a program that renders late, for another
     // session) or while the old owner hears of EmptyClipboard. The
     // clipboard's thread takes the gate's lock; nothing that holds it
-    // waits on that thread.
-    diskCfg.setClipboardFiles = [](const std::vector<std::wstring>& paths) -> DWORD {
+    // waits on that thread. Review of #106 r7 (item 2): the paste's
+    // connection is asked again at the write, as the text's is: before
+    // EmptyClipboard, and around the files being set under the clipboard
+    // fence a takeover waits on (clip::viewerLanding, State::clipboardFence).
+    // A viewer that took over while the paste waited its turn on the
+    // clipboard's thread leaves this one's files out. Review of #106 r7
+    // (item 1): held back after the empty, what the clipboard held goes
+    // back, every format, and its number is the host's own (not announced).
+    diskCfg.setClipboardFiles = [&st, life](const std::vector<std::wstring>& paths) -> DWORD {
+        if (life->revoked()) {
+            logf("file.paste_clipboard=paused items=%zu reason=voided", paths.size());
+            return 0;
+        }
         if (!jlh::desktopgate::userDesktop()) {
             logf("file.paste_clipboard=paused items=%zu reason=not_user_desktop", paths.size());
             return 0;
         }
         DWORD seq = 0;
-        bool withheld = false;
+        bool voided = false;
+        fw::clip::HeldBack held;
         auto step = jlh::desktopgate::Commit::committed;
-        fw::clip::Landing landing;
-        landing.may = [] { return jlh::desktopgate::userDesktop(); };
-        landing.land = [&](const std::function<void()>& set) {
-            step = jlh::desktopgate::commitOnUserDesktop(nullptr, set);
-            return step != jlh::desktopgate::Commit::withheld;
-        };
-        const bool wrote = fw::clip::writeFiles(paths, &seq, landing, &withheld);
-        if (withheld || step == jlh::desktopgate::Commit::withheld) {
-            logf("file.paste_clipboard=paused items=%zu reason=desktop_changed", paths.size());
+        const fw::clip::Landing landing = fw::clip::viewerLanding(
+            st.clipboardFence, [life] { return !life->revoked(); }, [] { return jlh::desktopgate::userDesktop(); },
+            [&step](const std::function<void()>& set) {
+                step = jlh::desktopgate::commitOnUserDesktop(nullptr, set);
+                return step != jlh::desktopgate::Commit::withheld;
+            },
+            &voided);
+        const bool wrote = fw::clip::writeFiles(paths, &seq, landing, &held);
+        if (held.withheld || step == jlh::desktopgate::Commit::withheld) {
+            const char* why = voided ? "voided" : "desktop_changed";
+            if (held.restored != 0) {
+                st.fileMemory->noteOwnWrite(held.restored);
+                logf("file.paste_clipboard=undone items=%zu reason=%s wrote=0 restored=1 lost=%zu", paths.size(), why,
+                     held.lost);
+            } else {
+                logf("file.paste_clipboard=paused items=%zu reason=%s", paths.size(), why);
+            }
             return 0;
         }
         if (step == jlh::desktopgate::Commit::changed) {

@@ -2971,8 +2971,9 @@ void testClipboardLateRender() {
 // Review of #106 r6 (item 2): what the checks of a write (clip::Landing)
 // see and do. They run on the clipboard's thread with the clipboard open.
 // may() saying no touches nothing; land() saying no, after the clipboard
-// was emptied, puts the text before back in the same open (none: it stays
-// empty); a text already there asks land() around nothing.
+// was emptied, puts back what it held in the same open (review of #106
+// r7, item 1: every format, files too); a text already there asks land()
+// around nothing.
 void testClipboardLanding() {
     const HWND owner = fw::clip::ownerWindow();
     const DWORD ownerThread = GetWindowThreadProcessId(owner, nullptr);
@@ -3013,13 +3014,15 @@ void testClipboardLanding() {
     CHECK(tw.withheld && !tw.ok && !tw.wrote && mays == 1 && lands == 1);
     CHECK(tw.restored != 0 && tw.restored != seq && tw.restored == GetClipboardSequenceNumber());
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 one"));
-    // No text before (files): it stays empty.
+    // No text before (files): r6 left it empty; r7 (item 1) puts the
+    // files back.
     wchar_t self[MAX_PATH + 1] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     CHECK(fw::clip::writeFiles({std::wstring(self)}));
     fw::clip::landText("jl r6 four", tw, may, land);
     CHECK(tw.withheld && !tw.wrote && !tw.before && tw.restored != 0 && tw.restored == GetClipboardSequenceNumber());
-    CHECK(!fw::clip::readText() && !fw::clip::hasFiles());
+    CHECK(!fw::clip::readText() && fw::clip::readFiles() == std::vector<std::wstring>{std::wstring(self)});
+    CHECK(tw.lost == 0);
     // The text already there: land() asked around nothing; no, withheld.
     landAnswer = true;
     CHECK(fw::clip::writeText("jl r6 same"));
@@ -3031,7 +3034,8 @@ void testClipboardLanding() {
     fw::clip::landText("jl r6 same", tw, may, land);
     CHECK(tw.withheld && !tw.ok && !tw.wrote && tw.restored == 0 && GetClipboardSequenceNumber() == seq);
     // Files the same way (a paste's write): may() no, nothing touched;
-    // land() no after the empty, left empty; both yes, written.
+    // land() no after the empty, what was there put back (r7, item 1);
+    // both yes, written.
     fw::clip::Landing fl;
     fl.may = may;
     fl.land = land;
@@ -3041,21 +3045,25 @@ void testClipboardLanding() {
     mays = lands = 0;
     mayAnswer = false;
     landAnswer = true;
-    bool held = false;
+    fw::clip::HeldBack held;
     DWORD fseq = 0;
-    CHECK(!fw::clip::writeFiles(files, &fseq, fl, &held) && held && fseq == 0 && mays == 1 && lands == 0);
+    CHECK(!fw::clip::writeFiles(files, &fseq, fl, &held) && held.withheld && held.restored == 0 && fseq == 0 &&
+          mays == 1 && lands == 0);
     CHECK(GetClipboardSequenceNumber() == seq);
     CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 under files"));
     mayAnswer = true;
     landAnswer = false;
-    CHECK(!fw::clip::writeFiles(files, &fseq, fl, &held) && held && fseq == 0 && mays == 2 && lands == 1);
-    CHECK(GetClipboardSequenceNumber() != seq && !fw::clip::readText() && !fw::clip::hasFiles());
+    CHECK(!fw::clip::writeFiles(files, &fseq, fl, &held) && held.withheld && fseq == 0 && mays == 2 && lands == 1);
+    CHECK(held.restored != 0 && held.restored != seq && held.restored == GetClipboardSequenceNumber() &&
+          held.lost == 0);
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r6 under files") && !fw::clip::hasFiles());
     landAnswer = true;
-    CHECK(fw::clip::writeFiles(files, &fseq, fl, &held) && !held && mays == 3 && lands == 2);
+    CHECK(fw::clip::writeFiles(files, &fseq, fl, &held) && !held.withheld && held.restored == 0 && mays == 3 &&
+          lands == 2);
     CHECK(fseq != 0 && fseq == GetClipboardSequenceNumber() && fw::clip::readFiles() == files);
     CHECK(onOwner);
-    std::printf("  r6: write checks on the clipboard thread, clipboard open; held back after the empty: text before "
-                "put back, files left empty\n");
+    std::printf("  r6: write checks on the clipboard thread, clipboard open; held back after the empty: what was "
+                "there put back (r7), text and files\n");
 }
 
 // Review of #106 r6 (item 2): two sessions on the one clipboard thread. A
@@ -3208,6 +3216,310 @@ void testClipboardTakeoverDuringRender() {
     b.end(a.token);
     b.end(clipA.token);
     b.end(nb.token);
+}
+
+// The formats the clipboard holds now, in its order, opened from this
+// thread with no window.
+std::vector<UINT> clipFormatsNow() {
+    std::vector<UINT> out;
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return out;
+    for (UINT f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) out.push_back(f);
+    CloseClipboard();
+    return out;
+}
+
+// What one format holds now, read from this thread: global memory as bytes
+// ({} when none); CF_BITMAP as "WxH"; CF_ENHMETAFILE as its bits.
+std::vector<uint8_t> clipDataNow(UINT format) {
+    std::vector<uint8_t> out;
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return out;
+    if (HANDLE h = GetClipboardData(format)) {
+        if (format == CF_BITMAP) {
+            BITMAP bm{};
+            if (GetObjectW(h, int(sizeof(bm)), &bm) == int(sizeof(bm))) {
+                const std::string s = std::to_string(bm.bmWidth) + "x" + std::to_string(bm.bmHeight);
+                out.assign(s.begin(), s.end());
+            }
+        } else if (format == CF_ENHMETAFILE) {
+            const UINT n = GetEnhMetaFileBits(static_cast<HENHMETAFILE>(h), 0, nullptr);
+            out.resize(n);
+            if (n == 0 || GetEnhMetaFileBits(static_cast<HENHMETAFILE>(h), n, out.data()) != n) out.clear();
+        } else if (const SIZE_T n = GlobalSize(h)) {
+            if (const auto* p = static_cast<const uint8_t*>(GlobalLock(h))) {
+                out.assign(p, p + n);
+                GlobalUnlock(h);
+            }
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+// A program's copy of many kinds at once, set from this thread with no
+// window: text, a registered format of its own, a bitmap and an enhanced
+// metafile. Windows adds the forms it makes of them (CF_TEXT, CF_OEMTEXT,
+// CF_LOCALE, CF_DIB, CF_DIBV5, CF_METAFILEPICT).
+bool copyRich(UINT own, const std::vector<uint8_t>& ownBytes) {
+    bool opened = false;
+    for (int i = 0; i < 25 && !opened; ++i) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(20);
+    }
+    if (!opened) return false;
+    bool ok = EmptyClipboard() != FALSE;
+    const std::wstring t = L"jl r7 rich text";
+    auto global = [](const void* p, size_t n) -> HGLOBAL {
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n);
+        if (!g) return nullptr;
+        std::memcpy(GlobalLock(g), p, n);
+        GlobalUnlock(g);
+        return g;
+    };
+    HGLOBAL g = global(t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+    ok = ok && g && SetClipboardData(CF_UNICODETEXT, g);
+    HGLOBAL o = global(ownBytes.data(), ownBytes.size());
+    ok = ok && o && SetClipboardData(own, o);
+    const uint32_t px[6] = {0xFF0000u, 0x00FF00u, 0x0000FFu, 0xFFFFFFu, 0x123456u, 0x654321u};
+    HBITMAP bmp = CreateBitmap(3, 2, 1, 32, px);
+    ok = ok && bmp && SetClipboardData(CF_BITMAP, bmp);
+    HDC dc = CreateEnhMetaFileW(nullptr, nullptr, nullptr, nullptr);
+    if (dc) {
+        ::Rectangle(dc, 1, 2, 30, 40);
+        ::Ellipse(dc, 5, 5, 25, 35);
+    }
+    HENHMETAFILE emf = dc ? CloseEnhMetaFile(dc) : nullptr;
+    ok = ok && emf && SetClipboardData(CF_ENHMETAFILE, emf);
+    CloseClipboard();
+    return ok;
+}
+
+// Review of #106 r7 (item 1): a write its last check (land()) holds back
+// after EmptyClipboard puts back all the clipboard held, every format, for
+// text (replaceTextIfUnchanged) and files (writeFiles) alike: a program's
+// copy of text, a registered format, a bitmap and a metafile (and the
+// forms Windows made of them), files with their drop effect, and text over
+// files. r6 put back the text only, and left files empty.
+void testClipboardHeldBackKeepsAll() {
+    const HWND owner = fw::clip::ownerWindow();
+    const UINT own = RegisterClipboardFormatW(L"JerisLinkTestRich");
+    const UINT effect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    const std::vector<uint8_t> ownBytes{'j', 'l', 0, 7, 0xFE, 0x01, 0x80, 'r', '7'};
+    int mays = 0, lands = 0;
+    auto may = [&] {
+        ++mays;
+        return true;
+    };
+    auto land = [&](const std::function<void()>&) {
+        ++lands;
+        return false;  // the last check says no, after the empty
+    };
+    fw::clip::Landing no;
+    no.may = may;
+    no.land = land;
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> mine{std::wstring(self)};
+    const std::vector<std::wstring> theirs{std::wstring(self) + L".r7-paste"};
+    // Every format there before is there again, with the same data.
+    struct Picture {
+        std::vector<UINT> formats;
+        std::map<UINT, std::vector<uint8_t>> data;
+    };
+    auto picture = [&] {
+        Picture p;
+        p.formats = clipFormatsNow();
+        for (UINT f : {UINT(CF_UNICODETEXT), UINT(CF_TEXT), UINT(CF_LOCALE), own, UINT(CF_BITMAP), UINT(CF_DIB),
+                       UINT(CF_ENHMETAFILE), UINT(CF_HDROP), effect})
+            p.data[f] = clipDataNow(f);
+        return p;
+    };
+    auto keeps = [&](const Picture& before, const Picture& after) {
+        bool all = !before.formats.empty();
+        for (UINT f : before.formats)
+            all = all && std::find(after.formats.begin(), after.formats.end(), f) != after.formats.end();
+        return all && before.data == after.data;
+    };
+    int cases = 0, kept = 0;
+    size_t formats = 0;
+    // Text over a rich copy.
+    CHECK(copyRich(own, ownBytes));
+    Picture rich = picture();
+    for (UINT f : {UINT(CF_UNICODETEXT), own, UINT(CF_BITMAP), UINT(CF_ENHMETAFILE)})
+        CHECK(std::find(rich.formats.begin(), rich.formats.end(), f) != rich.formats.end());
+    CHECK(rich.data[own].size() >= ownBytes.size() &&
+          std::equal(ownBytes.begin(), ownBytes.end(), rich.data[own].begin()));
+    CHECK(rich.data[CF_BITMAP] == std::vector<uint8_t>({'3', 'x', '2'}) && !rich.data[CF_ENHMETAFILE].empty());
+    formats = rich.formats.size();
+    DWORD seq = GetClipboardSequenceNumber();
+    fw::clip::TextWrite tw;
+    fw::clip::landText("jl r7 held back", tw, may, land);
+    ++cases;
+    CHECK(tw.withheld && !tw.ok && !tw.wrote && tw.restored != 0 && tw.restored != seq);
+    CHECK(tw.restored == GetClipboardSequenceNumber() && tw.lost == 0 && GetClipboardOwner() == owner);
+    if (keeps(rich, picture())) ++kept;
+    CHECK(fw::clip::readText() == std::optional<std::string>("jl r7 rich text"));
+    // Files over a rich copy.
+    CHECK(copyRich(own, ownBytes));
+    rich = picture();
+    seq = GetClipboardSequenceNumber();
+    fw::clip::HeldBack held;
+    DWORD fseq = 0;
+    CHECK(!fw::clip::writeFiles(theirs, &fseq, no, &held));
+    ++cases;
+    CHECK(held.withheld && held.restored != 0 && held.restored != seq && fseq == 0 && held.lost == 0);
+    CHECK(held.restored == GetClipboardSequenceNumber() && !fw::clip::hasFiles());
+    if (keeps(rich, picture())) ++kept;
+    // Files over files (the host's own paste before: CF_HDROP and its drop
+    // effect).
+    CHECK(fw::clip::writeFiles(mine));
+    Picture files = picture();
+    CHECK(!files.data[CF_HDROP].empty() && !files.data[effect].empty());
+    CHECK(!fw::clip::writeFiles(theirs, &fseq, no, &held));
+    ++cases;
+    CHECK(held.withheld && held.restored != 0 && held.lost == 0 && fw::clip::readFiles() == mine);
+    if (keeps(files, picture())) ++kept;
+    // Text over files.
+    fw::clip::landText("jl r7 text over files", tw, may, land);
+    ++cases;
+    CHECK(tw.withheld && tw.restored != 0 && tw.lost == 0 && !tw.before && fw::clip::readFiles() == mine);
+    if (keeps(files, picture())) ++kept;
+    CHECK(cases == 4 && kept == 4 && mays == 4 && lands == 4);
+    std::printf("  r7: held back after the empty, all put back: %d of %d writes (text and files), a rich copy of "
+                "%zu formats, files with their drop effect\n",
+                kept, cases, formats);
+}
+
+// Review of #106 r7 (item 2): a paste's files wait their turn on the
+// clipboard's thread (another session's read waits on a program that
+// renders late) while a new viewer takes over. The paste's checks are the
+// host's own (clip::viewerLanding, as serveFiles makes them; the desktop
+// gate is left out): its file connection is asked before EmptyClipboard,
+// found void, and nothing of the paste lands, nothing is emptied. Then a
+// takeover between that check and the files being set: under the fence the
+// connection is asked again, the files are held back, and what the
+// clipboard held goes back. The takeovers do not wait on the clipboard.
+void testFilePasteTakeoverWhileQueued() {
+    namespace au = jlh::auth;
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    au::SessionBroker b(
+        [](const au::Key&) -> std::shared_ptr<const au::UdpTags> { return std::make_shared<NoUdpTags>(); }, {});
+    au::VoidFence fence;
+    b.onVoid([&] { fence.voided(); });
+    au::Key k1, k2, k3;
+    k1.fill(1);
+    k2.fill(2);
+    k3.fill(3);
+    au::SessionId s1, s2, s3;
+    s1.fill(1);
+    s2.fill(2);
+    s3.fill(3);
+    const auto pol = b.policyGeneration();
+    const auto a = b.admit("100.64.0.1", au::Channel::Control, k1, s1, std::nullopt, false, pol, {});
+    const auto fileA = b.admit("100.64.0.1", au::Channel::File, std::nullopt, std::nullopt, s1, false, pol, {});
+    CHECK(a.refused == au::SessionBroker::Refusal::None && fileA.refused == au::SessionBroker::Refusal::None);
+    wchar_t self[MAX_PATH + 1] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::vector<std::wstring> pasted{std::wstring(self) + L".r7-old-viewer"};
+
+    // 1. Queued behind a late render; the takeover meanwhile.
+    int desks = 0, commits = 0;
+    bool voided = false;
+    const fw::clip::Landing queued = fw::clip::viewerLanding(
+        fence, [&] { return b.live(fileA.token); },
+        [&] {
+            ++desks;
+            return true;
+        },
+        [&](const std::function<void()>& set) {
+            ++commits;
+            set();
+            return true;
+        },
+        &voided);
+    constexpr DWORD kRenderMs = 400;
+    LateRenderer late("jl r7 renderer", kRenderMs, nullptr);
+    CHECK(late.start());
+    std::optional<std::string> readBack;
+    std::thread reader([&] { readBack = fw::clip::readText(); });
+    auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (late.renderStarted() == 0 && Clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(late.renderStarted() == 1);
+    CHECK(b.live(fileA.token));  // as the paste's upload finished
+    bool wrote = true;
+    DWORD seq = 0;
+    fw::clip::HeldBack held;
+    std::thread writer([&] { wrote = fw::clip::writeFiles(pasted, &seq, queued, &held); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // posted, waiting its turn
+    const auto t0 = Clock::now();
+    const auto nb = b.admit("100.64.0.2", au::Channel::Control, k2, s2, std::nullopt, false, pol, {});
+    const double takeoverMs = ms(Clock::now() - t0);
+    const bool renderedBefore = late.renders() != 0;
+    reader.join();
+    writer.join();
+    CHECK(nb.refused == au::SessionBroker::Refusal::None && fence.voids() == 1 && !b.live(fileA.token));
+    CHECK(!renderedBefore && takeoverMs < kRenderMs / 2.0 && late.renders() == 1);
+    CHECK(readBack == std::optional<std::string>("jl r7 renderer"));
+    CHECK(voided && desks == 0 && commits == 0);
+    CHECK(!wrote && seq == 0 && held.withheld && held.restored == 0);
+    CHECK(!fw::clip::hasFiles() && fw::clip::readText() == std::optional<std::string>("jl r7 renderer"));
+    CHECK(GetClipboardOwner() == late.hwnd());
+    late.stop();
+
+    // 2. The takeover between may() and the files being set.
+    const auto fileB = b.admit("100.64.0.2", au::Channel::File, std::nullopt, std::nullopt, s2, false, pol, {});
+    CHECK(fileB.refused == au::SessionBroker::Refusal::None && b.live(fileB.token));
+    const std::vector<std::wstring> before{std::wstring(self)};
+    CHECK(fw::clip::writeFiles(before));
+    const DWORD seqBefore = GetClipboardSequenceNumber();
+    desks = commits = 0;
+    bool voidedB = false;
+    double lateTakeoverMs = 0.0;
+    std::optional<au::SessionBroker::Admitted> nc;
+    const fw::clip::Landing between = fw::clip::viewerLanding(
+        fence, [&] { return b.live(fileB.token); },
+        [&] {
+            ++desks;
+            // On the clipboard's thread, the clipboard open: a third
+            // viewer takes over right after the check of the connection.
+            const auto t1 = Clock::now();
+            nc = b.admit("100.64.0.3", au::Channel::Control, k3, s3, std::nullopt, false, pol, {});
+            lateTakeoverMs = ms(Clock::now() - t1);
+            return true;
+        },
+        [&](const std::function<void()>& set) {
+            ++commits;
+            set();
+            return true;
+        },
+        &voidedB);
+    wrote = fw::clip::writeFiles({std::wstring(self) + L".r7-viewer-b"}, &seq, between, &held);
+    CHECK(nc && nc->refused == au::SessionBroker::Refusal::None && fence.voids() == 2 && !b.live(fileB.token));
+    CHECK(voidedB && desks == 1 && commits == 0);
+    CHECK(!wrote && seq == 0 && held.withheld && held.restored != 0 && held.restored != seqBefore &&
+          held.lost == 0);
+    CHECK(held.restored == GetClipboardSequenceNumber() && fw::clip::readFiles() == before);
+    std::printf("  r7: paste queued behind a %lu ms late render, takeover took %.1f ms: old viewer's files held "
+                "back, nothing emptied; takeover after the check (%.1f ms): held back under the fence, files "
+                "before put back\n",
+                (unsigned long)kRenderMs, takeoverMs, lateTakeoverMs);
+    b.flushClosesForTest();
+    b.end(a.token);
+    b.end(fileA.token);
+    b.end(nb.token);
+    b.end(fileB.token);
+    if (nc) b.end(nc->token);
 }
 
 // --clipboard: the real clipboard of this session.
@@ -3387,6 +3699,8 @@ int runClipboard() {
     testClipboardLanding();
     testClipboardConcurrentReadWrite();
     testClipboardTakeoverDuringRender();
+    testClipboardHeldBackKeepsAll();
+    testFilePasteTakeoverWhileQueued();
     // Files the same way.
     CHECK(fw::clip::writeFiles(paths, &seq) && seq != 0);
     CHECK(fw::clip::undoWrite(seq, nullptr) == fw::clip::Undo::done && !fw::clip::hasFiles());
