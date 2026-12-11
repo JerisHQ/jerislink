@@ -319,6 +319,7 @@ bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && set
 // hands them to SetClipboardData, and counts each one it refuses
 // (`lost`), never silently.
 std::atomic<UINT> gFailRestore{0};  // failRestoreForTest
+std::atomic<size_t> gBackupLimit{kBackupMaxBytes};  // backupLimitForTest
 
 class Saved {
 public:
@@ -420,7 +421,7 @@ private:
         }
         default: {
             const SIZE_T n = GlobalSize(h);
-            if (n == 0 || n > kBackupMaxBytes - bytes) return false;
+            if (n == 0 || n > gBackupLimit.load() - bytes) return false;
             const void* p = GlobalLock(h);
             if (!p) return false;
             i.h = globalCopy(p, n);
@@ -775,6 +776,8 @@ Undo undoWrite(DWORD seq, const std::optional<std::string>* before, DWORD* seqOu
 }
 
 void failRestoreForTest(UINT format) { gFailRestore = format; }
+
+void backupLimitForTest(size_t bytes) { gBackupLimit = bytes ? bytes : kBackupMaxBytes; }
 
 }  // namespace clip
 

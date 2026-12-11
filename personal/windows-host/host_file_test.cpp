@@ -3616,7 +3616,8 @@ ClipPicture withoutFormat(ClipPicture p, UINT format) {
 // before EmptyClipboard, land() never asked: the clipboard is left as it
 // was (its owner, formats and data), for text and files alike. The
 // formats: the private range, the GDI object range, owner display, a late
-// format its program renders with no data, and more than kBackupMaxBytes.
+// format its program renders with no data, and more than the limit (lowered
+// for the test: backupLimitForTest).
 // A format SetClipboardData will not take back when the backup is put back
 // is counted (`lost`), the others all back.
 void testClipboardRefusesPartialBackup() {
@@ -3668,23 +3669,19 @@ void testClipboardRefusesPartialBackup() {
                     name, expect, before.formats.size(), (unsigned long)seqBefore,
                     (unsigned long)GetClipboardSequenceNumber());
     };
-    // The private range: handles only their owner reads.
+    // The private range: handles only their owner reads. Windows frees
+    // neither its data nor the GDI object range's when the clipboard is
+    // emptied (the owner would, on WM_DESTROYCLIPBOARD); a copy with no
+    // owner window has none: 16 bytes each, left for the test's run, never
+    // freed here.
     HGLOBAL priv = GlobalAlloc(GMEM_MOVEABLE, 16);
     CHECK(priv && copyTextWith(L"jl r8 private", CF_PRIVATEFIRST, priv));
     refuses("private format", CF_PRIVATEFIRST, nullptr);
     CHECK(fw::clip::writeText("jl r8 cleared"));
-    if (priv) GlobalFree(priv);  // Windows frees no private-range data
-    // The GDI object range: a GDI object, or (as SetClipboardData's
-    // documentation has it) global memory, whichever it takes. Left to the
-    // clipboard: at most 16 bytes or one brush, for the test's run.
-    HBRUSH brush = CreateSolidBrush(RGB(1, 2, 3));
-    bool gdiSet = brush && copyTextWith(L"jl r8 gdi object", CF_GDIOBJFIRST, brush);
-    if (!gdiSet) {
-        if (brush) DeleteObject(brush);
-        HGLOBAL gdiMem = GlobalAlloc(GMEM_MOVEABLE, 16);
-        gdiSet = gdiMem && copyTextWith(L"jl r8 gdi object", CF_GDIOBJFIRST, gdiMem);
-    }
-    CHECK(gdiSet);
+    // The GDI object range: as SetClipboardData's documentation has it, the
+    // handle is global memory (GMEM_MOVEABLE), not a GDI object.
+    HGLOBAL gdiMem = GlobalAlloc(GMEM_MOVEABLE, 16);
+    CHECK(gdiMem && copyTextWith(L"jl r8 gdi object", CF_GDIOBJFIRST, gdiMem));
     refuses("GDI object format", CF_GDIOBJFIRST, nullptr);
     // Owner display: its owner draws it.
     {
@@ -3702,10 +3699,13 @@ void testClipboardRefusesPartialBackup() {
         CHECK(none.renderStarted() == 2 && none.renders() == 2);  // once for each write
         none.stop();
     }
-    // More than the backup's limit.
-    HGLOBAL big = GlobalAlloc(GMEM_MOVEABLE, fw::clip::kBackupMaxBytes + 1);
+    // More than the backup's limit: 64 KiB for the test, 256 MiB the host's.
+    constexpr size_t kTestLimit = size_t(64) << 10;
+    fw::clip::backupLimitForTest(kTestLimit);
+    HGLOBAL big = GlobalAlloc(GMEM_MOVEABLE, kTestLimit + 1);
     CHECK(big && copyTextWith(L"jl r8 big", bigFmt, big));
     refuses("over the backup's limit", bigFmt, nullptr);
+    fw::clip::backupLimitForTest(0);
     CHECK(fw::clip::writeText("jl r8 cleared"));  // frees it
     CHECK(cases == 5 && refused == 5);
 
@@ -4657,11 +4657,24 @@ int finish() {
     return 0;
 }
 
+#ifdef _WIN32
+// A crash says what it was before Windows ends the run.
+LONG WINAPI reportCrash(EXCEPTION_POINTERS* e) {
+    std::printf("CRASH: exception 0x%08lx at %p\n", (unsigned long)e->ExceptionRecord->ExceptionCode,
+                e->ExceptionRecord->ExceptionAddress);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 }  // namespace
 
 int main() {
     bool keep = false;
+    // Unbuffered: a run that ends early (a crash) still shows each line it
+    // printed, and where it got to.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef _WIN32
+    SetUnhandledExceptionFilter(reportCrash);
     const std::vector<std::wstring> args = wideArgs();
     const std::wstring mode = args.size() > 1 ? args[1] : std::wstring();
     if (mode == L"--clipboard" && args.size() == 2) {

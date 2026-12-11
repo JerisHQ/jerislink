@@ -266,6 +266,9 @@ constexpr size_t kBackupMaxBytes = size_t(256) << 20;
 // Tests (review of #106 r8, item 1): SetClipboardData is not asked to put
 // `format` back from a backup, as if it had refused it (0: none).
 void failRestoreForTest(UINT format);
+// Tests: the backup's limit is `bytes` instead of kBackupMaxBytes (0: back
+// to kBackupMaxBytes), so a test need not put 256 MiB on the clipboard.
+void backupLimitForTest(size_t bytes);
 
 // H7b r3 (review of #106 r3, item 3): takes back one write of the host's
 // (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and
