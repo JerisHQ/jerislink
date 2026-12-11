@@ -264,8 +264,9 @@ Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bo
 // The most a write's backup copies, all formats together (more: refused).
 // Review of #106 r9: bitmaps, metafiles and palettes count too, each by its
 // size told before it is copied (one whose size cannot be told: refused).
-// Review of #106 r10: a bitmap by its copy's size (a bitmap in the screen's
-// colour format), not its own.
+// Review of #106 r11: a bitmap by its copy's size, the copy the same bitmap
+// (its own format, colour table and pixels; r10's copy was in the screen's
+// colour format).
 constexpr size_t kBackupMaxBytes = size_t(256) << 20;
 // Tests (review of #106 r8, item 1): SetClipboardData is not asked to put
 // `format` back from a backup, as if it had refused it (0: none).
@@ -273,6 +274,9 @@ void failRestoreForTest(UINT format);
 // Tests: the backup's limit is `bytes` instead of kBackupMaxBytes (0: back
 // to kBackupMaxBytes), so a test need not put 256 MiB on the clipboard.
 void backupLimitForTest(size_t bytes);
+// Tests (review of #106 r11): a bitmap's copy, once made, is taken to differ
+// from its source, so the backup refuses it (false: as it is).
+void bitmapCopyDiffersForTest(bool differs);
 
 // H7b r3 (review of #106 r3, item 3): takes back one write of the host's
 // (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and
