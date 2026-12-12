@@ -412,10 +412,12 @@ public:
         return async_->frameShown;
     }
     // Review of #106 r13 (item 1): the stream generation of a datagram that
-    // arrives now: the control connection live now (1 for the first, then
-    // one more for each reconnect). The UI thread reads it for each video
-    // datagram (VideoReceiver::setStreamGeneration); 0 without the
-    // reconnect worker, a generation no frame is told for.
+    // arrives now: the control connection live now (1 for the one the
+    // channel starts with, then one more for each connection the reconnect
+    // worker makes; 2 for the first when it starts with none). The UI
+    // thread reads it for each video datagram
+    // (VideoReceiver::setStreamGeneration); 0 without the reconnect worker,
+    // a generation no frame is told for.
     uint64_t liveGeneration() const {
         std::shared_ptr<Async> a = async_;
         return a ? a->liveGenNow.load(std::memory_order_acquire) : 0;

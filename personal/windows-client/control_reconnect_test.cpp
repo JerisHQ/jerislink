@@ -3603,7 +3603,8 @@ void h7bFrameShownGenerationTest() {
     const auto t = std::chrono::steady_clock::now();
     const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
     bool down = false, up = false, s1 = false, s2 = false, s3 = false, s4 = false, s5 = false, s6 = false;
-    // No connection yet: the key asks for one.
+    // No connection yet: the key is queued (sendKey false: not sent at
+    // once) and asks for one.
     ui.call([&] { return down = control.sendKey(true, 0x0041); });
     const bool live1 = waitLive();
     const uint64_t g1 = control.liveGeneration();
@@ -3611,7 +3612,7 @@ void h7bFrameShownGenerationTest() {
     waitFor([&] { return step >= 1; }, 8000);
     Sleep(150);  // the close has arrived
     ui.call([&] { control.pollHostNotice(); return true; });
-    ui.call([&] { return up = control.sendKey(false, 0x0041); });  // no connection: asks for one
+    ui.call([&] { return up = control.sendKey(false, 0x0041); });  // queued: asks for a connection
     const bool live2 = waitLive();
     const uint64_t g2 = control.liveGeneration();
     // The old frame 5 still on screen: the same id as the new process's
@@ -3626,12 +3627,16 @@ void h7bFrameShownGenerationTest() {
     ui.call([&] { return s6 = control.frameShownTick(ms(500), 6, g1); });
     host.join();
     const auto rs = control.reconnectStats();
-    expect(auth0 && asked1 && live1 && down && s1 && c1.size() == 2 && isFrame(c1[0], 0x10, Bytes{1, 0, 0x41}) &&
+    expect(auth0 && asked1 && live1 && !down && s1 && c1.size() == 2 && isFrame(c1[0], 0x10, Bytes{1, 0, 0x41}) &&
                isFrame(c1[1], 0x28, jl::hostinfo::frameShownPayload(5)),
            name + ": the old process's frame 5 told on the first connection (" + std::to_string(c1.size()) +
-               " frames)");
-    expect(auth1 && asked2 && live2 && up && g2 == g1 + 1,
-           name + ": connected again, generation " + std::to_string(g1) + " -> " + std::to_string(g2));
+               " frames; auth " + std::to_string(auth0) + ", asked " + std::to_string(asked1) + ", live " +
+               std::to_string(live1) + ", key sent at once " + std::to_string(down) + ", told " +
+               std::to_string(s1) + ")");
+    expect(auth1 && asked2 && live2 && !up && g2 == g1 + 1,
+           name + ": connected again, generation " + std::to_string(g1) + " -> " + std::to_string(g2) + " (auth " +
+               std::to_string(auth1) + ", asked " + std::to_string(asked2) + ", live " + std::to_string(live2) +
+               ", key sent at once " + std::to_string(up) + ")");
     expect(!s2 && !s3, name + ": the old frame 5 (the same id) not told on the new connection");
     expect(s4 && !s5 && c2.size() == 2 && isFrame(c2[0], 0x10, Bytes{0, 0, 0x41}) &&
                isFrame(c2[1], 0x28, jl::hostinfo::frameShownPayload(5)),
