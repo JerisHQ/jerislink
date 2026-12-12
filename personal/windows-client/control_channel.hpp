@@ -411,7 +411,7 @@ public:
         std::lock_guard<std::mutex> g(async_->m);
         return async_->frameShown;
     }
-    // Review of #106 r7 (item 1): the stream generation of a datagram that
+    // Review of #106 r13 (item 1): the stream generation of a datagram that
     // arrives now: the control connection live now (1 for the first, then
     // one more for each reconnect). The UI thread reads it for each video
     // datagram (VideoReceiver::setStreamGeneration); 0 without the
@@ -430,7 +430,7 @@ public:
     // from the one last told (jl::hostinfo::frameShownDue), at most every
     // kFrameShownGapMs. A frame that came in on an earlier connection is
     // never told, even when its id matches one the host sent since: a
-    // restarted host numbers its frames from 1 again (review of #106 r7,
+    // restarted host numbers its frames from 1 again (review of #106 r13,
     // item 1). On the same connection as keys and clicks, from the same
     // thread: what was sent before reaches the host before it. Never
     // queued, and not while a reconnect runs or input waits for one (the
@@ -1117,7 +1117,7 @@ private:
         bool liveness = false;
         std::chrono::steady_clock::time_point lastLivenessPing{};
         uint64_t liveGen = 1;
-        // Review of #106 r7 (item 1): liveGen, for liveGeneration() without
+        // Review of #106 r13 (item 1): liveGen, for liveGeneration() without
         // the lock (the UI thread reads it for each datagram).
         std::atomic<uint64_t> liveGenNow{1};
         uint64_t boundGen = 0;

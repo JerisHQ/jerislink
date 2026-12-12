@@ -46,16 +46,16 @@
 //     connection, then one other than the one last told, older too: a host
 //     that started again counts its frames from 1, and a viewer that told
 //     the old host's id on the new connection would otherwise stay quiet
-//     until the new ids passed it. Review of #106 r7 (item 1): a frame
+//     until the new ids passed it. Review of #106 r13 (item 1): a frame
 //     that came in on an earlier connection, never.
-// Review of #106 r7 (item 1), a host that started again reuses frame ids:
+// Review of #106 r13 (item 1), a host that started again reuses frame ids:
 // 17. The old host's frame 5 is on screen when the viewer connects again;
 //     the new host's frame 5 has arrived but is not on screen yet (decoded
 //     only, then presented but not named by the statistics). Nothing is
 //     told. Once the statistics name the new frame 5, it is told, once.
 //     FrameTags: decode numbers through the sample time find each frame's
 //     own id and generation, never one that went in kSlots submits ago.
-// Review of #106 r7 (item 2), a check that throws after Present:
+// Review of #106 r13 (item 2), a check that throws after Present:
 // 18. FlipPresentMark: a Present that returned a success code (S_OK,
 //     DXGI_STATUS_OCCLUDED) marks the window before the checks after it,
 //     so a device removed check that throws there still leads to
@@ -368,7 +368,7 @@ void testFrameShownDue() {
     EXPECT(!frameShownDue(7, 2, 2, 7, 2));
     // An older one on the same connection: told (a different frame).
     EXPECT(frameShownDue(2, 2, 2, 7, 2));
-    // r7 item 1: a frame of an earlier connection, never: not as the first
+    // #106 r13 item 1: a frame of an earlier connection, never: not as the first
     // on a new connection, not as one other than the last told.
     EXPECT(!frameShownDue(7, 1, 2, 7, 1));
     EXPECT(!frameShownDue(7, 1, 2, 0, 0));
@@ -379,7 +379,7 @@ void testFrameShownDue() {
     // process. The host starts again, the viewer connects again on its own
     // while frame 1800 is still on screen, then shows the new process's
     // frames 1, 2... The new host takes as proof only a frame it sent, so
-    // 1800 proves nothing; frame 1 must be told on that connection. r7:
+    // 1800 proves nothing; frame 1 must be told on that connection. r13:
     // 1800 came in on the old connection, so it is not told on the new
     // one at all.
     uint64_t told = 1800, gen = 1, toldGen = 1;

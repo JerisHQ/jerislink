@@ -60,7 +60,7 @@ public:
     // say reached the screen (review r5 item 1: a successful Present() is
     // only queued, and a later present can replace it); 0: none yet. For
     // FRAME_SHOWN. Moves on in servicePresent() as the statistics catch up.
-    // Review of #106 r7 (item 1): with the stream generation that frame
+    // Review of #106 r13 (item 1): with the stream generation that frame
     // came in, carried with it through the decoder.
     jl::StreamFrame presentedFrame() const;
     // Review of #106 r6 (item 1): frames went to the visible window, while
@@ -71,7 +71,7 @@ public:
     // Hand test of #106 at b3e19f5: a Present() on this flip model swap
     // chain succeeded at least once, so GDI no longer shows on the window
     // (the CPU presenter cannot take it over; present_confirm.hpp).
-    // Review of #106 r7 (item 2): set as Present returns, so also when a
+    // Review of #106 r13 (item 2): set as Present returns, so also when a
     // check right after it threw (jl::FlipPresentMark).
     bool flipPresented() const;
     // For the log: "waited_ms=.. presents=.. confirmed=..".

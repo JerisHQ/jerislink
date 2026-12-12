@@ -44,7 +44,7 @@ namespace jl {
 // What the worker drives. Every call happens on the worker thread.
 struct VideoWorkerSink {
     virtual ~VideoWorkerSink() = default;
-    // streamGen (review of #106 r7, item 1): the stream generation the
+    // streamGen (review of #106 r13, item 1): the stream generation the
     // frame came in (pushFrame).
     virtual void submit(uint64_t fid, uint64_t streamGen, const std::vector<uint8_t>& frame, bool discontinuity,
                         bool keyFrame) = 0;
@@ -92,7 +92,7 @@ public:
     // frame's host capture time (MR02 flag 0x08), 0 when it has none.
     // syncGen: the A/V sampling generation it is queued in (av_sync.hpp
     // PlayerSync, #87 r2); its sample is kept with it. streamGen (review of
-    // #106 r7, item 1): the stream generation the frame came in
+    // #106 r13, item 1): the stream generation the frame came in
     // (VideoReceiver, ControlChannel::liveGeneration), handed to the sink
     // with it.
     void pushFrame(uint64_t fid, std::vector<uint8_t> frame, bool discontinuity, bool keyFrame,

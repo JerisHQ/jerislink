@@ -5379,7 +5379,7 @@ public:
     }
 
     // streamGen: the control connection generation of the frame's first
-    // packet (Review of #106 r7, item 1).
+    // packet (Review of #106 r13, item 1).
     void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB, bool discontinuity) {
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
@@ -5395,7 +5395,7 @@ public:
 
         // The decoder keeps only the sample time: it carries a decode
         // number, which finds the frame id and stream generation again on
-        // output (FrameTags). Review of #106 r7 (item 1).
+        // output (FrameTags). Review of #106 r13 (item 1).
         const LONGLONG t = static_cast<LONGLONG>(
             jl::hostinfo::frameSampleTime(tags_.submit(jl::StreamFrame{frameId, streamGen}), fps_));
         const LONGLONG d = static_cast<LONGLONG>(10000000ULL / fps_);
@@ -7359,7 +7359,7 @@ static int appMain(int argc, char** argv) {
         // carry on and the receiver never resets (#87 r3).
         uint64_t submitCaptureUs = 0;
         hooks.captureTime = [&submitCaptureUs](uint64_t, uint64_t captureUs) { submitCaptureUs = captureUs; };
-        // Review of #106 r7 (item 1): the control connection generation of
+        // Review of #106 r13 (item 1): the control connection generation of
         // the frame's first packet goes with it to the present, so
         // FRAME_SHOWN never confirms a frame from an earlier connection.
         uint64_t submitStreamGen = 0;
@@ -7476,7 +7476,7 @@ static int appMain(int argc, char** argv) {
             // this thread, on the connection keys and clicks go on: the
             // host lets input onto a desktop it switched to only after it.
             videoSink.hostReadsFrameShown.store(gControl && gControl->frameShown(), std::memory_order_relaxed);
-            // Review of #106 r7 (item 1): only a frame from this connection.
+            // Review of #106 r13 (item 1): only a frame from this connection.
             if (gControl) {
                 const jl::StreamFrame shown = videoSink.shownFrame();
                 gControl->frameShownTick(now, shown.fid, shown.gen);
@@ -7517,7 +7517,7 @@ static int appMain(int argc, char** argv) {
             if (abrEnabled && n >= 20 && std::memcmp(buf.data(), "MR02", 4) == 0) {
                 arrivalSlope.onPacket(jl::receiverBe64(buf.data() + 6), (buf[5] & 0x04) != 0, msSince(now));
             }
-            // Review of #106 r7 (item 1): the control connection this
+            // Review of #106 r13 (item 1): the control connection this
             // packet arrived under (a reconnect raises it).
             receiver.setStreamGeneration(gControl ? gControl->liveGeneration() : 0);
             receiver.onPacket(buf.data(), static_cast<size_t>(n), msSince(now), packetGapMs);

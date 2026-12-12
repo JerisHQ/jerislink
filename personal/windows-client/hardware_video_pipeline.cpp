@@ -79,7 +79,7 @@ struct HardwareVideoPipeline::Impl {
     // H7b: the MR02 frame id of lastSample, of the frame drawn into the
     // back buffer, and of the newest frame the frame statistics say reached
     // the screen (FRAME_SHOWN; 0: none yet). confirm maps present ids to
-    // frame ids (review r5 item 1). Review of #106 r7 (item 1): each with
+    // frame ids (review r5 item 1). Review of #106 r13 (item 1): each with
     // the stream generation it came in (jl::StreamFrame): submit() puts the
     // frame into the decoder under a decode number (tags), made into its
     // sample time, and onDecodedSample() takes it back from there.
@@ -88,7 +88,7 @@ struct HardwareVideoPipeline::Impl {
     jl::StreamFrame renderedFrame;
     jl::StreamFrame presentedFrame;
     jl::PresentConfirm confirm;
-    // Review of #106 r7 (item 2): a Present on this window succeeded
+    // Review of #106 r13 (item 2): a Present on this window succeeded
     // (marked as it returns, before anything after it can throw); GDI no
     // longer shows on it. flipPresented().
     jl::FlipPresentMark flipMark;
@@ -641,7 +641,7 @@ struct HardwareVideoPipeline::Impl {
         const double t0 = steadyNowMs();
         context->Flush();
         const double t1 = steadyNowMs();
-        // Review of #106 r7 (item 2): the window is marked flip presented
+        // Review of #106 r13 (item 2): the window is marked flip presented
         // as Present returns a success code, before the checks that can
         // throw (a device removed after it): the fallback a throw leads to
         // must not hand this window to GDI (flipPresented()).
@@ -943,7 +943,7 @@ struct HardwareVideoPipeline::Impl {
         buffer->Unlock();
         checkHr(buffer->SetCurrentLength(static_cast<DWORD>(annexB.size())), "SetCurrentLength");
         checkHr(sample->AddBuffer(buffer.Get()), "AddBuffer");
-        // Review of #106 r7 (item 1): the sample time carries the decode
+        // Review of #106 r13 (item 1): the sample time carries the decode
         // number, not the frame id (FrameTags).
         const LONGLONG t = jl::hostinfo::frameSampleTime(tags.submit(jl::StreamFrame{frameId, streamGen}), fps);
         const LONGLONG d = static_cast<LONGLONG>(10000000ULL / fps);

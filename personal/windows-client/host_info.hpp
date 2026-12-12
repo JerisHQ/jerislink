@@ -141,7 +141,7 @@ inline bool renegotiateOnReconnect(bool controlEnabled, bool hostPlatformKnown, 
 // new ids passed the old one, minutes on a still lock screen, and the host
 // would refuse all input meanwhile. 0: nothing on screen yet.
 //
-// Review of #106 r7 (item 1): and only a frame that came in on the live
+// Review of #106 r13 (item 1): and only a frame that came in on the live
 // connection. shownGen is the stream generation of the frame on screen
 // (present_confirm.hpp StreamFrame: the connection live when its first
 // datagram arrived), liveGen the live connection, toldGen the connection

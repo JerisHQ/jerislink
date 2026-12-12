@@ -96,7 +96,7 @@ struct ReceiverHooks {
     // flag 0x08; 0 when its packets carried none), called right before
     // submit for that frame, on the same thread.
     std::function<void(uint64_t fid, uint64_t captureUs)> captureTime;
-    // Review of #106 r7 (item 1): the stream generation of the frame about
+    // Review of #106 r13 (item 1): the stream generation of the frame about
     // to be submitted: the one set (setStreamGeneration) when its first
     // packet arrived. Called right before submit for that frame, on the
     // same thread.
@@ -355,7 +355,7 @@ public:
         }
     }
 
-    // Review of #106 r7 (item 1): the stream generation of the datagrams
+    // Review of #106 r13 (item 1): the stream generation of the datagrams
     // passed to onPacket from now on (ControlChannel::liveGeneration()). A
     // frame keeps the one of its first packet: the oldest, as generations
     // only go up.
@@ -463,7 +463,7 @@ private:
         bool wholeRequested = false;  // placeholder was asked for as a whole frame
         bool expired = false;      // deadline already missed: no NACK, no repair
         uint64_t captureUs = 0;    // 2026-11-30: MR02 flag 0x08, from any of its packets
-        uint64_t streamGen = 0;    // r7 item 1: setStreamGeneration() at its first packet
+        uint64_t streamGen = 0;    // #106 r13 item 1: setStreamGeneration() at its first packet
 
         void init(uint16_t cnt) {
             count = cnt;

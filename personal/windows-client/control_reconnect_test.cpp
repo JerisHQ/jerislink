@@ -3493,7 +3493,7 @@ void h7bFrameShownTest() {
         const uint64_t events0 = control.sentEvents();
         const auto t = std::chrono::steady_clock::now();
         const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
-        // r7 item 1: frames that came in on this connection.
+        // #106 r13 item 1: frames that came in on this connection.
         const uint64_t g = control.liveGeneration();
         const bool sent[] = {
             control.frameShownTick(ms(0), 5, g),    // the first
@@ -3538,16 +3538,16 @@ void h7bFrameShownTest() {
     }
 }
 
-// Review of #106 r7 (item 1): the host process starts again and numbers
+// Review of #106 r13 (item 1): the host process starts again and numbers
 // its frames from 1 again. The old process's frame 5 was told and is still
 // on screen when the channel connects again; the new process's frame 5 has
 // the same id but is not on screen yet. Ticks with the old frame (its
 // generation, liveGeneration() before the reconnect) send nothing on the
 // new connection; the new frame 5 (the new generation) is told there,
-// once. Before r7 the old frame 5 was told on the new connection at once,
+// once. Before r13 the old frame 5 was told on the new connection at once,
 // and the new host took it as proof of its own frame 5.
 void h7bFrameShownGenerationTest() {
-    const std::string name = "h7b r7 frame shown generation";
+    const std::string name = "h7b r13 frame shown generation";
     const Secret sec = h2Secret();
     Listener l;
     std::atomic<int> terminals{0};

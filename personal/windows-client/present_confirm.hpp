@@ -22,7 +22,7 @@
 
 namespace jl {
 
-// Review of #106 r7 (item 1): a frame on its way to the screen, its MR02
+// Review of #106 r13 (item 1): a frame on its way to the screen, its MR02
 // frame id and the stream generation it came in: the control connection
 // (ControlChannel::liveGeneration) that was live when the first datagram
 // of the frame arrived. A host that started again numbers its frames from 1
@@ -246,7 +246,7 @@ inline ConfirmRecovery confirmRecovery(bool hostReadsFrameShown, bool stalled, b
     return windowFlipPresented ? ConfirmRecovery::end_session : ConfirmRecovery::cpu;
 }
 
-// Review of #106 r7 (item 2): whether the window has had a flip model
+// Review of #106 r13 (item 2): whether the window has had a flip model
 // present, for confirmRecovery() and for the GPU presenter's fallback to
 // the CPU presenter on an error (viewer.cpp VideoPipeline::fallbackToCpu).
 // GDI stops working on the window at the first Present that succeeds, so

@@ -15,7 +15,7 @@
 //    for a while) run with ABR off and on.
 // 4. The 0x42 report's rtt_ms from the ping RTT (PingRtt), and a recovery
 //    run against the H6 Windows host's rule for a 30 fps host.
-// 5. Review of #106 r7 (item 1): a frame's stream generation is the one
+// 5. Review of #106 r13 (item 1): a frame's stream generation is the one
 //    set when its first packet arrived (any index), with and without NACK;
 //    a frame started before a reconnect keeps the old one.
 #include "abr.hpp"
