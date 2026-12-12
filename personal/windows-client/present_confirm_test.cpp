@@ -42,6 +42,10 @@
 //     interactive view of a host that reads FRAME_SHOWN (a new session
 //     generation needs caps 0x20 again); one of a Mac or of a Windows host
 //     without the cap does not.
+// 16. frameShownDue(): any frame on a new connection, then one other than
+//     the one last told, older too: a host that started again counts its
+//     frames from 1, and a viewer that told the old host's id on the new
+//     connection would otherwise stay quiet until the new ids passed it.
 #include "host_info.hpp"
 #include "present_confirm.hpp"
 
@@ -332,6 +336,40 @@ void testRenegotiateOnReconnect() {
     EXPECT(!renegotiateOnReconnect(true, true, frameShownFor(oldWin)));
 }
 
+void testFrameShownDue() {
+    using jl::hostinfo::frameShownDue;
+    // Nothing on screen: never.
+    EXPECT(!frameShownDue(0, 0, false));
+    EXPECT(!frameShownDue(0, 7, true));
+    // A new connection hears the frame on screen, even the one told before.
+    EXPECT(frameShownDue(7, 7, false));
+    EXPECT(frameShownDue(7, 0, false));
+    // The same connection: a newer frame, not the same one again.
+    EXPECT(frameShownDue(8, 7, true));
+    EXPECT(!frameShownDue(7, 7, true));
+    // An older one: the host started again.
+    EXPECT(frameShownDue(2, 7, true));
+
+    // The case: the viewer told frame 1800 of the old host process. The
+    // host starts again, the viewer connects again on its own while frame
+    // 1800 is still on screen, then shows the new process's frames 1, 2...
+    // The new host takes as proof only a frame it sent, so 1800 proves
+    // nothing; frame 1 must be told on that connection.
+    uint64_t told = 1800, gen = 1, toldGen = 1;
+    const auto tick = [&](uint64_t shown) {
+        if (!frameShownDue(shown, told, toldGen == gen)) return false;
+        told = shown;
+        toldGen = gen;
+        return true;
+    };
+    ++gen;                    // the new connection
+    EXPECT(tick(1800));       // the old frame, still on screen: told
+    EXPECT(tick(1));          // the new host's first frame: told
+    EXPECT(!tick(1));         // not again
+    EXPECT(tick(2));
+    EXPECT(told == 2 && toldGen == gen);
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +388,7 @@ int main() {
     testBackgroundDoesNotStall();
     testFrontAgainStartsClock();
     testRenegotiateOnReconnect();
+    testFrameShownDue();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

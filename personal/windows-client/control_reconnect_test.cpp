@@ -3451,7 +3451,9 @@ void h2R10StartupPingTest() {
 // H7b (review of #106 r1, item 2): to a Windows host whose HOST_INFO has
 // cap 0x40 the channel sends MRC1 0x28 FRAME_SHOWN [frame id BE64] from the
 // UI thread (frameShownTick), on the connection keys go on: only for a
-// newer frame id, at most every kFrameShownGapMs, never counted as input.
+// frame id other than the one last told (an older one: the host started
+// again, review of cf10212), at most every kFrameShownGapMs, never counted
+// as input.
 // To a host without the cap, none.
 void h7bFrameShownTest() {
     for (const bool reads : {true, false}) {
@@ -3481,7 +3483,7 @@ void h7bFrameShownTest() {
                 const auto d = jlh::decideVideoConfig(req[0].second.data(), req[0].second.size(), 25, 1024, 768);
                 sendAllBytes(s, jlh::videoConfigReply(d, info));
             }
-            got = readFrames(s, reads ? 5 : 2, 3000);
+            got = readFrames(s, reads ? 6 : 2, 3000);
             Sleep(200);
             closesocket(s);
         });
@@ -3495,10 +3497,10 @@ void h7bFrameShownTest() {
             control.frameShownTick(ms(0), 5),    // the first
             control.frameShownTick(ms(10), 6),   // too soon
             control.frameShownTick(ms(60), 6),
-            control.frameShownTick(ms(120), 6),  // not newer
-            control.frameShownTick(ms(180), 4),  // older
-            control.frameShownTick(ms(240), 0),  // none on screen
-            control.frameShownTick(ms(300), 9),
+            control.frameShownTick(ms(120), 6),  // the same
+            control.frameShownTick(ms(180), 0),  // none on screen
+            control.frameShownTick(ms(240), 9),
+            control.frameShownTick(ms(300), 2),  // older: the host started again
         };
         const uint64_t events1 = control.sentEvents();
         const bool down = control.sendKey(true, 0x0041);
@@ -3507,18 +3509,21 @@ void h7bFrameShownTest() {
         const bool started = auth0 && pinged && vc.acked && vc.hostInfo && asked;
         if (reads) {
             expect(started && control.frameShown() && sent[0] && !sent[1] && sent[2] && !sent[3] && !sent[4] &&
-                       !sent[5] && sent[6] && rs.framesShown == 3,
-                   name + ": frames 5, 6 and 9 told, nothing too soon, older or the same (" +
+                       sent[5] && sent[6] && rs.framesShown == 4,
+                   name + ": frames 5, 6, 9 and then 2 (older: the host started again) told, nothing too soon, "
+                          "the same or none (" +
                        std::to_string(rs.framesShown) + " sent)");
-            expect(down && got.size() == 5 && isFrame(got[0], 0x01, live) &&
+            expect(down && got.size() == 6 && isFrame(got[0], 0x01, live) &&
                        isFrame(got[1], 0x28, jl::hostinfo::frameShownPayload(5)) &&
                        isFrame(got[2], 0x28, Bytes{0, 0, 0, 0, 0, 0, 0, 6}) &&
                        isFrame(got[3], 0x28, jl::hostinfo::frameShownPayload(9)) &&
-                       isFrame(got[4], 0x10, Bytes{1, 0, 0x41}),
+                       isFrame(got[4], 0x28, jl::hostinfo::frameShownPayload(2)) &&
+                       isFrame(got[5], 0x10, Bytes{1, 0, 0x41}),
                    name + ": on the control connection, in order with the key (" + std::to_string(got.size()) +
                        " frames)");
         } else {
-            expect(started && !control.frameShown() && !sent[0] && !sent[2] && !sent[6] && rs.framesShown == 0,
+            expect(started && !control.frameShown() && !sent[0] && !sent[2] && !sent[5] && !sent[6] &&
+                       rs.framesShown == 0,
                    name + ": none sent");
             expect(down && got.size() == 2 && isFrame(got[0], 0x01, live) && isFrame(got[1], 0x10, Bytes{1, 0, 0x41}),
                    name + ": the key alone (" + std::to_string(got.size()) + " frames)");

@@ -131,6 +131,20 @@ inline bool renegotiateOnReconnect(bool controlEnabled, bool hostPlatformKnown, 
     return !controlEnabled || !hostPlatformKnown || hostReadsFrameShown;
 }
 
+// Which frame on screen the viewer tells the host in FRAME_SHOWN
+// (control_channel.hpp frameShownTick): any on a new control connection,
+// then one whose id differs from the one last told. Frame ids count up
+// within one host process; an id that went down means the host started
+// again (its frames count from 1) while the viewer stayed, and the id told
+// before was the old process's, one the new host never sent and does not
+// take as proof. Telling only newer ids would then keep quiet until the
+// new ids passed the old one, minutes on a still lock screen, and the host
+// would refuse all input meanwhile. 0: nothing on screen yet.
+inline bool frameShownDue(uint64_t shownFid, uint64_t toldFid, bool sameConnection) {
+    if (shownFid == 0) return false;
+    return !sameConnection || shownFid != toldFid;
+}
+
 // The first n bytes waiting on the socket could be a HOST_INFO frame: the
 // header so far matches MRC1 v1 type 0x06 and, once the length is there, it
 // is one HOST_INFO can have.

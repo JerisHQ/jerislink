@@ -414,13 +414,14 @@ public:
     // The UI thread, the one that sends input, calls this from its loop
     // with the MR02 frame id of the newest frame on screen (0: none yet).
     // It sends MRC1 0x28 FRAME_SHOWN [frame id BE64] on the live control
-    // connection when that frame is newer than the one last told, or the
-    // connection is new, at most every kFrameShownGapMs. On the same
-    // connection as keys and clicks, from the same thread: what was sent
-    // before reaches the host before it. Never queued, and not while a
-    // reconnect runs or input waits for one (the next tick tells the new
-    // connection). Not input: sentEvents() does not count it. True when one
-    // went out.
+    // connection when that frame differs from the one last told (an older
+    // id: the host started again), or the connection is new
+    // (jl::hostinfo::frameShownDue), at most every kFrameShownGapMs. On
+    // the same connection as keys and clicks, from the same thread: what
+    // was sent before reaches the host before it. Never queued, and not
+    // while a reconnect runs or input waits for one (the next tick tells
+    // the new connection). Not input: sentEvents() does not count it. True
+    // when one went out.
     static constexpr int kFrameShownGapMs = 50;
     bool frameShownTick(std::chrono::steady_clock::time_point now, uint64_t shownFid) {
         std::shared_ptr<Async> a = async_;
@@ -431,7 +432,7 @@ public:
             std::lock_guard<std::mutex> g(a->m);
             if (!a->frameShown || a->stopping || a->connecting || !a->queue.empty() || a->s == INVALID_SOCKET)
                 return false;
-            if (shownFid <= a->shownFid && a->shownGen == a->liveGen) return false;
+            if (!jl::hostinfo::frameShownDue(shownFid, a->shownFid, a->shownGen == a->liveGen)) return false;
             if (now - a->lastFrameShown < std::chrono::milliseconds(kFrameShownGapMs)) return false;
             live = a->s;
             a->shownFid = shownFid;
