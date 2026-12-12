@@ -36,6 +36,13 @@
 //     does not stall.
 // 14. In front again: no stall until a present, then kStallMs after it;
 //     a stall that began in front ends when the window leaves the front.
+// Hand test of #106 at b3e19f5, a viewer that connects again on its own:
+// 15. renegotiateOnReconnect(): a read-only view, and an interactive view
+//     whose host is not known yet, renegotiate as before; so does an
+//     interactive view of a host that reads FRAME_SHOWN (a new session
+//     generation needs caps 0x20 again); one of a Mac or of a Windows host
+//     without the cap does not.
+#include "host_info.hpp"
 #include "present_confirm.hpp"
 
 #include <cstdio>
@@ -295,6 +302,36 @@ void testFrontAgainStartsClock() {
     EXPECT(s.stalled(40000.0 + k));
 }
 
+void testRenegotiateOnReconnect() {
+    using jl::hostinfo::frameShownFor;
+    using jl::hostinfo::renegotiateOnReconnect;
+    hostinfo::Info win;
+    win.format = 1;
+    win.platform = hostinfo::kPlatformWindows;
+    win.caps = hostinfo::kCapKeyboard | hostinfo::kCapPointer | hostinfo::kCapFrameShown;
+    hostinfo::Info oldWin = win;
+    oldWin.caps &= ~hostinfo::kCapFrameShown;
+    hostinfo::Info mac;
+    mac.format = 1;
+    mac.platform = hostinfo::kPlatformMac;
+    mac.caps = hostinfo::kCapFrameShown;  // ignored: not a Windows host
+    const std::optional<hostinfo::Info> none;  // an ACK without HOST_INFO: a Mac
+    // Read-only views (PR-C r5) and views whose host is not known yet (H2)
+    // renegotiate, as before.
+    EXPECT(renegotiateOnReconnect(false, true, false));
+    EXPECT(renegotiateOnReconnect(false, true, true));
+    EXPECT(renegotiateOnReconnect(true, false, false));
+    // The hand test: an interactive view of a host that reads FRAME_SHOWN
+    // renegotiates, so its next session says caps 0x20 again.
+    EXPECT(frameShownFor(win));
+    EXPECT(renegotiateOnReconnect(true, true, frameShownFor(win)));
+    // An interactive view of a Mac, or of a Windows host without the cap:
+    // no VIDEO_CONFIG on a new session, as before.
+    EXPECT(!renegotiateOnReconnect(true, true, frameShownFor(none)));
+    EXPECT(!renegotiateOnReconnect(true, true, frameShownFor(mac)));
+    EXPECT(!renegotiateOnReconnect(true, true, frameShownFor(oldWin)));
+}
+
 }  // namespace
 
 int main() {
@@ -312,6 +349,7 @@ int main() {
     testRecoveryPolicy();
     testBackgroundDoesNotStall();
     testFrontAgainStartsClock();
+    testRenegotiateOnReconnect();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

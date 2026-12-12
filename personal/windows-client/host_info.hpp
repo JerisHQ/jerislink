@@ -116,6 +116,21 @@ inline bool frameShownFor(const std::optional<Info>& i) {
     return i && i->windows() && (i->caps & kCapFrameShown) != 0;
 }
 
+// Hand test of #106 at b3e19f5: a viewer that connects again on its own
+// (its control connection dropped; a new AUTH on the reconnect worker)
+// starts a new session generation on the host, and a Windows host reads
+// FRAME_SHOWN only in a generation whose VIDEO_CONFIG said caps 0x20.
+// Without one it keeps H7a's rule (no input while the sign-in screen is
+// up), so the keys of a viewer that came back to a locked host were all
+// refused. The reconnect worker therefore sends VIDEO_CONFIG again on each
+// new control session: always for a read-only view (PR-C r5), for an
+// interactive view until an ACK says what the host is (H2), and for one
+// whose host reads FRAME_SHOWN. An interactive view of a macOS host, or
+// of a Windows host without the cap, sends none, as before.
+inline bool renegotiateOnReconnect(bool controlEnabled, bool hostPlatformKnown, bool hostReadsFrameShown) {
+    return !controlEnabled || !hostPlatformKnown || hostReadsFrameShown;
+}
+
 // The first n bytes waiting on the socket could be a HOST_INFO frame: the
 // header so far matches MRC1 v1 type 0x06 and, once the length is there, it
 // is one HOST_INFO can have.

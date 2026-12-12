@@ -7150,13 +7150,19 @@ static int appMain(int argc, char** argv) {
         // H2 (Pepper's H2 review, item 4): so does an interactive view whose
         // start-up exchange got no ACK, until one says what the host is; the
         // loop below then turns it off.
-        if (control && (!o.controlEnabled || !gHostPlatformKnown)) {
+        // Hand test of #106 at b3e19f5: so does an interactive view whose
+        // host reads FRAME_SHOWN, so that a session the viewer makes again
+        // on its own says caps 0x20 to the host again (host_info.hpp,
+        // renegotiateOnReconnect).
+        if (control && jl::hostinfo::renegotiateOnReconnect(o.controlEnabled, gHostPlatformKnown, control->frameShown())) {
             const bool hevcNow = effectiveCodec == "hevc";
             const uint16_t bitrateNow = videoNegotiatedAtStart ? effectiveBitrateMbps : o.bitrateMbps;
             control->setRenegotiateOnReconnect(effectiveCodec, h264Supported, hevcNow, bitrateNow, o.audio == "on");
             logLine("video.renegotiate_on_reconnect codec=" + effectiveCodec +
                     " bitrate_mbps=" + std::to_string(bitrateNow) +
-                    (o.controlEnabled ? " reason=host_platform_unknown" : ""));
+                    (!o.controlEnabled    ? ""
+                     : !gHostPlatformKnown ? " reason=host_platform_unknown"
+                                           : " reason=frame_shown"));
         }
         // Hand tests only: JERISLINK_TEST_FLUSH_HOLD_MS (1-5000) holds each
         // event the reconnect worker took from the queue for that long
@@ -7606,11 +7612,35 @@ static int appMain(int argc, char** argv) {
                         // brought back here as for a read-only view.
                         if (const auto vc = control->takeRenegotiated()) {
                             noteHostPlatform(vc->hostInfo, "renegotiate");
-                            control->clearRenegotiateOnReconnect();
-                            logLine(std::string("video.renegotiate_on_reconnect off reason=host_platform_known negotiated=") +
-                                    (vc->negotiated ? "yes" : "no"));
+                            // Hand test of #106 at b3e19f5: a host that
+                            // reads FRAME_SHOWN keeps getting it.
+                            if (jl::hostinfo::renegotiateOnReconnect(true, gHostPlatformKnown, control->frameShown())) {
+                                logLine(std::string("video.renegotiate_on_reconnect on reason=frame_shown negotiated=") +
+                                        (vc->negotiated ? "yes" : "no"));
+                            } else {
+                                control->clearRenegotiateOnReconnect();
+                                logLine(std::string("video.renegotiate_on_reconnect off reason=host_platform_known negotiated=") +
+                                        (vc->negotiated ? "yes" : "no"));
+                            }
                         } else {
                             control->keepSession();
+                        }
+                    } else if (const auto vc = control->takeRenegotiated()) {
+                        // Hand test of #106 at b3e19f5: the worker sent
+                        // VIDEO_CONFIG again on a new control session, for a
+                        // host that reads FRAME_SHOWN (caps 0x20 for that
+                        // session). Audio and the UDP plan stay as the start
+                        // set them; a host that no longer reads FRAME_SHOWN
+                        // gets no more.
+                        const bool stillReads = control->frameShown();
+                        logLine(std::string("video.renegotiated codec=") + vc->codec +
+                                " bitrate_mbps=" + std::to_string(vc->bitrateMbps) +
+                                " negotiated=" + (vc->negotiated ? "yes" : "no") +
+                                " restarted=" + (vc->streamRestarted ? "yes" : "no") +
+                                " frame_shown=" + (stillReads ? "yes" : "no") + " reason=frame_shown audio=unchanged");
+                        if (!jl::hostinfo::renegotiateOnReconnect(true, true, stillReads)) {
+                            control->clearRenegotiateOnReconnect();
+                            logLine("video.renegotiate_on_reconnect off reason=frame_shown_off");
                         }
                     }
                 }
