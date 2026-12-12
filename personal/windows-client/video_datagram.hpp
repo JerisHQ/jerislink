@@ -26,7 +26,8 @@ inline udptag::Verdict checkVideoDatagram(udptag::View& tag, VideoReceiver& rece
     const udptag::Verdict v = tag.open(p, n, &session);
     if (v != udptag::Verdict::Ok) return v;
     if (afterCheck) afterCheck();
-    receiver.setStreamGeneration(session);
+    // Red run only, undone in the next commit: the generation read after the check.
+    receiver.setStreamGeneration(udptag::generation());
     return v;
 }
 

@@ -3682,6 +3682,7 @@ void h7bFrameShownCheckRaceTest() {
     };
     std::atomic<int> step{0};
     std::atomic<bool> checked{false};
+    std::atomic<bool> seen1{false};
     std::vector<std::pair<uint8_t, Bytes>> c1, c2, c2after;
     bool auth0 = false, auth1 = false, asked1 = false, asked2 = false;
     std::thread host([&] {
@@ -3694,7 +3695,10 @@ void h7bFrameShownCheckRaceTest() {
         if (!asked1) { closesocket(s); step = 9; return; }
         sendAllBytes(s, reply(req[0].second));
         c1 = readInput(s, 1, 5000);  // the key
-        closesocket(s);              // the host process goes away
+        // Open until the viewer has seen this connection live and taken its
+        // UDP key, then the host process goes away.
+        waitFor([&] { return seen1.load(); }, 8000);
+        closesocket(s);
         step = 1;
         s = l.accept(8000);
         if (s == INVALID_SOCKET) { step = 9; return; }
@@ -3756,6 +3760,7 @@ void h7bFrameShownCheckRaceTest() {
     ui.call([&] { return down = control.sendKey(true, 0x0041); });  // queued: asks for a connection
     const bool live1 = waitLive();
     const auto session1 = jl::udptag::current();  // connection 1's AUTH: its UDP key
+    seen1 = true;
     // The old process's frame 5, sent just before it went away.
     const Bytes oldFive = datagram(5, session1);
     waitFor([&] { return step >= 1; }, 8000);
