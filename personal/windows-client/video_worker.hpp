@@ -93,8 +93,8 @@ public:
     // syncGen: the A/V sampling generation it is queued in (av_sync.hpp
     // PlayerSync, #87 r2); its sample is kept with it. streamGen (review of
     // #106 r13, item 1): the stream generation the frame came in
-    // (VideoReceiver, ControlChannel::liveGeneration), handed to the sink
-    // with it.
+    // (VideoReceiver, the UDP session it was checked against, r15), handed
+    // to the sink with it.
     void pushFrame(uint64_t fid, std::vector<uint8_t> frame, bool discontinuity, bool keyFrame,
                    uint64_t captureUs = 0, uint64_t syncGen = 0, uint64_t streamGen = 0) {
         bool request = false;

@@ -355,10 +355,10 @@ public:
         }
     }
 
-    // Review of #106 r13 (item 1): the stream generation of the datagrams
-    // passed to onPacket from now on (ControlChannel::liveGeneration()). A
-    // frame keeps the one of its first packet: the oldest, as generations
-    // only go up.
+    // Review of #106 r13 (item 1) and r15: the stream generation of the
+    // datagrams passed to onPacket from now on: the UDP session the next
+    // one was checked against (checkVideoDatagram). A frame keeps the one of
+    // its first packet: the oldest, as sessions only go up.
     void setStreamGeneration(uint64_t gen) { packetGen_ = gen; }
 
     // One UDP datagram from the allowed host. packetGapMs: time since the

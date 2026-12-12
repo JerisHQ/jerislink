@@ -7501,10 +7501,10 @@ static int appMain(int argc, char** argv) {
             // PR-C: a datagram without a good tag is dropped before it counts
             // as a sign of life or reaches the receiver.
             if (peer.sin_addr.s_addr == allowed.s_addr) {
-                // Review of #106 r15: the check and the stream generation
-                // the receiver gives the frame (checkVideoDatagram).
-                const auto v = jl::checkVideoDatagram(videoTag, receiver, buf.data(), n,
-                                                      [] { return gControl ? gControl->liveGeneration() : 0; });
+                // Review of #106 r15: the check, and the stream generation
+                // the receiver gives the frame: the UDP session that checked
+                // it (checkVideoDatagram).
+                const auto v = jl::checkVideoDatagram(videoTag, receiver, buf.data(), n);
                 if (v != jl::udptag::Verdict::Ok) {
                     ++videoTagDrops;
                     videoTagLog.note("mr02", v, [](const std::string& m) { logLine(m); });

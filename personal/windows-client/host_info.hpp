@@ -141,19 +141,20 @@ inline bool renegotiateOnReconnect(bool controlEnabled, bool hostPlatformKnown, 
 // new ids passed the old one, minutes on a still lock screen, and the host
 // would refuse all input meanwhile. 0: nothing on screen yet.
 //
-// Review of #106 r13 (item 1): and only a frame that came in on the live
-// connection. shownGen is the stream generation of the frame on screen
-// (present_confirm.hpp StreamFrame: the connection live when its first
-// datagram arrived), liveGen the live connection, toldGen the connection
-// the last FRAME_SHOWN went on. A frame of an older generation may be the
-// old host process's, and its id may equal one the new process sent (both
+// Review of #106 r13 (item 1) and r15: and only a frame of the live
+// connection's UDP session. shownGen is the session of the frame on screen
+// (present_confirm.hpp StreamFrame: the one its first datagram was checked
+// against), liveGen the session the live connection is bound to
+// (ControlChannel; 0: none, nothing is told), toldGen the one the last
+// FRAME_SHOWN went out for. A frame of an older session may be the old
+// host process's, and its id may equal one the new process sent (both
 // count from 1), so the host could take it as proof while the viewer still
 // shows the old picture. Such a frame is never told; the first frame of
-// the new generation on screen is (the host sends one at least every
+// the new session on screen is (the host sends one at least every
 // second).
 inline bool frameShownDue(uint64_t shownFid, uint64_t shownGen, uint64_t liveGen, uint64_t toldFid,
                           uint64_t toldGen) {
-    if (shownFid == 0 || shownGen != liveGen) return false;
+    if (shownFid == 0 || liveGen == 0 || shownGen != liveGen) return false;
     return toldGen != liveGen || shownFid != toldFid;
 }
 

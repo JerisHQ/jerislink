@@ -22,10 +22,10 @@
 
 namespace jl {
 
-// Review of #106 r13 (item 1): a frame on its way to the screen, its MR02
-// frame id and the stream generation it came in: the control connection
-// (ControlChannel::liveGeneration) that was live when the first datagram
-// of the frame arrived. A host that started again numbers its frames from 1
+// Review of #106 r13 (item 1) and r15: a frame on its way to the screen,
+// its MR02 frame id and the stream generation it came in: the UDP session
+// the first datagram of the frame was checked against (udptag::View::open,
+// checkVideoDatagram). A host that started again numbers its frames from 1
 // again, so an id alone can name a frame of the old host process still on
 // screen; the generation tells the two apart (hostinfo::frameShownDue).
 // fid 0: none.

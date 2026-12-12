@@ -15,15 +15,18 @@ namespace jl {
 // and n is the length without it). Anything but Ok: dropped, the receiver
 // untouched. On Ok the receiver takes the stream generation the datagram
 // belongs to (VideoReceiver::setStreamGeneration) for the onPacket that
-// follows: liveGeneration(), the control connection live now (#106 r13).
+// follows: the UDP session whose key checked it, as the check returned it,
+// never a value read after the check (review of #106 r15). A control
+// reconnect that completes in between binds the new connection to a newer
+// session (ControlChannel), so the frame is never told on it.
 // afterCheck: tests only, runs between the check and the generation.
 inline udptag::Verdict checkVideoDatagram(udptag::View& tag, VideoReceiver& receiver, uint8_t* p, int& n,
-                                          const std::function<uint64_t()>& liveGeneration,
                                           const std::function<void()>& afterCheck = {}) {
-    const udptag::Verdict v = tag.open(p, n);
+    uint64_t session = 0;
+    const udptag::Verdict v = tag.open(p, n, &session);
     if (v != udptag::Verdict::Ok) return v;
     if (afterCheck) afterCheck();
-    receiver.setStreamGeneration(liveGeneration ? liveGeneration() : 0);
+    receiver.setStreamGeneration(session);
     return v;
 }
 

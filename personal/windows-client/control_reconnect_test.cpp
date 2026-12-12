@@ -3494,8 +3494,9 @@ void h7bFrameShownTest() {
         const uint64_t events0 = control.sentEvents();
         const auto t = std::chrono::steady_clock::now();
         const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
-        // #106 r13 item 1: frames that came in on this connection.
-        const uint64_t g = control.liveGeneration();
+        // #106 r13 item 1, r15: frames checked against the UDP session this
+        // connection's AUTH published.
+        const uint64_t g = jl::udptag::generation();
         const bool sent[] = {
             control.frameShownTick(ms(0), 5, g),    // the first
             control.frameShownTick(ms(10), 6, g),   // too soon
@@ -3532,7 +3533,9 @@ void h7bFrameShownTest() {
                    name + ": the key alone (" + std::to_string(got.size()) + " frames)");
         }
         expect(events1 == events0, name + ": not counted as input");
-        expect(g == 1, name + ": the adopted connection is generation 1 (" + std::to_string(g) + ")");
+        expect(g > 1 && jl::udptag::current()->mode == jl::udptag::Mode::Keyed,
+               name + ": the adopted connection is bound to the keyed session its AUTH published (" +
+                   std::to_string(g) + ")");
         control.stop();
         setCurrent(nullptr);
         clearKnownModesForTest();
@@ -3543,10 +3546,11 @@ void h7bFrameShownTest() {
 // its frames from 1 again. The old process's frame 5 was told and is still
 // on screen when the channel connects again; the new process's frame 5 has
 // the same id but is not on screen yet. Ticks with the old frame (its
-// generation, liveGeneration() before the reconnect) send nothing on the
-// new connection; the new frame 5 (the new generation) is told there,
-// once. Before r13 the old frame 5 was told on the new connection at once,
-// and the new host took it as proof of its own frame 5.
+// generation: the UDP session the first connection's AUTH published, r15)
+// send nothing on the new connection; the new frame 5 (the session the new
+// connection's AUTH published) is told there, once. Before r13 the old
+// frame 5 was told on the new connection at once, and the new host took it
+// as proof of its own frame 5.
 void h7bFrameShownGenerationTest() {
     const std::string name = "h7b r13 frame shown generation";
     const Secret sec = h2Secret();
@@ -3608,14 +3612,14 @@ void h7bFrameShownGenerationTest() {
     // once) and asks for one.
     ui.call([&] { return down = control.sendKey(true, 0x0041); });
     const bool live1 = waitLive();
-    const uint64_t g1 = control.liveGeneration();
+    const uint64_t g1 = jl::udptag::generation();  // r15: its AUTH's session
     ui.call([&] { return s1 = control.frameShownTick(ms(0), 5, g1); });  // the old process's frame 5
     waitFor([&] { return step >= 1; }, 8000);
     Sleep(150);  // the close has arrived
     ui.call([&] { control.pollHostNotice(); return true; });
     ui.call([&] { return up = control.sendKey(false, 0x0041); });  // queued: asks for a connection
     const bool live2 = waitLive();
-    const uint64_t g2 = control.liveGeneration();
+    const uint64_t g2 = jl::udptag::generation();
     // The old frame 5 still on screen: the same id as the new process's
     // frame 5, never told on the new connection.
     ui.call([&] { return s2 = control.frameShownTick(ms(100), 5, g1); });
@@ -3634,8 +3638,8 @@ void h7bFrameShownGenerationTest() {
                " frames; auth " + std::to_string(auth0) + ", asked " + std::to_string(asked1) + ", live " +
                std::to_string(live1) + ", key sent at once " + std::to_string(down) + ", told " +
                std::to_string(s1) + ")");
-    expect(auth1 && asked2 && live2 && !up && g2 == g1 + 1,
-           name + ": connected again, generation " + std::to_string(g1) + " -> " + std::to_string(g2) + " (auth " +
+    expect(auth1 && asked2 && live2 && !up && g2 > g1,
+           name + ": connected again, a new UDP session " + std::to_string(g1) + " -> " + std::to_string(g2) + " (auth " +
                std::to_string(auth1) + ", asked " + std::to_string(asked2) + ", live " + std::to_string(live2) +
                ", key sent at once " + std::to_string(up) + ")");
     expect(!s2 && !s3, name + ": the old frame 5 (the same id) not told on the new connection");
@@ -3743,8 +3747,7 @@ void h7bFrameShownCheckRaceTest() {
     // As viewer.cpp onDatagram: the check, then the receiver.
     const auto take = [&](Bytes d, double nowMs, long long gapMs, const std::function<void()>& afterCheck) {
         int n = int(d.size());
-        const auto v = jl::checkVideoDatagram(view, receiver, d.data(), n,
-                                              [&] { return control.liveGeneration(); }, afterCheck);
+        const auto v = jl::checkVideoDatagram(view, receiver, d.data(), n, afterCheck);
         if (v != jl::udptag::Verdict::Ok) return false;
         receiver.onPacket(d.data(), size_t(n), nowMs, gapMs);
         return true;

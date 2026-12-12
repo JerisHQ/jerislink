@@ -374,6 +374,11 @@ void testFrameShownDue() {
     EXPECT(!frameShownDue(7, 1, 2, 0, 0));
     EXPECT(!frameShownDue(8, 1, 2, 7, 2));
     EXPECT(!frameShownDue(7, 0, 2, 0, 0));  // no generation (no reconnect worker)
+    // #106 r15: no UDP session bound to the live connection (liveGen 0: off
+    // the control channel), never, even for a frame of session 0 (checked
+    // before any publish, udptag::Session).
+    EXPECT(!frameShownDue(5, 0, 0, 0, 0));
+    EXPECT(!frameShownDue(5, 0, 0, 5, 1));
 
     // The case of 37fba85: the viewer told frame 1800 of the old host
     // process. The host starts again, the viewer connects again on its own
