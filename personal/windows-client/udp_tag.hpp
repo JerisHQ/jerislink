@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "bcrypt.lib")
@@ -137,14 +138,25 @@ inline std::shared_ptr<const Session>& slot() {
     return s;
 }
 inline std::atomic<uint64_t>& gen() { static std::atomic<uint64_t> g{1}; return g; }
+// Review of #106 r15: the generation this thread published last
+// (takePublished).
+inline uint64_t& publishedHere() {
+    static thread_local uint64_t g = 0;
+    return g;
+}
 // The slot changes before the generation moves on, so a reader that sees
-// the new generation always reads the new slot.
-inline void store(std::shared_ptr<Session> s) {
-    std::lock_guard<std::mutex> g(m());
+// the new generation always reads the new slot. Lock held.
+inline uint64_t storeLocked(std::shared_ptr<Session> s) {
     s->generation = gen().load() + 1;
     const uint64_t next = s->generation;
     slot() = std::move(s);
     gen().store(next, std::memory_order_release);
+    publishedHere() = next;
+    return next;
+}
+inline uint64_t store(std::shared_ptr<Session> s) {
+    std::lock_guard<std::mutex> g(m());
+    return storeLocked(std::move(s));
 }
 }  // namespace detail
 
@@ -178,6 +190,21 @@ inline bool publishKey(const SessionKey& k) {
     s->verifier = std::move(verifier);
     detail::store(std::move(s));
     return true;
+}
+
+// Review of #106 r15: the UDP session each control connection is bound to
+// (ControlChannel, FRAME_SHOWN). takePublished() returns the generation
+// this thread published last since it was called before (0: none) and
+// forgets it: called before and after a connection's AUTH on the thread
+// that runs it, it is the session that AUTH published. publishEpoch()
+// publishes the current session again (the same mode and taggers) under a
+// new generation and returns it: for a connection whose AUTH published
+// none (no password), so the datagrams checked from then on are told
+// apart from those checked before.
+inline uint64_t takePublished() { return std::exchange(detail::publishedHere(), uint64_t(0)); }
+inline uint64_t publishEpoch() {
+    std::lock_guard<std::mutex> g(detail::m());
+    return detail::storeLocked(std::make_shared<Session>(*detail::slot()));
 }
 
 // The media session as the viewer's A/V sync sees it (av_sync.hpp
@@ -227,14 +254,19 @@ public:
     }
 
     // Receive side. On Ok, n is shortened by the tag and byte 4 loses the
-    // flag, so the 0.3 parser takes the datagram as it is.
-    Verdict open(uint8_t* p, int& n) {
+    // flag, so the 0.3 parser takes the datagram as it is. Review of #106
+    // r15: `session`, when given, is set on Ok to the generation of the
+    // session this datagram was checked against (its key, or Open), the
+    // one it belongs to even when a publish follows at once.
+    Verdict open(uint8_t* p, int& n, uint64_t* session = nullptr) {
         const Session& s = get();
         if (n <= int(kVersionByte)) return Verdict::Short;
         const bool flagged = (p[kVersionByte] & kFlag) != 0;
         switch (s.mode) {
         case Mode::Open:
-            return flagged ? Verdict::TaggedInOpen : Verdict::Ok;
+            if (flagged) return Verdict::TaggedInOpen;
+            if (session) *session = s.generation;
+            return Verdict::Ok;
         case Mode::Pending:
             return Verdict::Pending;
         case Mode::Keyed:
@@ -242,6 +274,7 @@ public:
             if (!s.verifier->verify(p, size_t(n))) return Verdict::BadTag;
             n -= int(kTagBytes);
             p[kVersionByte] &= uint8_t(~kFlag);
+            if (session) *session = s.generation;
             return Verdict::Ok;
         }
         return Verdict::BadTag;

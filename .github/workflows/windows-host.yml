@@ -24,7 +24,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
-        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest
+        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest JerisLinkHostDesktopTest
       - name: Check JerisLinkHost.exe does not need the VC++ runtime DLLs (static CRT, #95)
         shell: pwsh
         run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
@@ -32,10 +32,14 @@ jobs:
         run: build\Release\JerisLinkHostTest.exe
       - name: Host rotation test (#99; DDA on a rotated output, read from DXGI and never set by hand; the turned picture in all four orientations on odd sizes and padded rows, a viewer pointer on it lands on the same desktop pixel, a rotation mid-session is ACCESS_LOST, a reopen that reads the new rotation, the swapped size and desktop followed in the same session; a failed first DDA reopen retried on DDA before GDI, and GDI probing DDA back; the viewer on the same connection resizing to the turned picture with the pointer on the same desktop pixel; one monitor per stream (a dual-monitor reorder reopens the same monitor, a missing one is waited for, and GDI after the DDA retries captures that monitor, not the primary screen); GDI on that monitor captures the place, size and monitors it rereads only when they are those DXGI listed, and drops a frame once they change; a takeover starts the default output pin again while a --capture-output pin stays; a timing line per orientation)
         run: build\Release\JerisLinkHostRotationTest.exe
+      - name: Host desktop access test (H7b; DDA on a thread moved to the input desktop; per desktop access mask, whether OpenInputDesktop, SetThreadDesktop and DuplicateOutput work, printed; the capture thread's follow path has to duplicate; skipped only when DDA does not run on the runner at all)
+        run: build\Release\JerisLinkHostDesktopTest.exe
       - name: Host auth test (shared vectors, CNG against the portable HMAC, lockout / blacklist / takeover, UDP tags, the viewer's own client over loopback, registry store under HKCU)
         run: build\Release\JerisLinkHostAuthTest.exe ..\protocol\auth_vectors.json
       - name: Host file test (H5; uploads, the Explorer copy announce and Send to pushes against an in-memory disk, then the real disk under %TEMP% with the clipboard and Explorer injected; junctions refused or skipped, never followed; no write over an existing name; name (2).ext on a clash; a swapped file not served; Mark of the Web on landed files; BCrypt SHA-256)
         run: build\Release\JerisLinkHostFileTest.exe
+      - name: Host clipboard test (the runner's own clipboard; the host's window owns what it writes; a write's sequence number is read before CloseClipboard and is the clipboard's number after it, for text too, as the write sets CF_LOCALE, CF_TEXT and CF_OEMTEXT itself and the close adds none; the text before, the same-text check and the write in one open; an undo only of the host's own unchanged write, with the text from that open)
+        run: build\Release\JerisLinkHostFileTest.exe --clipboard
       - name: Host never listens without a password (78 elevated / 77 not elevated) and refuses removed, non-tailnet, conflicting or malformed options (64); H7a, --service not started by the service control manager and --agent not run as SYSTEM (64)
         shell: pwsh
         run: |
@@ -59,6 +63,9 @@ jobs:
             @('--audio-probe 3 --connection-settings', 64),
             @('--gdi-captureblt maybe', 64),
             @('--gdi-captureblt', 64),
+            @('--keep-display off', $noPassword),
+            @('--keep-display maybe', 64),
+            @('--keep-display', 64),
             @('--video-bench 0', 64),
             @('--video-bench 121', 64),
             @('--video-bench', 64),
@@ -379,6 +386,60 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
+      - name: Host desktop access as SYSTEM (H7b; the desktop access test again as SYSTEM in the console session on WinSta0\Default, started the way the service starts its agent, from a SYSTEM scheduled task; it has to pass on the user's desktop, then on the lock screen's desktop after the session is locked, where the capture thread's path has to open DDA; the last step that needs the desktop, as the session stays locked)
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Run as SYSTEM from a folder only administrators may change.
+          $dir = Join-Path $env:ProgramFiles 'JerisLinkHostDesktopTest'
+          $out = Join-Path $env:RUNNER_TEMP 'desktop-system.txt'
+          $task = 'JerisLinkHostDesktopTestSystem'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item build\Release\JerisLinkHostDesktopTest.exe $dir -Force
+          $exe = Join-Path $dir 'JerisLinkHostDesktopTest.exe'
+          function Invoke-AsSystem($tag) {
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+            $action = New-ScheduledTaskAction -Execute $exe -Argument "--as-system `"$out`" $tag"
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
+            try {
+              Start-ScheduledTask -TaskName $task
+              $deadline = (Get-Date).AddSeconds(150)
+              $done = $null
+              do {
+                Start-Sleep -Milliseconds 500
+                if (Test-Path -LiteralPath $out) { $done = @(Get-Content -LiteralPath $out) | Where-Object { $_ -match '^launcher: done exit=\d+$' } | Select-Object -First 1 }
+              } while (-not $done -and (Get-Date) -lt $deadline)
+              if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out | ForEach-Object { Write-Host $_ } }
+              if (-not $done) { throw "as SYSTEM ($tag): no 'launcher: done' within 150 s" }
+              $null = $done -match 'exit=(\d+)'
+              return [int]$Matches[1]
+            } finally {
+              Unregister-ScheduledTask -TaskName $task -Confirm:$false
+            }
+          }
+          try {
+            $user = Invoke-AsSystem 'user-desktop'
+            Write-Host "as SYSTEM on the user's desktop: exit $user"
+            Write-Host "before the lock: $(& $exe --input-desktop)"
+            Write-Host "$(& $exe --lock)"
+            $deadline = (Get-Date).AddSeconds(20)
+            do { Start-Sleep -Milliseconds 500; $now = & $exe --input-desktop } while ($now -eq 'input=Default' -and (Get-Date) -lt $deadline)
+            Write-Host "after the lock: $now"
+            if ($user -ne 0) { throw "as SYSTEM on the user's desktop: exit $user" }
+            if ($now -eq 'input=Default') { throw 'the session did not lock (the input desktop is still Default): no run on the lock screen' }
+            Start-Sleep -Seconds 2
+            $locked = Invoke-AsSystem 'lock-screen'
+            Write-Host "as SYSTEM on the lock screen: exit $locked"
+            if ($locked -ne 0) { throw "as SYSTEM on the lock screen: exit $locked" }
+            # The capture thread's path has to have opened DDA on the lock screen's desktop itself.
+            $capture = @(Get-Content -LiteralPath $out) | Where-Object { $_ -match '^\s*capture thread \(follow\) .* desktop=Winlogon duplicate=0x[0-9a-f]{8} ok$' }
+            if (-not $capture) { throw "as SYSTEM on the lock screen: no 'capture thread (follow)' line with desktop=Winlogon and DDA ok" }
+          } finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
       - name: Service install script next to the host (for hand tests)
         shell: pwsh
         run: Copy-Item tools/host-service-dev.ps1 build/Release/
@@ -389,3 +450,11 @@ jobs:
           path: |
             personal/windows-host/build/Release/JerisLinkHost.exe
             personal/windows-host/build/Release/host-service-dev.ps1
+      # The desktop access test on its own, for a hand test on a machine where
+      # DDA is refused: it prints, per desktop and access mask, whether DDA
+      # opens, as the user and as SYSTEM (--as-system). Captures nothing,
+      # sends no input.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jerislink-windows-host-desktop-probe-unsigned
+          path: personal/windows-host/build/Release/JerisLinkHostDesktopTest.exe

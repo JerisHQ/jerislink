@@ -27,7 +27,8 @@ a short cache, and the viewer's receiver reports (MRM1 0x42) move the
 bitrate up and down (ABR), with the pacing following it (see Network
 quality below). Nothing changes in the viewer.
 
-Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen),
+Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen;
+H7b adds them to the service agent, see USAGE.md section 2a),
 HEVC, hardware encoders, service/installer. The viewer's requests for
 those are refused or ignored the way an older macOS host would.
 
@@ -41,6 +42,7 @@ JerisLinkHost.exe [--bind <this PC's tailnet IPv4>]
                   [--gdi-captureblt on|off]
                   [--log host.log] [--seconds N] [--snapshot frame.bmp]
                   [--no-audio] [--nack on|off] [--abr on|off]
+                  [--keep-display on|off]
                   [--test-drop-pct P] [--test-link-mbps M]
 JerisLinkHost.exe --probe [--capture auto|dda|gdi] [--capture-output ...]
                   [--snapshot frame.bmp]
@@ -128,6 +130,12 @@ JerisLinkHost.exe --audio-probe N [--audio-probe-keepalive-fault FROM-TO]
   1000) are TEST ONLY and off unless given: they lose video packets on
   purpose so the repairs and ABR can be watched (see Network quality).
   Never leave them on a host in use.
+- `--keep-display on|off` (H7b, on by default): while a viewer session
+  holds the stream the host holds `ES_DISPLAY_REQUIRED`, so Windows does
+  not turn the display off for idle time under it (desktop duplication
+  can fail with access denied while the display is off), and gives it
+  back when no session is left. `off` never asks. Logs `display.keep
+  held|released|FAIL`; the listening line ends with `keep_display=`.
 - `--snapshot` writes the captured frame as BMP (after 10 s of streaming,
   or at once with `--probe`).
 - Exit codes: 64 bad arguments, 77 not elevated, 78 no password, or the
@@ -431,12 +439,27 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   and the HOST_INFO goes right behind it in the same write, on each
   VIDEO_CONFIG of the connection. Platform 2 (Windows), capability bits
   (keyboard 0x01, pointer 0x02, cursor shape 0x04, Task Manager 0x08,
-  POINTER_SYNC 0x20), monitor count, version. A viewer that knows it sends
+  POINTER_SYNC 0x20, FRAME_SHOWN 0x40 in H7b follow mode), monitor count,
+  version. A viewer that knows it sends
   Windows keys as they are (no Mac shortcut rewrites). A 0.4.x viewer does
   not ask and gets the 10-byte ACK alone: nothing stays unread on its
   socket, so its read-only view still sees the host close the connection.
 - Keys (MRC1 0x10): the wire semantic is the Windows VK (modifiers 1-4 are
-  left Ctrl, Alt, Win, Shift), sent with SendInput as scan codes.
+  left Ctrl, Alt, Win, Shift), sent with SendInput by VK, with the scan
+  code the receiving window's keyboard layout has for it (no
+  KEYEVENTF_SCANCODE). The `stats` line shows that layout (`key_hkl`), the
+  agent's own (`agent_hkl`) and how many keys have another scan code in
+  the one than in the other (`key_layout_differs`); never a key, and no
+  count of keys by kind. On the secure desktop (sign-in, lock and UAC
+  screens, H7b follow mode) the digit row, the punctuation keys, the
+  numpad operators and the numpad digits and decimal point (without
+  Shift) go instead as the character a US keyboard has for that VK with
+  the host's Shift state (KEYEVENTF_UNICODE), unless Ctrl, Alt or Win is
+  down; letters, Space, the other keys and shortcuts stay VKs, and a key
+  keeps the way its first down went until its up (TypedKeys). With a
+  viewer layout other than US those keys type the US character there,
+  and AltGr or dead-key characters cannot be typed there (USAGE.md,
+  Known limitations).
 - Pointer: MRC1 0x20-0x25 and MRM1 0x24 (newest seq only), mapped from the
   picture onto the captured monitor in virtual-desktop coordinates; wheel
   and horizontal wheel as sent; left, right, middle buttons.
@@ -449,6 +472,25 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   own seq order (a new socket starts at 1); one not heard from for 10 s
   starts over. The 10-byte 0x27 format (with cap 0x20) was approved by
   Morris on 2026-11-28 at 01:19 HKT. It is the only wire addition in H2.
+- FRAME_SHOWN (MRC1 0x28, 8 bytes: [MR02 frame id BE64]), H7b: a viewer
+  that sets VIDEO_CONFIG caps 0x20 and saw HOST_INFO cap 0x40 sends the id
+  of the newest frame it has put on screen, on the control connection its
+  keys and clicks use, when that frame is newer than the last one sent or
+  the connection is new, at most every 50 ms; a frame counts as put on
+  screen once it was drawn and presented without error. In follow mode,
+  after a desktop switch, a lock or an unlock (each a new desktop visit,
+  even when the desktop keeps its name), the host lets input in only once
+  the viewer names a frame the host sent it on that visit (one of the last
+  256), on the control connection of the session's latest login; an id the
+  host did not send, or sent before the visit began, proves nothing. A
+  frame counts as sent only once the socket took every one of its packets
+  (in its own send or a NACK repair; a packet a `--test-*` link drops never
+  counts); a frame or repair from an earlier visit is dropped at send time,
+  never sent: right before each packet's write, after the pacing wait, the
+  input desktop is named again under the gate's lock, and the packet is held
+  back when its visit is over or the name cannot be read
+  (USAGE.md section 2a). Not input: it neither arms nor takes ownership. A
+  host without cap 0x40 never gets it.
 - H2 development builds must be used in pairs: a host and a viewer from the
   same build. Mixing an earlier H2 development viewer or host with this one
   is not supported. For example, a build with the early 8-byte 0x27
@@ -1001,7 +1043,16 @@ Limits in H5:
   checked again before each action, refused once another logon has the
   session). The service refuses an exe in a folder anyone but SYSTEM,
   Administrators and TrustedInstaller may change. Still on
-  WinSta0\Default only: the secure desktop is H7b.
+  WinSta0\Default only in H7a. H7b: the agent's capture and input threads
+  follow the input desktop (OpenInputDesktop, SetThreadDesktop) onto the
+  UAC prompt, the lock screen and the sign-in screen (desktop_gate_win.hpp,
+  follow mode; SecureDesktop "pause" keeps the H7a gate). The capture
+  thread opens it with GENERIC_ALL, as Microsoft's Desktop Duplication
+  sample does (with less, DuplicateOutput was refused on a real adapter
+  and the capture fell back to GDI); the input thread with only
+  DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS and DESKTOP_JOURNALPLAYBACK;
+  neither with DF_ALLOWOTHERACCOUNTHOOK. JerisLinkHostDesktopTest checks
+  both, as the user and (CI) as SYSTEM on the lock screen.
 - Until H7 the host runs elevated in the user's session, started by hand.
   The user-rights token is made by the host, not taken from Windows (a
   process without SeTcbPrivilege gets the linked token only for
@@ -1093,8 +1144,14 @@ administrators may read is refused; the Send to pipe answers only a
 client it trusts and the client refuses a pipe the user owns. Elevated,
 the test writes the host's own ledger key in
 `HKLM\SOFTWARE\JerisLinkHost\Ledger` if there is none yet. The clipboard
-owner window is checked without touching the clipboard. By hand:
-`--clipboard` checks the real clipboard (it puts the text back),
+owner window is checked without touching the clipboard. `--clipboard`
+checks the real clipboard and puts the text back; CI runs it on the
+runner's own clipboard: the host's window owns its writes, a write's
+sequence number read before `CloseClipboard` is the clipboard's number
+after it (a text write sets `CF_LOCALE`, `CF_TEXT` and `CF_OEMTEXT`
+itself, so the close adds none), and an undo takes back only the
+host's own unchanged write, with the text read in that write's own
+`OpenClipboard`. By hand:
 `--reveal` lands three sends and lists the shell's windows: one the host's
 own way (opened and revealed only when the desktop shell is fit, else
 both skipped and no window), one told another process than the shell

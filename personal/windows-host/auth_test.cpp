@@ -834,6 +834,76 @@ static void testVoidRetiresOwner() {
     }
 }
 
+// Review of #106 r6 (item 3): the same rule for a viewer's clipboard write
+// (VoidFence; host_main.cpp has onVoid call voided(), as it retires the
+// input owner). A write already past its check when a takeover comes lands
+// before the takeover returns, so before the new viewer's AUTH_OK. A write
+// of the old viewer that reaches its check after the takeover (its read
+// was slow: a program that renders late) does nothing. A policy change or
+// a block waits on the fence as a takeover does.
+static void testVoidFence() {
+    using jlh::auth::VoidFence;
+    SessionBroker b(portableTags(), {});
+    VoidFence fence;
+    b.onVoid([&] { fence.voided(); });
+    const auto pol = b.policyGeneration();
+    const auto a = b.admit("100.64.0.1", Channel::Control, keyOf(1), sidOf(1), std::nullopt, false, pol, {});
+    const auto clipA =
+        b.admit("100.64.0.1", Channel::Clipboard, std::nullopt, std::nullopt, sidOf(1), false, pol, {});
+    CHECK(a.refused == SessionBroker::Refusal::None && clipA.refused == SessionBroker::Refusal::None);
+    const auto liveA = [&] { return b.live(clipA.token); };
+    std::mutex om;
+    std::vector<std::string> order;
+    auto note = [&](const char* s) {
+        std::lock_guard<std::mutex> g(om);
+        order.push_back(s);
+    };
+    std::atomic<bool> inside{false}, voidCalling{false}, voidDone{false};
+    bool voidDoneDuringWrite = true, wrote = false;
+    std::thread tw([&] {
+        wrote = fence.whileLive(liveA, [&] {
+            inside = true;
+            while (!voidCalling) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the takeover has every chance to run
+            voidDoneDuringWrite = voidDone.load();
+            note("write");
+        });
+    });
+    while (!inside) std::this_thread::yield();
+    SessionBroker::Admitted nb;
+    std::thread tv([&] {
+        voidCalling = true;
+        nb = b.admit("100.64.0.2", Channel::Control, keyOf(2), sidOf(2), std::nullopt, false, pol, {});
+        note("takeover");
+        voidDone = true;
+    });
+    tw.join();
+    tv.join();
+    CHECK(wrote && !voidDoneDuringWrite && nb.refused == SessionBroker::Refusal::None && fence.voids() == 1);
+    {
+        std::lock_guard<std::mutex> g(om);
+        CHECK(order.size() == 2 && order[0] == "write" && order[1] == "takeover");
+    }
+    // The old viewer's next write, checked after the takeover: nothing.
+    bool called = false;
+    CHECK(!fence.whileLive(liveA, [&] { called = true; }) && !called);
+    // The new viewer's clipboard connection writes.
+    const auto clipB =
+        b.admit("100.64.0.2", Channel::Clipboard, std::nullopt, std::nullopt, sidOf(2), false, pol, {});
+    CHECK(clipB.refused == SessionBroker::Refusal::None);
+    CHECK(fence.whileLive([&] { return b.live(clipB.token); }, [&] { called = true; }) && called);
+    // A policy change voids it, through the fence.
+    b.voidAll(CloseReason::Policy, true);
+    CHECK(fence.voids() == 2);
+    called = false;
+    CHECK(!fence.whileLive([&] { return b.live(clipB.token); }, [&] { called = true; }) && !called);
+    b.flushClosesForTest();
+    b.end(a.token);
+    b.end(clipA.token);
+    b.end(nb.token);
+    b.end(clipB.token);
+}
+
 static void testUdpChecks(const std::vector<Vector>& vs) {
     // The vector tags are over the raw bytes; a sealed datagram sets the
     // flag first and the tag covers it (udp_tag.hpp).
@@ -1291,6 +1361,20 @@ struct HostRig {
                         while (c.sendChecked(life.get(), "video", 0x7F, big, -1, true) == CheckedSend::Sent) {
                         }
                         break;
+                    } else if (h.type == 0x7D) {
+                        // Test hook (H7b r2): a frame `under` holds back
+                        // before any byte went, then the same frame let
+                        // through; PONG carries both results.
+                        const CheckedSend held = c.sendCheckedUnder(
+                            life.get(), "clipboard", 0x7C, payload, [](const std::function<void()>&) { return false; });
+                        const CheckedSend sent =
+                            c.sendCheckedUnder(life.get(), "clipboard", 0x7C, payload, [](const std::function<void()>& w) {
+                                w();
+                                return true;
+                            });
+                        if (c.sendChecked(life.get(), "ping", 0x02, Bytes{uint8_t(held), uint8_t(sent)}, -1, true) !=
+                            CheckedSend::Sent)
+                            break;
                     }
                 }
                 c.finish(*ok, *token, *life);
@@ -1559,6 +1643,25 @@ static void testAuthOverLoopback(const Vector& v) {
         h.waitServed(2);
         if (gFailures) h.dump();
     }
+
+    // H7b r2 (review of #106 r2, item 3): a send whose last check is made
+    // around each write (sendCheckedUnder). Held back before any byte:
+    // Withheld, nothing of it on the wire and the connection goes on as it
+    // was; let through: the whole frame.
+    {
+        HostRig h(v);
+        h.serveNext();
+        Viewer a;
+        CHECK(a.login(h.port, v.key, Channel::Control).has_value());
+        CHECK(sendAllBlocking(a.s, frame(0x7D, Bytes{1, 2, 3})));
+        uint8_t t = 0;
+        Bytes p;
+        CHECK(readFrame(a.s, t, p) == 1 && t == 0x7C && p == (Bytes{1, 2, 3}));  // only the one let through
+        CHECK(readFrame(a.s, t, p) == 1 && t == 0x02);
+        CHECK(p == (Bytes{uint8_t(CheckedSend::Withheld), uint8_t(CheckedSend::Sent)}));
+        CHECK(a.ping(4));
+        if (gFailures) h.dump();
+    }
 }
 
 // ------------------------------------------ H3 r2 (Pepper's review r1)
@@ -1754,6 +1857,59 @@ static void testFrameSendCut() {
     const FrameSend r2 = sendFrameWhileCurrent(b, b.generation(), 3, [](size_t) {},
                                                [](size_t i) { return i != 1 ? DatagramSend::Sent : DatagramSend::Failed; });
     CHECK(!r2.cut && r2.sent == 2 && r2.failed == 1 && r2.dropped == 0);
+}
+
+// H7b r3 (review of #106 r3, item 2): each packet goes through `under`
+// inside the send gate; held back (false, write not called), the frame
+// ends there: nothing after it goes, and `held` (not `cut`) says why.
+static void testFrameSendHeld() {
+    SessionBroker b(portableTags(), [](const std::string&) {});
+    CHECK(takeOver(b, 1).refused == SessionBroker::Refusal::None);
+    const uint64_t gen = b.generation();
+    std::vector<size_t> sent, asked;
+    const FrameSend r = sendFrameWhileCurrentUnder(
+        b, gen, 6, [](size_t) {},
+        [&](size_t i) {
+            sent.push_back(i);
+            return DatagramSend::Sent;
+        },
+        [&](const auto& write) {
+            asked.push_back(asked.size());
+            if (asked.size() > 3) return false;  // the 4th packet: held
+            write();
+            return true;
+        });
+    CHECK(r.held && !r.cut && r.sent == 3 && r.failed == 0 && r.dropped == 0);
+    CHECK((sent == std::vector<size_t>{0, 1, 2}) && asked.size() == 4);
+    // Held at the first packet: nothing went.
+    sent.clear();
+    const FrameSend r2 = sendFrameWhileCurrentUnder(
+        b, gen, 3, [](size_t) {},
+        [&](size_t i) {
+            sent.push_back(i);
+            return DatagramSend::Sent;
+        },
+        [](const auto&) { return false; });
+    CHECK(r2.held && r2.sent == 0 && sent.empty());
+    // A void wins over `under`: cut, and `under` is not asked.
+    CHECK(takeOver(b, 2).refused == SessionBroker::Refusal::None);
+    bool askedAfter = false;
+    const FrameSend r3 = sendFrameWhileCurrentUnder(
+        b, gen, 2, [](size_t) {}, [](size_t) { return DatagramSend::Sent; },
+        [&](const auto& write) {
+            askedAfter = true;
+            write();
+            return true;
+        });
+    CHECK(r3.cut && !r3.held && r3.sent == 0 && !askedAfter);
+    // Always passing: as sendFrameWhileCurrent.
+    const FrameSend r4 = sendFrameWhileCurrentUnder(
+        b, b.generation(), 3, [](size_t) {}, [](size_t i) { return i != 1 ? DatagramSend::Sent : DatagramSend::Failed; },
+        [](const auto& write) {
+            write();
+            return true;
+        });
+    CHECK(!r4.cut && !r4.held && r4.sent == 2 && r4.failed == 1);
 }
 
 // Item 2: a void (a takeover, a policy change, a block) does not return
@@ -2582,6 +2738,25 @@ static void testRegistryStore() {
     CHECK(cfg::setTheme(loc, "blue").ok && cfg::readSettings(loc).theme == "blue");
     CHECK(!cfg::setTheme(loc, "red").ok && cfg::readSettings(loc).theme == "blue");
 
+    // H7b: SecureDesktop. Absent: not set (follow); a string as written; a
+    // value that is not a string: set, unreadable (pause).
+    {
+        const auto none = cfg::readSettings(loc);
+        CHECK(!none.secureDesktopSet && none.secureDesktop.empty());
+        const wchar_t pause[] = L"pause";
+        CHECK(RegSetKeyValueW(loc.hive, loc.path.c_str(), L"SecureDesktop", REG_SZ, pause, sizeof(pause)) ==
+              ERROR_SUCCESS);
+        const auto set = cfg::readSettings(loc);
+        CHECK(set.secureDesktopSet && set.secureDesktop == "pause");
+        const DWORD one = 1;
+        CHECK(RegSetKeyValueW(loc.hive, loc.path.c_str(), L"SecureDesktop", REG_DWORD, &one, sizeof(one)) ==
+              ERROR_SUCCESS);
+        const auto odd = cfg::readSettings(loc);
+        CHECK(odd.secureDesktopSet && odd.secureDesktop.empty() && odd.problem == "SecureDesktop_unreadable");
+        CHECK(RegDeleteKeyValueW(loc.hive, loc.path.c_str(), L"SecureDesktop") == ERROR_SUCCESS);
+        CHECK(!cfg::readSettings(loc).secureDesktopSet);
+    }
+
     // The failure list and the pending journal round-trip.
     {
         cfg::RegistryFailureLog fl(loc);
@@ -2741,6 +2916,7 @@ int main(int argc, char** argv) {
     testBroker();
     testAnnouncedGeneration();
     testVoidRetiresOwner();
+    testVoidFence();
     testUdpChecks(vs);
     testVideoSealedSize(vs.front());
     testFailureLog();
@@ -2753,6 +2929,7 @@ int main(int argc, char** argv) {
     testAcceptScreen(vs.front());
     testHandshakePlaces(vs.front());
     testFrameSendCut();
+    testFrameSendHeld();  // H7b r3
     testSendGate();
     testSendBufferFull();
     testBlocklistUnreadAtStart();

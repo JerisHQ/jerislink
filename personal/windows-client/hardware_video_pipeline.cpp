@@ -1,4 +1,6 @@
 #include "hardware_video_pipeline.hpp"
+#include "host_info.hpp"
+#include "present_confirm.hpp"
 #include "present_scheduler.hpp"
 
 #include <d3d10_1.h>
@@ -74,6 +76,30 @@ struct HardwareVideoPipeline::Impl {
     // Present() and drawn again on WM_PAINT / resize (FLIP_DISCARD leaves the
     // back buffer undefined after every present).
     ComPtr<IMFSample> lastSample;
+    // H7b: the MR02 frame id of lastSample, of the frame drawn into the
+    // back buffer, and of the newest frame the frame statistics say reached
+    // the screen (FRAME_SHOWN; 0: none yet). confirm maps present ids to
+    // frame ids (review r5 item 1). Review of #106 r13 (item 1): each with
+    // the stream generation it came in (jl::StreamFrame): submit() puts the
+    // frame into the decoder under a decode number (tags), made into its
+    // sample time, and onDecodedSample() takes it back from there.
+    jl::FrameTags tags;
+    jl::StreamFrame lastSampleFrame;
+    jl::StreamFrame renderedFrame;
+    jl::StreamFrame presentedFrame;
+    jl::PresentConfirm confirm;
+    // Review of #106 r13 (item 2): a Present on this window succeeded
+    // (marked as it returns, before anything after it can throw); GDI no
+    // longer shows on it. flipPresented().
+    jl::FlipPresentMark flipMark;
+    // Review of #106 r6 (item 1): how long visible presents went without
+    // the statistics naming one, while the window was in front
+    // (confirmStalled()).
+    jl::ConfirmStall stall;
+    uint64_t confirmRecorded = 0;   // presents recorded with a frame id
+    uint64_t confirmedFrames = 0;   // times presentedFrame moved on
+    bool presentCountFailLogged = false;
+    bool confirmNoneLogged = false;
     std::unique_ptr<jl::LatestFramePresenter> presenter;
     double renderMs = 0.0;
     UINT lastTextureW = 0;
@@ -149,6 +175,7 @@ struct HardwareVideoPipeline::Impl {
         ops.render = [this] {
             const double t0 = steadyNowMs();
             renderLastSample();
+            renderedFrame = lastSampleFrame;
             noteSlow("render", steadyNowMs() - t0);
         };
         ops.present = [this] { return presentBackBuffer(); };
@@ -177,6 +204,11 @@ struct HardwareVideoPipeline::Impl {
     void abandonD3DSafely() noexcept {
         if (presenter) presenter->clear();
         lastSample.Reset();
+        lastSampleFrame = renderedFrame = jl::StreamFrame{};
+        // A new swap chain counts presents from 0 again. presentedFrame stays:
+        // that frame was on screen.
+        confirm.resetPresents();
+        stall.clear();
         if (latencyHandle) {
             CloseHandle(latencyHandle);
             latencyHandle = nullptr;
@@ -450,6 +482,10 @@ struct HardwareVideoPipeline::Impl {
         if (!IsWindow(hwnd) || !swapChain) return;
         validateSample(sample);
         lastSample = sample;  // AddRef; the previous newest frame is released
+        LONGLONG sampleTime = 0;
+        lastSampleFrame = SUCCEEDED(sample->GetSampleTime(&sampleTime))
+                              ? tags.find(jl::hostinfo::frameIdFromSampleTime(sampleTime, fps))
+                              : jl::StreamFrame{};
         updateHidden();
         presenter->onDecoded();
     }
@@ -490,6 +526,7 @@ struct HardwareVideoPipeline::Impl {
         os.precision(1);
         if (hidden) {
             ++hiddenPeriods;
+            stall.clear();
             hiddenSinceMs = now;
             hiddenDropsAtStart = presenter->counters().hiddenDrops;
             os << "present.hidden=on reason=" << reason;
@@ -501,8 +538,17 @@ struct HardwareVideoPipeline::Impl {
         log(os.str());
     }
 
+    // The viewer window is the foreground window (keys go to it).
+    bool inForeground() const { return GetForegroundWindow() == hwnd; }
+
     void servicePresent() {
         if (!swapChain || !IsWindow(hwnd)) return;
+        // Hand test of #106 at b3e19f5: the stall clock runs only while the
+        // viewer window is in front (present_confirm.hpp, ConfirmStall).
+        stall.foreground(inForeground());
+        // A queued present reaches the screen at a later vblank: read the
+        // statistics until they name the newest present (FRAME_SHOWN).
+        if (confirm.pending()) readFrameStatistics();
         updateHidden();
         if (!presenter->wantsService()) return;
         // A frame drawn before a resize must be drawn again at the new size.
@@ -595,12 +641,25 @@ struct HardwareVideoPipeline::Impl {
         const double t0 = steadyNowMs();
         context->Flush();
         const double t1 = steadyNowMs();
-        HRESULT presentHr = swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        const double t2 = steadyNowMs();
-        if (presentHr == DXGI_ERROR_WAS_STILL_DRAWING) return jl::PresentResult::Busy;
-        checkHr(presentHr, "SwapChain Present");
-        HRESULT removed = device->GetDeviceRemovedReason();
-        if (FAILED(removed)) checkHr(removed, "D3D device removed");
+        // Review of #106 r13 (item 2): the window is marked flip presented
+        // as Present returns a success code, before the checks that can
+        // throw (a device removed after it): the fallback a throw leads to
+        // must not hand this window to GDI (flipPresented()).
+        double t2 = t1;
+        bool busy = false;
+        const HRESULT presentHr = jl::presentAndMark(
+            flipMark, [&] { return swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT); },
+            [&](HRESULT hr) {
+                t2 = steadyNowMs();
+                if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    busy = true;
+                    return;
+                }
+                checkHr(hr, "SwapChain Present");
+                const HRESULT removed = device->GetDeviceRemovedReason();
+                if (FAILED(removed)) checkHr(removed, "D3D device removed");
+            });
+        if (busy) return jl::PresentResult::Busy;
         const double callMs = steadyNowMs() - t0;
         if (callMs >= kSlowCallMs) {
             std::ostringstream ex;
@@ -617,12 +676,20 @@ struct HardwareVideoPipeline::Impl {
             // Not visible: stop presenting until DXGI_PRESENT_TEST says
             // otherwise (updateHidden).
             ++occludedPresents;
+            stall.clear();
             if (!occluded) {
                 occluded = true;
                 occlusionTestMs = steadyNowMs();
             }
         } else {
-            sampleFrameStatistics();
+            // H7b (review r5 item 1): a successful DO_NOT_WAIT present is
+            // only queued, and the next present can replace it before a
+            // vblank. presentedFrame moves on only when the frame statistics
+            // name this present (here or in servicePresent()).
+            stall.foreground(inForeground());
+            stall.onPresent(steadyNowMs());
+            notePresent();
+            readFrameStatistics();
         }
 
         double ms = renderMs + callMs;
@@ -639,20 +706,50 @@ struct HardwareVideoPipeline::Impl {
         return jl::PresentResult::Ok;
     }
 
-    // After a successful present: remember its present id and QPC time,
-    // then read the newest frame statistics. When they describe a frame we
-    // stamped, record present -> vblank in ms.
-    void sampleFrameStatistics() {
-        if (!qpcFreq) return;
+    // After a successful present: remember its present id with the MR02
+    // frame id drawn into it (FRAME_SHOWN), and its QPC time (present ->
+    // vblank). GetLastPresentCount() is the id the frame statistics use in
+    // PresentCount for the newest present that reached the screen.
+    void notePresent() {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         UINT id = 0;
-        if (SUCCEEDED(swapChain->GetLastPresentCount(&id))) {
+        const HRESULT hr = swapChain->GetLastPresentCount(&id);
+        if (FAILED(hr)) {
+            // Without an id this frame is never reported shown.
+            if (!presentCountFailLogged) {
+                presentCountFailLogged = true;
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "present.present_count=unavailable hr=0x%08lx",
+                              static_cast<unsigned long>(hr));
+                log(buf);
+            }
+            return;
+        }
+        confirm.onPresented(id, renderedFrame.fid, renderedFrame.gen);
+        if (renderedFrame.fid) ++confirmRecorded;
+        if (qpcFreq) {
             PresentStamp& slot = presentStamps[id % 16];
             slot.id = id;
             slot.qpc = now.QuadPart;
             slot.valid = true;
         }
+        // Visible presents, none named by the statistics: FRAME_SHOWN is
+        // withheld (fail-safe: the host keeps input refused in follow mode).
+        // Review of #106 r6 (item 1): for a host that reads it, the viewer
+        // moves to the CPU presenter once that lasts kStallMs
+        // (confirmStalled()).
+        if (!confirmNoneLogged && confirmedFrames == 0 && confirmRecorded >= 120) {
+            confirmNoneLogged = true;
+            log("present.confirm=none presents=120 frame_shown=withheld");
+        }
+    }
+
+    // Read the newest frame statistics. PresentCount names the newest
+    // present that reached the screen: move presentedFrame to the frame drawn
+    // for it (a present replaced before a vblank is never named). When that
+    // present was stamped, also record present -> vblank in ms.
+    void readFrameStatistics() {
         DXGI_FRAME_STATISTICS st{};
         const HRESULT hr = swapChain->GetFrameStatistics(&st);
         if (FAILED(hr)) {
@@ -665,7 +762,18 @@ struct HardwareVideoPipeline::Impl {
             }
             return;
         }
-        if (st.PresentCount == lastStatsPresentCount) return;
+        if (confirm.onStatistics(st.PresentCount)) {
+            presentedFrame = confirm.confirmedFrame();
+            if (++confirmedFrames == 1) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "present.confirm=first present_id=%u fid=%llu gen=%llu",
+                              st.PresentCount, static_cast<unsigned long long>(presentedFrame.fid),
+                              static_cast<unsigned long long>(presentedFrame.gen));
+                log(buf);
+            }
+        }
+        stall.onStatistics(confirm.named(), confirm.pending(), steadyNowMs());
+        if (!qpcFreq || st.PresentCount == lastStatsPresentCount) return;
         lastStatsPresentCount = st.PresentCount;
         // SyncQPCTime is the vblank of PresentRefreshCount only when the
         // two refresh counts match.
@@ -823,7 +931,7 @@ struct HardwareVideoPipeline::Impl {
         }
     }
 
-    void submit(uint64_t frameId, const std::vector<uint8_t>& annexB, bool discontinuity) {
+    void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB, bool discontinuity) {
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
         checkHr(MFCreateSample(&sample), "MFCreateSample");
@@ -835,7 +943,9 @@ struct HardwareVideoPipeline::Impl {
         buffer->Unlock();
         checkHr(buffer->SetCurrentLength(static_cast<DWORD>(annexB.size())), "SetCurrentLength");
         checkHr(sample->AddBuffer(buffer.Get()), "AddBuffer");
-        const LONGLONG t = static_cast<LONGLONG>((frameId - 1) * 10000000ULL / fps);
+        // Review of #106 r13 (item 1): the sample time carries the decode
+        // number, not the frame id (FrameTags).
+        const LONGLONG t = jl::hostinfo::frameSampleTime(tags.submit(jl::StreamFrame{frameId, streamGen}), fps);
         const LONGLONG d = static_cast<LONGLONG>(10000000ULL / fps);
         sample->SetSampleTime(t);
         sample->SetSampleDuration(d);
@@ -883,8 +993,9 @@ HardwareVideoPipeline::HardwareVideoPipeline(
 
 HardwareVideoPipeline::~HardwareVideoPipeline() = default;
 
-void HardwareVideoPipeline::submit(uint64_t frameId, const std::vector<uint8_t>& annexB, bool discontinuity) {
-    impl_->submit(frameId, annexB, discontinuity);
+void HardwareVideoPipeline::submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB,
+                                   bool discontinuity) {
+    impl_->submit(frameId, streamGen, annexB, discontinuity);
 }
 void HardwareVideoPipeline::resetForNewStream() { impl_->resetForNewStream(); }
 void HardwareVideoPipeline::finish() { impl_->finish(); }
@@ -915,6 +1026,19 @@ uint64_t HardwareVideoPipeline::repaints() const { return impl_->presenter->coun
 uint64_t HardwareVideoPipeline::latencyTimeouts() const { return impl_->presenter->counters().latencyTimeouts; }
 uint64_t HardwareVideoPipeline::hiddenDrops() const { return impl_->presenter->counters().hiddenDrops; }
 uint64_t HardwareVideoPipeline::occludedPresents() const { return impl_->occludedPresents; }
+jl::StreamFrame HardwareVideoPipeline::presentedFrame() const { return impl_->presentedFrame; }
+bool HardwareVideoPipeline::confirmStalled() const {
+    return impl_->swapChain && impl_->stall.stalled(steadyNowMs());
+}
+bool HardwareVideoPipeline::flipPresented() const { return impl_->flipMark.presented(); }
+std::string HardwareVideoPipeline::confirmStallNote() const {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "waited_ms=%.0f presents=%llu confirmed=%llu",
+                  impl_->stall.waitedMs(steadyNowMs()),
+                  static_cast<unsigned long long>(impl_->stall.presentsWaiting()),
+                  static_cast<unsigned long long>(impl_->confirmedFrames));
+    return buf;
+}
 uint64_t HardwareVideoPipeline::hiddenPeriods() const { return impl_->hiddenPeriods; }
 UINT HardwareVideoPipeline::maxFrameLatency() const { return impl_->maxFrameLatency; }
 void HardwareVideoPipeline::takeDisplayLatencyMs(std::vector<float>& out) {

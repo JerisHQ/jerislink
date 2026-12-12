@@ -309,6 +309,10 @@ struct SendOpts {
     std::function<bool()> revoked;     // asked after every wake; true stops the send
     std::function<bool()> stopping;    // the host is shutting down
     std::function<void()> partial;     // gave up after some of the frame went out
+    // H7b r2 (review of #106 r2, item 3): when set, each write of the
+    // frame's bytes runs inside under(write) (true: it ran); false stops
+    // the send there, as `revoked` does.
+    std::function<bool(const std::function<void()>&)> under;
 };
 
 // One MRC1 frame on a non-blocking socket (Mac sendPacket, r12). The wait
@@ -333,7 +337,12 @@ inline bool sendBytes(SocketHandle s, const Bytes& b, const SendOpts& o) {
         if (monoMs() > deadline) return cut();
         if (o.stopping && o.stopping()) return cut();
         if (ready == 0) continue;
-        const long r = rawSend(s, b.data() + off, b.size() - off);
+        long r = 0;
+        if (o.under) {
+            if (!o.under([&] { r = rawSend(s, b.data() + off, b.size() - off); })) return cut();
+        } else {
+            r = rawSend(s, b.data() + off, b.size() - off);
+        }
         if (r > 0) {
             off += size_t(r);
             continue;
@@ -494,7 +503,9 @@ struct AuthEnv {
     OncePerInterval peerRefusedOnce{1000};  // Mac peerCheck: one line a second
 };
 
-enum class CheckedSend { Sent, Refused, Failed };
+// Withheld (sendCheckedUnder only): `under` held the frame back before
+// any of it was written; the connection is as it was.
+enum class CheckedSend { Sent, Refused, Failed, Withheld };
 
 inline std::string hexByte(uint8_t v) {
     char b[8];
@@ -745,7 +756,25 @@ public:
     // The same for bytes already framed (sendBytes).
     CheckedSend sendCheckedFramed(const ConnLife* life, const char* kind, const Bytes& framed, int limitMs = -1,
                                   bool keepForNotice = false) {
-        bool refused = false;
+        return sendCheckedImpl(life, kind, framed, limitMs, keepForNotice, {});
+    }
+    // H7b r2 (review of #106 r2, item 3): sendChecked, each write of the
+    // frame inside `under` (SendOpts::under), so a check `under` makes and
+    // the write are one step. Held back before any byte went: Withheld,
+    // and the connection stays as it was; after part of the frame went:
+    // Refused, and the connection is reset (the frame cannot be finished).
+    CheckedSend sendCheckedUnder(const ConnLife* life, const char* kind, uint8_t type, const Bytes& payload,
+                                 std::function<bool(const std::function<void()>&)> under, int limitMs = -1) {
+        if (payload.size() > 0xFFFF) return CheckedSend::Failed;
+        Bytes b{'M', 'R', 'C', '1', 1, type, uint8_t(payload.size() >> 8), uint8_t(payload.size())};
+        b.insert(b.end(), payload.begin(), payload.end());
+        return sendCheckedImpl(life, kind, b, limitMs, false, std::move(under));
+    }
+
+private:
+    CheckedSend sendCheckedImpl(const ConnLife* life, const char* kind, const Bytes& framed, int limitMs,
+                                bool keepForNotice, std::function<bool(const std::function<void()>&)> under) {
+        bool refused = false, held = false, cutPart = false;
         SendOpts o;
         o.limitMs = limitMs;
         o.revoked = [&] {
@@ -753,16 +782,27 @@ public:
             return refused;
         };
         o.stopping = env_.stopping;
-        o.partial = [life] {
+        o.partial = [life, &cutPart] {
+            cutPart = true;
             if (life) const_cast<ConnLife*>(life)->notePartial();
         };
+        if (under) {
+            o.under = [&](const std::function<void()>& write) {
+                if (under(write)) return true;
+                held = true;
+                return false;
+            };
+        }
         const bool ok = sendBytes(s_, framed, o);
-        if (refused) {
+        if (refused || (held && cutPart)) {
             if (!(keepForNotice && life && life->revoked())) resetPeer();
             return CheckedSend::Refused;
         }
+        if (held) return CheckedSend::Withheld;
         return ok ? CheckedSend::Sent : CheckedSend::Failed;
     }
+
+public:
 
     // After the message loop (Mac handleClient's end): a control line a
     // takeover voided gets REPLACED, then FIN and a short drain; one with a

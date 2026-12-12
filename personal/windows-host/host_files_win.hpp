@@ -70,13 +70,235 @@ HWND ownerWindow();
 // CF_UNICODETEXT as UTF-8; nullopt when there is none or it is not valid
 // UTF-16. No line-end conversion (as the viewer).
 std::optional<std::string> readText();
-bool writeText(const std::string& utf8);
+// H7b r3: `seqOut` (if given) gets the clipboard's sequence number right
+// after the write, read on the owner thread (for undoWrite). Review of
+// #106 r4 (item 3): read before CloseClipboard, in the same open as the
+// write, so a program's copy right after it is never taken for the host's.
+bool writeText(const std::string& utf8, DWORD* seqOut = nullptr);
+// Review of #106 r4 (item 3): the viewer's text onto the clipboard, the
+// text it held before (for an undo) and the write's sequence number read
+// in one OpenClipboard. When it holds `utf8` already, nothing is written.
+struct TextWrite {
+    bool ok = false;     // the clipboard holds the text: written now, or already
+    bool wrote = false;  // written by this call
+    DWORD seq = 0;       // the sequence number as the clipboard held it (0 when not ok)
+    DWORD err = 0;       // GetLastError on the owner thread when not ok
+    std::optional<std::string> before;  // its text just before (nullopt: none)
+    bool stale = false;  // replaceTextIfUnchanged: copied since readTextBefore, nothing written
+    // Review of #106 r6: a check of the Landing said no; the text did not
+    // land (not ok, not wrote).
+    bool withheld = false;
+    // Review of #106 r8 (item 3): land() set the text, then found the
+    // desktop changed (Landed::changed). The text was taken back in the
+    // same open, before CloseClipboard (no program saw it): the clipboard
+    // emptied again and what it held put back. Not ok; `wrote` says it had
+    // been written.
+    bool changed = false;
+    // Review of #106 r8 (item 1): the backup could not copy every format
+    // the clipboard held (`uncopied`, the first that failed), so nothing
+    // was touched: not emptied, not written.
+    bool refused = false;
+    UINT uncopied = 0;
+    // When the clipboard was emptied and the write did not stay (withheld
+    // after the empty, changed, or the write failed): what it held went
+    // back in the same open, every format of it (review of #106 r7, item
+    // 1), and this is the sequence number that left. 0: not put back (the
+    // clipboard was not touched, or it could not be emptied again: `err`).
+    DWORD restored = 0;
+    // The formats the backup held (all of what the clipboard held), and
+    // of them those SetClipboardData would not take back (review of #106
+    // r8, item 1: recorded, never left out silently).
+    size_t formats = 0;
+    size_t lost = 0;
+};
+TextWrite replaceText(const std::string& utf8);
+// Review of #106 r5 (item 2): replaceText in two steps, so the wait for a
+// late renderer happens outside the desktop gate's lock. GetClipboardData
+// waits while the program that copied renders its text (delayed
+// rendering: WM_RENDERFORMAT is sent to that program); with the gate's
+// lock held, frames and input waited with it. readTextBefore() reads the
+// text, then the sequence number (a late render moves it), in one
+// OpenClipboard and with no lock of the gate's. replaceTextIfUnchanged():
+// in one OpenClipboard, while the number is still `before.seq` (nothing
+// copied or cleared since, so `before.text` is still what the clipboard
+// holds), the same-text check, the write and the write's number, as
+// replaceText. When it moved, nothing is written and `stale` is set. It
+// reads no clipboard data, so no program is asked to render.
+struct TextBefore {
+    bool ok = false;  // opened and read
+    DWORD seq = 0;    // the sequence number after the read, in the same open
+    DWORD err = 0;    // GetLastError on the owner thread when not ok
+    std::optional<std::string> text;  // CF_UNICODETEXT as UTF-8 (nullopt: none)
+};
+TextBefore readTextBefore();
+// Review of #106 r6 (items 2 and 3): the checks a write of the viewer's
+// text makes at its commit (the host's: the desktop gate and the
+// connection still live, VoidFence). They run on the owner thread inside
+// replaceTextIfUnchanged's open, once the number was found unchanged, so
+// nothing that waits is done under them: not the wait for the owner
+// thread's turn, not OpenClipboard's retries while a program holds the
+// clipboard, not EmptyClipboard (which sends the old owner
+// WM_DESTROYCLIPBOARD). Unset: yes.
+// What land() did with set(): not run (`withheld`), run (`landed`), or
+// run and then found the desktop changed (`changed`: desktopgate::Commit),
+// so the write is taken back.
+enum class Landed { withheld, landed, changed };
+inline Landed asLanded(bool ran) { return ran ? Landed::landed : Landed::withheld; }
+inline Landed asLanded(Landed l) { return l; }
+// A commit's answer as land()'s: `C` is an enum with committed, withheld
+// and changed (desktopgate::Commit).
+template <class C>
+Landed landedOf(C c) {
+    if (c == C::committed) return Landed::landed;
+    if (c == C::changed) return Landed::changed;
+    return Landed::withheld;
+}
+struct Landing {
+    // Before the backup, and again after it, right before EmptyClipboard
+    // (review of #106 r8, item 2: the backup may wait on a program that
+    // renders late, and a takeover or a lock may come meanwhile). False:
+    // nothing is touched (`withheld`).
+    std::function<bool()> may;
+    // Around the text being set (SetClipboardData with the data in hand,
+    // which waits on nothing) and its number read: runs set() under its
+    // checks, or not at all. Also asked, around nothing, when the clipboard
+    // holds the text already. When land is set, all the clipboard holds is
+    // copied before EmptyClipboard, into handles ready to set again
+    // (review of #106 r7 and r8, item 1); a format that cannot be copied
+    // refuses the write, nothing touched (`refused`). Then, in that same
+    // open, before CloseClipboard: set() not run (withheld), run and the
+    // desktop changed (changed, review of #106 r8, item 3), or run and
+    // failed: the clipboard is emptied of the write and the backup put
+    // back (`restored`, `lost`).
+    std::function<Landed(const std::function<void()>& set)> land;
+};
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before);
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before, const Landing& landing);
+// The viewer's text onto the clipboard: readTextBefore(), then
+// replaceTextIfUnchanged() with `may` and `land` as its Landing. The
+// calling thread holds nothing while either waits for the owner thread or
+// for the clipboard. A copy between the two (stale) starts it over, at
+// most `tries` times in all; a stale `w` after the last is left as it is
+// (nothing written). `gap` (tests) runs on the calling thread between each
+// read and its write.
+template <class MayFn, class LandFn>
+void landText(const std::string& utf8, TextWrite& w, MayFn&& may, LandFn&& land, int tries = 3,
+              const std::function<void()>& gap = nullptr) {
+    Landing l;
+    l.may = [&] { return bool(may()); };
+    l.land = [&](const std::function<void()>& set) { return asLanded(land(set)); };
+    for (int i = 1;; ++i) {
+        w = TextWrite{};
+        const TextBefore before = readTextBefore();  // may wait on a late renderer
+        if (!before.ok) {
+            w.err = before.err;
+            return;
+        }
+        if (gap) gap();
+        w = replaceTextIfUnchanged(utf8, before, l);
+        if (!w.stale || i >= tries) return;
+    }
+}
 DWORD sequence();
 bool hasFiles();
 // CF_HDROP paths ({} when none).
 std::vector<std::wstring> readFiles();
-// CF_HDROP plus "Preferred DropEffect" = copy.
-bool writeFiles(const std::vector<std::wstring>& paths);
+// CF_HDROP plus "Preferred DropEffect" = copy. `seqOut` as writeText's.
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut = nullptr);
+// Review of #106 r6 (item 2): writeFiles with the checks of the write
+// (Landing) made at the write, on the clipboard's thread with the
+// clipboard open: may() before EmptyClipboard (no: nothing touched),
+// land() around the files being set. No lock of the caller's is held
+// while the write waits its turn or the old owner. Review of #106 r7
+// (item 1): land() saying no after the empty puts back what the clipboard
+// held, every format, in the same open (as replaceTextIfUnchanged).
+// Review of #106 r8: the backup whole or nothing touched (`refused`),
+// may() again after it, and `changed` taken back in the same open, as
+// for text (Landing). True only when the files stay on the clipboard;
+// `seqOut` then gets their number (also when changed could not be taken
+// back: they are still there).
+// Review of #106 r8: what TextWrite says of the same steps, for files.
+struct HeldBack {
+    bool withheld = false;  // may() or land() said no (false returned)
+    bool changed = false;   // set, then the desktop changed: taken back (TextWrite::changed)
+    bool wrote = false;     // the files were set (with changed: then taken back)
+    bool refused = false;   // the backup was not complete: nothing touched (TextWrite::refused)
+    UINT uncopied = 0;      // the first format it could not copy
+    DWORD restored = 0;     // put back; the number that left (0: not put back)
+    size_t formats = 0;     // formats the backup held
+    size_t lost = 0;        // of them, those not taken back (TextWrite::lost)
+};
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing,
+                HeldBack* held = nullptr);
+// Review of #106 r7 (item 2): the checks of a write from a viewer's
+// connection, for a paste's files as serveClipboard makes them for its
+// text (r6, item 3). may(), before the backup and again before
+// EmptyClipboard (r8, item 2): the connection still live (`live`), then
+// `desk` (the desktop gate). land(), around the files being set: under
+// `fence` (VoidFence: every void takes it before it returns) the
+// connection again, then `commit` runs set() under the gate's lock
+// (commitOnUserDesktop) and says what came of it (bool: ran; or Landed:
+// r8, item 3, `changed` takes the files back). `voided` (if given) is set
+// when the connection was found void. So a takeover while the write waits
+// its turn on the clipboard's thread, or its backup waits on a program,
+// leaves the old viewer's files out, before or after the empty, and a
+// write already past the fence lands before the takeover's AUTH_OK.
+template <class Fence, class CommitFn>
+Landing viewerLanding(Fence& fence, std::function<bool()> live, std::function<bool()> desk, CommitFn commit,
+                      bool* voided = nullptr) {
+    Landing l;
+    l.may = [live, desk, voided] {
+        if (!live()) {
+            if (voided) *voided = true;
+            return false;
+        }
+        return desk();
+    };
+    l.land = [&fence, live, commit, voided](const std::function<void()>& set) {
+        Landed out = Landed::withheld;
+        if (!fence.whileLive(live, [&] { out = asLanded(commit(set)); }) && voided) *voided = true;
+        return out;
+    };
+    return l;
+}
+// The most a write's backup copies, all formats together (more: refused).
+// Review of #106 r9: bitmaps, metafiles and palettes count too, each by its
+// size told before it is copied (one whose size cannot be told: refused).
+// Review of #106 r11: a bitmap by its copy's size, the copy the same bitmap
+// (its own format, colour table and pixels; r10's copy was in the screen's
+// colour format).
+// Review of #106 r12: only a bitmap that is not a DIB section is copied,
+// and checked byte for byte (its BITMAP, dimension and bits); a DIB
+// section is refused (its V4 or V5 header cannot be read back).
+constexpr size_t kBackupMaxBytes = size_t(256) << 20;
+// Tests (review of #106 r8, item 1): SetClipboardData is not asked to put
+// `format` back from a backup, as if it had refused it (0: none).
+void failRestoreForTest(UINT format);
+// Tests: the backup's limit is `bytes` instead of kBackupMaxBytes (0: back
+// to kBackupMaxBytes), so a test need not put 256 MiB on the clipboard.
+void backupLimitForTest(size_t bytes);
+// Tests (review of #106 r11): a bitmap's copy, once made, is taken to differ
+// from its source, so the backup refuses it (false: as it is).
+void bitmapCopyDiffersForTest(bool differs);
+
+// H7b r3 (review of #106 r3, item 3): takes back one write of the host's
+// (writeText or writeFiles; `seq`, its seqOut). In one OpenClipboard, and
+// only while the clipboard still holds that write: its owner is the host's
+// window and its sequence number is still `seq` (nothing was copied or
+// cleared since, here or by any program). Then it is emptied, and `before`
+// (if given and set) put back as text. skipped: something else is there
+// now, left as it is; failed: the clipboard could not be opened, emptied
+// or written. Review of #106 r4 (item 3): `seqOut` (if given) gets the
+// sequence number the undo left, read in that same OpenClipboard (0
+// unless done).
+enum class Undo { done, skipped, failed };
+Undo undoWrite(DWORD seq, const std::optional<std::string>* before, DWORD* seqOut = nullptr);
+// The check undoWrite makes, with the clipboard open: its owner now, the
+// host's window, its sequence number now and the one the write left (0:
+// not known, never a match).
+inline bool undoMatches(HWND ownerNow, HWND host, DWORD seqNow, DWORD seqAtWrite) {
+    return host != nullptr && ownerNow == host && seqAtWrite != 0 && seqNow == seqAtWrite;
+}
 }  // namespace clip
 
 // A folder a send landed in: its path when it landed and its volume and
@@ -190,6 +412,12 @@ struct DiskConfig {
     // Who would open it: nullptr (and its pid) when it may, else why not
     // (default desktopShellVerdict; tests set one).
     std::function<const char*(DWORD& pid)> shellCheck;
+    // H7b r2 (review of #106 r2, item 3): runs `open` (the step that hands
+    // the folder to the shell) at the one moment it may, or not at all:
+    // nullptr when it ran and stands, else why not (a "shell_" reason:
+    // nothing was opened, or `undo` ended what `open` started because the
+    // input desktop moved while it ran). Default: `open` at once.
+    std::function<const char*(const std::function<void()>& open, const std::function<void()>& undo)> openUnder;
     // Unix seconds for the ledger and its sweep (default the system clock;
     // tests move it on).
     std::function<int64_t()> now;
@@ -234,9 +462,11 @@ public:
     // above it can be renamed or replaced) while openFolder is called, and
     // only when the shell is fit (shellCheck). In the agent
     // (UserContext::startsExplorer) Explorer is started with the user's
-    // own restricted token instead of asking the shell over COM.
+    // own restricted token instead of asking the shell over COM: made
+    // suspended, and let run only inside openUnder (ended otherwise).
     // Returns "ok" or why not ("link", "not_folder", "other_folder",
-    // "missing", "busy", "failed"; "shell_elevated", "shell_unverified":
+    // "missing", "busy", "failed"; "shell_elevated", "shell_unverified",
+    // or openUnder's "shell_" reason:
     // nothing was opened, the folder is as it is; "open_failed": the
     // agent's Explorer did not start, file.open_folder=failed says why).
     const char* showFolder(const SentFolder& folder, uint32_t transfer);

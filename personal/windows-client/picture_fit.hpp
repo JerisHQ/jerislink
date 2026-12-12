@@ -31,6 +31,24 @@ inline FitRect fitPicture(int clientW, int clientH, int picW, int picH) {
     return r;
 }
 
+// How the CPU presenter scales the picture into fitPicture()'s rectangle.
+// Nearest: each window pixel copies one picture pixel. Cheap, and exact when
+// the picture is drawn at its own size or larger. Drawn smaller, it skips
+// whole picture columns and rows (1920 columns in 1793 skip one in about 14),
+// and a 1-pixel stroke on a skipped column is gone: the upright of a '+' in a
+// revealed password field vanished and the '+' read as '-'. Average: each
+// window pixel averages the picture pixels it covers, so a thin stroke stays
+// (fainter) at any size.
+enum class PictureScale { Nearest, Average };
+
+inline PictureScale pictureScale(const FitRect& r, int picW, int picH) {
+    return (r.w < picW || r.h < picH) ? PictureScale::Average : PictureScale::Nearest;
+}
+
+inline const char* pictureScaleName(PictureScale s) {
+    return s == PictureScale::Average ? "average" : "nearest";
+}
+
 // A pointer at (px, py) in the window -> MRM1 0..65535 of the picture (0 the
 // first pixel, 65535 the last). False when it is outside the picture or the
 // picture size is not known yet (0).

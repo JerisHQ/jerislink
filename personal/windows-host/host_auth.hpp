@@ -1542,6 +1542,42 @@ private:
     std::thread worker_;
 };
 
+// Review of #106 r6 (item 3): the Mac r11 whileLive rule (InputClaims's
+// frameIfLive and retire, for input) for a step of a connection that is
+// not input: a viewer's text written to the clipboard. whileLive() asks
+// live() (the connection still in the broker's epoch) and does the step
+// under one lock; voided(), run from SessionBroker::onVoid, takes that
+// lock. So a step that passed its check before a void (a takeover, a
+// password or whitelist change, a block) has finished before the void
+// returns, before a takeover's AUTH_OK goes out, and none starts after.
+// Lock order: this lock, then what live() and the step take (the broker's
+// m_, the desktop gate's); onVoid runs under the broker's orderM_ and
+// takes only this.
+class VoidFence {
+public:
+    // f() runs only while live() holds, both under this lock. True when it ran.
+    template <class Live, class F>
+    bool whileLive(Live&& live, F&& f) {
+        std::lock_guard<std::mutex> g(m_);
+        if (!live()) return false;
+        f();
+        return true;
+    }
+    // A void happened: returns once no step is between its check and its end.
+    void voided() {
+        std::lock_guard<std::mutex> g(m_);
+        ++voids_;
+    }
+    uint64_t voids() {
+        std::lock_guard<std::mutex> g(m_);
+        return voids_;
+    }
+
+private:
+    std::mutex m_;
+    uint64_t voids_ = 0;
+};
+
 // H3 r2 (Pepper's review r1, item 2): one video frame's packets to the
 // session generation `gen` belongs to. `pace(i)` runs before packet i,
 // outside the gate; packet i then goes out only while `gen` is still the
@@ -1555,24 +1591,41 @@ private:
 // (`dropErr`, `failErr`: the last of each). A drop is logged with its own
 // error (logFrameDrops), never with the code of a failure later in the
 // same frame.
+// H7b r3 (review of #106 r3, item 2): `held`, `under` held a packet back
+// (sendFrameWhileCurrentUnder) and the frame ended there.
 enum class DatagramSend { Sent, Dropped, Failed };
 struct FrameSend {
     size_t sent = 0, dropped = 0, failed = 0;
     int dropErr = 0, failErr = 0;
     bool cut = false;
+    bool held = false;
 };
-template <class Pace, class Send>
-FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t packets, Pace&& pace, Send&& send) {
+// H7b r3 (review of #106 r3, item 2): as sendFrameWhileCurrent, and inside
+// the send gate packet i goes through `under(write)`: `under` makes its
+// own check and calls `write` (the send) only when it passes, under the
+// same lock as that check. False: held back, not sent, and the frame ends
+// there (`held`), as a cut does. The video sender asks there whether the
+// desktop visit the frame shows is still the one the input is on.
+template <class Pace, class Send, class Under>
+FrameSend sendFrameWhileCurrentUnder(SessionBroker& broker, uint64_t gen, size_t packets, Pace&& pace, Send&& send,
+                                     Under&& under) {
     FrameSend r;
     for (size_t i = 0; i < packets; ++i) {
         pace(i);
         DatagramSend d = DatagramSend::Failed;
         int err = 0;
+        bool passed = true;
         if (!broker.sendIfCurrent(gen, [&] {
-                if constexpr (std::is_invocable_v<Send&, size_t, int&>) d = send(i, err);
-                else d = send(i);
+                passed = under([&] {
+                    if constexpr (std::is_invocable_v<Send&, size_t, int&>) d = send(i, err);
+                    else d = send(i);
+                });
             })) {
             r.cut = true;
+            break;
+        }
+        if (!passed) {
+            r.held = true;
             break;
         }
         if (d == DatagramSend::Sent) {
@@ -1586,6 +1639,14 @@ FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t pack
         }
     }
     return r;
+}
+template <class Pace, class Send>
+FrameSend sendFrameWhileCurrent(SessionBroker& broker, uint64_t gen, size_t packets, Pace&& pace, Send&& send) {
+    return sendFrameWhileCurrentUnder(broker, gen, packets, std::forward<Pace>(pace), std::forward<Send>(send),
+                                      [](const auto& write) {
+                                          write();
+                                          return true;
+                                      });
 }
 
 // ------------------------------------------------------------- UDP checks

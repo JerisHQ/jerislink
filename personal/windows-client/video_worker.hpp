@@ -44,7 +44,10 @@ namespace jl {
 // What the worker drives. Every call happens on the worker thread.
 struct VideoWorkerSink {
     virtual ~VideoWorkerSink() = default;
-    virtual void submit(uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) = 0;
+    // streamGen (review of #106 r13, item 1): the stream generation the
+    // frame came in (pushFrame).
+    virtual void submit(uint64_t fid, uint64_t streamGen, const std::vector<uint8_t>& frame, bool discontinuity,
+                        bool keyFrame) = 0;
     virtual void resetForNewStream() = 0;
     virtual void repaint() = 0;
     virtual void servicePresent() = 0;
@@ -88,9 +91,12 @@ public:
     // Main thread. Never waits for the decoder. captureUs (2026-11-30): the
     // frame's host capture time (MR02 flag 0x08), 0 when it has none.
     // syncGen: the A/V sampling generation it is queued in (av_sync.hpp
-    // PlayerSync, #87 r2); its sample is kept with it.
+    // PlayerSync, #87 r2); its sample is kept with it. streamGen (review of
+    // #106 r13, item 1): the stream generation the frame came in
+    // (VideoReceiver, the UDP session it was checked against, r15), handed
+    // to the sink with it.
     void pushFrame(uint64_t fid, std::vector<uint8_t> frame, bool discontinuity, bool keyFrame,
-                   uint64_t captureUs = 0, uint64_t syncGen = 0) {
+                   uint64_t captureUs = 0, uint64_t syncGen = 0, uint64_t streamGen = 0) {
         bool request = false;
         std::string note;
         {
@@ -133,6 +139,7 @@ public:
                 c.key = keyFrame;
                 c.captureUs = captureUs;
                 c.syncGen = syncGen;
+                c.streamGen = streamGen;
                 c.queued = std::chrono::steady_clock::now();
                 queuedBytes_ += frame.size();
                 c.data = std::move(frame);
@@ -234,6 +241,7 @@ private:
         bool disc = false, key = false;
         uint64_t captureUs = 0;
         uint64_t syncGen = 0;
+        uint64_t streamGen = 0;
         std::vector<uint8_t> data;
         std::chrono::steady_clock::time_point queued{};
     };
@@ -282,7 +290,7 @@ private:
                     // it counts as a busy drop. Non-blocking.
                     if (sink_.presentPending()) sink_.servicePresent();
                     const auto t0 = std::chrono::steady_clock::now();
-                    sink_.submit(c.fid, c.data, c.disc, c.key);
+                    sink_.submit(c.fid, c.streamGen, c.data, c.disc, c.key);
                     const auto t1 = std::chrono::steady_clock::now();
                     ++submitted_;
                     std::lock_guard<std::mutex> lk(mu_);

@@ -99,6 +99,18 @@ jobs:
         run: cmake --build build --config Release --target JerislinkCpuFrameTest
       - name: CPU presenter frame test (follows the decoder output type after a stream change, display area with its offset and pan/scan only when enabled, SPS crop, padded stride, bounds check, colour grid 24/24)
         run: build\Release\JerislinkCpuFrameTest.exe
+      - name: Build picture scale test
+        run: cmake --build build --config Release --target JerislinkPictureFitTest
+      - name: Picture scale test (averaged when drawn smaller, nearest at its size or larger; a 1-pixel stroke kept)
+        run: build\Release\JerislinkPictureFitTest.exe
+      - name: Build area scaler test
+        run: cmake --build build --config Release --target JerislinkPictureScaleTest
+      - name: Area scaler test (weights sum to 1, within 1.5 of an exact area average, SSE2 gives the scalar bytes, every 1-pixel stroke and the lab '+' kept at 1920 to 1793)
+        run: build\Release\JerislinkPictureScaleTest.exe
+      - name: Build present confirm test
+        run: cmake --build build --config Release --target JerislinkPresentConfirmTest
+      - name: Present confirm test (FRAME_SHOWN only for the present the frame statistics name; a queued or replaced present is never claimed; id wrap; new swap chain)
+        run: build\Release\JerislinkPresentConfirmTest.exe
       - name: Build keymap golden test
         run: cmake --build build --config Release --target JerislinkKeymapTest
       - name: Keymap golden test (Mac and Windows presets, Ctrl+A/C/V/X/Z/S/F, Ctrl+Y redo, Win+C / Win+Space, Alt+Tab, viewer hotkeys, focus-loss release, live preset switch, held-back chord does not cross the host ACK)
@@ -190,6 +202,18 @@ jobs:
         with:
           name: jerislink-rotation-loopback
           path: ${{ runner.temp }}/rotation-loopback
+          if-no-files-found: ignore
+      - name: Build CPU scale bench
+        run: cmake --build build --config Release --target JerislinkCpuScaleBench
+      - name: CPU scale bench (each --cpu-scale mode of the real viewer, real H.264 1920x1080 at 60 fps, display 1920x1080 when the runner allows it; painted fps, input latency, paint and scale ms printed; every 1-pixel '+' kept in area and halftone)
+        shell: pwsh
+        timeout-minutes: 10
+        run: build\Release\JerislinkCpuScaleBench.exe build\Release\Jerislink.exe "$env:RUNNER_TEMP\cpu-scale-bench" --display 1920x1080
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jerislink-cpu-scale-bench
+          path: ${{ runner.temp }}/cpu-scale-bench
           if-no-files-found: ignore
       - name: Send to with no viewer running (Jerislink.exe --send-to, quiet, exit 21, no window)
         shell: pwsh
