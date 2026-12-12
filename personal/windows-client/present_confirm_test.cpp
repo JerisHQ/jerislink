@@ -26,7 +26,16 @@
 // 11. A hidden window (clear()) stops the clock; the next visible present
 //     starts it again.
 // 12. confirmRecovery(): only for a host that reads FRAME_SHOWN and only
-//     when stalled; the CPU presenter, or nothing for HEVC.
+//     when stalled; the CPU presenter, or nothing for HEVC. Hand test of
+//     #106 at b3e19f5: once the GPU presenter presented on the window,
+//     not the CPU presenter (GDI shows nothing there) but end_session.
+// Hand test of #106 at b3e19f5, the viewer behind another window:
+// 13. Presents while the window is not in front never stall, whether the
+//     statistics name nothing or name some with more pending; the log of
+//     that test (named presents, then presents at 1 fps never named)
+//     does not stall.
+// 14. In front again: no stall until a present, then kStallMs after it;
+//     a stall that began in front ends when the window leaves the front.
 #include "present_confirm.hpp"
 
 #include <cstdio>
@@ -204,11 +213,86 @@ void testHiddenStopsClock() {
 }
 
 void testRecoveryPolicy() {
-    EXPECT(confirmRecovery(false, true, true) == ConfirmRecovery::none);    // host needs no proof
-    EXPECT(confirmRecovery(true, false, true) == ConfirmRecovery::none);    // statistics fine
-    EXPECT(confirmRecovery(true, true, true) == ConfirmRecovery::cpu);
-    EXPECT(confirmRecovery(true, true, false) == ConfirmRecovery::unavailable);  // HEVC
-    EXPECT(confirmRecovery(false, true, false) == ConfirmRecovery::none);
+    EXPECT(confirmRecovery(false, true, true, false) == ConfirmRecovery::none);    // host needs no proof
+    EXPECT(confirmRecovery(true, false, true, false) == ConfirmRecovery::none);    // statistics fine
+    EXPECT(confirmRecovery(true, true, true, false) == ConfirmRecovery::cpu);      // nothing flipped yet
+    EXPECT(confirmRecovery(true, true, false, false) == ConfirmRecovery::unavailable);  // HEVC
+    EXPECT(confirmRecovery(false, true, false, false) == ConfirmRecovery::none);
+    // The GPU presenter presented on the window: GDI shows nothing there.
+    EXPECT(confirmRecovery(true, true, true, true) == ConfirmRecovery::end_session);
+    EXPECT(confirmRecovery(true, false, true, true) == ConfirmRecovery::none);
+    EXPECT(confirmRecovery(false, true, true, true) == ConfirmRecovery::none);
+    EXPECT(confirmRecovery(true, true, false, true) == ConfirmRecovery::unavailable);
+}
+
+void testBackgroundDoesNotStall() {
+    const double k = ConfirmStall::kStallMs;
+    // The hand test's log: named presents in front, the window goes behind
+    // the browser, then 3 presents at 1 fps the statistics never name. At
+    // b3e19f5 this stalled 3001 ms after the first of them.
+    {
+        PresentConfirm c;
+        ConfirmStall s;
+        double t = 0.0;
+        uint32_t id = 1;
+        for (; id <= 300; ++id, t += 16.0) {
+            s.foreground(true);
+            s.onPresent(t);
+            c.onPresented(id, 1000 + id);
+            c.onStatistics(id);
+            s.onStatistics(c.named(), c.pending(), t);
+        }
+        EXPECT(!s.stalled(t) && c.confirmed() == 1300);
+        const double away = t + 100.0;
+        s.foreground(false);                     // the browser in front
+        bool stalled = false;
+        for (int i = 0; i < 60; ++i, ++id) {     // a minute at 1 fps
+            const double p = away + 500.0 + 1000.0 * i;
+            s.foreground(false);
+            s.onPresent(p);
+            c.onPresented(id, 1000 + id);
+            c.onStatistics(300);                  // still names the last one in front
+            s.onStatistics(c.named(), c.pending(), p);
+            stalled = stalled || s.stalled(p) || s.stalled(p + 999.0);
+        }
+        EXPECT(!stalled && c.confirmed() == 1300 && s.presentsWaiting() == 0);
+        EXPECT(!s.stalled(away + 10 * k));       // no presents at all for a while
+    }
+    // Behind: statistics that name a newer present with more pending do not
+    // start the clock either.
+    {
+        PresentConfirm c;
+        ConfirmStall s;
+        s.foreground(false);
+        for (uint32_t id = 1; id <= 10; ++id) c.onPresented(id, id);
+        c.onStatistics(5);
+        s.onStatistics(c.named(), c.pending(), 100.0);
+        EXPECT(c.pending() && !s.stalled(100.0 + 10 * k));
+    }
+}
+
+void testFrontAgainStartsClock() {
+    const double k = ConfirmStall::kStallMs;
+    ConfirmStall s;
+    s.foreground(false);
+    s.onPresent(0.0);
+    s.foreground(true);                         // in front at 1000 ms
+    EXPECT(!s.stalled(1000.0 + 10 * k));        // nothing presented in front yet
+    s.onPresent(20000.0);
+    s.onPresent(20016.0);
+    EXPECT(!s.stalled(20000.0 + k - 1.0) && s.stalled(20000.0 + k));
+    EXPECT(s.presentsWaiting() == 2);
+    // A stall that began in front ends once the window leaves the front,
+    // and coming back does not bring the old clock back.
+    s.foreground(false);
+    EXPECT(!s.stalled(20000.0 + 2 * k));
+    s.foreground(true);
+    EXPECT(!s.stalled(20000.0 + 3 * k));
+    s.onPresent(40000.0);
+    EXPECT(!s.stalled(40000.0 + k - 1.0) && s.stalled(40000.0 + k));
+    // Telling it the same state again changes nothing.
+    s.foreground(true);
+    EXPECT(s.stalled(40000.0 + k));
 }
 
 }  // namespace
@@ -226,6 +310,8 @@ int main() {
     testStatisticsStop();
     testHiddenStopsClock();
     testRecoveryPolicy();
+    testBackgroundDoesNotStall();
+    testFrontAgainStartsClock();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

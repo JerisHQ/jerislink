@@ -59,10 +59,15 @@ public:
     // only queued, and a later present can replace it); 0: none yet. For
     // FRAME_SHOWN. Moves on in servicePresent() as the statistics catch up.
     uint64_t presentedFrameId() const;
-    // Review of #106 r6 (item 1): frames went to the visible window for
-    // jl::ConfirmStall::kStallMs and the frame statistics named none of
-    // them, so presentedFrameId() cannot move on (present_confirm.hpp).
+    // Review of #106 r6 (item 1): frames went to the visible window, while
+    // it was the foreground window, for jl::ConfirmStall::kStallMs and the
+    // frame statistics named none of them, so presentedFrameId() cannot
+    // move on (present_confirm.hpp).
     bool confirmStalled() const;
+    // Hand test of #106 at b3e19f5: a Present() on this flip model swap
+    // chain succeeded at least once, so GDI no longer shows on the window
+    // (the CPU presenter cannot take it over; present_confirm.hpp).
+    bool flipPresented() const;
     // For the log: "waited_ms=.. presents=.. confirmed=..".
     std::string confirmStallNote() const;
     // Times presenting stopped because the window was hidden.

@@ -105,18 +105,38 @@ private:
 // the desktop now on screen. A presenter whose frame statistics never name
 // a present (GetFrameStatistics failing, GetLastPresentCount failing, or
 // statistics that do not move) would withhold FRAME_SHOWN for good. This
-// bounds the wait: frames went to a visible window and the statistics
-// named none of them for kStallMs. The viewer then moves to a presenter
-// whose frames it can confirm itself (confirmRecovery). The host's rule is
+// bounds the wait: frames went to the viewer window while it was the
+// foreground window, and the statistics named none of them for kStallMs.
+// The viewer then acts on it (confirmRecovery). The host's rule is
 // unchanged: input onto a new desktop (the sign-in screen, a UAC prompt)
 // still waits for a frame of it to be confirmed on screen.
+//
+// Hand test of #106 at b3e19f5: with the viewer behind another window
+// (not minimized), Present() went on returning S_OK, not
+// DXGI_STATUS_OCCLUDED, while the statistics named none of those presents
+// (DWM does not have to compose a covered window). After kStallMs the
+// viewer left the GPU presenter although nothing was wrong with it. So the
+// clock runs only while the viewer window is the foreground window: keys
+// go to the window in front, and FRAME_SHOWN held back meanwhile only keeps
+// the host refusing (fail-safe). In front again, the clock starts at the
+// next present.
 class ConfirmStall {
 public:
     static constexpr double kStallMs = 3000.0;
 
+    // Whether the viewer window is the foreground window: at each present
+    // and each time the presenter is serviced. Leaving the front stops the
+    // clock (clear()), and statistics read meanwhile do not start it.
+    void foreground(bool inFront) {
+        if (inFront == foreground_) return;
+        foreground_ = inFront;
+        if (!inFront) clear();
+    }
     // A present that returned S_OK and was not occluded, at `nowMs`,
-    // whether or not it could be recorded in PresentConfirm.
+    // whether or not it could be recorded in PresentConfirm. Not counted
+    // while the window is not in front.
     void onPresent(double nowMs) {
+        if (!foreground_) return;
         if (!waiting_) {
             waiting_ = true;
             sinceMs_ = nowMs;
@@ -126,11 +146,11 @@ public:
     // After the statistics were read: `named` is PresentConfirm::named(),
     // `pending` PresentConfirm::pending(). When they named a newer present,
     // the presents up to it are accounted for and the clock starts again
-    // for those after it (if any).
+    // for those after it (if any, and if the window is in front).
     void onStatistics(uint64_t named, bool pending, double nowMs) {
         if (named == named_) return;
         named_ = named;
-        waiting_ = pending;
+        waiting_ = pending && foreground_;
         sinceMs_ = nowMs;
         presents_ = 0;
     }
@@ -141,12 +161,13 @@ public:
         waiting_ = false;
         presents_ = 0;
     }
-    bool stalled(double nowMs) const { return waiting_ && nowMs - sinceMs_ >= kStallMs; }
+    bool stalled(double nowMs) const { return foreground_ && waiting_ && nowMs - sinceMs_ >= kStallMs; }
     // For the log.
     double waitedMs(double nowMs) const { return waiting_ ? nowMs - sinceMs_ : 0.0; }
     uint64_t presentsWaiting() const { return presents_; }
 
 private:
+    bool foreground_ = true;
     bool waiting_ = false;
     double sinceMs_ = 0.0;
     uint64_t named_ = 0;
@@ -155,14 +176,27 @@ private:
 
 // What the viewer does about a stalled confirmation (review of #106 r6,
 // item 1). Only for a host that reads FRAME_SHOWN: any other host needs
-// no confirmation, and keeps the hardware presenter. The CPU presenter
-// confirms a frame once BitBlt put it on the window. HEVC has no CPU path:
+// no confirmation, and keeps the hardware presenter. HEVC has no CPU path:
 // nothing to move to (a host that reads FRAME_SHOWN streams H.264).
-enum class ConfirmRecovery { none, cpu, unavailable };
+//
+// Hand test of #106 at b3e19f5: the CPU presenter draws with GDI
+// (BitBlt), and Microsoft's DXGI flip model page says: "After the first
+// successful call to IDXGISwapChain1::Present1 on a flip-model swap chain,
+// GDI no longer works with the HWND that is associated with that swap
+// chain, even after the destruction of the swap chain." Once the GPU
+// presenter presented on the viewer window, a CPU presenter on it shows
+// nothing (the picture stays as it was), yet would report each frame it
+// drew as shown: a FRAME_SHOWN for a frame never on screen. So the CPU
+// presenter takes over only a window the GPU presenter never presented
+// on; otherwise the session ends (end_session) and says why, and a new
+// one starts with a new window.
+enum class ConfirmRecovery { none, cpu, end_session, unavailable };
 
-inline ConfirmRecovery confirmRecovery(bool hostReadsFrameShown, bool stalled, bool cpuPathAvailable) {
+inline ConfirmRecovery confirmRecovery(bool hostReadsFrameShown, bool stalled, bool cpuPathAvailable,
+                                       bool windowFlipPresented) {
     if (!hostReadsFrameShown || !stalled) return ConfirmRecovery::none;
-    return cpuPathAvailable ? ConfirmRecovery::cpu : ConfirmRecovery::unavailable;
+    if (!cpuPathAvailable) return ConfirmRecovery::unavailable;
+    return windowFlipPresented ? ConfirmRecovery::end_session : ConfirmRecovery::cpu;
 }
 
 }  // namespace jl

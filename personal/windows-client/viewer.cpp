@@ -5895,15 +5895,19 @@ private:
     }
 
     // Review of #106 r6 (item 1): the frame statistics named none of the
-    // frames presented for jl::ConfirmStall::kStallMs, so FRAME_SHOWN cannot
-    // move on and a host in follow mode would refuse input for good, on the
-    // user's own desktop too. Move to the CPU presenter, which confirms a
-    // frame once BitBlt put it on the window. The host's rule stays: input
-    // onto a new desktop waits for a confirmed frame of it. Once per
+    // frames presented, while the viewer was in front, for
+    // jl::ConfirmStall::kStallMs, so FRAME_SHOWN cannot move on and a host
+    // in follow mode would refuse input for good, on the user's own desktop
+    // too. The host's rule stays: input onto a new desktop waits for a
+    // confirmed frame of it. Hand test of #106 at b3e19f5: the CPU presenter
+    // cannot take over a window the GPU presenter presented on (GDI shows
+    // nothing there, present_confirm.hpp), so such a stall ends the session
+    // (end_session) and says why; fallbackToCpu() decides. Once per
     // pipeline: the CPU path does not come back here.
     void recoverConfirm(bool hostReadsFrameShown) {
-        const jl::ConfirmRecovery r = jl::confirmRecovery(
-            hostReadsFrameShown, hardware_->confirmStalled(), codec_ != JerisVideoCodec::HEVC);
+        const jl::ConfirmRecovery r =
+            jl::confirmRecovery(hostReadsFrameShown, hardware_->confirmStalled(),
+                                codec_ != JerisVideoCodec::HEVC, hardware_->flipPresented());
         if (r == jl::ConfirmRecovery::none) return;
         if (r == jl::ConfirmRecovery::unavailable) {
             if (confirmStallLogged_) return;
@@ -5911,13 +5915,27 @@ private:
             logLine("present.confirm=stalled " + hardware_->confirmStallNote() + " recovery=none codec=hevc");
             return;
         }
-        logLine("present.confirm=stalled " + hardware_->confirmStallNote() + " recovery=cpu-gdi");
+        logLine("present.confirm=stalled " + hardware_->confirmStallNote() +
+                (r == jl::ConfirmRecovery::cpu ? " recovery=cpu-gdi" : " recovery=end_session"));
         fallbackToCpu("present_confirm");
     }
 
     void fallbackToCpu(const char* reason = "runtime") {
         if (codec_ == JerisVideoCodec::HEVC) {
             throw std::runtime_error("HEVC hardware pipeline failed; CPU HEVC fallback is disabled");
+        }
+        // Hand test of #106 at b3e19f5: after a successful flip model
+        // present, GDI no longer shows on this window, even once the swap
+        // chain is gone (present_confirm.hpp, ConfirmRecovery). A CPU
+        // presenter here would leave the picture as it was while it
+        // reported each frame it drew as shown (FRAME_SHOWN). End the
+        // session instead: the video thread's error goes to the launch
+        // screen ("JerisLink stopped: ..."), and the next session has a new
+        // window.
+        if (hardware_ && hardware_->flipPresented()) {
+            logLine(std::string("gpu.fallback=none reason=") + reason + " flip_presented=yes action=end_session");
+            throw std::runtime_error(std::string("the GPU video presenter stopped (") + reason +
+                                     ") and the CPU presenter cannot draw on this window after it; connect again");
         }
         snapshotHardware();
         gHardwarePresenterActive = false;

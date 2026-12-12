@@ -85,7 +85,8 @@ struct HardwareVideoPipeline::Impl {
     uint64_t presentedFid = 0;
     jl::PresentConfirm confirm;
     // Review of #106 r6 (item 1): how long visible presents went without
-    // the statistics naming one (confirmStalled()).
+    // the statistics naming one, while the window was in front
+    // (confirmStalled()).
     jl::ConfirmStall stall;
     uint64_t confirmRecorded = 0;   // presents recorded with a frame id
     uint64_t confirmedFrames = 0;   // times presentedFid moved on
@@ -527,8 +528,14 @@ struct HardwareVideoPipeline::Impl {
         log(os.str());
     }
 
+    // The viewer window is the foreground window (keys go to it).
+    bool inForeground() const { return GetForegroundWindow() == hwnd; }
+
     void servicePresent() {
         if (!swapChain || !IsWindow(hwnd)) return;
+        // Hand test of #106 at b3e19f5: the stall clock runs only while the
+        // viewer window is in front (present_confirm.hpp, ConfirmStall).
+        stall.foreground(inForeground());
         // A queued present reaches the screen at a later vblank: read the
         // statistics until they name the newest present (FRAME_SHOWN).
         if (confirm.pending()) readFrameStatistics();
@@ -656,6 +663,7 @@ struct HardwareVideoPipeline::Impl {
             // only queued, and the next present can replace it before a
             // vblank. presentedFid moves on only when the frame statistics
             // name this present (here or in servicePresent()).
+            stall.foreground(inForeground());
             stall.onPresent(steadyNowMs());
             notePresent();
             readFrameStatistics();
@@ -995,6 +1003,7 @@ uint64_t HardwareVideoPipeline::presentedFrameId() const { return impl_->present
 bool HardwareVideoPipeline::confirmStalled() const {
     return impl_->swapChain && impl_->stall.stalled(steadyNowMs());
 }
+bool HardwareVideoPipeline::flipPresented() const { return impl_->presentCalls > 0; }
 std::string HardwareVideoPipeline::confirmStallNote() const {
     char buf[128];
     std::snprintf(buf, sizeof(buf), "waited_ms=%.0f presents=%llu confirmed=%llu",
