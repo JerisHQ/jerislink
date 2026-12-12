@@ -22,18 +22,63 @@
 
 namespace jl {
 
+// Review of #106 r7 (item 1): a frame on its way to the screen, its MR02
+// frame id and the stream generation it came in: the control connection
+// (ControlChannel::liveGeneration) that was live when the first datagram
+// of the frame arrived. A host that started again numbers its frames from 1
+// again, so an id alone can name a frame of the old host process still on
+// screen; the generation tells the two apart (hostinfo::frameShownDue).
+// fid 0: none.
+struct StreamFrame {
+    uint64_t fid = 0;
+    uint64_t gen = 0;
+};
+inline bool operator==(const StreamFrame& a, const StreamFrame& b) { return a.fid == b.fid && a.gen == b.gen; }
+inline bool operator!=(const StreamFrame& a, const StreamFrame& b) { return !(a == b); }
+
+// The MF H.264 decoder hands a picture back with the sample time it went in
+// with, and nothing else of it. So each frame goes in under a decode number
+// (submit(): 1, 2, ..., never used twice by one decoder; frame ids repeat
+// when the host starts again, decode numbers do not), made into its sample
+// time, and its StreamFrame stays here under that number until the picture
+// comes out (find()). A number kSlots or more submits old is gone: find()
+// says none (fid 0), never another frame's.
+class FrameTags {
+public:
+    static constexpr size_t kSlots = 256;
+
+    uint64_t submit(StreamFrame f) {
+        ++seq_;
+        slots_[seq_ % kSlots] = Slot{seq_, f};
+        return seq_;
+    }
+    StreamFrame find(uint64_t seq) const {
+        if (seq == 0) return {};
+        const Slot& s = slots_[seq % kSlots];
+        return s.seq == seq ? s.frame : StreamFrame{};
+    }
+
+private:
+    struct Slot {
+        uint64_t seq = 0;
+        StreamFrame frame;
+    };
+    std::array<Slot, kSlots> slots_{};
+    uint64_t seq_ = 0;
+};
+
 class PresentConfirm {
 public:
     static constexpr size_t kSlots = 32;
 
     // A present that returned S_OK (not occluded): `presentId` from
-    // GetLastPresentCount right after it, `fid` the frame drawn into it
-    // (0: unknown, not recorded).
-    void onPresented(uint32_t presentId, uint64_t fid) {
+    // GetLastPresentCount right after it, `fid` and `gen` the frame drawn
+    // into it (StreamFrame; fid 0: unknown, not recorded).
+    void onPresented(uint32_t presentId, uint64_t fid, uint64_t gen = 0) {
         if (fid == 0) return;
         Slot& s = slots_[presentId % kSlots];
         s.id = presentId;
-        s.fid = fid;
+        s.frame = StreamFrame{fid, gen};
         s.used = true;
         newestId_ = presentId;
         pending_ = true;
@@ -52,8 +97,8 @@ public:
                 lastNamed_ = statsPresentCount;
                 ++named_;
             }
-            if (s.fid != confirmed_) {
-                confirmed_ = s.fid;
+            if (s.frame != confirmed_) {
+                confirmed_ = s.frame;
                 newer = true;
             }
         }
@@ -62,8 +107,10 @@ public:
         return newer;
     }
 
-    // The newest frame DXGI said reached the screen (0: none yet).
-    uint64_t confirmed() const { return confirmed_; }
+    // The newest frame DXGI said reached the screen (0: none yet), and with
+    // the generation it came in.
+    uint64_t confirmed() const { return confirmed_.fid; }
+    StreamFrame confirmedFrame() const { return confirmed_; }
     // A recorded present is newer than any the statistics named: worth
     // reading them again.
     bool pending() const { return pending_; }
@@ -85,7 +132,7 @@ public:
 private:
     struct Slot {
         uint32_t id = 0;
-        uint64_t fid = 0;
+        StreamFrame frame;
         bool used = false;
     };
     // a is after b, across the 32-bit wrap.
@@ -94,7 +141,7 @@ private:
     std::array<Slot, kSlots> slots_{};
     uint32_t newestId_ = 0;
     bool pending_ = false;
-    uint64_t confirmed_ = 0;
+    StreamFrame confirmed_;
     bool namedAny_ = false;
     uint32_t lastNamed_ = 0;
     uint64_t named_ = 0;
@@ -197,6 +244,36 @@ inline ConfirmRecovery confirmRecovery(bool hostReadsFrameShown, bool stalled, b
     if (!hostReadsFrameShown || !stalled) return ConfirmRecovery::none;
     if (!cpuPathAvailable) return ConfirmRecovery::unavailable;
     return windowFlipPresented ? ConfirmRecovery::end_session : ConfirmRecovery::cpu;
+}
+
+// Review of #106 r7 (item 2): whether the window has had a flip model
+// present, for confirmRecovery() and for the GPU presenter's fallback to
+// the CPU presenter on an error (viewer.cpp VideoPipeline::fallbackToCpu).
+// GDI stops working on the window at the first Present that succeeds, so
+// the mark is set as Present returns any success code (S_OK,
+// DXGI_STATUS_OCCLUDED), before the checks after it that can throw (device
+// removed, ...): the fallback such a throw leads to must already see it.
+// Never cleared: a new swap chain on the same window does not bring GDI
+// back.
+class FlipPresentMark {
+public:
+    void onPresentReturned(int32_t hr) {
+        if (hr >= 0) presented_ = true;
+    }
+    bool presented() const { return presented_; }
+
+private:
+    bool presented_ = false;
+};
+
+// One present in that order: present() (returns its HRESULT), the mark,
+// then checks(hr), which may throw. Returns the HRESULT.
+template <class Present, class Checks>
+int32_t presentAndMark(FlipPresentMark& mark, Present&& present, Checks&& checks) {
+    const int32_t hr = static_cast<int32_t>(present());
+    mark.onPresentReturned(hr);
+    checks(hr);
+    return hr;
 }
 
 }  // namespace jl

@@ -42,14 +42,31 @@
 //     interactive view of a host that reads FRAME_SHOWN (a new session
 //     generation needs caps 0x20 again); one of a Mac or of a Windows host
 //     without the cap does not.
-// 16. frameShownDue(): any frame on a new connection, then one other than
-//     the one last told, older too: a host that started again counts its
-//     frames from 1, and a viewer that told the old host's id on the new
-//     connection would otherwise stay quiet until the new ids passed it.
+// 16. frameShownDue(): any frame of the live connection on a new
+//     connection, then one other than the one last told, older too: a host
+//     that started again counts its frames from 1, and a viewer that told
+//     the old host's id on the new connection would otherwise stay quiet
+//     until the new ids passed it. Review of #106 r7 (item 1): a frame
+//     that came in on an earlier connection, never.
+// Review of #106 r7 (item 1), a host that started again reuses frame ids:
+// 17. The old host's frame 5 is on screen when the viewer connects again;
+//     the new host's frame 5 has arrived but is not on screen yet (decoded
+//     only, then presented but not named by the statistics). Nothing is
+//     told. Once the statistics name the new frame 5, it is told, once.
+//     FrameTags: decode numbers through the sample time find each frame's
+//     own id and generation, never one that went in kSlots submits ago.
+// Review of #106 r7 (item 2), a check that throws after Present:
+// 18. FlipPresentMark: a Present that returned a success code (S_OK,
+//     DXGI_STATUS_OCCLUDED) marks the window before the checks after it,
+//     so a device removed check that throws there still leads to
+//     end_session, not the CPU presenter; WAS_STILL_DRAWING and failures
+//     do not mark it; it is never cleared.
 #include "host_info.hpp"
 #include "present_confirm.hpp"
 
 #include <cstdio>
+#include <stdexcept>
+#include <vector>
 
 using namespace jl;
 
@@ -338,36 +355,218 @@ void testRenegotiateOnReconnect() {
 
 void testFrameShownDue() {
     using jl::hostinfo::frameShownDue;
+    // frameShownDue(shownFid, shownGen, liveGen, toldFid, toldGen)
     // Nothing on screen: never.
-    EXPECT(!frameShownDue(0, 0, false));
-    EXPECT(!frameShownDue(0, 7, true));
-    // A new connection hears the frame on screen, even the one told before.
-    EXPECT(frameShownDue(7, 7, false));
-    EXPECT(frameShownDue(7, 0, false));
+    EXPECT(!frameShownDue(0, 2, 2, 0, 0));
+    EXPECT(!frameShownDue(0, 2, 2, 7, 2));
+    // A new connection hears the frame on screen, even the one told before
+    // on the old connection, once the frame came in on the new one.
+    EXPECT(frameShownDue(7, 2, 2, 7, 1));
+    EXPECT(frameShownDue(7, 2, 2, 0, 0));
     // The same connection: a newer frame, not the same one again.
-    EXPECT(frameShownDue(8, 7, true));
-    EXPECT(!frameShownDue(7, 7, true));
-    // An older one: the host started again.
-    EXPECT(frameShownDue(2, 7, true));
+    EXPECT(frameShownDue(8, 2, 2, 7, 2));
+    EXPECT(!frameShownDue(7, 2, 2, 7, 2));
+    // An older one on the same connection: told (a different frame).
+    EXPECT(frameShownDue(2, 2, 2, 7, 2));
+    // r7 item 1: a frame of an earlier connection, never: not as the first
+    // on a new connection, not as one other than the last told.
+    EXPECT(!frameShownDue(7, 1, 2, 7, 1));
+    EXPECT(!frameShownDue(7, 1, 2, 0, 0));
+    EXPECT(!frameShownDue(8, 1, 2, 7, 2));
+    EXPECT(!frameShownDue(7, 0, 2, 0, 0));  // no generation (no reconnect worker)
 
-    // The case: the viewer told frame 1800 of the old host process. The
-    // host starts again, the viewer connects again on its own while frame
-    // 1800 is still on screen, then shows the new process's frames 1, 2...
-    // The new host takes as proof only a frame it sent, so 1800 proves
-    // nothing; frame 1 must be told on that connection.
+    // The case of 37fba85: the viewer told frame 1800 of the old host
+    // process. The host starts again, the viewer connects again on its own
+    // while frame 1800 is still on screen, then shows the new process's
+    // frames 1, 2... The new host takes as proof only a frame it sent, so
+    // 1800 proves nothing; frame 1 must be told on that connection. r7:
+    // 1800 came in on the old connection, so it is not told on the new
+    // one at all.
     uint64_t told = 1800, gen = 1, toldGen = 1;
-    const auto tick = [&](uint64_t shown) {
-        if (!frameShownDue(shown, told, toldGen == gen)) return false;
+    const auto tick = [&](uint64_t shown, uint64_t shownGen) {
+        if (!frameShownDue(shown, shownGen, gen, told, toldGen)) return false;
         told = shown;
         toldGen = gen;
         return true;
     };
     ++gen;                    // the new connection
-    EXPECT(tick(1800));       // the old frame, still on screen: told
-    EXPECT(tick(1));          // the new host's first frame: told
-    EXPECT(!tick(1));         // not again
-    EXPECT(tick(2));
+    EXPECT(!tick(1800, 1));   // the old frame, still on screen: not told
+    EXPECT(tick(1, 2));       // the new host's first frame: told
+    EXPECT(!tick(1, 2));      // not again
+    EXPECT(tick(2, 2));
     EXPECT(told == 2 && toldGen == gen);
+}
+
+// The viewer's chain for one frame, as the hardware presenter runs it:
+// receiver (generation of the first packet) -> decoder sample time (a
+// FrameTags decode number) -> render -> Present (PresentConfirm) ->
+// frame statistics -> ControlChannel::frameShownTick (frameShownDue).
+struct ViewerChain {
+    FrameTags tags;
+    PresentConfirm confirm;
+    uint32_t fps = 30;
+    uint32_t presentId = 0;
+    StreamFrame rendered;
+    uint64_t liveGen = 1, toldFid = 0, toldGen = 0;
+    std::vector<uint64_t> told;
+
+    // submit(): the sample time the decoder gets.
+    int64_t submit(uint64_t fid, uint64_t gen) { return hostinfo::frameSampleTime(tags.submit({fid, gen}), fps); }
+    // onDecodedSample() + render: the sample time the picture comes out with.
+    void decodedAndRendered(int64_t sampleTime) {
+        rendered = tags.find(hostinfo::frameIdFromSampleTime(sampleTime, fps));
+    }
+    // presentBackBuffer() returned S_OK: recorded, only queued.
+    uint32_t present() {
+        confirm.onPresented(++presentId, rendered.fid, rendered.gen);
+        return presentId;
+    }
+    void statistics(uint32_t named) { confirm.onStatistics(named); }
+    // The UI thread's tick with what the presenter says is on screen.
+    bool tick() {
+        const StreamFrame shown = confirm.confirmedFrame();
+        if (!hostinfo::frameShownDue(shown.fid, shown.gen, liveGen, toldFid, toldGen)) return false;
+        toldFid = shown.fid;
+        toldGen = liveGen;
+        told.push_back(shown.fid);
+        return true;
+    }
+};
+
+void testRestartedHostSameFrameId() {
+    ViewerChain v;
+    // The old host process: frames 1..5 on connection 1, frame 5 on screen
+    // and told.
+    for (uint64_t fid = 1; fid <= 5; ++fid) {
+        v.decodedAndRendered(v.submit(fid, 1));
+        v.statistics(v.present());
+    }
+    EXPECT(v.tick());
+    EXPECT(v.toldFid == 5 && v.toldGen == 1);
+    EXPECT(v.confirm.confirmedFrame() == (StreamFrame{5, 1}));
+
+    // The host starts again; the viewer connects again on its own.
+    v.liveGen = 2;
+    // The old frame 5 is still on screen: the same id as the new host's
+    // frame 5, but not told on the new connection.
+    EXPECT(!v.tick());
+    // The new host's frames 1..4 are lost; its frame 5 arrives and is
+    // submitted on connection 2. Decoded, not yet presented: not told.
+    const int64_t t5 = v.submit(5, 2);
+    EXPECT(!v.tick());
+    v.decodedAndRendered(t5);
+    EXPECT(v.rendered == (StreamFrame{5, 2}));
+    EXPECT(!v.tick());
+    // Presented (queued) but the statistics still name the old present:
+    // the new frame 5 is not on screen yet, not told.
+    const uint32_t p = v.present();
+    v.statistics(p - 1);
+    EXPECT(v.confirm.confirmedFrame() == (StreamFrame{5, 1}));
+    EXPECT(!v.tick());
+    EXPECT(v.told.size() == 1);
+    // The statistics name it: on screen now, told, once.
+    v.statistics(p);
+    EXPECT(v.confirm.confirmedFrame() == (StreamFrame{5, 2}));
+    EXPECT(v.tick());
+    EXPECT(v.toldFid == 5 && v.toldGen == 2);
+    EXPECT(!v.tick());
+    EXPECT(v.told.size() == 2);
+
+    // A partly sent old-host frame whose first packet came on connection 1
+    // keeps generation 1 even when it completes on connection 2: never told.
+    {
+        ViewerChain w;
+        w.liveGen = 2;
+        w.decodedAndRendered(w.submit(5, 1));
+        w.statistics(w.present());
+        EXPECT(w.confirm.confirmedFrame() == (StreamFrame{5, 1}));
+        EXPECT(!w.tick());
+        EXPECT(w.told.empty());
+    }
+
+    // FrameTags: the same frame id twice (two host processes) gets two
+    // decode numbers, each finding its own generation; an unknown, zero or
+    // overwritten decode number finds nothing.
+    {
+        FrameTags tags;
+        const uint64_t a = tags.submit({5, 1});
+        const uint64_t b = tags.submit({5, 2});
+        EXPECT(a != b);
+        EXPECT(tags.find(a) == (StreamFrame{5, 1}));
+        EXPECT(tags.find(b) == (StreamFrame{5, 2}));
+        EXPECT(tags.find(0).fid == 0);
+        EXPECT(tags.find(b + 1).fid == 0);
+        for (size_t i = 0; i < FrameTags::kSlots; ++i) tags.submit({100 + i, 3});
+        EXPECT(tags.find(a).fid == 0);  // gone: none, not the frame now in its slot
+        EXPECT(tags.find(b).fid == 0);
+        // The sample time round trip at the rates the viewer runs.
+        for (uint32_t fps : {24u, 25u, 30u, 50u, 60u, 120u, 144u, 240u}) {
+            bool ok = true;
+            for (uint64_t n = 1; n < 100000; n += 997)
+                ok = ok && hostinfo::frameIdFromSampleTime(hostinfo::frameSampleTime(n, fps), fps) == n;
+            EXPECT(ok);
+        }
+    }
+}
+
+void testFlipMarkBeforeChecks() {
+    const int32_t sOk = 0;
+    const int32_t occluded = static_cast<int32_t>(0x087A0001u);       // DXGI_STATUS_OCCLUDED
+    const int32_t stillDrawing = static_cast<int32_t>(0x887A000Au);   // DXGI_ERROR_WAS_STILL_DRAWING
+    const int32_t deviceRemoved = static_cast<int32_t>(0x887A0005u);  // DXGI_ERROR_DEVICE_REMOVED
+
+    // The case: Present returns S_OK, then the device removed check throws.
+    // The fallback that error leads to must see the window as flip
+    // presented: end the session, never hand the window to GDI.
+    {
+        FlipPresentMark mark;
+        bool threw = false;
+        try {
+            presentAndMark(mark, [&] { return sOk; },
+                           [&](int32_t) { throw std::runtime_error("D3D device removed"); });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT(threw);
+        EXPECT(mark.presented());
+        EXPECT(confirmRecovery(true, true, true, mark.presented()) == ConfirmRecovery::end_session);
+    }
+    // An occluded present is a success: GDI is gone from the window too.
+    {
+        FlipPresentMark mark;
+        bool threw = false;
+        try {
+            presentAndMark(mark, [&] { return occluded; }, [&](int32_t) { throw std::runtime_error("x"); });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT(threw && mark.presented());
+    }
+    // A busy or failed present presents nothing: no mark, the CPU
+    // presenter may still take the window.
+    {
+        FlipPresentMark mark;
+        int32_t seen = 0;
+        EXPECT(presentAndMark(mark, [&] { return stillDrawing; }, [&](int32_t hr) { seen = hr; }) == stillDrawing);
+        EXPECT(seen == stillDrawing);
+        EXPECT(!mark.presented());
+        bool threw = false;
+        try {
+            presentAndMark(mark, [&] { return deviceRemoved; }, [&](int32_t) { throw std::runtime_error("x"); });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT(threw && !mark.presented());
+        EXPECT(confirmRecovery(true, true, true, mark.presented()) == ConfirmRecovery::cpu);
+    }
+    // Never cleared by a later failure or busy present.
+    {
+        FlipPresentMark mark;
+        presentAndMark(mark, [&] { return sOk; }, [&](int32_t) {});
+        mark.onPresentReturned(deviceRemoved);
+        mark.onPresentReturned(stillDrawing);
+        EXPECT(mark.presented());
+    }
 }
 
 }  // namespace
@@ -389,6 +588,8 @@ int main() {
     testFrontAgainStartsClock();
     testRenegotiateOnReconnect();
     testFrameShownDue();
+    testRestartedHostSameFrameId();
+    testFlipMarkBeforeChecks();
     if (gFailures) {
         std::printf("%d failure(s)\n", gFailures);
         return 1;

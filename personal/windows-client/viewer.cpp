@@ -4940,15 +4940,19 @@ public:
 
     uint64_t presented() const { return presented_; }
     uint64_t busyDrops() const { return 0; }
-    // H7b: the MR02 frame id of the newest frame WM_PAINT drew (0: none).
-    uint64_t presentedFrameId() const { return paintedFid_.load(std::memory_order_relaxed); }
+    // H7b: the MR02 frame id and stream generation of the newest frame
+    // WM_PAINT drew (fid 0: none).
+    jl::StreamFrame presentedFrame() const {
+        std::lock_guard<std::mutex> lk(paintedMu_);
+        return paintedFrame_;
+    }
     uint64_t nonDxgiDrops() const { return bufferDrops_; }
     double avgPresentMs() const { return presented_ ? totalMs_ / double(presented_) : 0.0; }
     double maxPresentMs() const { return maxMs_; }
 
-    // fid: the MR02 frame id of the picture (0: unknown), for FRAME_SHOWN
-    // once paintToDc has put it on screen.
-    void present(IMFSample* sample, uint64_t fid) {
+    // frame: the MR02 frame id (0: unknown) and stream generation of the
+    // picture, for FRAME_SHOWN once paintToDc has put it on screen.
+    void present(IMFSample* sample, jl::StreamFrame frame) {
         if (!sample || gWindowClosed) return;
         ComPtr<IMFMediaBuffer> buffer;
         if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) {
@@ -4974,7 +4978,7 @@ public:
                 ++bufferDrops_;
                 return;
             }
-            pendingFid_ = fid;
+            pendingFrame_ = frame;
             pendingSeq_ = ++convertedSeq_;
             if (presented_ == 0) logFirstFrameStats(data, curLen);
             // The BMP is a picture of the Mac screen: debug mode only.
@@ -5018,13 +5022,17 @@ public:
         // H7b: FRAME_SHOWN. Review of #106 r2 (item 2): the frame counts as
         // shown only once it was drawn into the back buffer and that went
         // to the window, both without error; not when the paint began.
-        uint64_t drawn = 0, drawnSeq = 0;
+        jl::StreamFrame drawn;
+        uint64_t drawnSeq = 0;
         if (!drawScaled(cw, ch, drawn, drawnSeq)) {
             std::lock_guard<std::mutex> lk(frameMu_);
             drawFromFrame(cw, ch, drawn, drawnSeq);
         }
         if (BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY) && drawnSeq != 0) {
-            if (drawn != 0) paintedFid_.store(drawn, std::memory_order_relaxed);
+            if (drawn.fid != 0) {
+                std::lock_guard<std::mutex> lk(paintedMu_);
+                paintedFrame_ = drawn;
+            }
             if (drawnSeq != paintedSeq_) {
                 paintedSeq_ = drawnSeq;
                 gCpuStats.painted.fetch_add(1, std::memory_order_relaxed);
@@ -5075,7 +5083,7 @@ private:
                 work_.h = r.h;
                 work_.srcW = srcW;
                 work_.srcH = srcH;
-                work_.fid = pendingFid_;
+                work_.frame = pendingFrame_;
                 work_.seq = pendingSeq_;
                 if (r.w != scaleLoggedW_ || r.h != scaleLoggedH_ || srcW != scaleLoggedSrcW_ ||
                     srcH != scaleLoggedSrcH_) {
@@ -5098,7 +5106,7 @@ private:
     // Paint thread, area mode: takes the newest picture the video thread
     // handed over and copies it 1:1 when it was made for this window size.
     // False: the caller draws from frame_.
-    bool drawScaled(int cw, int ch, uint64_t& drawn, uint64_t& drawnSeq) {
+    bool drawScaled(int cw, int ch, jl::StreamFrame& drawn, uint64_t& drawnSeq) {
         if (mode_ != CpuScaleMode::Area) return false;
         {
             std::lock_guard<std::mutex> lk(scaledMu_);
@@ -5116,7 +5124,7 @@ private:
         const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h, 0, 0, ui_.w, ui_.h, ui_.px.data(),
                                         &scaledBmi_, DIB_RGB_COLORS, SRCCOPY);
         if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) {
-            drawn = ui_.fid;
+            drawn = ui_.frame;
             drawnSeq = ui_.seq;
         }
         return true;
@@ -5126,7 +5134,7 @@ private:
     // averages here, as r4 did. Otherwise nearest pixel: exact at the
     // picture's own size or larger, and in area mode drawn smaller only
     // until the video thread has a picture of the new size.
-    void drawFromFrame(int cw, int ch, uint64_t& drawn, uint64_t& drawnSeq) {
+    void drawFromFrame(int cw, int ch, jl::StreamFrame& drawn, uint64_t& drawnSeq) {
         if (!frame_.hasPicture()) return;
         const int srcW = static_cast<int>(frame_.width());
         const int srcH = static_cast<int>(frame_.height());
@@ -5152,7 +5160,7 @@ private:
         // 0 (or GDI_ERROR): nothing drawn; a count, negative for a
         // mirrored picture, otherwise.
         if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) {
-            drawn = pendingFid_;
+            drawn = pendingFrame_;
             drawnSeq = pendingSeq_;
         }
         const char* name = halftone ? "halftone" : "nearest";
@@ -5258,12 +5266,13 @@ private:
     HBITMAP oldBitmap_ = nullptr;
     int backW_ = 0;
     int backH_ = 0;
-    std::mutex frameMu_;  // frame_, bmi_, pendingFid_ and pendingSeq_ (written on the video thread)
+    std::mutex frameMu_;  // frame_, bmi_, pendingFrame_ and pendingSeq_ (written on the video thread)
     jl::Nv12ToBgra frame_;
-    uint64_t pendingFid_ = 0;                 // the frame id of frame_
+    jl::StreamFrame pendingFrame_;            // the frame id and stream generation of frame_
     uint64_t pendingSeq_ = 0;                 // frame_'s convert (1, 2, ...; 0: none)
     uint64_t convertedSeq_ = 0;               // video thread
-    std::atomic<uint64_t> paintedFid_{0};    // H7b: of the newest frame painted to the window
+    mutable std::mutex paintedMu_;           // paintedFrame_: the paint thread writes, the UI thread reads
+    jl::StreamFrame paintedFrame_;            // H7b: of the newest frame painted to the window
     uint64_t paintedSeq_ = 0;                 // paint thread: the convert last counted as painted
     uint64_t presented_ = 0;
     uint64_t bufferDrops_ = 0;
@@ -5283,7 +5292,8 @@ private:
         bool scaled = false;      // false: WM_PAINT draws frame_ itself
         int w = 0, h = 0;
         int srcW = 0, srcH = 0;   // the picture it was made from
-        uint64_t fid = 0, seq = 0;
+        jl::StreamFrame frame;
+        uint64_t seq = 0;
     };
     CpuScaleMode mode_ = CpuScaleMode::Area;
     jl::AreaScaler scaler_;  // video thread
@@ -5368,7 +5378,9 @@ public:
         logLine("decoder.stream_reset");
     }
 
-    void submit(uint64_t frameId, const std::vector<uint8_t>& annexB, bool discontinuity) {
+    // streamGen: the control connection generation of the frame's first
+    // packet (Review of #106 r7, item 1).
+    void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB, bool discontinuity) {
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
         check(MFCreateSample(&sample), "MFCreateSample");
@@ -5381,7 +5393,11 @@ public:
         check(buffer->SetCurrentLength(static_cast<DWORD>(annexB.size())), "SetCurrentLength");
         check(sample->AddBuffer(buffer.Get()), "AddBuffer");
 
-        const LONGLONG t = static_cast<LONGLONG>((frameId - 1) * 10000000ULL / fps_);
+        // The decoder keeps only the sample time: it carries a decode
+        // number, which finds the frame id and stream generation again on
+        // output (FrameTags). Review of #106 r7 (item 1).
+        const LONGLONG t = static_cast<LONGLONG>(
+            jl::hostinfo::frameSampleTime(tags_.submit(jl::StreamFrame{frameId, streamGen}), fps_));
         const LONGLONG d = static_cast<LONGLONG>(10000000ULL / fps_);
         sample->SetSampleTime(t);
         sample->SetSampleDuration(d);
@@ -5435,10 +5451,11 @@ private:
             if (odb.pSample) {
                 ++decodedFrames_;
                 LONGLONG sampleTime = 0;
-                const uint64_t fid = SUCCEEDED(odb.pSample->GetSampleTime(&sampleTime))
-                                         ? jl::hostinfo::frameIdFromSampleTime(sampleTime, fps_)
-                                         : 0;
-                presenter_.present(odb.pSample, fid);
+                const jl::StreamFrame frame =
+                    SUCCEEDED(odb.pSample->GetSampleTime(&sampleTime))
+                        ? tags_.find(jl::hostinfo::frameIdFromSampleTime(sampleTime, fps_))
+                        : jl::StreamFrame{};
+                presenter_.present(odb.pSample, frame);
             }
             if (odb.pSample && odb.pSample != clientSample.Get()) odb.pSample->Release();
         }
@@ -5543,6 +5560,7 @@ private:
 
     CpuPresenter& presenter_;
     UINT32 width_, height_, fps_;
+    jl::FrameTags tags_;  // decode number -> frame id and stream generation
     // The current output type (setOutputType) and the SPS size hint.
     bool haveOutput_ = false;
     UINT32 outW_ = 0, outH_ = 0, outStride_ = 0;
@@ -5593,12 +5611,12 @@ public:
         gHardwarePresenterActive = false;
     }
 
-    void submit(uint64_t frameId, const std::vector<uint8_t>& annexB,
+    void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB,
                 bool discontinuity, bool keyFrame) {
         noteH264Frame(frameId, annexB, discontinuity, keyFrame);
         if (hardware_) {
             try {
-                hardware_->submit(frameId, annexB, discontinuity);
+                hardware_->submit(frameId, streamGen, annexB, discontinuity);
                 reportActiveSize(hardware_->activeWidth(), hardware_->activeHeight());
                 return;
             } catch (const std::exception& e) {
@@ -5624,7 +5642,7 @@ public:
         }
         try {
             cpuDecoder_->setSizeHint(spsW_, spsH_);
-            cpuDecoder_->submit(frameId, annexB, discontinuity);
+            cpuDecoder_->submit(frameId, streamGen, annexB, discontinuity);
         } catch (const std::exception& e) {
             noteDecodeError("cpu", frameId, annexB, e.what());
             throw;
@@ -5809,11 +5827,11 @@ public:
     uint64_t occludedPresents() const {
         return hardwareOccludedSaved_ + (hardware_ ? hardware_->occludedPresents() : 0);
     }
-    // H7b: the MR02 frame id of the newest frame on screen (0: none yet),
-    // for FRAME_SHOWN. Video thread.
-    uint64_t presentedFrameId() const {
-        if (hardware_) return hardware_->presentedFrameId();
-        return cpuPresenter_ ? cpuPresenter_->presentedFrameId() : 0;
+    // H7b: the MR02 frame id and stream generation of the newest frame on
+    // screen (fid 0: none yet), for FRAME_SHOWN. Video thread.
+    jl::StreamFrame presentedFrame() const {
+        if (hardware_) return hardware_->presentedFrame();
+        return cpuPresenter_ ? cpuPresenter_->presentedFrame() : jl::StreamFrame{};
     }
     uint64_t hiddenPeriods() const {
         return hardwareHiddenPeriodsSaved_ + (hardware_ ? hardware_->hiddenPeriods() : 0);
@@ -5999,8 +6017,9 @@ private:
 class PipelineSink : public jl::VideoWorkerSink {
 public:
     explicit PipelineSink(VideoPipeline& video) : video_(video) {}
-    void submit(uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) override {
-        video_.submit(fid, frame, discontinuity, keyFrame);
+    void submit(uint64_t fid, uint64_t streamGen, const std::vector<uint8_t>& frame, bool discontinuity,
+                bool keyFrame) override {
+        video_.submit(fid, streamGen, frame, discontinuity, keyFrame);
     }
     void resetForNewStream() override { video_.resetForNewStream(); }
     void repaint() override { video_.repaint(); }
@@ -6016,7 +6035,11 @@ public:
         busyRetries.store(video_.busyRetries(), std::memory_order_relaxed);
         hiddenDrops.store(video_.hiddenDrops(), std::memory_order_relaxed);
         occludedPresents.store(video_.occludedPresents(), std::memory_order_relaxed);
-        presentedFid.store(video_.presentedFrameId(), std::memory_order_relaxed);
+        {
+            const jl::StreamFrame shown = video_.presentedFrame();
+            std::lock_guard<std::mutex> lk(shownMu_);
+            shown_ = shown;
+        }
         scratch_.clear();
         video_.takeDisplayLatencyMs(scratch_);
         if (!scratch_.empty()) {
@@ -6036,9 +6059,12 @@ public:
 
     std::atomic<uint64_t> decoded{0}, presented{0}, busyDrops{0}, busyRetries{0};
     std::atomic<uint64_t> hiddenDrops{0}, occludedPresents{0};
-    // H7b: the MR02 frame id of the newest frame on screen; the main loop
-    // tells the host (ControlChannel::frameShownTick).
-    std::atomic<uint64_t> presentedFid{0};
+    // H7b: the MR02 frame id and stream generation of the newest frame on
+    // screen; the main loop tells the host (ControlChannel::frameShownTick).
+    jl::StreamFrame shownFrame() const {
+        std::lock_guard<std::mutex> lk(shownMu_);
+        return shown_;
+    }
     // Review of #106 r6 (item 1): the host reads FRAME_SHOWN (set by the
     // main loop from ControlChannel::frameShown()); a stalled confirmation
     // then moves the video thread to the CPU presenter.
@@ -6046,6 +6072,8 @@ public:
 
 private:
     VideoPipeline& video_;
+    mutable std::mutex shownMu_;
+    jl::StreamFrame shown_;  // shownMu_
     std::vector<float> scratch_;  // worker thread only
     std::mutex displayMu_;
     std::vector<float> displayLatencyMs_;
@@ -7331,9 +7359,14 @@ static int appMain(int argc, char** argv) {
         // carry on and the receiver never resets (#87 r3).
         uint64_t submitCaptureUs = 0;
         hooks.captureTime = [&submitCaptureUs](uint64_t, uint64_t captureUs) { submitCaptureUs = captureUs; };
+        // Review of #106 r7 (item 1): the control connection generation of
+        // the frame's first packet goes with it to the present, so
+        // FRAME_SHOWN never confirms a frame from an earlier connection.
+        uint64_t submitStreamGen = 0;
+        hooks.streamGeneration = [&submitStreamGen](uint64_t, uint64_t gen) { submitStreamGen = gen; };
         hooks.submit = [&](uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) {
             videoWorker.pushFrame(fid, frame, discontinuity, keyFrame, std::exchange(submitCaptureUs, 0),
-                                  avSyncLink.generation());
+                                  avSyncLink.generation(), std::exchange(submitStreamGen, 0));
         };
         hooks.resetForNewStream = [&] {
             videoWorker.pushReset();
@@ -7443,7 +7476,11 @@ static int appMain(int argc, char** argv) {
             // this thread, on the connection keys and clicks go on: the
             // host lets input onto a desktop it switched to only after it.
             videoSink.hostReadsFrameShown.store(gControl && gControl->frameShown(), std::memory_order_relaxed);
-            if (gControl) gControl->frameShownTick(now, videoSink.presentedFid.load(std::memory_order_relaxed));
+            // Review of #106 r7 (item 1): only a frame from this connection.
+            if (gControl) {
+                const jl::StreamFrame shown = videoSink.shownFrame();
+                gControl->frameShownTick(now, shown.fid, shown.gen);
+            }
             if (audio && now - lastAudioRequest >= std::chrono::seconds(1)) {
                 // Keep-alive: the host stops capturing 3 s after the last request.
                 mouseMoveUdp->sendAudioRequest(true, audio->port());
@@ -7480,6 +7517,9 @@ static int appMain(int argc, char** argv) {
             if (abrEnabled && n >= 20 && std::memcmp(buf.data(), "MR02", 4) == 0) {
                 arrivalSlope.onPacket(jl::receiverBe64(buf.data() + 6), (buf[5] & 0x04) != 0, msSince(now));
             }
+            // Review of #106 r7 (item 1): the control connection this
+            // packet arrived under (a reconnect raises it).
+            receiver.setStreamGeneration(gControl ? gControl->liveGeneration() : 0);
             receiver.onPacket(buf.data(), static_cast<size_t>(n), msSince(now), packetGapMs);
             receiver.tick(msSince(now));
             return true;

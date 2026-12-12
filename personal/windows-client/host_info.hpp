@@ -140,9 +140,21 @@ inline bool renegotiateOnReconnect(bool controlEnabled, bool hostPlatformKnown, 
 // take as proof. Telling only newer ids would then keep quiet until the
 // new ids passed the old one, minutes on a still lock screen, and the host
 // would refuse all input meanwhile. 0: nothing on screen yet.
-inline bool frameShownDue(uint64_t shownFid, uint64_t toldFid, bool sameConnection) {
-    if (shownFid == 0) return false;
-    return !sameConnection || shownFid != toldFid;
+//
+// Review of #106 r7 (item 1): and only a frame that came in on the live
+// connection. shownGen is the stream generation of the frame on screen
+// (present_confirm.hpp StreamFrame: the connection live when its first
+// datagram arrived), liveGen the live connection, toldGen the connection
+// the last FRAME_SHOWN went on. A frame of an older generation may be the
+// old host process's, and its id may equal one the new process sent (both
+// count from 1), so the host could take it as proof while the viewer still
+// shows the old picture. Such a frame is never told; the first frame of
+// the new generation on screen is (the host sends one at least every
+// second).
+inline bool frameShownDue(uint64_t shownFid, uint64_t shownGen, uint64_t liveGen, uint64_t toldFid,
+                          uint64_t toldGen) {
+    if (shownFid == 0 || shownGen != liveGen) return false;
+    return toldGen != liveGen || shownFid != toldFid;
 }
 
 // The first n bytes waiting on the socket could be a HOST_INFO frame: the

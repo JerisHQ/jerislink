@@ -3493,14 +3493,16 @@ void h7bFrameShownTest() {
         const uint64_t events0 = control.sentEvents();
         const auto t = std::chrono::steady_clock::now();
         const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
+        // r7 item 1: frames that came in on this connection.
+        const uint64_t g = control.liveGeneration();
         const bool sent[] = {
-            control.frameShownTick(ms(0), 5),    // the first
-            control.frameShownTick(ms(10), 6),   // too soon
-            control.frameShownTick(ms(60), 6),
-            control.frameShownTick(ms(120), 6),  // the same
-            control.frameShownTick(ms(180), 0),  // none on screen
-            control.frameShownTick(ms(240), 9),
-            control.frameShownTick(ms(300), 2),  // older: the host started again
+            control.frameShownTick(ms(0), 5, g),    // the first
+            control.frameShownTick(ms(10), 6, g),   // too soon
+            control.frameShownTick(ms(60), 6, g),
+            control.frameShownTick(ms(120), 6, g),  // the same
+            control.frameShownTick(ms(180), 0, g),  // none on screen
+            control.frameShownTick(ms(240), 9, g),
+            control.frameShownTick(ms(300), 2, g),  // older: the host started again
         };
         const uint64_t events1 = control.sentEvents();
         const bool down = control.sendKey(true, 0x0041);
@@ -3529,10 +3531,118 @@ void h7bFrameShownTest() {
                    name + ": the key alone (" + std::to_string(got.size()) + " frames)");
         }
         expect(events1 == events0, name + ": not counted as input");
+        expect(g == 1, name + ": the adopted connection is generation 1 (" + std::to_string(g) + ")");
         control.stop();
         setCurrent(nullptr);
         clearKnownModesForTest();
     }
+}
+
+// Review of #106 r7 (item 1): the host process starts again and numbers
+// its frames from 1 again. The old process's frame 5 was told and is still
+// on screen when the channel connects again; the new process's frame 5 has
+// the same id but is not on screen yet. Ticks with the old frame (its
+// generation, liveGeneration() before the reconnect) send nothing on the
+// new connection; the new frame 5 (the new generation) is told there,
+// once. Before r7 the old frame 5 was told on the new connection at once,
+// and the new host took it as proof of its own frame 5.
+void h7bFrameShownGenerationTest() {
+    const std::string name = "h7b r7 frame shown generation";
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+    control.setIoTimeoutMs(100);
+    control.setBackgroundReconnect(true);
+    // As the viewer for a host that reads FRAME_SHOWN (cf10212): VIDEO_CONFIG
+    // on every new connection.
+    control.setRenegotiateOnReconnect("h264", true, false, 25, false);
+    const Bytes info = jlh::hostInfoPayload(jlh::kPlatformWindows, 0x6F, 1, "0.4.1-h7b");
+    const auto reply = [&](const Bytes& req) {
+        return jlh::videoConfigReply(jlh::decideVideoConfig(req.data(), req.size(), 25, 1024, 768), info);
+    };
+    std::atomic<int> step{0};
+    std::vector<std::pair<uint8_t, Bytes>> c1, c2, c2after;
+    bool auth0 = false, auth1 = false, asked1 = false, asked2 = false;
+    std::thread host([&] {
+        SOCKET s = l.accept(8000);
+        if (s == INVALID_SOCKET) { step = 9; return; }
+        auth0 = hostAuth(s, sec, Answer::Ok, 50);
+        auto req = readFrames(s, 1, 3000);
+        asked1 = req.size() == 1 && req[0].first == 0x40 &&
+                 (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+        if (!asked1) { closesocket(s); step = 9; return; }
+        sendAllBytes(s, reply(req[0].second));
+        c1 = readInput(s, 2, 5000);  // the key, the old process's frame 5
+        closesocket(s);              // the host process goes away
+        step = 1;
+        s = l.accept(8000);
+        if (s == INVALID_SOCKET) { step = 9; return; }
+        auth1 = hostAuth(s, sec, Answer::Ok, 50);
+        req = readFrames(s, 1, 3000);
+        asked2 = req.size() == 1 && req[0].first == 0x40 &&
+                 (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+        if (asked2) sendAllBytes(s, reply(req[0].second));
+        c2 = readInput(s, 2, 5000);  // the key, the new process's frame 5
+        step = 2;
+        c2after = readInput(s, 1, 700);
+        closesocket(s);
+        step = 3;
+    });
+    UiClock ui;
+    auto waitLive = [&] {
+        return waitFor([&] {
+            ui.call([&] { control.pollHostNotice(); control.takeRenegotiated(); return true; });
+            const auto rs = control.reconnectStats();
+            return rs.live && !rs.connecting;
+        }, 8000);
+    };
+    const auto t = std::chrono::steady_clock::now();
+    const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
+    bool down = false, up = false, s1 = false, s2 = false, s3 = false, s4 = false, s5 = false, s6 = false;
+    // No connection yet: the key asks for one.
+    ui.call([&] { return down = control.sendKey(true, 0x0041); });
+    const bool live1 = waitLive();
+    const uint64_t g1 = control.liveGeneration();
+    ui.call([&] { return s1 = control.frameShownTick(ms(0), 5, g1); });  // the old process's frame 5
+    waitFor([&] { return step >= 1; }, 8000);
+    Sleep(150);  // the close has arrived
+    ui.call([&] { control.pollHostNotice(); return true; });
+    ui.call([&] { return up = control.sendKey(false, 0x0041); });  // no connection: asks for one
+    const bool live2 = waitLive();
+    const uint64_t g2 = control.liveGeneration();
+    // The old frame 5 still on screen: the same id as the new process's
+    // frame 5, never told on the new connection.
+    ui.call([&] { return s2 = control.frameShownTick(ms(100), 5, g1); });
+    ui.call([&] { return s3 = control.frameShownTick(ms(200), 5, g1); });
+    // The new process's frame 5 on screen: told, once.
+    ui.call([&] { return s4 = control.frameShownTick(ms(300), 5, g2); });
+    ui.call([&] { return s5 = control.frameShownTick(ms(400), 5, g2); });
+    waitFor([&] { return step >= 2; }, 8000);
+    // A frame of the old connection, whatever its id: never.
+    ui.call([&] { return s6 = control.frameShownTick(ms(500), 6, g1); });
+    host.join();
+    const auto rs = control.reconnectStats();
+    expect(auth0 && asked1 && live1 && down && s1 && c1.size() == 2 && isFrame(c1[0], 0x10, Bytes{1, 0, 0x41}) &&
+               isFrame(c1[1], 0x28, jl::hostinfo::frameShownPayload(5)),
+           name + ": the old process's frame 5 told on the first connection (" + std::to_string(c1.size()) +
+               " frames)");
+    expect(auth1 && asked2 && live2 && up && g2 == g1 + 1,
+           name + ": connected again, generation " + std::to_string(g1) + " -> " + std::to_string(g2));
+    expect(!s2 && !s3, name + ": the old frame 5 (the same id) not told on the new connection");
+    expect(s4 && !s5 && c2.size() == 2 && isFrame(c2[0], 0x10, Bytes{0, 0, 0x41}) &&
+               isFrame(c2[1], 0x28, jl::hostinfo::frameShownPayload(5)),
+           name + ": the new frame 5 told once it is on screen, after the key (" + std::to_string(c2.size()) +
+               " frames)");
+    expect(!s6 && c2after.empty() && rs.framesShown == 2,
+           name + ": nothing else (" + std::to_string(rs.framesShown) + " sent)");
+    expect(ui.maxMs < kUiBudgetMs, name + ": the UI thread never waits (max " + std::to_string(int(ui.maxMs)) + " ms)");
+    control.stop();
+    setCurrent(nullptr);
+    clearKnownModesForTest();
 }
 
 // The viewer window before its first picture (wait_status.hpp).
@@ -3585,6 +3695,7 @@ int main() {
     h2R9MacUnchangedTest();
     h2R10StartupPingTest();
     h7bFrameShownTest();
+    h7bFrameShownGenerationTest();
     WSACleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

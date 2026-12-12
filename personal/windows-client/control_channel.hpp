@@ -411,19 +411,33 @@ public:
         std::lock_guard<std::mutex> g(async_->m);
         return async_->frameShown;
     }
+    // Review of #106 r7 (item 1): the stream generation of a datagram that
+    // arrives now: the control connection live now (1 for the first, then
+    // one more for each reconnect). The UI thread reads it for each video
+    // datagram (VideoReceiver::setStreamGeneration); 0 without the
+    // reconnect worker, a generation no frame is told for.
+    uint64_t liveGeneration() const {
+        std::shared_ptr<Async> a = async_;
+        return a ? a->liveGenNow.load(std::memory_order_acquire) : 0;
+    }
+
     // The UI thread, the one that sends input, calls this from its loop
-    // with the MR02 frame id of the newest frame on screen (0: none yet).
-    // It sends MRC1 0x28 FRAME_SHOWN [frame id BE64] on the live control
-    // connection when that frame differs from the one last told (an older
-    // id: the host started again), or the connection is new
-    // (jl::hostinfo::frameShownDue), at most every kFrameShownGapMs. On
-    // the same connection as keys and clicks, from the same thread: what
-    // was sent before reaches the host before it. Never queued, and not
-    // while a reconnect runs or input waits for one (the next tick tells
-    // the new connection). Not input: sentEvents() does not count it. True
-    // when one went out.
+    // with the MR02 frame id of the newest frame on screen (0: none yet)
+    // and the stream generation it came in (liveGeneration() when its first
+    // datagram arrived). It sends MRC1 0x28 FRAME_SHOWN [frame id BE64] on
+    // the live control connection when that frame came in on this
+    // connection and either the connection is new or the frame differs
+    // from the one last told (jl::hostinfo::frameShownDue), at most every
+    // kFrameShownGapMs. A frame that came in on an earlier connection is
+    // never told, even when its id matches one the host sent since: a
+    // restarted host numbers its frames from 1 again (review of #106 r7,
+    // item 1). On the same connection as keys and clicks, from the same
+    // thread: what was sent before reaches the host before it. Never
+    // queued, and not while a reconnect runs or input waits for one (the
+    // next tick tells the new connection). Not input: sentEvents() does not
+    // count it. True when one went out.
     static constexpr int kFrameShownGapMs = 50;
-    bool frameShownTick(std::chrono::steady_clock::time_point now, uint64_t shownFid) {
+    bool frameShownTick(std::chrono::steady_clock::time_point now, uint64_t shownFid, uint64_t shownGen) {
         std::shared_ptr<Async> a = async_;
         if (!a || shownFid == 0) return false;
         SOCKET live = INVALID_SOCKET;
@@ -432,7 +446,7 @@ public:
             std::lock_guard<std::mutex> g(a->m);
             if (!a->frameShown || a->stopping || a->connecting || !a->queue.empty() || a->s == INVALID_SOCKET)
                 return false;
-            if (!jl::hostinfo::frameShownDue(shownFid, a->shownFid, a->shownGen == a->liveGen)) return false;
+            if (!jl::hostinfo::frameShownDue(shownFid, shownGen, a->liveGen, a->shownFid, a->shownGen)) return false;
             if (now - a->lastFrameShown < std::chrono::milliseconds(kFrameShownGapMs)) return false;
             live = a->s;
             a->shownFid = shownFid;
@@ -1103,6 +1117,9 @@ private:
         bool liveness = false;
         std::chrono::steady_clock::time_point lastLivenessPing{};
         uint64_t liveGen = 1;
+        // Review of #106 r7 (item 1): liveGen, for liveGeneration() without
+        // the lock (the UI thread reads it for each datagram).
+        std::atomic<uint64_t> liveGenNow{1};
         uint64_t boundGen = 0;
         uint16_t boundPort = 0;
         // H7b: the host reads MRC1 0x28 FRAME_SHOWN (the newest ACK said so,
@@ -1709,6 +1726,7 @@ private:
             closeSocket(a->s);
             a->s = s;
             ++a->liveGen;  // H2 r9: its MRM1 socket is not named yet (notePointerUdp)
+            a->liveGenNow.store(a->liveGen, std::memory_order_release);
             ++a->stats.reconnects;
         }
     }

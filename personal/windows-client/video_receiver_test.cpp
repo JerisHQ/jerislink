@@ -15,6 +15,9 @@
 //    for a while) run with ABR off and on.
 // 4. The 0x42 report's rtt_ms from the ping RTT (PingRtt), and a recovery
 //    run against the H6 Windows host's rule for a 30 fps host.
+// 5. Review of #106 r7 (item 1): a frame's stream generation is the one
+//    set when its first packet arrived (any index), with and without NACK;
+//    a frame started before a reconnect keeps the old one.
 #include "abr.hpp"
 #include "present_scheduler.hpp"
 #include "udp_plan.hpp"
@@ -138,6 +141,35 @@ static void testCaptureTime() {
         r.onPacket(asOld.data(), asOld.size(), 50, 0);
         CHECK(r.stats().bad == 3);
         CHECK(rec.subs.size() == 3);
+    }
+}
+
+static void testStreamGeneration() {
+    for (int mode = 0; mode < 2; ++mode) {
+        Recorder rec;
+        std::vector<std::pair<uint64_t, uint64_t>> gens;
+        ReceiverHooks h = rec.hooks();
+        h.streamGeneration = [&gens](uint64_t fid, uint64_t gen) { gens.push_back({fid, gen}); };
+        VideoReceiver r(mode ? nackConfig() : ReceiverConfig{}, h);
+        r.start();
+        r.setStreamGeneration(1);
+        feed(r, 1, 2, true, 0);
+        // Frame 2: its first packet (index 1) on connection 1, the rest
+        // after the reconnect: it keeps generation 1.
+        auto p = packet(2, 1, 2, false);
+        r.onPacket(p.data(), p.size(), 16, 0);
+        r.setStreamGeneration(2);
+        p = packet(2, 0, 2, false);
+        r.onPacket(p.data(), p.size(), 17, 0);
+        // Frame 3: all of it after the reconnect.
+        feed(r, 3, 3, false, 33);
+        CHECK(r.stats().bad == 0);
+        CHECK(rec.subs.size() == 3 && gens.size() == 3);
+        if (gens.size() == 3) {
+            CHECK(gens[0] == std::make_pair(uint64_t(1), uint64_t(1)));
+            CHECK(gens[1] == std::make_pair(uint64_t(2), uint64_t(1)));
+            CHECK(gens[2] == std::make_pair(uint64_t(3), uint64_t(2)));
+        }
     }
 }
 
@@ -2402,6 +2434,7 @@ static void testAbrWithoutNackRecovery() {
 int main() {
     testStrictWithoutNack();
     testCaptureTime();
+    testStreamGeneration();
     testSingleHoleRepaired();
     testTailLossAndWholeFrame();
     testDeadlineMiss();
