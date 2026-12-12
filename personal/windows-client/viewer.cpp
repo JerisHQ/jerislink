@@ -52,6 +52,7 @@
 #include "keymap.hpp"
 #include "key_holdback.hpp"
 #include "udp_tag.hpp"
+#include "video_datagram.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -7500,7 +7501,10 @@ static int appMain(int argc, char** argv) {
             // PR-C: a datagram without a good tag is dropped before it counts
             // as a sign of life or reaches the receiver.
             if (peer.sin_addr.s_addr == allowed.s_addr) {
-                const auto v = videoTag.open(buf.data(), n);
+                // Review of #106 r15: the check and the stream generation
+                // the receiver gives the frame (checkVideoDatagram).
+                const auto v = jl::checkVideoDatagram(videoTag, receiver, buf.data(), n,
+                                                      [] { return gControl ? gControl->liveGeneration() : 0; });
                 if (v != jl::udptag::Verdict::Ok) {
                     ++videoTagDrops;
                     videoTagLog.note("mr02", v, [](const std::string& m) { logLine(m); });
@@ -7517,9 +7521,6 @@ static int appMain(int argc, char** argv) {
             if (abrEnabled && n >= 20 && std::memcmp(buf.data(), "MR02", 4) == 0) {
                 arrivalSlope.onPacket(jl::receiverBe64(buf.data() + 6), (buf[5] & 0x04) != 0, msSince(now));
             }
-            // Review of #106 r13 (item 1): the control connection this
-            // packet arrived under (a reconnect raises it).
-            receiver.setStreamGeneration(gControl ? gControl->liveGeneration() : 0);
             receiver.onPacket(buf.data(), static_cast<size_t>(n), msSince(now), packetGapMs);
             receiver.tick(msSince(now));
             return true;
