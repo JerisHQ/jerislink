@@ -67,6 +67,12 @@ param(
     [Parameter(ParameterSetName = 'Uninstall')][switch]$KeepSettings
 )
 
+# Review of #107 (round 2, item 1): the modules this script loads (they load
+# on first use) come from Windows' own folder only, not from a folder of this
+# user's (Documents\WindowsPowerShell\Modules) that the same user's programs
+# may change without elevation.
+$env:PSModulePath = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell\v1.0\Modules')
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -161,6 +167,17 @@ namespace JerisLinkSetup
         static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, byte[] info, uint length);
         [DllImport("shlwapi.dll")]
         static extern IStream SHCreateMemStream(byte[] init, uint length);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool SetKernelObjectSecurity(SafeFileHandle file, uint info, byte[] security);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetKernelObjectSecurity(SafeFileHandle file, uint info, byte[] security, uint length, out uint needed);
+
+        const uint READ_CONTROL = 0x20000;
+        const uint WRITE_DAC = 0x40000;
+        const uint WRITE_OWNER = 0x80000;
+        const uint OWNER_SECURITY_INFORMATION = 1;
+        const uint DACL_SECURITY_INFORMATION = 4;
+        const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
 
         readonly SafeFileHandle handle;
 
@@ -232,6 +249,38 @@ namespace JerisLinkSetup
             PlainFile f = Open(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL);
             if (f == null) return "";
             using (f) return f.Problem;
+        }
+
+        // Review of #107 (round 2, item 1): the folder at path (refused when
+        // it is a link, not a folder, or not where its name says) given the
+        // owner and DACL in security through one handle, and what it has
+        // then, read back through that handle. Set on the handle, the new
+        // DACL is not passed on to what is already in the folder (a hard
+        // link there is a file somewhere else too).
+        public static byte[] LockFolder(string path, byte[] security)
+        {
+            string full = System.IO.Path.GetFullPath(path);
+            using (SafeFileHandle dir = CreateFileW(full, READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
+            {
+                if (dir.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                FileInfo info;
+                if (!GetFileInformationByHandle(dir, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if ((info.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new InvalidOperationException(full + " is a link (reparse point)");
+                if ((info.Attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw new InvalidOperationException(full + " is not a folder");
+                string at = FinalPath(dir);
+                if (!string.Equals(at, full, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(full + " is at " + at + " (a link on the way)");
+                if (!SetKernelObjectSecurity(dir, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, security))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                uint need;
+                GetKernelObjectSecurity(dir, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, null, 0, out need);
+                if (need == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+                byte[] got = new byte[need];
+                if (!GetKernelObjectSecurity(dir, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, got, need, out need))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return got;
+            }
         }
 
         // To read and then maybe delete: nobody else may write or delete it
@@ -360,27 +409,79 @@ function Remove-HostService {
     return $true
 }
 
-# The install folder: owned by Administrators; only SYSTEM and
-# Administrators may write, Users read and run; nothing inherited from
-# above.
-function Lock-InstallFolder([string]$Dir) {
-    Invoke-Native 'icacls.exe' @($Dir, '/setowner', '*S-1-5-32-544', '/C', '/Q')
-    Invoke-Native 'icacls.exe' @($Dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F',
-        '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/C', '/Q')
-}
+# The install folder's owner and DACL, exactly: owned by Administrators;
+# SYSTEM and Administrators full control, Users read and run, and OWNER
+# RIGHTS read and run (whoever owns a file made in it gets no more than that
+# from owning it, no right to change its ACL); each passed on to everything
+# made in it; nothing inherited from above.
+# Review of #107 (round 2, item 1): and nothing else. An ACE the folder had
+# before stays no more (one for CREATOR GROUP would pass a write right on to
+# the primary group of whoever makes a file, Domain Users, say).
+$FolderGrants = @(
+    @('S-1-5-18', 'FullControl'),
+    @('S-1-5-32-544', 'FullControl'),
+    @('S-1-5-32-545', 'ReadAndExecute'),
+    @('S-1-3-4', 'ReadAndExecute')
+)
 
-# Review of #107 (item 1): the install folder made with that ACL in place
-# from the start (never with what the folder above would pass on), so
-# nobody else can write in it before it is locked down.
-function New-LockedFolder([string]$Dir) {
+function New-FolderSecurity {
     $sec = New-Object Security.AccessControl.DirectorySecurity
     $sec.SetAccessRuleProtection($true, $false)
-    foreach ($g in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+    $sec.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    foreach ($g in $FolderGrants) {
         $sid = New-Object Security.Principal.SecurityIdentifier $g[0]
         $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, $g[1],
             'ContainerInherit, ObjectInherit', 'None', 'Allow')))
     }
-    [IO.Directory]::CreateDirectory($Dir, $sec) | Out-Null
+    return $sec
+}
+
+# An owner and DACL as text, to compare: the owner, whether the DACL is
+# protected (nothing inherited from above), and every ACE (SID, allow or
+# deny, rights, inheritance and propagation flags, inherited or not), sorted.
+function Get-AclText([Security.AccessControl.FileSystemSecurity]$Sec) {
+    $aces = @(foreach ($r in $Sec.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        '{0} {1} 0x{2:x} {3} {4} {5}' -f $r.IdentityReference.Value, $r.AccessControlType, [int]$r.FileSystemRights,
+            [int]$r.InheritanceFlags, [int]$r.PropagationFlags, $(if ($r.IsInherited) { 'inherited' } else { 'explicit' })
+    })
+    [Array]::Sort($aces)
+    $owner = $Sec.GetOwner([Security.Principal.SecurityIdentifier])
+    return "owner $(if ($owner) { $owner.Value } else { 'none' }), protected $($Sec.AreAccessRulesProtected): $($aces -join '; ')"
+}
+
+# Review of #107 (round 2, item 1): the folder given exactly that owner and
+# DACL through one handle on the folder itself (refused when it is a link,
+# not a folder or not where its name says), and read back through that
+# handle: refused unless it then has exactly that. Set this way, nothing is
+# passed on to what is already in the folder; the files Setup puts there
+# are set one by one (Set-ManagedFileAcl).
+function Lock-InstallFolder([string]$Dir) {
+    Import-Native
+    $want = New-FolderSecurity
+    $got = New-Object Security.AccessControl.DirectorySecurity
+    $got.SetSecurityDescriptorBinaryForm([JerisLinkSetup.PlainFile]::LockFolder($Dir, $want.GetSecurityDescriptorBinaryForm()))
+    $wantText = Get-AclText $want
+    $gotText = Get-AclText $got
+    if ($gotText -cne $wantText) {
+        throw "refused to install into $Dir`: not locked down ($gotText; wanted $wantText)"
+    }
+}
+
+# Review of #107 (item 1): a new folder made with that owner and DACL in
+# place from the start (never with what the folder above would pass on), so
+# nobody else can write in it before it is locked down; refused when
+# something is already there, and checked once made.
+function New-LockedFolder([string]$Dir) {
+    if (Test-Path -LiteralPath $Dir) { throw "$Dir is already there" }
+    $want = New-FolderSecurity
+    [IO.Directory]::CreateDirectory($Dir, $want) | Out-Null
+    # Read through .NET, not Get-Acl: Windows PowerShell started from
+    # PowerShell 7 finds 7's Microsoft.PowerShell.Security first on
+    # PSModulePath and cannot load it.
+    $got = New-Object Security.AccessControl.DirectorySecurity -ArgumentList $Dir, ([Security.AccessControl.AccessControlSections]'Owner, Access')
+    $wantText = Get-AclText $want
+    $gotText = Get-AclText $got
+    if ($gotText -cne $wantText) { throw "$Dir was not made locked down ($gotText; wanted $wantText)" }
 }
 
 function Test-ServiceFolder([string]$Dir) {
@@ -398,7 +499,7 @@ function Test-ServiceFolder([string]$Dir) {
 # Administrators may change instead.
 function Import-Native {
     if ('JerisLinkSetup.PlainFile' -as [type]) { return }
-    $tmp = Join-Path $env:windir ('Temp\JerisLinkHostSetup-' + [guid]::NewGuid().ToString('N'))
+    $tmp = [IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'Temp\JerisLinkHostSetup-' + [guid]::NewGuid().ToString('N'))
     New-LockedFolder $tmp
     $tmpWas = $env:TMP
     $tempWas = $env:TEMP
@@ -420,6 +521,11 @@ function Import-Native {
 # (/L), so nothing outside the folder is changed.
 function Set-ManagedFileAcl([string]$Dir) {
     Import-Native
+    $inherited = @(foreach ($r in (New-FolderSecurity).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+        '{0} {1} 0x{2:x} 0 0 inherited' -f $r.IdentityReference.Value, $r.AccessControlType, [int]$r.FileSystemRights
+    })
+    [Array]::Sort($inherited)
+    $wantFile = "owner S-1-5-32-544, protected False: $($inherited -join '; ')"
     $uninstaller = @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.(exe|dat|msg)$' })
     foreach ($n in @($ManagedFiles) + $uninstaller) {
         $path = Join-Path $Dir $n
@@ -430,6 +536,10 @@ function Set-ManagedFileAcl([string]$Dir) {
         }
         Invoke-Native 'icacls.exe' @($path, '/setowner', '*S-1-5-32-544', '/L', '/C', '/Q')
         Invoke-Native 'icacls.exe' @($path, '/reset', '/L', '/C', '/Q')
+        # Review of #107 (round 2, item 1): and checked: owned by
+        # Administrators, with what the folder passes on and nothing else.
+        $got = Get-AclText (New-Object Security.AccessControl.FileSecurity -ArgumentList $path, ([Security.AccessControl.AccessControlSections]'Owner, Access'))
+        if ($got -cne $wantFile) { throw "$path is not locked down ($got; wanted $wantFile)" }
     }
 }
 
@@ -586,24 +696,15 @@ function Remove-KeyIfEmpty([string]$Key) {
 
 function Invoke-Prepare([string]$Dir) {
     Say (Test-ServiceFolder $Dir)
-    # Review of #107 (item 1): Setup copies the files into the folder and
-    # runs this script as an administrator, so the folder is locked down
-    # (and checked again, now as the exe's folder) before Setup writes.
-    if (Test-Path -LiteralPath $Dir -PathType Container) {
-        Lock-InstallFolder $Dir
-    } else {
+    # Review of #107 (item 1; round 2, item 1): Setup copies the files into
+    # the folder and runs this script as an administrator, so the folder
+    # gets exactly its owner and DACL (checked by reading it back, and again
+    # by the exe, now as the exe's folder) before Setup writes.
+    if (-not (Test-Path -LiteralPath $Dir)) {
         New-LockedFolder $Dir
         Say "made $Dir"
-        Lock-InstallFolder $Dir
     }
-    # Read through .NET, not Get-Acl: Windows PowerShell started from
-    # PowerShell 7 finds 7's Microsoft.PowerShell.Security first on
-    # PSModulePath and cannot load it.
-    $acl = New-Object Security.AccessControl.DirectorySecurity -ArgumentList $Dir, ([Security.AccessControl.AccessControlSections]'Owner, Access')
-    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if (-not $acl.AreAccessRulesProtected -or $owner -ne 'S-1-5-32-544') {
-        throw "refused to install into $Dir`: not locked down (owner $owner, protected $($acl.AreAccessRulesProtected))"
-    }
+    Lock-InstallFolder $Dir
     Say "locked down $Dir; $(Test-ServiceFolder $Dir)"
     $svc = Get-HostService
     if ($svc) {
@@ -615,7 +716,7 @@ function Invoke-Prepare([string]$Dir) {
 function Invoke-Install([string]$Dir) {
     $exe = Join-Path $Dir $ExeName
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "no $exe" }
-    # The folder checked again (it is not a link) before icacls changes it.
+    # The folder checked again, and set again, before its files are.
     Say (Test-ServiceFolder $Dir)
     Lock-InstallFolder $Dir
     Set-ManagedFileAcl $Dir

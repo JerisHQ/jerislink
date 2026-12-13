@@ -922,10 +922,14 @@ inline bool trustedSid(const std::string& s) {
     return s == sid::kSystem || s == sid::kAdministrators || s == sid::kTrustedInstaller;
 }
 
-// CREATOR OWNER and CREATOR GROUP: an inheritable ACE for them becomes one
-// for whoever makes the file or folder, and in a folder that passes the
-// check only SYSTEM, Administrators and TrustedInstaller may make one.
-inline bool creatorSid(const std::string& s) { return s == "S-1-3-0" || s == "S-1-3-1"; }
+// CREATOR OWNER: an inheritable ACE for it becomes one for whoever makes
+// the file or folder, and in a folder that passes the check only SYSTEM,
+// Administrators and TrustedInstaller may make one.
+// Review of #107 (round 2, item 1): not CREATOR GROUP. An inheritable ACE
+// for it becomes one for the primary group of whoever makes the file or
+// folder (Domain Users, say, for an administrator's account), a group
+// that is not trusted.
+inline bool creatorOwnerSid(const std::string& s) { return s == "S-1-3-0"; }
 
 // Access bits as winnt.h has them (a file's and a folder's share values:
 // FILE_WRITE_DATA is FILE_ADD_FILE, FILE_APPEND_DATA FILE_ADD_SUBDIRECTORY).
@@ -1012,7 +1016,7 @@ inline std::optional<std::string> pathTrust(const ObjectSecurity& s, PathRole ro
             std::snprintf(hex, sizeof(hex), "0x%x", unsigned(a.mask & bad));
             return "grant " + a.sid + " " + hex;
         }
-        if (passesOn && a.inherits && !creatorSid(a.sid) && (a.mask & badInside)) {
+        if (passesOn && a.inherits && !creatorOwnerSid(a.sid) && (a.mask & badInside)) {
             std::snprintf(hex, sizeof(hex), "0x%x", unsigned(a.mask & badInside));
             return "inheritable grant " + a.sid + " " + hex;
         }
