@@ -1183,6 +1183,302 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
+      - name: Bootstrapper (#107 review, round 5, item 3; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart)
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath ..\..\VERSION -TotalCount 1).Trim()
+          $setup = Join-Path $PWD.Path "installer\dist\JerisLinkHost-$version-windows-x64-setup.exe"
+          $dir = Join-Path $env:ProgramFiles 'JerisLink Host'
+          $helper = Join-Path $dir 'JerisLinkHostUninstall.exe'
+          $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1'
+          $winTemp = (Join-Path $env:windir 'Temp') + '\'
+          $bootPrefix = $winTemp + 'JerisLinkHostBoot-'
+          $open = 'C:\jl-open-temp'
+          $planted = Join-Path $env:RUNNER_TEMP 'jl-planted'
+          $wrongDir = Join-Path $env:RUNNER_TEMP 'jl-boot-wrong'
+          $failed = New-Object System.Collections.Generic.List[string]
+          $logs = New-Object System.Collections.Generic.List[string]
+          function Fail([string]$m) { Write-Host "::error::$m"; $failed.Add($m) }
+          function Test-Under([string]$path, [string]$prefix) { return [bool]$path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) }
+          function New-LogPath([string]$name) { $p = Join-Path $env:RUNNER_TEMP $name; Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; $logs.Add($p); return $p }
+          function Get-AceText($acl) {
+            $a = @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { '{0} {1} 0x{2:x} {3} {4} {5}' -f $r.IdentityReference.Value, $r.AccessControlType, [int]$r.FileSystemRights, [int]$r.InheritanceFlags, [int]$r.PropagationFlags, $(if ($r.IsInherited) { 'inherited' } else { 'explicit' }) })
+            [Array]::Sort($a, [StringComparer]::Ordinal)
+            return "owner $($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value), protected $($acl.AreAccessRulesProtected): $($a -join '; ')"
+          }
+          # The run folder: owned by Administrators, SYSTEM and Administrators full control (on it,
+          # its subfolders and files), nothing inherited, nothing else.
+          $wantRunAcl = 'owner S-1-5-32-544, protected True: S-1-5-18 Allow 0x1f01ff 3 0 explicit; S-1-5-32-544 Allow 0x1f01ff 3 0 explicit'
+          function Get-BootDirs { return @(Get-ChildItem -LiteralPath $winTemp -Directory -Filter 'JerisLinkHostBoot-*' -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
+          function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'" }
+          function Get-UninsTmp { return @(Get-CimInstance Win32_Process -Filter "Name='_unins.tmp'" -ErrorAction SilentlyContinue) }
+          function Get-LogValue([string]$log, [string]$pattern) {
+            if (-not (Test-Path -LiteralPath $log)) { return $null }
+            foreach ($l in Get-Content -LiteralPath $log) { if ($l -match $pattern) { return $Matches[1].Trim() } }
+            return $null
+          }
+
+          # A TEMP folder anyone may change (Users: full control, passed on), watched for anything
+          # made, renamed or written in it.
+          if (Test-Path -LiteralPath $open) { Remove-Item -LiteralPath $open -Recurse -Force }
+          New-Item -ItemType Directory -Path $open | Out-Null
+          $openAcl = Get-Acl -LiteralPath $open
+          $openAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545'), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+          Set-Acl -LiteralPath $open -AclObject $openAcl
+          Write-Host "open TEMP: $open ($(Get-AceText (Get-Acl -LiteralPath $open)))"
+          $watch = New-Object IO.FileSystemWatcher $open
+          $watch.IncludeSubdirectories = $true
+          $watch.InternalBufferSize = 65536
+          $watch.NotifyFilter = [IO.NotifyFilters]'FileName, DirectoryName, LastWrite, Size'
+          foreach ($ev in 'Created', 'Changed', 'Renamed', 'Deleted', 'Error') { $null = Register-ObjectEvent -InputObject $watch -EventName $ev -SourceIdentifier "jlOpen$ev" }
+          $watch.EnableRaisingEvents = $true
+          function Get-OpenWrites {
+            $e = @(Get-Event -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like 'jlOpen*' })
+            foreach ($x in $e) { Remove-Event -EventIdentifier $x.EventIdentifier }
+            return @($e | ForEach-Object { if ($_.SourceIdentifier -eq 'jlOpenError') { 'watcher error (events lost)' } else { "$($_.SourceEventArgs.ChangeType) $($_.SourceEventArgs.FullPath)" } })
+          }
+          # The watcher itself works: a file made in the folder is seen.
+          [IO.File]::WriteAllText((Join-Path $open 'probe.txt'), 'x')
+          $null = Wait-Event -SourceIdentifier jlOpenCreated -Timeout 10
+          Remove-Item -LiteralPath (Join-Path $open 'probe.txt') -Force
+          Start-Sleep -Milliseconds 500
+          $probe = @(Get-OpenWrites)
+          if (-not ($probe -match 'probe\.txt')) { throw "the watcher on $open saw nothing: $($probe -join '; ')" }
+          Write-Host "watcher on $open works ($($probe.Count) events for a probe file)"
+
+          # Runs a setup or uninstaller with TMP and TEMP on the open folder; until $doneWhen is
+          # true after it exits, the path of every Inno Setup .tmp process and the owner and DACL
+          # of every new run folder in Windows' Temp folder are recorded.
+          function Invoke-Watched([string]$file, [string]$argText, [string]$tag, [scriptblock]$doneWhen) {
+            $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            $acls = @{}
+            $null = Get-OpenWrites
+            $saved = @($env:TMP, $env:TEMP)
+            $env:TMP = $open
+            $env:TEMP = $open
+            try { $p = Start-Process -FilePath $file -ArgumentList $argText -PassThru } finally { $env:TMP = $saved[0]; $env:TEMP = $saved[1] }
+            $null = $p.Handle
+            $deadline = (Get-Date).AddSeconds(300)
+            $code = $null
+            while ($true) {
+              foreach ($q in @(Get-CimInstance Win32_Process -Filter "Name LIKE '%.tmp'" -ErrorAction SilentlyContinue)) { if ($q.ExecutablePath) { $null = $seen.Add($q.ExecutablePath) } }
+              foreach ($d in Get-BootDirs) { if (-not $acls.ContainsKey($d)) { try { $acls[$d] = Get-AceText (Get-Acl -LiteralPath $d) } catch { $acls[$d] = "unreadable: $($_.Exception.Message)" } } }
+              if ($null -eq $code -and $p.HasExited) { $p.WaitForExit(); $code = $p.ExitCode; Write-Host "$tag`: exit $code" }
+              if ($null -ne $code -and (& $doneWhen)) { break }
+              if ((Get-Date) -gt $deadline) { throw "$tag not done after 300 s" }
+              Start-Sleep -Milliseconds 200
+            }
+            Start-Sleep -Milliseconds 500
+            $writes = @(Get-OpenWrites)
+            foreach ($s in $seen) { Write-Host "  $tag ran: $s" }
+            foreach ($k in $acls.Keys) { Write-Host "  $tag run folder: $k ($($acls[$k]))" }
+            foreach ($w in $writes) { Write-Host "  $tag in the open TEMP: $w" }
+            return [pscustomobject]@{ Exit = $code; Seen = @($seen); Acls = $acls; Writes = $writes }
+          }
+          function Test-RunFolders($r, [string]$tag) {
+            if ($r.Acls.Count -lt 1) { Fail "$tag`: no run folder seen in $winTemp"; return }
+            foreach ($k in $r.Acls.Keys) { if ($r.Acls[$k] -cne $wantRunAcl) { Fail "$tag`: run folder $k is $($r.Acls[$k]); wanted $wantRunAcl" } }
+          }
+          function Test-NoOpenUse($r, [string]$tag, [string]$want) {
+            $tmp = @($r.Seen | Where-Object { $_ -like '*.tmp' })
+            if ($want -and -not ($tmp | Where-Object { $_ -like $want })) { Fail "$tag`: no $want process seen ($($tmp -join ', '))" }
+            foreach ($s in $tmp) { if (-not (Test-Under $s $bootPrefix)) { Fail "$tag`: Inno Setup ran $s, not from a run folder in $winTemp" } }
+            if ($r.Writes.Count) { Fail "$tag`: $($r.Writes.Count) changes in the open TEMP folder: $($r.Writes -join '; ')" }
+            $left = @(Get-ChildItem -LiteralPath $open -Force -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            if ($left.Count) { Fail "$tag`: left in the open TEMP folder: $($left -join ', ')" }
+          }
+
+          $passed = $false
+          try {
+            # T2. A bootstrapper built to expect another SHA-256 (all zeros) refuses the setup it
+            # carries: exit 23, nothing run, nothing installed, no run folder left.
+            try {
+              if (Test-Path -LiteralPath $wrongDir) { Remove-Item -LiteralPath $wrongDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $wrongDir -BaseName 'JerisLinkHost-wrong-boot-setup' -PayloadSha256 ('0' * 64)
+              $wrongBoot = Join-Path $wrongDir 'JerisLinkHost-wrong-boot-setup.exe'
+              if (-not (Test-Path -LiteralPath $wrongBoot)) { throw "no $wrongBoot" }
+              $innoLog = New-LogPath 'jlboot-wrong-inno.log'
+              $bootLog = New-LogPath 'jlboot-wrong-boot.log'
+              $r = Invoke-Watched $wrongBoot "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$innoLog`" /BOOTLOG=`"$bootLog`"" 'T2 wrong hash' { $true }
+              if ($r.Exit -ne 23) { Fail "T2: exit $($r.Exit), expected 23" }
+              if (-not (Get-LogValue $bootLog '^(payload sha256 mismatch.*)$')) { Fail "T2: no 'payload sha256 mismatch' in $bootLog" }
+              if (Test-Path -LiteralPath $innoLog) { Fail "T2: Inno Setup ran (it wrote $innoLog)" }
+              if (@($r.Seen | Where-Object { $_ -like '*.tmp' }).Count) { Fail "T2: Inno Setup ran: $($r.Seen -join ', ')" }
+              if (Get-Svc) { Fail 'T2: a JerisLinkHost service is there' }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T2: an Apps entry is there' }
+              $left = Get-BootDirs
+              if ($left.Count) { Fail "T2: run folder left: $($left -join ', ')" }
+              Test-NoOpenUse $r 'T2' $null
+            } catch { Fail "T2: $($_.Exception.Message)" }
+
+            # T1. The setup, with TEMP on the open folder: Inno Setup's loader and setup run from the
+            # run folder only; nothing in the open folder; the run folder gone at the end.
+            try {
+              $setupLog = New-LogPath 'jlboot-setup.log'
+              $bootLog = New-LogPath 'jlboot-setup-boot.log'
+              $r1 = Invoke-Watched $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$setupLog`" /BOOTLOG=`"$bootLog`"" 'T1 setup' { $true }
+              if ($r1.Exit -ne 0) { Fail "T1: exit $($r1.Exit), expected 0" }
+              Test-NoOpenUse $r1 'T1' '*.tmp'
+              $orig = Get-LogValue $setupLog 'Original Setup EXE: (.+)$'
+              if (-not (Test-Under $orig $bootPrefix)) { Fail "T1: Original Setup EXE is '$orig', not in a run folder" }
+              $tmpDir = Get-LogValue $setupLog 'Created (protected temporary directory: .+)$'
+              if (-not $tmpDir -or -not (Test-Under ($tmpDir -replace '^protected temporary directory: ', '') $bootPrefix)) { Fail "T1: Setup's temporary folder: '$tmpDir' (in $setupLog), not a protected one in a run folder" }
+              $run = Get-LogValue $bootLog '^run folder: (\S+)'
+              if (-not (Test-Under $run $bootPrefix)) { Fail "T1: boot log run folder '$run'" }
+              if (-not (Get-LogValue $bootLog '^(payload sha256 ok)')) { Fail "T1: no 'payload sha256 ok' in $bootLog" }
+              if (-not (Get-LogValue $bootLog '^(setup exit code 0)$')) { Fail "T1: no 'setup exit code 0' in $bootLog" }
+              if (-not (Get-LogValue $bootLog '^(removed run folder .+)$')) { Fail "T1: no 'removed run folder' in $bootLog" }
+              # T3. The run folder's owner and DACL, read while it was there.
+              Test-RunFolders $r1 'T3'
+              $left = Get-BootDirs
+              if ($left.Count) { Fail "T1: run folder left: $($left -join ', ')" }
+              $s = Get-Svc
+              if (-not $s -or $s.State -ne 'Running') { Fail "T1: service not running ($($s.State))" }
+              if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { Fail "T1: no $helper" }
+            } catch { Fail "T1: $($_.Exception.Message)" }
+
+            # T5. Both exes: only KERNEL32 and ADVAPI32 imported, DLLs of their imports from System32
+            # (/DEPENDENTLOADFLAG 0x800), an administrator manifest; DLLs put next to them (names a
+            # program may look for in its own folder) are not loaded, a copy of one under its own
+            # name is (so that DLL works).
+            try {
+              $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+              $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+              $mt = Get-Item "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\mt.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+              if (-not $dumpbin -or -not $mt) { throw "dumpbin '$dumpbin' or mt '$mt' not found" }
+              $exes = @($wrongBoot, $helper)
+              foreach ($x in $exes) {
+                if (-not $x -or -not (Test-Path -LiteralPath $x)) { throw "no $x" }
+                $deps = @(& $dumpbin /nologo /dependents $x | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim().ToUpperInvariant() })
+                Write-Host "$x imports: $($deps -join ', ')"
+                if ((($deps | Sort-Object) -join ',') -ne 'ADVAPI32.DLL,KERNEL32.DLL') { Fail "T5: $x imports $($deps -join ', '), expected only KERNEL32.dll and ADVAPI32.dll" }
+                $lc = @(& $dumpbin /nologo /loadconfig $x)
+                $flag = $null
+                foreach ($l in $lc) { if ($l -match '^\s*([0-9A-Fa-f]+)\s+Dependent Load Flag') { $flag = [Convert]::ToInt32($Matches[1], 16); break } }
+                Write-Host "$x Dependent Load Flag: $flag"
+                if ($null -eq $flag -or ($flag -band 0x800) -eq 0) { $lc | ForEach-Object { Write-Host $_ }; Fail "T5: $x has no Dependent Load Flag 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32)" }
+                $man = Join-Path $env:RUNNER_TEMP "$([IO.Path]::GetFileNameWithoutExtension($x)).manifest"
+                & $mt.FullName -nologo "-inputresource:$x;#1" "-out:$man"
+                if ($LASTEXITCODE -ne 0) { throw "mt.exe could not read the manifest of $x ($LASTEXITCODE)" }
+                $mtext = Get-Content -LiteralPath $man -Raw
+                Write-Host $mtext
+                if ($mtext -notmatch 'level="requireAdministrator"' -or $mtext -match '<dependency') { Fail "T5: $x manifest does not ask for administrator rights, or names a side-by-side DLL" }
+              }
+              # A DLL that appends its own path to planted-loaded.txt next to it when it is loaded.
+              $src = Join-Path $env:RUNNER_TEMP 'jl-probe-src'
+              New-Item -ItemType Directory -Force -Path $src | Out-Null
+              Set-Content -LiteralPath (Join-Path $src 'CMakeLists.txt') -Value @('cmake_minimum_required(VERSION 3.20)', 'project(jlprobe C)', 'set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)', 'add_library(jlprobe SHARED probe.c)')
+              Set-Content -LiteralPath (Join-Path $src 'probe.c') -Value @(
+                '#include <windows.h>',
+                'BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {',
+                '  wchar_t p[MAX_PATH], m[MAX_PATH]; DWORD n; HANDLE f; wchar_t *s;',
+                '  (void)r;',
+                '  if (reason != DLL_PROCESS_ATTACH) return TRUE;',
+                '  if (!GetModuleFileNameW(h, p, MAX_PATH)) return TRUE;',
+                '  lstrcpyW(m, p); s = m + lstrlenW(m); while (s > m && s[-1] != L''\\'') s--; *s = 0;',
+                '  if (lstrlenW(m) + 20 >= MAX_PATH) return TRUE;',
+                '  lstrcatW(m, L"planted-loaded.txt");',
+                '  f = CreateFileW(m, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);',
+                '  if (f != INVALID_HANDLE_VALUE) { WriteFile(f, p, lstrlenW(p) * 2, &n, NULL); WriteFile(f, L"\r\n", 4, &n, NULL); CloseHandle(f); }',
+                '  return TRUE;',
+                '}')
+              $o = cmake -S $src -B "$src\build" -A x64 2>&1
+              if ($LASTEXITCODE -ne 0) { $o | ForEach-Object { Write-Host $_ }; throw "probe DLL configure exit $LASTEXITCODE" }
+              $o = cmake --build "$src\build" --config Release 2>&1
+              if ($LASTEXITCODE -ne 0) { $o | ForEach-Object { Write-Host $_ }; throw "probe DLL build exit $LASTEXITCODE" }
+              $probeDll = Join-Path $src 'build\Release\jlprobe.dll'
+              if (Test-Path -LiteralPath $planted) { Remove-Item -LiteralPath $planted -Recurse -Force }
+              New-Item -ItemType Directory -Path $planted | Out-Null
+              $marker = Join-Path $planted 'planted-loaded.txt'
+              $names = @('bcrypt', 'bcryptprimitives', 'cryptbase', 'cryptsp', 'rsaenh', 'version', 'userenv', 'profapi', 'uxtheme', 'dwmapi', 'wldp', 'sspicli', 'secur32', 'ntmarta', 'apphelp', 'kernel.appcore', 'windows.storage', 'propsys', 'wintrust', 'crypt32', 'msasn1', 'cryptnet', 'netapi32', 'wtsapi32', 'mpr', 'winmm', 'imm32', 'dbghelp', 'srvcli', 'netutils', 'samcli', 'logoncli')
+              foreach ($n in $names) { Copy-Item -LiteralPath $probeDll -Destination (Join-Path $planted "$n.dll") }
+              Copy-Item -LiteralPath $probeDll -Destination (Join-Path $planted 'jl-probe-control.dll')
+              $h = [Runtime.InteropServices.NativeLibrary]::Load((Join-Path $planted 'jl-probe-control.dll'))
+              [Runtime.InteropServices.NativeLibrary]::Free($h)
+              if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw) -notmatch 'jl-probe-control\.dll') { throw "the probe DLL wrote nothing when loaded ($marker)" }
+              Write-Host "probe DLL loaded by its path writes $marker (control)"
+              Remove-Item -LiteralPath $marker -Force
+              Copy-Item -LiteralPath $wrongBoot -Destination $planted
+              Copy-Item -LiteralPath $helper -Destination $planted
+              $plantedBootLog = New-LogPath 'jlboot-planted-setup.log'
+              $p = Start-Process -FilePath (Join-Path $planted (Split-Path -Leaf $wrongBoot)) -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /BOOTLOG=`"$plantedBootLog`"" -PassThru
+              $null = $p.Handle
+              if (-not $p.WaitForExit(120000)) { throw 'the planted bootstrapper still runs after 120 s' }
+              Write-Host "bootstrapper next to planted DLLs: exit $($p.ExitCode) (23: refused, all-zero SHA-256)"
+              if ($p.ExitCode -ne 23) { Fail "T5: the bootstrapper next to planted DLLs: exit $($p.ExitCode), expected 23" }
+              $p = Start-Process -FilePath (Join-Path $planted 'JerisLinkHostUninstall.exe') -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES' -PassThru
+              $null = $p.Handle
+              if (-not $p.WaitForExit(120000)) { throw 'the planted uninstall helper still runs after 120 s' }
+              Write-Host "uninstall helper next to planted DLLs: exit $($p.ExitCode) (25: no unins000.exe next to it)"
+              if ($p.ExitCode -ne 25) { Fail "T5: the uninstall helper next to planted DLLs: exit $($p.ExitCode), expected 25" }
+              if (Test-Path -LiteralPath $marker) { Fail "T5: a planted DLL was loaded: $((Get-Content -LiteralPath $marker) -join ', ')" }
+              $left = Get-BootDirs
+              if ($left.Count) { Fail "T5: run folder left: $($left -join ', ')" }
+            } catch { Fail "T5: $($_.Exception.Message)" }
+
+            # T4. The Apps entry runs the helper; with TEMP on the open folder, the uninstaller's
+            # first and second phase run from a run folder; everything removed; what is left of the
+            # run folder (the second phase's own copy, still running when the helper ends) is
+            # marked for deletion at the next restart.
+            try {
+              $entry = Get-Item -LiteralPath $uninstallKey
+              $us = $entry.GetValue('UninstallString')
+              $qus = $entry.GetValue('QuietUninstallString')
+              Write-Host "UninstallString: $us"
+              Write-Host "QuietUninstallString: $qus"
+              if ($us -cne "`"$helper`"") { Fail "T4: UninstallString is '$us', expected '`"$helper`"'" }
+              if ($qus -cne "`"$helper`" /SILENT") { Fail "T4: QuietUninstallString is '$qus', expected '`"$helper`" /SILENT'" }
+              if ($qus -notmatch '^"([^"]+)"\s*(.*)$') { throw "QuietUninstallString '$qus'" }
+              $unExe = $Matches[1]
+              $unTail = $Matches[2]
+              $unLog = New-LogPath 'jlboot-uninstall.log'
+              $unBootLog = New-LogPath 'jlboot-uninstall-boot.log'
+              $r4 = Invoke-Watched $unExe "$unTail /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$unLog`" /BOOTLOG=`"$unBootLog`"" 'T4 uninstall' { -not (Test-Path -LiteralPath $uninstallKey) -and -not (Test-Path -LiteralPath $dir) -and (Get-UninsTmp).Count -eq 0 }
+              if ($r4.Exit -ne 0) { Fail "T4: exit $($r4.Exit), expected 0" }
+              if (Get-Svc) { Fail 'T4: the service is still there' }
+              Test-NoOpenUse $r4 'T4' '*\_unins.tmp'
+              $cur = Get-LogValue $unLog 'Current Uninstall EXE: (.+)$'
+              if (-not (Test-Under $cur $bootPrefix)) { Fail "T4: Current Uninstall EXE is '$cur', not in a run folder" }
+              $tmpDir = Get-LogValue $unLog 'Created (protected temporary directory: .+)$'
+              if (-not $tmpDir -or -not (Test-Under ($tmpDir -replace '^protected temporary directory: ', '') $bootPrefix)) { Fail "T4: Uninstall's temporary folder: '$tmpDir' (in $unLog), not a protected one in a run folder" }
+              if (-not (Test-Under (Get-LogValue $unBootLog '^run folder: (\S+)') $bootPrefix)) { Fail "T4: no run folder in $unBootLog" }
+              Test-RunFolders $r4 'T4'
+              # What is left of a run folder has to be in PendingFileRenameOperations (to be deleted).
+              $ops = @((Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue).PendingFileRenameOperations)
+              $toDelete = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+              for ($i = 0; $i + 1 -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -eq '') { $null = $toDelete.Add(($ops[$i] -replace '^\\\?\?\\', '')) } }
+              foreach ($d in Get-BootDirs) {
+                foreach ($x in @($d) + @(Get-ChildItem -LiteralPath $d -Force -Recurse | ForEach-Object { $_.FullName })) {
+                  if ($toDelete.Contains($x)) { Write-Host "  to be deleted at restart: $x" } else { Fail "T4: $x is left and not marked for deletion at restart" }
+                }
+              }
+            } catch { Fail "T4: $($_.Exception.Message)" }
+            if ($failed.Count -eq 0) { $passed = $true }
+          } finally {
+            $watch.EnableRaisingEvents = $false
+            foreach ($ev in 'Created', 'Changed', 'Renamed', 'Deleted', 'Error') { Unregister-Event -SourceIdentifier "jlOpen$ev" -ErrorAction SilentlyContinue }
+            $watch.Dispose()
+            if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $dir)) {
+              $u = if (Test-Path -LiteralPath $helper) { $helper } else { Join-Path $dir 'unins000.exe' }
+              if (Test-Path -LiteralPath $u) {
+                Write-Host "cleanup: $u"
+                $p = Start-Process -FilePath $u -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$(New-LogPath 'jlboot-cleanup.log')`"" -PassThru
+                $null = $p.WaitForExit(300000)
+                $deadline = (Get-Date).AddSeconds(120)
+                while (((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $dir)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              }
+              if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $dir)) { Write-Host "::warning::cleanup: JerisLink Host is still installed" }
+            }
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-UninsTmp).Count -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            foreach ($d in Get-BootDirs) { try { Remove-Item -LiteralPath $d -Recurse -Force } catch { Write-Host "::warning::cleanup: $d`: $($_.Exception.Message)" } }
+            foreach ($d in $open, $planted) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Continue } }
+            if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
+          }
+          if ($failed.Count) { throw "$($failed.Count) bootstrapper checks failed" }
+          exit 0
       - name: Host desktop access as SYSTEM (H7b; the desktop access test again as SYSTEM in the console session on WinSta0\Default, started the way the service starts its agent, from a SYSTEM scheduled task; it has to pass on the user's desktop, then on the lock screen's desktop after the session is locked, where the capture thread's path has to open DDA; the last step that needs the desktop, as the session stays locked)
         shell: pwsh
         timeout-minutes: 8
