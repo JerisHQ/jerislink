@@ -322,9 +322,17 @@ end;
 // folder is there, whether or not that install's uninstaller still is, and
 // when the entry names no folder at all. With that install uninstalled
 // first (or its folder gone), it removes this folder.
+// Round 4, item 2: "gone" only when Windows says so (GetFileAttributes fails
+// with ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND). DirExists is False for
+// any failure, an access denied too, so it cannot tell a folder that is gone
+// from one that cannot be read; any other failure, or a file there, stops it.
+function GetFileAttributesW(lpFileName: String): Integer;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
 function InitializeUninstall: Boolean;
 var
   Key, This, Owner, Unins, Why: String;
+  Attr, Err: Integer;
 begin
   Result := True;
   Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1';
@@ -342,15 +350,31 @@ begin
   Owner := RemoveBackslashUnlessRoot(Owner);
   if (Owner <> '') and (CompareText(Owner, This) = 0) then
     Exit;
+  Attr := -1;
+  Err := 0;
+  if Owner <> '' then
+  begin
+    Attr := GetFileAttributesW(Owner);
+    Err := DLLGetLastError;
+    if (Attr = -1) and ((Err = 2) or (Err = 3)) then
+    begin
+      Log('host-setup: the Apps entry names ' + Owner + ', which is gone: going on');
+      Exit;
+    end;
+  end;
   if Owner = '' then
     Why := 'the Apps entry for JerisLink Host names no folder, so whether it and the Start menu shortcut are this install''s' +
       ' cannot be told; this uninstaller (in ' + This + ') would delete them. Run the JerisLink Host setup again (it writes' +
       ' the entry again), then uninstall.'
-  else if not DirExists(Owner) then
-  begin
-    Log('host-setup: the Apps entry names ' + Owner + ', which is gone: going on');
-    Exit;
-  end
+  else if Attr = -1 then
+    Why := 'whether ' + Owner + ' (the folder the Apps entry names) is still there cannot be told (GetFileAttributes error ' +
+      IntToStr(Err) + ': ' + SysErrorMessage(Err) + '). If it is, JerisLink Host is installed there, and the Apps entry and' +
+      ' the Start menu shortcut are that install''s; this uninstaller (in ' + This + ') would delete them. Let administrators' +
+      ' read ' + Owner + ', or uninstall that install first, then run this one again.'
+  else if (Attr and $10) = 0 then
+    Why := 'the Apps entry for JerisLink Host names ' + Owner + ', which is not a folder, so whether the entry and the Start menu' +
+      ' shortcut are this install''s cannot be told; this uninstaller (in ' + This + ') would delete them. Run the JerisLink' +
+      ' Host setup again (it writes the entry again), then uninstall.'
   else if (Unins <> '') and FileExists(Unins) then
     Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
       ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
