@@ -176,6 +176,11 @@ end;
 // Before Uninstall deletes the files: the service, the firewall rules, the
 // event source and the policy go, then (unless kept) the settings.
 // A silent uninstall keeps nothing.
+// Review of #107 (item 6): when that fails (the service cannot be stopped
+// or removed, a key cannot be removed, the script is not there), Uninstall
+// stops here, before it deletes any file: the files, host-setup.ps1 and the
+// uninstall entry stay, so it can be run again once the cause is fixed (or
+// after this setup is run again). Its exit code is then not 0.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Args, Why: String;
@@ -189,5 +194,11 @@ begin
       Args := Args + ' -KeepSettings';
   Why := RunHostSetup(ExpandConstant('{app}\host-setup.ps1'), Args);
   if Why <> '' then
-    SuppressibleMsgBox('JerisLink Host was not removed completely:' + #13#10#13#10 + Why, mbError, MB_OK, IDOK);
+  begin
+    Log('Uninstall stopped before deleting any file: ' + Why);
+    SuppressibleMsgBox('JerisLink Host was not removed:' + #13#10#13#10 + Why + #13#10 +
+      'No file was deleted. Fix the cause and uninstall again (or run the JerisLink Host setup again, then uninstall).',
+      mbCriticalError, MB_OK, IDOK);
+    Abort;
+  end;
 end;

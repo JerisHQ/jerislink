@@ -566,6 +566,8 @@ jobs:
           $dirA = $dir
           $exeA = $exe
           $otherDir = Join-Path $env:ProgramFiles 'JerisLinkHostCiOther'
+          # Review of #107 (item 6): the service's security descriptor before the test changes it.
+          $sdOriginal = $null
           # Review of #107 (item 4): made-up user profiles (ProfileList entries) with a Send to entry each.
           $profiles = Join-Path $env:ProgramData 'JerisLinkHostCiProfiles'
           $profileList = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
@@ -816,8 +818,51 @@ jobs:
             $dir = $dirA
             $exe = $exeA
             Write-Host 'OK: the other install''s uninstaller removed them'
+
+            # 9. Review of #107 (item 6): a cleanup step fails (here administrators may no longer stop or
+            # delete the service: its security descriptor without WP, DT, SD and DC for BA). Uninstall
+            # stops before it deletes anything: exit code not 0, the service still running, the files,
+            # host-setup.ps1 and the uninstall entry still there, the firewall rules, policy and
+            # settings unchanged. With the cause gone, uninstalling again removes everything.
+            if ((Invoke-Setup 'stuck' '') -ne 0) { throw 'install for a failing uninstall' }
+            $svc = Test-Installed 'Auto' 1
+            $sdOriginal = (@(sc.exe sdshow JerisLinkHost) | Where-Object { $_ -match '\S' }) -join ''
+            if ($LASTEXITCODE -ne 0 -or $sdOriginal -notmatch '^D:') { throw "sc sdshow: $sdOriginal" }
+            $sdStuck = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPLOCRRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)'
+            $null = sc.exe sdset JerisLinkHost $sdStuck
+            if ($LASTEXITCODE -ne 0) { throw "sc sdset exit $LASTEXITCODE" }
+            Write-Host "service security descriptor $sdOriginal -> $sdStuck"
+            $log = Join-Path $env:RUNNER_TEMP 'jlh-uninstall-stuck.log'
+            $logs.Add($log)
+            $p = Start-Process -FilePath (Join-Path $dir 'unins000.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { throw 'the failing uninstall still running after 300 s' }
+            # Stopped, it does not go on from a copy of itself: wait for that copy's log to end.
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Select-String -LiteralPath $log -SimpleMatch 'raised an exception (fatal)' -Quiet -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            Start-Sleep -Seconds 2
+            Write-Host "uninstall stuck: unins000.exe exit $($p.ExitCode)"
+            Show-Lines $log
+            if ($p.ExitCode -eq 0) { throw 'a failing uninstall ended with exit code 0' }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'Uninstall stopped before deleting any file: ')) { throw 'no stop line in the uninstall log' }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'host-setup: error: ')) { throw 'no host-setup error in the uninstall log' }
+            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), $startLnk) { if (-not (Test-Path -LiteralPath $f)) { throw "the failing uninstall removed $f" } }
+            if (-not (Test-Path -LiteralPath $uninstallKey)) { throw 'the failing uninstall removed its entry' }
+            $s = Get-Svc
+            if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc.ProcessId) { throw 'the service changed' }
+            foreach ($r in $rules) { if (-not (Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue)) { throw "the failing uninstall removed firewall rule $($r[0])" } }
+            if (-not (Test-Path -LiteralPath $eventKey)) { throw 'the failing uninstall removed the event source' }
+            if ((Get-Sas) -ne 1 -or (Get-Dword $setupKey 'SasSet') -ne 1) { throw 'the failing uninstall changed the policy' }
+            Write-Host 'OK: a failing uninstall stopped before deleting anything, exit code not 0'
+            $null = sc.exe sdset JerisLinkHost $sdOriginal
+            if ($LASTEXITCODE -ne 0) { throw "sc sdset (back) exit $LASTEXITCODE" }
+            $sdOriginal = $null
+            Invoke-Uninstall 'stuck-again'
+            Test-Removed 0
+            Write-Host 'OK: uninstalling again, with the cause gone, removed everything'
             $passed = $true
           } finally {
+            if ($sdOriginal) { $null = sc.exe sdset JerisLinkHost $sdOriginal }
             foreach ($n in 'ci-hardlink.txt', 'ci-symlink.txt') { Remove-Item -LiteralPath (Join-Path $dir $n) -Force -ErrorAction SilentlyContinue }
             foreach ($d in $dirA, $otherDir) { if (Test-Path -LiteralPath (Join-Path $d 'unins000.exe')) { try { Invoke-Uninstall "cleanup-$(Split-Path -Leaf $d)" $d } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } } }
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }

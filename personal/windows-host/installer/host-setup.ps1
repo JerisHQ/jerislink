@@ -35,7 +35,8 @@
       installer set earlier is put back;
     - the service is started (unless -NoStart or it is disabled).
 
-  -Uninstall (before Uninstall deletes the files):
+  -Uninstall (before Uninstall deletes the files; when it fails, Uninstall
+  stops there and deletes nothing):
     - the two firewall rules, each when it is for this folder's exe;
     - every user's Send to > JerisLink shortcut that points at this exe;
     - when this folder's install is the one in use (the JerisLinkHost
@@ -682,14 +683,19 @@ function Get-OtherInstall([string]$Dir, [string]$Exe) {
 
 function Invoke-Uninstall([string]$Dir) {
     $exe = Join-Path $Dir $ExeName
+    $other = Get-OtherInstall $Dir $exe
+    # Review of #107 (item 6): the service first, so that when it cannot be
+    # stopped or removed nothing else has changed yet; Uninstall then stops
+    # before it deletes any file.
+    if ($null -eq $other) {
+        if (Remove-HostService) { Say "removed the $Name service" } else { Say "no $Name service" }
+    }
     Remove-FirewallRules $exe
     Remove-SendToShortcuts $exe
-    $other = Get-OtherInstall $Dir $exe
     if ($null -ne $other) {
         Say "kept the $Name service, the event source, $SasValue and the settings ($SettingsKey, $LedgerKey): another install has them ($other, not $Dir)"
         return
     }
-    if (Remove-HostService) { Say "removed the $Name service" } else { Say "no $Name service" }
     Unregister-EventSource
     Restore-SasPolicy
     if ($KeepSettings) {
