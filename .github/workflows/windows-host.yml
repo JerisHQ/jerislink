@@ -919,6 +919,42 @@ jobs:
             $l = Get-Listener
             if (-not $l -or $l.OwningProcess -ne $agentB.ProcessId) { throw "the other install's agent stopped listening" }
             Write-Host 'OK: the first folder''s uninstaller stopped before deleting anything (exit code not 0) and left the other install''s Apps entry, Start menu shortcut, service, rules, event source, policy and settings'
+            # Review of #107 (round 3, item 2): the other install's uninstaller gone (renamed), then its
+            # UninstallString too: that install still owns the Apps entry and the Start menu shortcut
+            # (its folder is there), so the first folder's uninstaller still stops before it deletes
+            # anything (exit code not 0), and the entry and the shortcut stay.
+            $unsB = Join-Path $otherDir 'unins000.exe'
+            $unsBAway = Join-Path $otherDir 'unins000.exe.away'
+            Move-Item -LiteralPath $unsB -Destination $unsBAway
+            try {
+              foreach ($c in 'first-folder-uninstaller-gone', 'first-folder-no-uninstall-string') {
+                if ($c -eq 'first-folder-no-uninstall-string') { Remove-ItemProperty -LiteralPath $uninstallKey -Name UninstallString }
+                $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$c.log"
+                $logs.Add($log)
+                $p = Start-Process -FilePath (Join-Path $dirA 'unins000.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+                $null = $p.Handle
+                if (-not $p.WaitForExit(300000)) { throw "uninstall $c still running after 300 s" }
+                $deadline = (Get-Date).AddSeconds(60)
+                while (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False' -Quiet -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+                Start-Sleep -Seconds 2
+                Write-Host "uninstall $c`: unins000.exe exit $($p.ExitCode)"
+                Show-Lines $log
+                if ($p.ExitCode -eq 0) { throw "uninstall $c`: the first folder's uninstaller ended with exit code 0" }
+                if (-not (Select-String -LiteralPath $log -SimpleMatch "host-setup: JerisLink Host is installed in $otherDir now")) { throw "uninstall $c`: no line in the uninstall log on the install in the other folder" }
+                if (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False')) { throw "uninstall $c`: the first folder's uninstaller did not stop before Uninstall began" }
+                $u = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+                if (-not $u -or $u.'Inno Setup: App Path' -ne $otherDir) { throw "uninstall $c`: the first folder's uninstaller changed or removed the other install's Apps entry" }
+                $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
+                if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe) { throw "uninstall $c`: the first folder's uninstaller removed or changed the Start menu shortcut: [$($lnk.TargetPath)]" }
+                foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat')) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall $c`: the first folder's uninstaller removed $f" } }
+                $s = Get-Svc
+                if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId) { throw "uninstall $c`: the first folder's uninstaller changed the other install's service" }
+              }
+            } finally {
+              if (Test-Path -LiteralPath $unsBAway) { Move-Item -LiteralPath $unsBAway -Destination $unsB -Force }
+              if ((Test-Path -LiteralPath $uninstallKey) -and $null -eq (Get-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -ErrorAction SilentlyContinue)) { New-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -PropertyType String -Value $entryB.UninstallString | Out-Null }
+            }
+            Write-Host 'OK: with the other install''s uninstaller gone, and its UninstallString too, the first folder''s uninstaller still stopped before deleting anything and left the Apps entry and the Start menu shortcut'
             Invoke-Uninstall 'other-folder'
             Test-Removed 0
             Write-Host 'OK: the other install''s uninstaller removed them'
