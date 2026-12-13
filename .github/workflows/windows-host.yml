@@ -864,11 +864,13 @@ jobs:
             Test-Removed 0
             Write-Host 'OK: the policy value before put back, one changed by hand kept'
 
-            # 8. Review of #107 (item 5): Setup run again into another folder (/DIR) takes the service
-            # over. The first folder's uninstaller then removes that folder (and what Uninstall keeps
-            # for the app id: its entry and the Start menu shortcut), not the service, the firewall
-            # rules, the event source, the policy or the settings and the password the other install
-            # runs with; the other install's uninstaller removes those.
+            # 8. Review of #107 (item 5; round 2, item 4): Setup run again into another folder (/DIR)
+            # takes the service over, and the Apps entry and the Start menu shortcut (one each for the
+            # app id) are that install's now. The first folder's uninstaller stops before it deletes
+            # anything (exit code not 0): the other install's entry and shortcut, its service, firewall
+            # rules, event source, policy and settings, and the first folder's own files all stay. The
+            # other install's uninstaller removes those; the first folder's uninstaller then removes
+            # that folder.
             if ((Invoke-Setup 'first-folder' '') -ne 0) { throw 'install into the first folder' }
             Test-Installed 'Auto' 1 | Out-Null
             $dir = $otherDir
@@ -881,9 +883,27 @@ jobs:
             if (-not $agentB) { throw "the install in $otherDir does not listen" }
             $settingsB = @((Get-Item -LiteralPath $settingsKey).GetValueNames() | Sort-Object) -join ','
             $recordB = "SasSet=$(Get-Dword $setupKey 'SasSet') SasBefore=$(Get-Dword $setupKey 'SasBefore') SasBeforeAbsent=$(Get-Dword $setupKey 'SasBeforeAbsent')"
-            Write-Host "other install: service $($svcB.ProcessId), agent $($agentB.ProcessId); settings: $settingsB; $recordB"
-            Invoke-Uninstall 'first-folder' $dirA
-            if (-not (Select-String -LiteralPath $logs[-1] -SimpleMatch "another install has them (the JerisLinkHost service runs $($svcB.PathName), not $dirA)")) { throw 'no line in the uninstall log on keeping what another install has' }
+            $entryB = Get-ItemProperty -LiteralPath $uninstallKey
+            Write-Host "other install: service $($svcB.ProcessId), agent $($agentB.ProcessId); settings: $settingsB; $recordB; entry: $($entryB.'Inno Setup: App Path') [$($entryB.UninstallString)]"
+            if ($entryB.'Inno Setup: App Path' -ne $otherDir) { throw "the Apps entry is for $($entryB.'Inno Setup: App Path'), not $otherDir" }
+            $log = Join-Path $env:RUNNER_TEMP 'jlh-uninstall-first-folder.log'
+            $logs.Add($log)
+            $p = Start-Process -FilePath (Join-Path $dirA 'unins000.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { throw 'the first folder''s uninstaller still running after 300 s' }
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False' -Quiet -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            Start-Sleep -Seconds 2
+            Write-Host "uninstall first-folder: unins000.exe exit $($p.ExitCode)"
+            Show-Lines $log
+            if ($p.ExitCode -eq 0) { throw 'the first folder''s uninstaller ended with exit code 0' }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch "host-setup: JerisLink Host is installed in $otherDir now")) { throw 'no line in the uninstall log on the install in the other folder' }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False')) { throw 'the first folder''s uninstaller did not stop before Uninstall began' }
+            $u = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+            if (-not $u -or $u.'Inno Setup: App Path' -ne $otherDir -or $u.UninstallString -ne $entryB.UninstallString) { throw "the first folder's uninstaller changed or removed the other install's Apps entry" }
+            $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
+            if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe) { throw "the first folder's uninstaller removed or changed the Start menu shortcut: [$($lnk.TargetPath)]" }
+            foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat')) { if (-not (Test-Path -LiteralPath $f)) { throw "the first folder's uninstaller removed $f" } }
             $s = Get-Svc
             if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId -or $s.PathName -cne $svcB.PathName) { throw "the first folder's uninstaller changed the other install's service" }
             foreach ($r in $rules) {
@@ -898,12 +918,15 @@ jobs:
             if (-not $k -or (@($k.GetValueNames() | Sort-Object) -join ',') -ne $settingsB) { throw "the first folder's uninstaller changed the settings" }
             $l = Get-Listener
             if (-not $l -or $l.OwningProcess -ne $agentB.ProcessId) { throw "the other install's agent stopped listening" }
-            Write-Host 'OK: the first folder''s uninstaller left the other install''s service, rules, event source, policy and settings'
+            Write-Host 'OK: the first folder''s uninstaller stopped before deleting anything (exit code not 0) and left the other install''s Apps entry, Start menu shortcut, service, rules, event source, policy and settings'
             Invoke-Uninstall 'other-folder'
             Test-Removed 0
+            Write-Host 'OK: the other install''s uninstaller removed them'
             $dir = $dirA
             $exe = $exeA
-            Write-Host 'OK: the other install''s uninstaller removed them'
+            Invoke-Uninstall 'first-folder-after' $dirA
+            Test-Removed 0
+            Write-Host 'OK: with the other install gone, the first folder''s uninstaller removed that folder'
 
             # 9. Review of #107 (item 6): a cleanup step fails (here administrators may no longer stop or
             # delete the service: its security descriptor without WP, DT, SD and DC for BA). Uninstall
