@@ -1,8 +1,9 @@
 ; JerisLink Windows host installer (H8, unsigned).
 ;
 ; Installs JerisLinkHost.exe into Program Files and, through host-setup.ps1
-; (run from Setup's own temporary folder; a copy goes next to the exe for
-; Uninstall), registers the JerisLinkHost service (LocalSystem, automatic
+; (run from a locked-down folder in {win}\Temp, checked against the hashes
+; this setup was built with; a copy goes next to the exe for Uninstall),
+; registers the JerisLinkHost service (LocalSystem, automatic
 ; start, restart on failure), the inbound firewall rules (TCP 38400 and
 ; UDP 38412, tailnet addresses only, this exe only) and, when the task is
 ; left on, the software Secure Attention Sequence policy for services.
@@ -21,6 +22,15 @@
 #define MyProductName "JerisLink"
 #define MyAppPublisher "Jeris"
 #define MyAppExeName "JerisLinkHost.exe"
+; Review of #107 (round 2, item 3): what host-setup.ps1 and the exe have to
+; hash to once copied to the run folder (see MakeRunDir). CI overrides one
+; to check that a mismatch stops Setup.
+#ifndef HostSetupSha256
+  #define HostSetupSha256 GetSHA256OfFile(AddBackslash(SourcePath) + "host-setup.ps1")
+#endif
+#ifndef HostExeSha256
+  #define HostExeSha256 GetSHA256OfFile(AddBackslash(SourcePath) + "..\build\Release\JerisLinkHost.exe")
+#endif
 
 [Setup]
 AppId={{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}
@@ -86,6 +96,7 @@ Type: files; Name: "{app}\host.log"
 [Code]
 var
   ServiceSetupFailed: Boolean;
+  RunDir: String;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
 // prints goes to Setup's (or Uninstall's) log. '' when it worked, else
@@ -128,18 +139,134 @@ begin
   Result := '-Folder ' + AddQuotes(ExpandConstant('{app}'));
 end;
 
+// Review of #107 (round 2, item 3): Setup's temporary folder ({tmp}) is not
+// always one only administrators may change (Setup locks it down only on a
+// local disk that keeps ACLs; elsewhere it gets what the folder above it
+// passes on), and a folder in this user's own temporary folder may be
+// renamed and replaced by this user's programs. So host-setup.ps1 and the
+// exe are not run from there: Windows PowerShell (from System32, commands
+// given inline, no script file, no module) makes a new folder in
+// {win}\Temp with its owner and DACL set as it is made (owner
+// Administrators; SYSTEM and Administrators full control, OWNER RIGHTS read
+// and run, nothing inherited), reads it back and refuses anything else,
+// and copies the two files into it. Setup then checks the copies hash to
+// what this setup was built with. '' when that all worked, else why not.
+function PsQuote(const S: String): String;
+var
+  T: String;
+begin
+  T := S;
+  StringChangeEx(T, '''', '''''', True);
+  Result := '''' + T + '''';
+end;
+
+function CheckRunDir: String;
+var
+  Got: String;
+begin
+  Result := '';
+  try
+    Got := GetSHA256OfFile(RunDir + '\host-setup.ps1');
+    if CompareText(Got, '{#HostSetupSha256}') <> 0 then
+      Result := RunDir + '\host-setup.ps1 is not the one this setup was built with (SHA-256 ' + Got + ').';
+    Got := GetSHA256OfFile(RunDir + '\{#MyAppExeName}');
+    if CompareText(Got, '{#HostExeSha256}') <> 0 then
+      Result := Result + RunDir + '\{#MyAppExeName} is not the one this setup was built with (SHA-256 ' + Got + ').';
+  except
+    Result := 'The files in ' + RunDir + ' could not be read: ' + GetExceptionMessage;
+  end;
+  if Result <> '' then
+    Log('host-setup: ' + Result);
+end;
+
+function MakeRunDir: String;
+var
+  ResultCode, I: Integer;
+  Output: TExecOutput;
+  Cmd, Prefix, Line, Got: String;
+begin
+  Prefix := ExpandConstant('{win}\Temp\JerisLinkHostRun-');
+  // ~ stands for a single quote here (no path is put in before it is changed).
+  Cmd := '$ErrorActionPreference=~Stop~;' +
+    '$env:PSModulePath=[IO.Path]::Combine([Environment]::GetFolderPath(~System~),~WindowsPowerShell\v1.0\Modules~);' +
+    '$d=[IO.Path]::Combine([Environment]::GetFolderPath(~Windows~),~Temp\JerisLinkHostRun-~+[guid]::NewGuid().ToString(~N~));' +
+    '$s=[Security.AccessControl.DirectorySecurity]::new();' +
+    '$s.SetAccessRuleProtection($true,$false);' +
+    '$s.SetOwner([Security.Principal.SecurityIdentifier]::new(~S-1-5-32-544~));' +
+    'foreach($g in @(@(~S-1-5-18~,~FullControl~),@(~S-1-5-32-544~,~FullControl~),@(~S-1-3-4~,~ReadAndExecute~))){' +
+      '$s.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($g[0]),$g[1],~ContainerInherit,ObjectInherit~,~None~,~Allow~))};' +
+    'if([IO.Directory]::Exists($d)){throw ($d+~ is already there~)};' +
+    '[void][IO.Directory]::CreateDirectory($d,$s);' +
+    '$r=[Security.AccessControl.DirectorySecurity]::new($d,~Owner,Access~);' +
+    '$t=[string[]]@(foreach($a in $r.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){' +
+      '$a.IdentityReference.Value+~ ~+$a.AccessControlType+~ ~+[int]$a.FileSystemRights+~ ~+[int]$a.InheritanceFlags+~ ~+[int]$a.PropagationFlags+~ ~+$a.IsInherited});' +
+    '[Array]::Sort($t,[StringComparer]::Ordinal);' +
+    '$got=~owner ~+$r.GetOwner([Security.Principal.SecurityIdentifier]).Value+~, protected ~+$r.AreAccessRulesProtected+~: ~+($t -join ~; ~);' +
+    '$want=~owner S-1-5-32-544, protected True: S-1-3-4 Allow 1179817 3 0 False; S-1-5-18 Allow 2032127 3 0 False; S-1-5-32-544 Allow 2032127 3 0 False~;' +
+    'if($got -cne $want){throw ($d+~ is not locked down: ~+$got)};' +
+    'function Get-Text($x){$t=[string[]]@(foreach($a in $x.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){' +
+      '$a.IdentityReference.Value+~ ~+$a.AccessControlType+~ ~+[int]$a.FileSystemRights+~ ~+[int]$a.InheritanceFlags+~ ~+[int]$a.PropagationFlags+~ ~+$a.IsInherited});' +
+      '[Array]::Sort($t,[StringComparer]::Ordinal);~protected ~+$x.AreAccessRulesProtected+~: ~+($t -join ~; ~)};' +
+    'foreach($n in @(~host-setup.ps1~,~{#MyAppExeName}~)){' +
+      '$f=[IO.Path]::Combine($d,$n);[IO.File]::Copy([IO.Path]::Combine($src,$n),$f);' +
+      '$fileGot=Get-Text ([Security.AccessControl.FileSecurity]::new($f,~Access~));' +
+      '$fileWant=~protected False: S-1-3-4 Allow 1179817 0 0 True; S-1-5-18 Allow 2032127 0 0 True; S-1-5-32-544 Allow 2032127 0 0 True~;' +
+      'if($fileGot -cne $fileWant){throw ($f+~ is not locked down: ~+$fileGot)}};' +
+    '~run folder: ~+$d';
+  StringChangeEx(Cmd, '~', '''', True);
+  Cmd := '$src=' + PsQuote(ExpandConstant('{tmp}')) + ';' + Cmd;
+  Log('host-setup: making the run folder');
+  if not ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "' + Cmd + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+  begin
+    Result := 'PowerShell did not run: ' + SysErrorMessage(ResultCode);
+    Log('host-setup: ' + Result);
+    Exit;
+  end;
+  Got := '';
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+  begin
+    Line := Output.StdOut[I];
+    Log('host-setup: ' + Line);
+    if Pos('run folder: ', Line) = 1 then
+      Got := Copy(Line, 13, Length(Line));
+  end;
+  for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+    Log('host-setup stderr: ' + Output.StdErr[I]);
+  if (ResultCode <> 0) or (Length(Got) <> Length(Prefix) + 32) or (CompareText(Copy(Got, 1, Length(Prefix)), Prefix) <> 0) then
+  begin
+    Result := Format('No locked-down folder to run host-setup.ps1 from (exit %d, %s); see the setup log.', [ResultCode, Got]);
+    Log('host-setup: ' + Result);
+    Exit;
+  end;
+  RunDir := Got;
+  Result := CheckRunDir;
+end;
+
+function RunDirArgs: String;
+begin
+  Result := FolderArgs + ' -CheckExe ' + AddQuotes(RunDir + '\{#MyAppExeName}');
+end;
+
 // Before any file is written: the install folder must be safe for a
 // LocalSystem service (checked by the new JerisLinkHost.exe itself); it is
-// then made, or locked down, so only SYSTEM and Administrators may write in
-// it, and checked again; a running JerisLinkHost service is stopped so its
-// exe can be replaced. A refusal ends Setup here (exit code 7), with
-// nothing installed.
+// then made, or given exactly its owner and DACL, so only SYSTEM and
+// Administrators may write in it, and checked again; the files Setup keeps
+// there are checked (no link, no hard link) before Setup opens or replaces
+// them; a running JerisLinkHost service is stopped so its exe can be
+// replaced. A refusal ends Setup here (exit code 7), with nothing
+// installed. Review of #107 (round 2, item 3): run from the locked-down
+// run folder, once its files are checked.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   ExtractTemporaryFile('{#MyAppExeName}');
   ExtractTemporaryFile('host-setup.ps1');
-  Result := RunHostSetup(ExpandConstant('{tmp}\host-setup.ps1'),
-    '-Prepare ' + FolderArgs + ' -CheckExe ' + AddQuotes(ExpandConstant('{tmp}\{#MyAppExeName}')));
+  if RunDir = '' then
+    Result := MakeRunDir
+  else
+    Result := CheckRunDir;
+  if Result = '' then
+    Result := RunHostSetup(RunDir + '\host-setup.ps1', '-Prepare ' + RunDirArgs);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -148,13 +275,15 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  Args := '-Install ' + FolderArgs + ' -CheckExe ' + AddQuotes(ExpandConstant('{tmp}\{#MyAppExeName}'));
+  Args := '-Install ' + RunDirArgs;
   if WizardIsTaskSelected('sas') then
     Args := Args + ' -SasPolicy';
-  // Review of #107 (item 1): the script Setup extracted to its own
-  // temporary folder (only this administrator, Administrators and SYSTEM
-  // may use it), not the copy in the install folder.
-  Why := RunHostSetup(ExpandConstant('{tmp}\host-setup.ps1'), Args);
+  // Review of #107 (item 1; round 2, item 3): the script copied to the
+  // locked-down run folder (checked again), not the copy in the install
+  // folder.
+  Why := CheckRunDir;
+  if Why = '' then
+    Why := RunHostSetup(RunDir + '\host-setup.ps1', Args);
   if Why <> '' then
   begin
     ServiceSetupFailed := True;
@@ -171,6 +300,16 @@ begin
     Result := 10
   else
     Result := 0;
+end;
+
+// The run folder goes when Setup ends, whatever happened.
+procedure DeinitializeSetup;
+begin
+  if RunDir <> '' then
+    if DelTree(RunDir, True, True, True) then
+      Log('host-setup: removed ' + RunDir)
+    else
+      Log('host-setup: could not remove ' + RunDir);
 end;
 
 // Before Uninstall deletes the files: the service, the firewall rules, the
