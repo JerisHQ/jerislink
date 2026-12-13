@@ -348,11 +348,13 @@ begin
   Result := False;
 end;
 
-// Before Uninstall deletes the files: the service, the firewall rules, the
-// event source and the policy go, then (unless kept) the settings.
+// Before Uninstall deletes the files: the Send to shortcuts to this exe, the
+// service, the firewall rules, the event source and the policy go, then
+// (unless kept) the settings.
 // A silent uninstall keeps nothing.
-// Review of #107 (item 6): when that fails (the service cannot be stopped
-// or removed, a key cannot be removed, the script is not there), Uninstall
+// Review of #107 (item 6; round 2, item 5): when that fails (a Send to
+// shortcut to this exe cannot be deleted, the service cannot be stopped or
+// removed, a key cannot be removed, the script is not there), Uninstall
 // stops here, before it deletes any file: the files, host-setup.ps1 and the
 // uninstall entry stay, so it can be run again once the cause is fixed (or
 // after this setup is run again). Its exit code is then not 0.

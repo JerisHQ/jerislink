@@ -37,8 +37,10 @@
 
   -Uninstall (before Uninstall deletes the files; when it fails, Uninstall
   stops there and deletes nothing):
+    - every user's Send to > JerisLink shortcut that points at this exe
+      (one that cannot be checked is kept; one checked as this exe's that
+      cannot be deleted fails -Uninstall, once the others are tried);
     - the two firewall rules, each when it is for this folder's exe;
-    - every user's Send to > JerisLink shortcut that points at this exe;
     - when this folder's install is the one in use (the JerisLinkHost
       service runs this folder's exe; with no service, Setup's uninstall
       entry names no other folder), and only then:
@@ -663,28 +665,40 @@ function Get-InnerMessage($ErrorRecord) {
 # included). What it points at is read, and it is deleted, through that
 # same handle, so the file checked is the file deleted. One that cannot be
 # checked is kept, and the others are still looked at.
+# Review of #107 (round 2, item 5): one checked as this exe's that cannot be
+# deleted is not kept quietly: once the others are looked at, that fails
+# -Uninstall, so Uninstall stops before it deletes any file.
 function Remove-SendToShortcuts([string]$Exe) {
     Import-Native
+    $failed = New-Object System.Collections.Generic.List[string]
     $profiles = Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     foreach ($p in $profiles) {
         $root = $p.GetValue('ProfileImagePath', $null)
         if (-not $root) { continue }
         $path = [IO.Path]::Combine([Environment]::ExpandEnvironmentVariables($root), 'AppData\Roaming\Microsoft\Windows\SendTo\JerisLink.lnk')
         $f = $null
+        $ours = $false
         try {
             $f = [JerisLinkSetup.PlainFile]::OpenToDelete($path)
             if (-not $f) { continue }
             if ($null -ne $f.Problem) { Say "kept $path`: $($f.Problem)"; continue }
             $target = [JerisLinkSetup.PlainFile]::LinkTarget($f.Read(1MB))
             if (-not [string]::Equals($target, $Exe, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $ours = $true
             $f.Delete()
             Say "removed $path"
         } catch {
-            Say "kept $path`: $(Get-InnerMessage $_)"
+            if ($ours) {
+                $failed.Add("$path ($(Get-InnerMessage $_))")
+                Say "could not remove $path`: $(Get-InnerMessage $_)"
+            } else {
+                Say "kept $path`: $(Get-InnerMessage $_)"
+            }
         } finally {
             if ($f) { $f.Dispose() }
         }
     }
+    if ($failed.Count) { throw "could not remove the Send to shortcut to $Exe`: $($failed -join '; ')" }
 }
 
 function Remove-KeyIfEmpty([string]$Key) {
@@ -796,14 +810,16 @@ function Get-OtherInstall([string]$Dir, [string]$Exe) {
 function Invoke-Uninstall([string]$Dir) {
     $exe = Join-Path $Dir $ExeName
     $other = Get-OtherInstall $Dir $exe
-    # Review of #107 (item 6): the service first, so that when it cannot be
-    # stopped or removed nothing else has changed yet; Uninstall then stops
-    # before it deletes any file.
+    # Review of #107 (round 2, item 5): the Send to shortcuts first, so that
+    # when one of this exe's cannot be deleted the host still runs as before.
+    Remove-SendToShortcuts $exe
+    # Review of #107 (item 6): then the service, so that when it cannot be
+    # stopped or removed nothing else has changed yet (but the Send to
+    # shortcuts); Uninstall then stops before it deletes any file.
     if ($null -eq $other) {
         if (Remove-HostService) { Say "removed the $Name service" } else { Say "no $Name service" }
     }
     Remove-FirewallRules $exe
-    Remove-SendToShortcuts $exe
     if ($null -ne $other) {
         Say "kept the $Name service, the event source, $SasValue and the settings ($SettingsKey, $LedgerKey): another install has them ($other, not $Dir)"
         return
