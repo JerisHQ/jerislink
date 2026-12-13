@@ -386,7 +386,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Installer (H8; installer/JerisLinkHost.iss with Inno Setup 6.7.1, unsigned; the policy "Disable or enable software Secure Attention Sequence" read from this Windows's own ADMX, 1 = services; a folder another group may change, or that passes a write right on (CREATOR GROUP too), refused before anything is written (exit 7), the folder and each file with exactly their DACL, -Prepare and -Install run from a locked-down run folder checked against the SHA-256 the setup was built with (a wrong one refused, exit 7); from zero, a silent install sets up the LocalSystem service (automatic, restart on failure), the two tailnet-only firewall rules for this exe, the event source, SoftwareSASGeneration with what it was before, a locked-down folder the service's own check accepts, the Start menu shortcut and --autostart; with a CI-only password the installed service's agent listens; an upgrade keeps autostart off and the password and puts the policy back when its task is off; uninstall leaves no service, rule, event source, policy, settings, password, folder, shortcut or Send to entry, and nothing listens; a policy value there before is put back, one changed by hand since is kept; also a link or hard link among Setup's files or its uninstall log refused by the full setup at -Prepare (exit 7) and the file outside untouched, a policy changed between install and upgrade put back, Send to entries behind a link kept, a second install in another folder whose Apps entry, Start menu shortcut and service the first folder's uninstaller leaves (it stops before it begins), an uninstall that cannot stop the service or delete a Send to shortcut of this exe stops before deleting anything and can be run again)
+      - name: Installer (H8; installer/JerisLinkHost.iss with Inno Setup 6.7.1, unsigned; the policy "Disable or enable software Secure Attention Sequence" read from this Windows's own ADMX, 1 = services; a folder another group may change, or that passes a write right on (CREATOR GROUP too), refused before anything is written (exit 7), the folder and each file with exactly their DACL, -Prepare and -Install run from a locked-down run folder checked against the SHA-256 the setup was built with (a wrong one refused, exit 7); from zero, a silent install sets up the LocalSystem service (automatic, restart on failure), the two tailnet-only firewall rules for this exe, the event source, SoftwareSASGeneration with what it was before, a locked-down folder the service's own check accepts, the Start menu shortcut and --autostart; with a CI-only password the installed service's agent listens; an upgrade keeps autostart off and the password and puts the policy back when its task is off; uninstall leaves no service, rule, event source, policy, settings, password, folder, shortcut or Send to entry, and nothing listens; a policy value there before is put back, one changed by hand since is kept; also a link or hard link among Setup's files or its uninstall log refused by the full setup at -Prepare (exit 7) and the file outside untouched, a policy changed between install and upgrade put back, Send to entries behind a link kept, a second install in another folder whose Apps entry, Start menu shortcut and service the first folder's uninstaller leaves (it stops before it begins, also when that entry names no folder or one it cannot read, and goes on only when Windows says that folder is not there), an uninstall that cannot stop the service or delete a Send to shortcut of this exe stops before deleting anything and can be run again)
         shell: pwsh
         timeout-minutes: 15
         run: |
@@ -597,6 +597,9 @@ jobs:
           $dirA = $dir
           $exeA = $exe
           $otherDir = Join-Path $env:ProgramFiles 'JerisLinkHostCiOther'
+          # Review of #107 (round 4, item 2): a folder the Apps entry names that is there but cannot be read.
+          $lockedTop = Join-Path $env:ProgramData 'JerisLinkHostCiLocked'
+          $locked = Join-Path $lockedTop 'JerisLink Host'
           # Review of #107 (item 6): the service's security descriptor before the test changes it.
           $sdOriginal = $null
           # Review of #107 (item 4): made-up user profiles (ProfileList entries) with a Send to entry each.
@@ -983,14 +986,88 @@ jobs:
               if ((Test-Path -LiteralPath $uninstallKey) -and $null -eq (Get-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -ErrorAction SilentlyContinue)) { New-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -PropertyType String -Value $entryB.UninstallString | Out-Null }
             }
             Write-Host 'OK: with the other install''s uninstaller gone, and its UninstallString too, the first folder''s uninstaller still stopped before deleting anything and left the Apps entry and the Start menu shortcut'
+            # Review of #107 (round 4, item 2): only Windows saying the folder is not there
+            # (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND) lets the first folder's uninstaller go on.
+            # The Apps entry naming no folder (no "Inno Setup: App Path", no UninstallString), then a
+            # folder that is there but whose attributes cannot be read (Everyone denied listing the
+            # folder above it and reading its attributes: GetFileAttributes fails with
+            # ERROR_ACCESS_DENIED, so DirExists is False): it stops before it deletes anything (exit
+            # code not 0), and the entry, the Start menu shortcut, the files and the service stay.
+            Add-Type -Namespace JlhCi -Name Attr -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFileAttributesW(string name); public static uint Get(string name, out int error) { uint a = GetFileAttributesW(name); error = Marshal.GetLastWin32Error(); return a; }'
+            New-Item -ItemType Directory -Path $locked -Force | Out-Null
+            & icacls.exe $locked /deny '*S-1-1-0:(RA)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /deny $locked exit $LASTEXITCODE" }
+            & icacls.exe $lockedTop /deny '*S-1-1-0:(RD)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /deny $lockedTop exit $LASTEXITCODE" }
+            $err = 0
+            $attr = [JlhCi.Attr]::Get($locked, [ref]$err)
+            Write-Host ("{0}: GetFileAttributes 0x{1:x8}, error {2}; Directory.Exists {3}" -f $locked, $attr, $err, [IO.Directory]::Exists($locked))
+            if ($attr -ne [uint32]::MaxValue -or $err -ne 5) { throw "$locked`: GetFileAttributes 0x$('{0:x8}' -f $attr), error $err; this case needs 0xffffffff, error 5 (ERROR_ACCESS_DENIED)" }
+            try {
+              foreach ($c in 'first-folder-entry-no-folder', 'first-folder-entry-unreadable') {
+                if ($c -eq 'first-folder-entry-no-folder') {
+                  Remove-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path', UninstallString
+                  $want = 'host-setup: the Apps entry for JerisLink Host names no folder'
+                } else {
+                  Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path' -Value $locked
+                  $want = "host-setup: whether $locked (the folder the Apps entry names) is still there cannot be told (GetFileAttributes error 5:"
+                }
+                try {
+                  $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$c.log"
+                  $logs.Add($log)
+                  $p = Start-Process -FilePath (Join-Path $dirA 'unins000.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+                  $null = $p.Handle
+                  if (-not $p.WaitForExit(300000)) { throw "uninstall $c still running after 300 s" }
+                  $deadline = (Get-Date).AddSeconds(60)
+                  while (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False' -Quiet -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+                  Start-Sleep -Seconds 2
+                  Write-Host "uninstall $c`: unins000.exe exit $($p.ExitCode)"
+                  Show-Lines $log
+                  if ($p.ExitCode -eq 0) { throw "uninstall $c`: the first folder's uninstaller ended with exit code 0" }
+                  if (-not (Select-String -LiteralPath $log -SimpleMatch $want)) { throw "uninstall $c`: no line [$want] in the uninstall log" }
+                  if (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False')) { throw "uninstall $c`: the first folder's uninstaller did not stop before Uninstall began" }
+                  if (-not (Test-Path -LiteralPath $uninstallKey)) { throw "uninstall $c`: the first folder's uninstaller removed the Apps entry" }
+                  $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
+                  if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe) { throw "uninstall $c`: the first folder's uninstaller removed or changed the Start menu shortcut: [$($lnk.TargetPath)]" }
+                  foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat')) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall $c`: the first folder's uninstaller removed $f" } }
+                  $s = Get-Svc
+                  if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId) { throw "uninstall $c`: the first folder's uninstaller changed the other install's service" }
+                } finally {
+                  # The entry as the other install wrote it, if it is still there.
+                  if (Test-Path -LiteralPath $uninstallKey) {
+                    Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path' -Value $entryB.'Inno Setup: App Path'
+                    Set-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -Value $entryB.UninstallString
+                  }
+                }
+              }
+            } finally {
+              $null = icacls.exe $lockedTop /remove:d '*S-1-1-0' 2>&1
+              $null = icacls.exe $locked /remove:d '*S-1-1-0' 2>&1
+            }
+            if (-not [IO.Directory]::Exists($locked)) { throw "$locked is not there (it was, unreadable, the whole time)" }
+            Remove-Item -LiteralPath $lockedTop -Recurse -Force
+            Write-Host 'OK: with the Apps entry naming no folder, or a folder that is there but cannot be read, the first folder''s uninstaller stopped before deleting anything and left the Apps entry and the Start menu shortcut'
             Invoke-Uninstall 'other-folder'
             Test-Removed 0
             Write-Host 'OK: the other install''s uninstaller removed them'
+            # Review of #107 (round 4, item 2): an Apps entry left naming a folder that is gone (the
+            # other install's, written back after its uninstall, as when that folder was deleted by
+            # hand): GetFileAttributes says not found, so the first folder's uninstaller goes on,
+            # removes that folder and the entry.
+            $err = 0
+            $attr = [JlhCi.Attr]::Get($otherDir, [ref]$err)
+            Write-Host ("{0}: GetFileAttributes 0x{1:x8}, error {2}" -f $otherDir, $attr, $err)
+            if ($attr -ne [uint32]::MaxValue -or $err -ne 2) { throw "$otherDir`: GetFileAttributes 0x$('{0:x8}' -f $attr), error $err; this case needs 0xffffffff, error 2 (ERROR_FILE_NOT_FOUND)" }
+            New-Item -Path $uninstallKey -Force | Out-Null
+            New-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path' -PropertyType String -Value $otherDir | Out-Null
+            New-ItemProperty -LiteralPath $uninstallKey -Name UninstallString -PropertyType String -Value $entryB.UninstallString | Out-Null
             $dir = $dirA
             $exe = $exeA
             Invoke-Uninstall 'first-folder-after' $dirA
             Test-Removed 0
-            Write-Host 'OK: with the other install gone, the first folder''s uninstaller removed that folder'
+            $log = Join-Path $env:RUNNER_TEMP 'jlh-uninstall-first-folder-after.log'
+            if (-not (Select-String -LiteralPath $log -SimpleMatch "host-setup: the Apps entry names $otherDir, which is gone: going on")) { throw "no line in the uninstall log on $otherDir being gone" }
+            Write-Host 'OK: with the other install gone, and its Apps entry written back naming its folder (gone), the first folder''s uninstaller removed that folder and the entry'
 
             # 9. Review of #107 (item 6): a cleanup step fails (here administrators may no longer stop or
             # delete the service: its security descriptor without WP, DT, SD and DC for BA). Uninstall
@@ -1084,7 +1161,8 @@ jobs:
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
-            foreach ($d in $unsafe, $unsafeInherit, $creatorGroup, $outside) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+            if (Test-Path -LiteralPath $lockedTop) { $null = icacls.exe $lockedTop /remove:d '*S-1-1-0' 2>&1; $null = icacls.exe $locked /remove:d '*S-1-1-0' 2>&1 }
+            foreach ($d in $unsafe, $unsafeInherit, $creatorGroup, $outside, $lockedTop) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
             Remove-FakeProfiles
             $null = net.exe localgroup $nobody /delete 2>&1
           }
