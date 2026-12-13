@@ -559,6 +559,8 @@ jobs:
           $nobody = 'jlhnobody' + [guid]::NewGuid().ToString('N').Substring(0, 8)
           $unsafe = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeSetup'
           $unsafeInherit = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeInherit'
+          $outside = Join-Path $env:ProgramData 'JerisLinkHostCiOutside'
+          $victim = Join-Path $outside 'outside.txt'
           & $authTest --ci-host-password clear
           if (Get-Svc) { throw 'a JerisLinkHost service is there before the first install' }
           $passed = $false
@@ -632,6 +634,19 @@ jobs:
             $out = & $exe --install-send-to
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sendToLnk)) { throw "--install-send-to: $out" }
 
+            # Review of #107 (item 2): a file outside the folder with an ACL of its own, and a hard
+            # link and a link to it in the folder (not files Setup put there).
+            New-Item -ItemType Directory -Path $outside | Out-Null
+            Set-Content -LiteralPath $victim -Value 'JerisLinkHost CI: a file outside the install folder'
+            $null = icacls.exe $victim /setowner '*S-1-5-18' /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $victim /setowner exit $LASTEXITCODE" }
+            $null = icacls.exe $victim /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "*$($nobodySid):R" /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $victim exit $LASTEXITCODE" }
+            $victimAcl = (Get-Acl -LiteralPath $victim).Sddl
+            New-Item -ItemType HardLink -Path (Join-Path $dir 'ci-hardlink.txt') -Value $victim | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $dir 'ci-symlink.txt') -Value $victim | Out-Null
+            Write-Host "outside file $victim`: $victimAcl; a hard link and a link to it in $dir"
+
             # 4. Upgrade (the same setup again) with autostart off and the policy task off:
             # autostart and the password stay, the policy goes back to not set.
             & $exe --autostart off | Out-Null
@@ -642,6 +657,32 @@ jobs:
             if (Test-Path -LiteralPath $setupKey) { throw 'the setup record is still there with the policy put back' }
             if (-not (Wait-Listener 45)) { throw 'no listener after the upgrade: the password did not stay' }
             Write-Host 'OK: upgrade kept autostart off and the password, and put the policy back'
+            # Review of #107 (item 2): the upgrade changed the ACL of the files Setup put in the
+            # folder only, not of the file outside through the hard link or the link.
+            $now = (Get-Acl -LiteralPath $victim).Sddl
+            if ($now -ne $victimAcl) { throw "the upgrade changed $victim through a link in $dir`: $now" }
+            Remove-Item -LiteralPath (Join-Path $dir 'ci-hardlink.txt'), (Join-Path $dir 'ci-symlink.txt')
+            Write-Host 'OK: the upgrade left the file outside alone'
+            # A file of Setup's that is a hard link or a link: host-setup.ps1 -Install (as Setup runs
+            # it) refuses it before it changes anything.
+            foreach ($t in @(@('USAGE.md', 'HardLink', 'a hard link (2 names)'), @('COPYING-opus.txt', 'SymbolicLink', 'a link (reparse point)'))) {
+              $f = Join-Path $dir $t[0]
+              $keep = Join-Path $env:RUNNER_TEMP $t[0]
+              Copy-Item -LiteralPath $f -Destination $keep -Force
+              Remove-Item -LiteralPath $f
+              New-Item -ItemType $t[1] -Path $f -Value $victim | Out-Null
+              $out = @(& "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $dir 'host-setup.ps1') -Install -Folder $dir -CheckExe $exe -NoStart)
+              $code = $LASTEXITCODE
+              $out | ForEach-Object { Write-Host "  $_" }
+              Remove-Item -LiteralPath $f
+              Copy-Item -LiteralPath $keep -Destination $f
+              if ($code -ne 1 -or $out -notcontains "error: $f is not a plain file: $($t[2])") { throw "host-setup.ps1 -Install with $($t[0]) a $($t[1]): exit $code" }
+              $now = (Get-Acl -LiteralPath $victim).Sddl
+              if ($now -ne $victimAcl) { throw "host-setup.ps1 -Install changed $victim through $f`: $now" }
+              $s = Get-Svc
+              if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc2.ProcessId) { throw "host-setup.ps1 -Install with $($t[0]) a $($t[1]) changed the service" }
+            }
+            Write-Host 'OK: host-setup.ps1 -Install refused a hard link and a link among its files, and changed nothing'
 
             # 5. Uninstall: nothing left, nothing listens.
             Invoke-Uninstall 'zero'
@@ -672,11 +713,12 @@ jobs:
             Write-Host 'OK: the policy value before put back, one changed by hand kept'
             $passed = $true
           } finally {
+            foreach ($n in 'ci-hardlink.txt', 'ci-symlink.txt') { Remove-Item -LiteralPath (Join-Path $dir $n) -Force -ErrorAction SilentlyContinue }
             if (Test-Path -LiteralPath (Join-Path $dir 'unins000.exe')) { try { Invoke-Uninstall 'cleanup' } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } }
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
-            foreach ($d in $unsafe, $unsafeInherit) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+            foreach ($d in $unsafe, $unsafeInherit, $outside) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0

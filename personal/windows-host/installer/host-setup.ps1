@@ -18,8 +18,9 @@
 
   -Install (after Setup copied the files; Setup runs it from its own
   temporary folder, not from the install folder):
-    - the folder locked down again; the files Setup put there get only
-      what they inherit from it;
+    - the folder checked and locked down again; the files Setup put there
+      (and no other) get only what they inherit from it, each refused
+      when it is a link or a hard link;
     - --check-service-path on the installed exe (the service's own start
       check), before the service is registered;
     - the JerisLinkHost service: LocalSystem, the start type it had (else
@@ -78,6 +79,129 @@ $FirewallRules = @(
     @{ Name = 'JerisLinkHost-TCP-In'; DisplayName = 'JerisLink Host (TCP-In)'; Protocol = 'TCP'; Port = '38400' },
     @{ Name = 'JerisLinkHost-UDP-In'; DisplayName = 'JerisLink Host (UDP-In)'; Protocol = 'UDP'; Port = '38412' }
 )
+
+# What Setup puts in the folder ([Files] in JerisLinkHost.iss), besides
+# its own unins###.exe / .dat / .msg.
+$ManagedFiles = @($ExeName, 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt')
+
+# Review of #107 (item 2): a file opened by its name without following a
+# link at that name, and looked at through that handle: a link, a folder,
+# a file with more than one name (a hard link), or one that is somewhere
+# else than its name says (a link on the way).
+$NativeSource = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace JerisLinkSetup
+{
+    public sealed class PlainFile : IDisposable
+    {
+        const uint FILE_READ_ATTRIBUTES = 0x80;
+        const uint FILE_SHARE_ALL = 7;
+        const uint OPEN_EXISTING = 3;
+        const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+        const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileInfo
+        {
+            public uint Attributes;
+            public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfo info);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+        readonly SafeFileHandle handle;
+
+        // The full path it was opened by.
+        public string FullName { get; private set; }
+        // null: a plain file with one name, where its name says; else what it is.
+        public string Problem { get; private set; }
+
+        PlainFile(SafeFileHandle file, string fullName)
+        {
+            handle = file;
+            FullName = fullName;
+            FileInfo info;
+            if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if ((info.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) Problem = "a link (reparse point)";
+            else if ((info.Attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) Problem = "a folder";
+            else if (info.Links != 1) Problem = "a hard link (" + info.Links + " names)";
+            else
+            {
+                string at = FinalPath(handle);
+                if (!string.Equals(at, fullName, StringComparison.OrdinalIgnoreCase))
+                    Problem = "it is at " + at + " (a link on the way)";
+            }
+        }
+
+        static string FinalPath(SafeFileHandle file)
+        {
+            StringBuilder b = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(file, b, (uint)b.Capacity, 0);
+            if (n >= b.Capacity)
+            {
+                b = new StringBuilder((int)n + 1);
+                n = GetFinalPathNameByHandleW(file, b, (uint)b.Capacity, 0);
+            }
+            if (n == 0 || n >= b.Capacity) throw new Win32Exception(Marshal.GetLastWin32Error());
+            string s = b.ToString();
+            if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) return @"\\" + s.Substring(8);
+            if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) return s.Substring(4);
+            return s;
+        }
+
+        // null when nothing is at the path.
+        public static PlainFile Open(string path, uint access, uint share)
+        {
+            string full = System.IO.Path.GetFullPath(path);
+            SafeFileHandle file = CreateFileW(full, access, share, IntPtr.Zero, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+            if (file.IsInvalid)
+            {
+                int e = Marshal.GetLastWin32Error();
+                if (e == 2 || e == 3) return null;
+                throw new Win32Exception(e);
+            }
+            try
+            {
+                return new PlainFile(file, full);
+            }
+            catch
+            {
+                file.Dispose();
+                throw;
+            }
+        }
+
+        // null: a plain file with one name, where its name says; "" when
+        // nothing is there; else what it is.
+        public static string Check(string path)
+        {
+            PlainFile f = Open(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL);
+            if (f == null) return "";
+            using (f) return f.Problem;
+        }
+
+        public void Dispose()
+        {
+            handle.Dispose();
+        }
+    }
+}
+'@
 
 # Straight to stdout (Setup logs it), never into a function's return value.
 function Say([string]$Text) { [Console]::Out.WriteLine($Text) }
@@ -171,11 +295,45 @@ function Test-ServiceFolder([string]$Dir) {
     return $check
 }
 
-# A file in the folder: owned by Administrators, its ACL only what it
-# inherits from the folder.
-function Set-InheritedAcl([string]$Path) {
-    Invoke-Native 'icacls.exe' @($Path, '/setowner', '*S-1-5-32-544', '/C', '/Q')
-    Invoke-Native 'icacls.exe' @($Path, '/reset', '/C', '/Q')
+# PlainFile, compiled here. Add-Type compiles through %TEMP%, a folder of
+# this administrator's that the same user's programs may change without
+# elevation, and loads what it compiled: a new folder only SYSTEM and
+# Administrators may change instead.
+function Import-Native {
+    if ('JerisLinkSetup.PlainFile' -as [type]) { return }
+    $tmp = Join-Path $env:windir ('Temp\JerisLinkHostSetup-' + [guid]::NewGuid().ToString('N'))
+    New-LockedFolder $tmp
+    $tmpWas = $env:TMP
+    $tempWas = $env:TEMP
+    try {
+        $env:TMP = $tmp
+        $env:TEMP = $tmp
+        Add-Type -TypeDefinition $NativeSource -Language CSharp
+    } finally {
+        $env:TMP = $tmpWas
+        $env:TEMP = $tempWas
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Review of #107 (item 2): the files Setup put in the folder, and only
+# those: owned by Administrators, their ACL only what they inherit from the
+# folder. Each has to be a plain file with one name (no link, no hard link
+# that is also a file somewhere else), and icacls changes that name itself
+# (/L), so nothing outside the folder is changed.
+function Set-ManagedFileAcl([string]$Dir) {
+    Import-Native
+    $uninstaller = @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.(exe|dat|msg)$' })
+    foreach ($n in @($ManagedFiles) + $uninstaller) {
+        $path = Join-Path $Dir $n
+        $problem = [JerisLinkSetup.PlainFile]::Check($path)
+        if ($null -ne $problem) {
+            if ($problem -eq '') { continue }
+            throw "$path is not a plain file: $problem"
+        }
+        Invoke-Native 'icacls.exe' @($path, '/setowner', '*S-1-5-32-544', '/L', '/C', '/Q')
+        Invoke-Native 'icacls.exe' @($path, '/reset', '/L', '/C', '/Q')
+    }
 }
 
 # The source the service's events are shown with: the .NET message file,
@@ -333,8 +491,10 @@ function Invoke-Prepare([string]$Dir) {
 function Invoke-Install([string]$Dir) {
     $exe = Join-Path $Dir $ExeName
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "no $exe" }
+    # The folder checked again (it is not a link) before icacls changes it.
+    Say (Test-ServiceFolder $Dir)
     Lock-InstallFolder $Dir
-    foreach ($f in Get-ChildItem -LiteralPath $Dir -Force -File) { Set-InheritedAcl $f.FullName }
+    Set-ManagedFileAcl $Dir
     Say "locked down $Dir"
     # The check the service makes when it starts, before there is a service,
     # by Setup's own exe. Only the path it prints is registered.
