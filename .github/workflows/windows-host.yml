@@ -598,8 +598,8 @@ jobs:
           $exeA = $exe
           $otherDir = Join-Path $env:ProgramFiles 'JerisLinkHostCiOther'
           # Review of #107 (round 4, item 2): a folder the Apps entry names that is there but cannot be read.
-          $lockedTop = Join-Path $env:ProgramData 'JerisLinkHostCiLocked'
-          $locked = Join-Path $lockedTop 'JerisLink Host'
+          $unreadTop = Join-Path $env:ProgramData 'JerisLinkHostCiUnreadable'
+          $unread = Join-Path $unreadTop 'JerisLink Host'
           # Review of #107 (item 6): the service's security descriptor before the test changes it.
           $sdOriginal = $null
           # Review of #107 (item 4): made-up user profiles (ProfileList entries) with a Send to entry each.
@@ -994,29 +994,36 @@ jobs:
             # ERROR_ACCESS_DENIED, so DirExists is False): it stops before it deletes anything (exit
             # code not 0), and the entry, the Start menu shortcut, the files and the service stay.
             Add-Type -Namespace JlhCi -Name Attr -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFileAttributesW(string name); [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool SetFileSecurityW(string name, int info, byte[] sd); public static uint Get(string name, out int error) { uint a = GetFileAttributesW(name); error = Marshal.GetLastWin32Error(); return a; } public static int SetDacl(string name, byte[] sd) { return SetFileSecurityW(name, 4, sd) ? 0 : Marshal.GetLastWin32Error(); }'
-            $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
-            New-Item -ItemType Directory -Path $locked -Force | Out-Null
+            # SYSTEM and Administrators full control, written as is (protected, nothing inherited), with
+            # an Everyone deny entry in front when one is given.
+            function Set-CiDacl([string]$Path, [string]$Deny) {
+              $sddl = 'D:P' + $(if ($Deny) { "(D;;$Deny;;;WD)" } else { '' }) + '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+              $sd = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+              $bytes = [byte[]]::new($sd.BinaryLength)
+              $sd.GetBinaryForm($bytes, 0)
+              [JlhCi.Attr]::SetDacl($Path, $bytes)
+            }
+            New-Item -ItemType Directory -Path $unread -Force | Out-Null
             try {
-              # icacls goes through a folder's children after it writes the folder's DACL, and with
-              # listing denied to Everyone that fails (exit 2); SetFileSecurityW writes the DACL alone.
-              # The folder itself first: once its parent may not be listed, it cannot be looked up.
-              foreach ($d in @(@($locked, 'ReadAttributes'), @($lockedTop, 'ReadData'))) {
-                $acl = Get-Acl -LiteralPath $d[0]
-                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]($d[1]), [Security.AccessControl.AccessControlType]::Deny))
-                $e = [JlhCi.Attr]::SetDacl($d[0], $acl.GetSecurityDescriptorBinaryForm())
-                if ($e -ne 0) { throw "SetFileSecurityW $($d[0]) (deny Everyone $($d[1])): error $e" }
+              # SetFileSecurityW writes the DACL alone (icacls also goes through the folder's children,
+              # which needs listing it). The folder itself first (0x80, reading its attributes), then
+              # its parent (0x1, listing): once the parent may not be listed, the folder cannot be
+              # looked up by name.
+              foreach ($d in @(@($unread, '0x80'), @($unreadTop, '0x1'))) {
+                $e = Set-CiDacl $d[0] $d[1]
+                if ($e -ne 0) { throw "SetFileSecurityW $($d[0]) (Everyone denied $($d[1])): error $e" }
               }
               $err = 0
-              $attr = [JlhCi.Attr]::Get($locked, [ref]$err)
-              Write-Host ("{0}: GetFileAttributes 0x{1:x8}, error {2}; Directory.Exists {3}" -f $locked, $attr, $err, [IO.Directory]::Exists($locked))
-              if ($attr -ne [uint32]::MaxValue -or $err -ne 5) { throw "$locked`: GetFileAttributes 0x$('{0:x8}' -f $attr), error $err; this case needs 0xffffffff, error 5 (ERROR_ACCESS_DENIED)" }
+              $attr = [JlhCi.Attr]::Get($unread, [ref]$err)
+              Write-Host ("{0}: GetFileAttributes 0x{1:x8}, error {2}; Directory.Exists {3}" -f $unread, $attr, $err, [IO.Directory]::Exists($unread))
+              if ($attr -ne [uint32]::MaxValue -or $err -ne 5) { throw "$unread`: GetFileAttributes 0x$('{0:x8}' -f $attr), error $err; this case needs 0xffffffff, error 5 (ERROR_ACCESS_DENIED)" }
               foreach ($c in 'first-folder-entry-no-folder', 'first-folder-entry-unreadable') {
                 if ($c -eq 'first-folder-entry-no-folder') {
                   Remove-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path', UninstallString
                   $want = 'host-setup: the Apps entry for JerisLink Host names no folder'
                 } else {
-                  Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path' -Value $locked
-                  $want = "host-setup: whether $locked (the folder the Apps entry names) is still there cannot be told (GetFileAttributes error 5:"
+                  Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path' -Value $unread
+                  $want = "host-setup: whether $unread (the folder the Apps entry names) is still there cannot be told (GetFileAttributes error 5:"
                 }
                 try {
                   $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$c.log"
@@ -1048,15 +1055,13 @@ jobs:
               }
             } finally {
               # The parent first, so that the folder can be looked up again.
-              foreach ($d in $lockedTop, $locked) {
-                $acl = Get-Acl -LiteralPath $d
-                $acl.RemoveAccessRuleAll([Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]::ReadData, [Security.AccessControl.AccessControlType]::Deny))
-                $e = [JlhCi.Attr]::SetDacl($d, $acl.GetSecurityDescriptorBinaryForm())
-                if ($e -ne 0) { Write-Host "SetFileSecurityW $d (Everyone deny rules removed): error $e" }
+              foreach ($d in $unreadTop, $unread) {
+                $e = Set-CiDacl $d ''
+                if ($e -ne 0) { Write-Host "SetFileSecurityW $d (no deny entry): error $e" }
               }
             }
-            if (-not [IO.Directory]::Exists($locked)) { throw "$locked is not there (it was, unreadable, the whole time)" }
-            Remove-Item -LiteralPath $lockedTop -Recurse -Force
+            if (-not [IO.Directory]::Exists($unread)) { throw "$unread is not there (it was, unreadable, the whole time)" }
+            Remove-Item -LiteralPath $unreadTop -Recurse -Force
             Write-Host 'OK: with the Apps entry naming no folder, or a folder that is there but cannot be read, the first folder''s uninstaller stopped before deleting anything and left the Apps entry and the Start menu shortcut'
             Invoke-Uninstall 'other-folder'
             Test-Removed 0
@@ -1172,8 +1177,8 @@ jobs:
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
-            if (Test-Path -LiteralPath $lockedTop) { $null = icacls.exe $lockedTop /remove:d '*S-1-1-0' 2>&1; $null = icacls.exe $locked /remove:d '*S-1-1-0' 2>&1 }
-            foreach ($d in $unsafe, $unsafeInherit, $creatorGroup, $outside, $lockedTop) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+            if (Test-Path -LiteralPath $unreadTop) { foreach ($d in $unreadTop, $unread) { $null = Set-CiDacl $d '' } }
+            foreach ($d in $unsafe, $unsafeInherit, $creatorGroup, $outside, $unreadTop) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
             Remove-FakeProfiles
             $null = net.exe localgroup $nobody /delete 2>&1
           }
