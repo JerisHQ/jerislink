@@ -1,7 +1,8 @@
 ; JerisLink Windows host installer (H8, unsigned).
 ;
 ; Installs JerisLinkHost.exe into Program Files and, through host-setup.ps1
-; (next to it), registers the JerisLinkHost service (LocalSystem, automatic
+; (run from Setup's own temporary folder; a copy goes next to the exe for
+; Uninstall), registers the JerisLinkHost service (LocalSystem, automatic
 ; start, restart on failure), the inbound firewall rules (TCP 38400 and
 ; UDP 38412, tailnet addresses only, this exe only) and, when the task is
 ; left on, the software Secure Attention Sequence policy for services.
@@ -57,6 +58,11 @@ VersionInfoCopyright=Copyright 2026 jeris.org
 
 [Tasks]
 Name: "sas"; Description: "Let services send Ctrl+Alt+Del (sets the Windows policy ""Disable or enable software Secure Attention Sequence"" to include Services, so the viewer can open the Ctrl+Alt+Del screen). Uninstall puts the policy back."
+
+[Dirs]
+; host-setup.ps1 -Prepare makes the folder (locked down) before Setup writes
+; in it, so Setup finds it there: without this Uninstall would not remove it.
+Name: "{app}"; Flags: uninsalwaysuninstall
 
 [Files]
 Source: "..\build\Release\JerisLinkHost.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -123,9 +129,11 @@ begin
 end;
 
 // Before any file is written: the install folder must be safe for a
-// LocalSystem service (checked by the new JerisLinkHost.exe itself), and a
-// running JerisLinkHost service is stopped so its exe can be replaced.
-// A refusal ends Setup here (exit code 7), with nothing installed.
+// LocalSystem service (checked by the new JerisLinkHost.exe itself); it is
+// then made, or locked down, so only SYSTEM and Administrators may write in
+// it, and checked again; a running JerisLinkHost service is stopped so its
+// exe can be replaced. A refusal ends Setup here (exit code 7), with
+// nothing installed.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   ExtractTemporaryFile('{#MyAppExeName}');
@@ -143,7 +151,10 @@ begin
   Args := '-Install ' + FolderArgs + ' -CheckExe ' + AddQuotes(ExpandConstant('{tmp}\{#MyAppExeName}'));
   if WizardIsTaskSelected('sas') then
     Args := Args + ' -SasPolicy';
-  Why := RunHostSetup(ExpandConstant('{app}\host-setup.ps1'), Args);
+  // Review of #107 (item 1): the script Setup extracted to its own
+  // temporary folder (only this administrator, Administrators and SYSTEM
+  // may use it), not the copy in the install folder.
+  Why := RunHostSetup(ExpandConstant('{tmp}\host-setup.ps1'), Args);
   if Why <> '' then
   begin
     ServiceSetupFailed := True;

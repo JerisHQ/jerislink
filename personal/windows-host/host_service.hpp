@@ -922,6 +922,11 @@ inline bool trustedSid(const std::string& s) {
     return s == sid::kSystem || s == sid::kAdministrators || s == sid::kTrustedInstaller;
 }
 
+// CREATOR OWNER and CREATOR GROUP: an inheritable ACE for them becomes one
+// for whoever makes the file or folder, and in a folder that passes the
+// check only SYSTEM, Administrators and TrustedInstaller may make one.
+inline bool creatorSid(const std::string& s) { return s == "S-1-3-0" || s == "S-1-3-1"; }
+
 // Access bits as winnt.h has them (a file's and a folder's share values:
 // FILE_WRITE_DATA is FILE_ADD_FILE, FILE_APPEND_DATA FILE_ADD_SUBDIRECTORY).
 namespace access {
@@ -940,6 +945,7 @@ struct Ace {
     uint32_t mask = 0;
     bool allow = true;          // false: an access-denied ACE (never a grant)
     bool inheritOnly = false;   // applies to children only, not to this object
+    bool inherits = false;      // passed on to files or folders made inside (OI or CI)
     bool known = true;          // an ACE type this check knows (allowed or denied)
 };
 
@@ -978,24 +984,37 @@ inline uint32_t forbiddenFor(PathRole role) {
     return 0;
 }
 
-// Why the object is unsafe ("owner S-...", "grant S-... 0x..."), or
-// nullopt when only SYSTEM, Administrators and TrustedInstaller may
-// change it in the way `role` forbids. A deny ACE never makes an object
-// safe (the grant check ignores it); a DACL that is missing or NULL lets
-// everybody in; an ACE type this check does not know is unsafe.
+// Why the object is unsafe ("owner S-...", "grant S-... 0x...",
+// "inheritable grant S-... 0x..."), or nullopt when only SYSTEM,
+// Administrators and TrustedInstaller may change it in the way `role`
+// forbids. A deny ACE never makes an object safe (the grant check ignores
+// it); a DACL that is missing or NULL lets everybody in; an ACE type this
+// check does not know is unsafe.
+//
+// Review of #107 (item 1): the exe's folder and the folder it is to be
+// made in pass on what they grant to what is made inside (the folder
+// itself, the exe, the DLLs and scripts next to it) before anyone locks
+// that down, so there an inheritable ACE counts too, inherit-only or not,
+// against what the exe's folder forbids. Above them it does not: every
+// folder of the chain is checked as it is.
 inline std::optional<std::string> pathTrust(const ObjectSecurity& s, PathRole role) {
     if (s.owner.empty()) return std::string("owner unknown");
     if (!trustedSid(s.owner)) return "owner " + s.owner;
     if (!s.daclPresent || s.nullDacl) return std::string("no dacl");
     const uint32_t bad = forbiddenFor(role);
+    const bool passesOn = role == PathRole::ExeFolder || role == PathRole::NewFolderParent;
+    const uint32_t badInside = forbiddenFor(PathRole::ExeFolder);
+    char hex[16];
     for (const auto& a : s.aces) {
         if (!a.known) return std::string("ace type unknown");
-        if (a.inheritOnly || !a.allow) continue;
-        if (trustedSid(a.sid)) continue;
-        if (a.mask & bad) {
-            char hex[16];
+        if (!a.allow || trustedSid(a.sid)) continue;
+        if (!a.inheritOnly && (a.mask & bad)) {
             std::snprintf(hex, sizeof(hex), "0x%x", unsigned(a.mask & bad));
             return "grant " + a.sid + " " + hex;
+        }
+        if (passesOn && a.inherits && !creatorSid(a.sid) && (a.mask & badInside)) {
+            std::snprintf(hex, sizeof(hex), "0x%x", unsigned(a.mask & badInside));
+            return "inheritable grant " + a.sid + " " + hex;
         }
     }
     return std::nullopt;

@@ -558,6 +558,7 @@ jobs:
           Write-Host "this runner: SoftwareSASGeneration=$sasOriginal"
           $nobody = 'jlhnobody' + [guid]::NewGuid().ToString('N').Substring(0, 8)
           $unsafe = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeSetup'
+          $unsafeInherit = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeInherit'
           & $authTest --ci-host-password clear
           if (Get-Svc) { throw 'a JerisLinkHost service is there before the first install' }
           $passed = $false
@@ -580,12 +581,38 @@ jobs:
             if ($null -ne (Get-Sas)) { throw 'the policy was set' }
             foreach ($r in $rules) { if (Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue) { throw "rule $($r[0]) added" } }
             Write-Host 'OK: refused before anything was written (exit 7)'
+            # 2b. Review of #107 (item 1): a folder that only passes a write right on (inherit-only,
+            # so not one on the folder itself): what Setup would make in it would get it. Refused too.
+            New-Item -ItemType Directory -Path $unsafeInherit | Out-Null
+            $null = icacls.exe $unsafeInherit /grant "*$($nobodySid):(OI)(CI)(IO)M" /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $unsafeInherit exit $LASTEXITCODE" }
+            $code = Invoke-Setup 'refused-inherit' "/DIR=`"$unsafeInherit\JerisLink Host`""
+            if ($code -ne 7) { throw "setup into a folder that passes a write right on: exit $code, want 7" }
+            if (-not (Select-String -LiteralPath $logs[-1] -SimpleMatch "refused to install into $unsafeInherit\JerisLink Host: service path unsafe: $unsafeInherit`: inheritable grant $nobodySid 0x10006")) { throw 'no inheritable-grant refusal line in the setup log' }
+            if (Get-Svc) { throw 'a service was registered' }
+            if (Test-Path -LiteralPath $uninstallKey) { throw 'an uninstall entry was written' }
+            if (@(Get-ChildItem -LiteralPath $unsafeInherit -Force).Count) { throw "written in $unsafeInherit" }
+            Write-Host 'OK: a folder that passes a write right on refused before anything was written (exit 7)'
 
             # 3. From zero: everything set up, the service running.
             $code = Invoke-Setup 'install' ''
             if ($code -ne 0) { throw "install: exit $code" }
             $svc = Test-Installed 'Auto' 1
             if ((Get-Dword $setupKey 'SasBeforeAbsent') -ne 1 -or (Get-Dword $setupKey 'SasSet') -ne 1) { throw 'the policy before is not recorded' }
+            # Review of #107 (item 1): the folder was made, locked down, before Setup wrote a file
+            # in it, and -Install ran the script from Setup's temporary folder, not from $dir.
+            $lines = @(Get-Content -LiteralPath $logs[-1])
+            $made = [array]::FindIndex([string[]]$lines, [Predicate[string]] { param($l) $l -match ('host-setup: made ' + [regex]::Escape($dir) + '$') })
+            $locked = [array]::FindIndex([string[]]$lines, [Predicate[string]] { param($l) $l -match ('host-setup: locked down ' + [regex]::Escape($dir) + '; service folder ok: ') })
+            $firstFile = [array]::FindIndex([string[]]$lines, [Predicate[string]] { param($l) $l -match ('Dest filename: ' + [regex]::Escape($dir) + '\\') })
+            Write-Host "setup log: made at line $made, locked down at $locked, first file at $firstFile"
+            if ($made -lt 0 -or $locked -lt $made -or $firstFile -lt $locked) { throw 'the folder was not made and locked down before Setup wrote in it' }
+            $run = @($lines | Where-Object { $_ -match 'host-setup: powershell\.exe .* -File "([^"]+)" -Install ' })
+            if ($run.Count -ne 1) { throw "-Install runs: $($run.Count)" }
+            $null = $run[0] -match '-File "([^"]+)" -Install '
+            $ran = $Matches[1]
+            Write-Host "-Install ran $ran"
+            if ($ran -notmatch '\\is-[^\\]+\.tmp\\host-setup\.ps1$' -or $ran.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { throw "-Install ran $ran, not Setup's temporary copy" }
             Write-Host 'OK: installed from zero'
             # --autostart off / on: the start type only; the running service stays.
             foreach ($c in @(@('off', 'Manual', 'autostart off'), @('on', 'Auto', 'autostart on'))) {
@@ -649,7 +676,7 @@ jobs:
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
-            if (Test-Path -LiteralPath $unsafe) { Remove-Item -LiteralPath $unsafe -Recurse -Force }
+            foreach ($d in $unsafe, $unsafeInherit) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0

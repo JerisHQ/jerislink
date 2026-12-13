@@ -7720,12 +7720,14 @@ static jlh::service::ObjectSecurity svcSec(const std::string& owner, std::vector
     return s;
 }
 
-static jlh::service::Ace svcAce(const std::string& sid, uint32_t mask, bool allow = true, bool inheritOnly = false) {
+static jlh::service::Ace svcAce(const std::string& sid, uint32_t mask, bool allow = true, bool inheritOnly = false,
+                                bool inherits = false) {
     jlh::service::Ace a;
     a.sid = sid;
     a.mask = mask;
     a.allow = allow;
     a.inheritOnly = inheritOnly;
+    a.inherits = inherits;
     return a;
 }
 
@@ -7741,17 +7743,20 @@ static void testServicePathTrust() {
     const ObjectSecurity installed = svcSec(BA, {svcAce(SY, full), svcAce(BA, full), svcAce(Users, rx)});
     for (PathRole r : roles) CHECK(!pathTrust(installed, r));
     // "C:\Program Files" (TrustedInstaller's, with the app package groups).
+    // Its inheritable ACEs as Windows has them: (OI)(CI)(IO) for the creator,
+    // SYSTEM and Administrators, (OI)(CI) read and run for the rest.
     const ObjectSecurity programFiles =
-        svcSec(TI, {svcAce(TI, full), svcAce(SY, modify), svcAce(BA, modify), svcAce(Users, rx),
-                    svcAce(CreatorOwner, 0x10000000, true, true), svcAce(AppPackages, rx)});
+        svcSec(TI, {svcAce(TI, full), svcAce(SY, modify), svcAce(BA, modify), svcAce(Users, rx, true, false, true),
+                    svcAce(CreatorOwner, 0x10000000, true, true, true), svcAce(SY, 0x10000000, true, true, true),
+                    svcAce(BA, 0x10000000, true, true, true), svcAce(AppPackages, rx, true, false, true)});
     CHECK(!pathTrust(programFiles, PathRole::Ancestor));
     CHECK(!pathTrust(programFiles, PathRole::ExeFolder));
     CHECK(!pathTrust(programFiles, PathRole::NewFolderParent));   // the install folder may be made there
     // "C:\": anyone signed in may make a folder there (append data on this
     // folder, modify on what they make): fine above, not as the exe's folder.
     const ObjectSecurity driveRoot =
-        svcSec(TI, {svcAce(BA, full), svcAce(SY, full), svcAce(Users, rx), svcAce(AU, 0x4),
-                    svcAce(AU, modify, true, true), svcAce(CreatorOwner, 0x10000000, true, true)});
+        svcSec(TI, {svcAce(BA, full), svcAce(SY, full), svcAce(Users, rx, true, false, true), svcAce(AU, 0x4),
+                    svcAce(AU, modify, true, true, true), svcAce(CreatorOwner, 0x10000000, true, true, true)});
     CHECK(!pathTrust(driveRoot, PathRole::Ancestor));
     CHECK(pathTrust(driveRoot, PathRole::ExeFolder) == std::optional<std::string>("grant S-1-5-11 0x4"));
     // Review of #102 (round 2, item 1): nor as the folder the install folder
@@ -7807,8 +7812,20 @@ static void testServicePathTrust() {
             else CHECK(!got);
             // The same right to SYSTEM, Administrators or TrustedInstaller is fine.
             for (const std::string& t : {SY, BA, TI}) CHECK(!pathTrust(svcSec(BA, {svcAce(t, b.mask)}), roles[i]));
-            // Inherit-only: for what is made inside later, not this object.
+            // Inherit-only and passed on to nothing (no OI or CI): no effect.
             CHECK(!pathTrust(svcSec(BA, {svcAce(Users, b.mask, true, true)}), roles[i]));
+            // Review of #107 (item 1): inherit-only, for what is made inside
+            // later: unsafe in the exe's folder and in the folder it is made
+            // in (what the exe's folder forbids, as the folder and the exe
+            // made there would get it), ignored above them and on the exe.
+            const bool passesOn = roles[i] == PathRole::ExeFolder || roles[i] == PathRole::NewFolderParent;
+            const auto inheritOnly = pathTrust(svcSec(BA, {svcAce(Users, b.mask, true, true, true)}), roles[i]);
+            if (passesOn && b.folder) CHECK(inheritOnly == "inheritable grant " + Users + " " + hex);
+            else CHECK(!inheritOnly);
+            // The same for CREATOR OWNER and CREATOR GROUP (whoever makes it:
+            // only those the folder's own grants let in), and for a trusted group.
+            for (const std::string& t : {CreatorOwner, std::string("S-1-3-1"), SY, BA, TI})
+                CHECK(!pathTrust(svcSec(BA, {svcAce(t, b.mask, true, true, true)}), roles[i]));
             // A deny ACE is never a grant, and never makes a grant safe.
             CHECK(!pathTrust(svcSec(BA, {svcAce(Everyone, b.mask, false)}), roles[i]));
             const auto denied = pathTrust(svcSec(BA, {svcAce(Users, b.mask, false), svcAce(Users, b.mask)}), roles[i]);
@@ -7820,6 +7837,28 @@ static void testServicePathTrust() {
           std::optional<std::string>("grant S-1-5-11 0x10006"));
     CHECK(pathTrust(svcSec(BA, {svcAce(AU, modify)}), PathRole::Ancestor) ==
           std::optional<std::string>("grant S-1-5-11 0x10000"));
+    // Review of #107 (item 1): a folder a user's group may not write to,
+    // whose new files and folders that group may change. Windows writes
+    // generic rights on an inherit-only ACE as they are.
+    const ObjectSecurity passesOnModify =
+        svcSec(BA, {svcAce(SY, full, true, false, true), svcAce(BA, full, true, false, true),
+                    svcAce(Users, rx, true, false, true), svcAce(Someone, modify, true, true, true)});
+    CHECK(!pathTrust(passesOnModify, PathRole::Ancestor));
+    CHECK(!pathTrust(passesOnModify, PathRole::Exe));
+    CHECK(pathTrust(passesOnModify, PathRole::ExeFolder) == "inheritable grant " + Someone + " 0x10006");
+    CHECK(pathTrust(passesOnModify, PathRole::NewFolderParent) == "inheritable grant " + Someone + " 0x10006");
+    for (uint32_t generic : {access::kGenericAll, access::kGenericWrite}) {
+        const ObjectSecurity g = svcSec(BA, {svcAce(SY, full), svcAce(AU, generic, true, true, true)});
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "0x%x", unsigned(generic));
+        CHECK(pathTrust(g, PathRole::ExeFolder) == "inheritable grant " + AU + " " + hex);
+        CHECK(!pathTrust(g, PathRole::Ancestor));
+    }
+    CHECK(pathTrust(svcSec(BA, {svcAce(Users, access::kWriteData, true, true, true)}), PathRole::NewFolderParent) ==
+          "inheritable grant " + Users + " 0x2");
+    // A grant that applies here and is passed on is named as a grant.
+    CHECK(pathTrust(svcSec(BA, {svcAce(Users, modify, true, false, true)}), PathRole::ExeFolder) ==
+          "grant " + Users + " 0x10006");
     // The first unsafe ACE is the one named.
     CHECK(pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Everyone, access::kWriteDac), svcAce(AU, access::kDelete)}),
                     PathRole::Ancestor) == std::optional<std::string>("grant S-1-1-0 0x40000"));

@@ -8,13 +8,17 @@
   -Prepare (before Setup writes any file): JerisLinkHost.exe from Setup
   itself (-CheckExe) checks the install folder with --check-service-folder
   (the folder and every folder above it: no link, changeable only by
-  SYSTEM, Administrators and TrustedInstaller). Then a running
-  JerisLinkHost service is stopped, so its exe can be replaced. A refusal
-  stops Setup with nothing installed.
+  SYSTEM, Administrators and TrustedInstaller; the folder, or the one it
+  is to be made in, passes nobody else a write right by inheritance).
+  Then the folder is made, when it is not there, already locked down
+  (owned by Administrators, only SYSTEM and Administrators may write,
+  Users read and run, nothing inherited), locked down when it is, and
+  checked again. Then a running JerisLinkHost service is stopped, so its
+  exe can be replaced. A refusal stops Setup with nothing installed.
 
-  -Install (after Setup copied the files):
-    - the folder: owned by Administrators, only SYSTEM and Administrators
-      may write, Users read and run, nothing inherited; its files get only
+  -Install (after Setup copied the files; Setup runs it from its own
+  temporary folder, not from the install folder):
+    - the folder locked down again; the files Setup put there get only
       what they inherit from it;
     - --check-service-path on the installed exe (the service's own start
       check), before the service is registered;
@@ -133,6 +137,38 @@ function Remove-HostService {
         throw "service $Name is marked for deletion but still there; close the Services window and try again"
     }
     return $true
+}
+
+# The install folder: owned by Administrators; only SYSTEM and
+# Administrators may write, Users read and run; nothing inherited from
+# above.
+function Lock-InstallFolder([string]$Dir) {
+    Invoke-Native 'icacls.exe' @($Dir, '/setowner', '*S-1-5-32-544', '/C', '/Q')
+    Invoke-Native 'icacls.exe' @($Dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/C', '/Q')
+}
+
+# Review of #107 (item 1): the install folder made with that ACL in place
+# from the start (never with what the folder above would pass on), so
+# nobody else can write in it before it is locked down.
+function New-LockedFolder([string]$Dir) {
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($g in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+        $sid = New-Object Security.Principal.SecurityIdentifier $g[0]
+        $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, $g[1],
+            'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    [IO.Directory]::CreateDirectory($Dir, $sec) | Out-Null
+}
+
+function Test-ServiceFolder([string]$Dir) {
+    $check = (& $CheckExe --check-service-folder $Dir) -join ' '
+    $checkExit = $LASTEXITCODE
+    if ($checkExit -ne 0 -or $check -notmatch '^service folder ok: ') {
+        throw "refused to install into $Dir`: $check (exit $checkExit)"
+    }
+    return $check
 }
 
 # A file in the folder: owned by Administrators, its ACL only what it
@@ -270,12 +306,23 @@ function Remove-KeyIfEmpty([string]$Key) {
 }
 
 function Invoke-Prepare([string]$Dir) {
-    $check = (& $CheckExe --check-service-folder $Dir) -join ' '
-    $checkExit = $LASTEXITCODE
-    if ($checkExit -ne 0 -or $check -notmatch '^service folder ok: ') {
-        throw "refused to install into $Dir`: $check (exit $checkExit)"
+    Say (Test-ServiceFolder $Dir)
+    # Review of #107 (item 1): Setup copies the files into the folder and
+    # runs this script as an administrator, so the folder is locked down
+    # (and checked again, now as the exe's folder) before Setup writes.
+    if (Test-Path -LiteralPath $Dir -PathType Container) {
+        Lock-InstallFolder $Dir
+    } else {
+        New-LockedFolder $Dir
+        Say "made $Dir"
+        Lock-InstallFolder $Dir
     }
-    Say $check
+    $acl = Get-Acl -LiteralPath $Dir
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if (-not $acl.AreAccessRulesProtected -or $owner -ne 'S-1-5-32-544') {
+        throw "refused to install into $Dir`: not locked down (owner $owner, protected $($acl.AreAccessRulesProtected))"
+    }
+    Say "locked down $Dir; $(Test-ServiceFolder $Dir)"
     $svc = Get-HostService
     if ($svc) {
         Say "$Name service there: $($svc.State), $($svc.StartMode), $($svc.PathName)"
@@ -286,11 +333,7 @@ function Invoke-Prepare([string]$Dir) {
 function Invoke-Install([string]$Dir) {
     $exe = Join-Path $Dir $ExeName
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "no $exe" }
-    # Owned by Administrators; only SYSTEM and Administrators may write,
-    # Users read and run. Nothing inherited from above.
-    Invoke-Native 'icacls.exe' @($Dir, '/setowner', '*S-1-5-32-544', '/C', '/Q')
-    Invoke-Native 'icacls.exe' @($Dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F',
-        '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/C', '/Q')
+    Lock-InstallFolder $Dir
     foreach ($f in Get-ChildItem -LiteralPath $Dir -Force -File) { Set-InheritedAcl $f.FullName }
     Say "locked down $Dir"
     # The check the service makes when it starts, before there is a service,
