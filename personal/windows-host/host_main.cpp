@@ -104,6 +104,7 @@
 // H5: clipboard text and files, Send to (host_files_win.hpp says how).
 #include "host_files_win.hpp"
 #include "desktop_gate_win.hpp"    // H7a, review of #102 (item 4)
+#include "keep_display.hpp"        // H7b: ES_DISPLAY_REQUIRED while a viewer streams
 #include "host_service_win.hpp"  // H7a
 #include "../windows-client/send_to_win.hpp"
 #include <shellapi.h>  // CommandLineToArgvW
@@ -162,6 +163,12 @@ constexpr int kCursorPollMs = 16;           // cursor shape check
 constexpr int kCursorResendMs = 1000;       // unchanged shape re-sent this often (UDP loss repair)
 constexpr uint32_t kHostCaps = jlh::kHostCapKeyboard | jlh::kHostCapPointer | jlh::kHostCapCursorShape |
                                jlh::kHostCapTaskManager | jlh::kHostCapPointerSync;
+// HOST_INFO's caps for this run: H7b r1 (review of #106, item 2) adds
+// FRAME_SHOWN (0x40) when the desktop gate follows the input desktop, the
+// one mode whose input waits for the viewer's proof (desktop_gate_win.hpp).
+inline uint32_t hostCaps() {
+    return kHostCaps | (jlh::desktopgate::following() ? jlh::kHostCapFrameShown : 0u);
+}
 
 struct Options {
     bool probe = false;
@@ -183,6 +190,8 @@ struct Options {
     // H6: NACK retransmit and ABR (each on unless turned off), and the
     // test-only lossy link (off unless given; jlh::netq::TestLink).
     bool nack = true, abr = true;
+    // H7b: the display stays on while a viewer streams (keep_display.hpp).
+    bool keepDisplay = true;
     double testDropPct = 0;
     int testLinkMbps = 0;
     // H7a: started by the service (host_service_win.hpp) in the console
@@ -296,9 +305,9 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& err) {
                 err = "--video-bench must be 1..120 seconds";
                 return false;
             }
-        } else if (k == "--nack" || k == "--abr") {
+        } else if (k == "--nack" || k == "--abr" || k == "--keep-display") {
             if (!val(v)) return false;
-            bool& on = k == "--nack" ? o.nack : o.abr;
+            bool& on = k == "--nack" ? o.nack : k == "--abr" ? o.abr : o.keepDisplay;
             if (v == "on") on = true;
             else if (v == "off") on = false;
             else { err = k + " takes on or off"; return false; }
@@ -460,6 +469,10 @@ struct State {
     std::atomic<uint64_t> inputTakeovers{0}, inputDropped{0}, inputUpRetried{0};
     // H3: input owners retired because the broker voided them.
     std::atomic<uint64_t> inputOwnerVoided{0};
+    // Review of #106 r6 (item 3): a viewer's clipboard write lands only
+    // while its connection is live, checked under this fence, and every
+    // void waits for one already past that check (SessionBroker::onVoid).
+    jlh::auth::VoidFence clipboardFence;
     // r9: owners that went quiet (expire), frames dropped while an up was
     // owed, UDP moves from another socket than the owner's or while an up
     // was owed.
@@ -511,6 +524,12 @@ struct State {
     std::atomic<uint64_t> nackRejected{0}, nackKeyframes{0}, abrReportsRejected{0}, abrReportsIgnored{0};
     std::atomic<uint64_t> resendSent{0}, resendFail{0}, resendPaceWaits{0};
     std::atomic<uint64_t> resendRefused{0};  // H6 r2: refusals right before a repair left (log rate)
+    // H7b r3 (review of #106 r3, items 1 and 2): which frames went out
+    // whole (each packet at least once, in its frame or a repair); only
+    // those count as sent for the desktop gate (frameSent). And the frames
+    // and repairs dropped because their desktop visit was over (log rate).
+    jlh::netq::SentFrames sentFrames;
+    std::atomic<uint64_t> oldVisitFrames{0}, oldVisitResends{0};
 };
 State* gState = nullptr;
 
@@ -591,6 +610,24 @@ const char* stoppedWhy(State& st, const jlh::auth::ConnLife& life) {
 // host's own file paste, nor a copy of files while a file session announces
 // them, nor anything while a paste pulls (the Mac's rules). The text at the
 // start is not sent. Logs carry sizes, never text. Returns why it ended.
+// H7b r1 (review of #106, item 4): every read and write of the clipboard
+// waits for the user's own desktop, unlocked (desktopgate::userDesktop),
+// the read of the text at the start too (it is read once that holds), and
+// right before the text lands or is sent the gate is asked again that it
+// is still the same stretch of it (stillUserDesktop): a switch, a lock or
+// a closing of the gate since drops the step (a text from the viewer is
+// not written; a copy is read again once the user's desktop is back).
+// Review of #106 r2 (item 3): the write of a text from the viewer and the
+// send of a copy are themselves done under the desktop gate's lock, right
+// after that check (desktopgate::commitOnUserDesktop): nothing can move
+// between the check and the step. A switch Windows made meanwhile that
+// the gate hears of only after the write takes the write back (the text
+// there before, or an empty clipboard). Review of #106 r6 (items 2 and
+// 3): for a write that step is the setting of the text, on the clipboard's
+// thread; emptying the clipboard comes just before it with no lock held,
+// and a switch, a lock or a void in between puts what the clipboard held
+// back in the same open (review of #106 r7, item 1: every format of it). The connection is asked again at that step, under the
+// clipboard fence a takeover waits on (State::clipboardFence).
 const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::AuthOK& ok,
                            const std::shared_ptr<jlh::auth::ConnLife>& life, SOCKET c,
                            const std::vector<uint8_t>& hello) {
@@ -598,7 +635,23 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
     if (!hello.empty()) return "bad_hello";
     ++st.clipboardSessions;
     DWORD lastSeq = clip::sequence();
-    std::optional<std::string> lastSent = clip::readText(), lastRemote;
+    std::optional<std::string> lastSent, lastRemote;
+    // The text at the start, read only on the user's own desktop (it is
+    // not sent; a later copy of the same text is not sent either).
+    bool startRead = false;
+    const auto readStart = [&] {
+        jlh::desktopgate::Stretch held;
+        if (startRead || !jlh::desktopgate::userDesktop(&held)) return;
+        if (clip::sequence() != lastSeq) {
+            startRead = true;  // a copy since the start: it goes as a change
+            return;
+        }
+        auto text = clip::readText();
+        if (!jlh::desktopgate::stillUserDesktop(held)) return;
+        lastSent = std::move(text);
+        startRead = true;
+    };
+    readStart();
     int retries = 0;
     jlh::Mrc1Header hdr;
     std::vector<uint8_t> payload;
@@ -633,13 +686,109 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
                     ac.resetPeer();
                     return "voided";
                 }
-                if (clip::readText() != text && !clip::writeText(text)) {
-                    logf("clipboard.rx_failed bytes=%zu err=%lu", payload.size(), GetLastError());
+                // H7b: nothing lands while the session is locked or another
+                // desktop takes the input (desktop_gate_win.hpp, userDesktop),
+                // and (review of #106 r1, item 4) the gate is asked again
+                // that nothing moved since; review of #106 r2 (item 3): as
+                // the write itself, under the gate's lock.
+                jlh::desktopgate::Stretch held;
+                if (!jlh::desktopgate::userDesktop(&held)) {
+                    logf("clipboard.rx_paused bytes=%zu reason=not_user_desktop", payload.size());
                     continue;
                 }
-                lastSeq = clip::sequence();
+                // Review of #106 r4 (item 3): the text the clipboard held
+                // before (put back by an undo), the check that it holds
+                // this text already, the write and the write's sequence
+                // number belong to one clipboard state, so a program's
+                // copy just before or after it is never taken for the
+                // host's. Review of #106 r5 (item 2): the text before is
+                // read with no gate lock (GetClipboardData can wait on a
+                // program that renders late, and frames and input waited
+                // with it); the write lands only while the clipboard's
+                // sequence number is still the one read with that text
+                // (clip::landText, replaceTextIfUnchanged). Review of #106
+                // r6 (items 2 and 3): the checks are made at the write
+                // itself, on the clipboard's thread with the clipboard
+                // open, and only around steps that wait on nothing
+                // (clip::Landing), so no gate lock is held while the write
+                // waits its turn, the clipboard or the old owner. Before
+                // EmptyClipboard and again around the text being set: the
+                // connection still live (a viewer that took over during
+                // the read leaves this one's text out), then the desktop.
+                // The second is made under the clipboard fence, which every
+                // void takes before it returns (State::clipboardFence): a
+                // write past it lands before a takeover's AUTH_OK, and none
+                // starts after. Review of #106 r8: the backup of what the
+                // clipboard holds is whole before anything is emptied, or
+                // the text is refused (item 1); the checks are made again
+                // after it, since it may wait on a program (item 2); a
+                // desktop change found once the text was set takes it back
+                // in that same open, the clipboard as it was, every format
+                // (item 3), so the text is never seen there.
+                bool voided = false;
+                clip::TextWrite w;
+                clip::landText(
+                    text, w,
+                    [&] {
+                        if (life->revoked()) {
+                            voided = true;
+                            return false;
+                        }
+                        return jlh::desktopgate::stillUserDesktop(held);
+                    },
+                    [&](const std::function<void()>& set) {
+                        auto gate = jlh::desktopgate::Commit::withheld;
+                        const bool live = st.clipboardFence.whileLive([&] { return !life->revoked(); }, [&] {
+                            gate = jlh::desktopgate::commitOnUserDesktop(&held, set);
+                        });
+                        if (!live) voided = true;
+                        return clip::landedOf(gate);
+                    });
+                // Put back after an empty: the host's own number (r4, item
+                // 3), not a copy to send.
+                if (w.restored != 0) lastSeq = w.restored;
+                if (w.refused) {
+                    logf("clipboard.rx_refused bytes=%zu reason=backup_incomplete format=0x%x", payload.size(),
+                         w.uncopied);
+                    continue;
+                }
+                if (w.withheld || w.changed) {
+                    const char* why = voided ? "voided" : "desktop_changed";
+                    if (w.restored != 0) {
+                        logf("clipboard.rx_undone bytes=%zu reason=%s wrote=%d restored=1 formats=%zu lost=%zu",
+                             payload.size(), why, w.wrote ? 1 : 0, w.formats, w.lost);
+                    } else if (w.changed && w.wrote) {
+                        // Not emptied again: the text is still there, the
+                        // host's own write (r4, item 3).
+                        lastSeq = w.seq;
+                        logf("clipboard.rx_undo_failed bytes=%zu err=%lu", payload.size(), (unsigned long)w.err);
+                    } else if (w.changed) {
+                        logf("clipboard.rx_undone bytes=%zu reason=desktop_changed wrote=0 restored=0",
+                             payload.size());
+                    }
+                    if (voided) {
+                        ac.resetPeer();
+                        return "voided";
+                    }
+                    if (w.withheld && w.restored == 0)
+                        logf("clipboard.rx_paused bytes=%zu reason=desktop_changed", payload.size());
+                    continue;
+                }
+                if (w.stale) {
+                    // Copied again between each read and its write: that
+                    // copy stays, and this text does not land.
+                    logf("clipboard.rx_failed bytes=%zu reason=clipboard_changed", payload.size());
+                    continue;
+                }
+                if (!w.ok) {
+                    logf("clipboard.rx_failed bytes=%zu err=%lu restored=%d lost=%zu", payload.size(),
+                         (unsigned long)w.err, w.restored != 0 ? 1 : 0, w.lost);
+                    continue;
+                }
+                lastSeq = w.seq;
                 lastRemote = text;
                 lastSent = text;
+                startRead = true;
                 st.files->update([](jlh::files::Shared::Stats& s) { ++s.clipReceived; });
                 logf("clipboard.rx bytes=%zu", payload.size());
             } else if (hdr.type == jlh::kMsgPing && payload.size() == 4) {
@@ -648,8 +797,15 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
             }
         }
 
+        readStart();
         const DWORD seq = clip::sequence();
         if (seq == lastSeq) continue;
+        const DWORD seqBefore = lastSeq;
+        // H7b: a change waits (lastSeq stays) while the session is locked or
+        // another desktop takes the input; it goes once the user's own
+        // desktop is back.
+        jlh::desktopgate::Stretch held;
+        if (!jlh::desktopgate::userDesktop(&held)) continue;
         // Mid-paste the change waits: the files Explorer reads stay put.
         if (st.files->pullHeld()) continue;
         // This host's own file paste: the viewer already has those files.
@@ -665,6 +821,10 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
         }
         const auto text = clip::readText();
         const DWORD settled = clip::sequence();
+        // Review of #106 r1 (item 4): read on the same stretch of the
+        // user's desktop, asked again now; if not, it waits (lastSeq
+        // stays) and is read again once the user's desktop is back.
+        if (!jlh::desktopgate::stillUserDesktop(held)) continue;
         if (st.fileMemory->ownWrite(settled)) {
             lastSeq = settled;
             continue;
@@ -688,9 +848,23 @@ const char* serveClipboard(State& st, jlh::auth::AuthConn& ac, const jlh::auth::
             continue;
         }
         if (lastSent && *text == *lastSent) continue;
+        // Still the same stretch of the user's desktop as it goes: review
+        // of #106 r2 (item 3), each write of the frame to the socket is
+        // done under the gate's lock right after that check
+        // (sendCheckedUnder, commitOnUserDesktop). Held back before any of
+        // it went: read again once the user's desktop is back. Once a write
+        // went it cannot be taken back, so a switch seen only after it
+        // counts as after the send.
         const std::vector<uint8_t> out(text->begin(), text->end());
-        if (ac.sendChecked(life.get(), "clipboard", jlh::kMsgClipboardText, out) != jlh::auth::CheckedSend::Sent)
-            return "send_failed";
+        const auto sent = ac.sendCheckedUnder(
+            life.get(), "clipboard", jlh::kMsgClipboardText, out, [&](const std::function<void()>& write) {
+                return jlh::desktopgate::commitOnUserDesktop(&held, write) != jlh::desktopgate::Commit::withheld;
+            });
+        if (sent == jlh::auth::CheckedSend::Withheld) {
+            lastSeq = seqBefore;  // read again once the user's desktop is back
+            continue;
+        }
+        if (sent != jlh::auth::CheckedSend::Sent) return "send_failed";
         lastSent = text;
         st.files->update([](jlh::files::Shared::Stats& s) { ++s.clipSent; });
         logf("clipboard.tx bytes=%zu", out.size());
@@ -732,7 +906,96 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
     ++st.fileSessions;
     const std::function<bool()> live = [life] { return !life->revoked(); };
     const jf::LogFn log = [](const std::string& s) { logf("%s", s.c_str()); };
-    fw::Disk disk(*st.user, *st.fileMemory, fw::DiskConfig{}, live, log);
+    // H7b: while the session is locked or another desktop takes the input
+    // (desktop_gate_win.hpp, userDesktop), a paste does not land on the
+    // clipboard (the viewer is told it failed) and no folder is opened for
+    // a send or REVEAL (the files stay where they landed).
+    fw::DiskConfig diskCfg;
+    // Review of #106 r2 (item 3): the paste's clipboard write and the step
+    // that lets Explorer open the folder run under the gate's lock, right
+    // after it is asked (desktopgate::commitOnUserDesktop); a switch it
+    // hears of only after the step takes it back (the clipboard emptied,
+    // Explorer ended). Review of #106 r6 (item 2): as the clipboard's text,
+    // the write is checked at the write itself, on the clipboard's thread
+    // (clip::Landing), and the gate's lock is taken there only around the
+    // files being set: never held while the write waits its turn (that
+    // thread may be waiting on a program that renders late, for another
+    // session) or while the old owner hears of EmptyClipboard. The
+    // clipboard's thread takes the gate's lock; nothing that holds it
+    // waits on that thread. Review of #106 r7 (item 2): the paste's
+    // connection is asked again at the write, as the text's is: before
+    // EmptyClipboard, and around the files being set under the clipboard
+    // fence a takeover waits on (clip::viewerLanding, State::clipboardFence).
+    // A viewer that took over while the paste waited its turn on the
+    // clipboard's thread leaves this one's files out. Review of #106 r7
+    // (item 1): held back after the empty, what the clipboard held goes
+    // back, every format, and its number is the host's own (not announced).
+    // Review of #106 r8: as the text: a whole backup or nothing touched
+    // (item 1), the checks again after it (item 2), and a desktop change
+    // found once the files were set takes them back in that same open, the
+    // clipboard as it was (item 3).
+    diskCfg.setClipboardFiles = [&st, life](const std::vector<std::wstring>& paths) -> DWORD {
+        if (life->revoked()) {
+            logf("file.paste_clipboard=paused items=%zu reason=voided", paths.size());
+            return 0;
+        }
+        if (!jlh::desktopgate::userDesktop()) {
+            logf("file.paste_clipboard=paused items=%zu reason=not_user_desktop", paths.size());
+            return 0;
+        }
+        DWORD seq = 0;
+        bool voided = false;
+        fw::clip::HeldBack held;
+        const fw::clip::Landing landing = fw::clip::viewerLanding(
+            st.clipboardFence, [life] { return !life->revoked(); }, [] { return jlh::desktopgate::userDesktop(); },
+            [](const std::function<void()>& set) {
+                return fw::clip::landedOf(jlh::desktopgate::commitOnUserDesktop(nullptr, set));
+            },
+            &voided);
+        const bool wrote = fw::clip::writeFiles(paths, &seq, landing, &held);
+        // Put back after an empty: the host's own number, not announced.
+        if (held.restored != 0) st.fileMemory->noteOwnWrite(held.restored);
+        if (held.refused) {
+            logf("file.paste_clipboard=refused items=%zu reason=backup_incomplete format=0x%x", paths.size(),
+                 held.uncopied);
+            return 0;
+        }
+        if (held.withheld || held.changed) {
+            const char* why = voided ? "voided" : "desktop_changed";
+            if (held.restored != 0) {
+                logf("file.paste_clipboard=undone items=%zu reason=%s wrote=%d restored=1 formats=%zu lost=%zu",
+                     paths.size(), why, held.wrote ? 1 : 0, held.formats, held.lost);
+            } else if (held.changed) {
+                // Not emptied again: the files are still there, the host's
+                // own write.
+                if (seq != 0) st.fileMemory->noteOwnWrite(seq);
+                logf("file.paste_clipboard=undo_failed items=%zu", paths.size());
+            } else {
+                logf("file.paste_clipboard=paused items=%zu reason=%s", paths.size(), why);
+            }
+            return 0;
+        }
+        if (!wrote && held.restored != 0)
+            logf("file.paste_clipboard=failed items=%zu restored=1 lost=%zu", paths.size(), held.lost);
+        return wrote ? seq : 0;
+    };
+    // The stretch of the user's desktop the shell was checked in: the
+    // folder is opened only in that same one.
+    const auto shellHeld = std::make_shared<jlh::desktopgate::Stretch>();
+    diskCfg.shellCheck = [&st, shellHeld](DWORD& pid) -> const char* {
+        if (!jlh::desktopgate::userDesktop(shellHeld.get())) return "shell_not_user_desktop";
+        return fw::desktopShellVerdict(pid, *st.user);
+    };
+    diskCfg.openUnder = [shellHeld](const std::function<void()>& open,
+                                    const std::function<void()>& undo) -> const char* {
+        const auto step = jlh::desktopgate::commitOnUserDesktop(shellHeld.get(), open);
+        if (step == jlh::desktopgate::Commit::committed) return nullptr;
+        if (step == jlh::desktopgate::Commit::withheld) return "shell_not_user_desktop";
+        undo();
+        logf("file.open_folder=undone reason=desktop_changed");
+        return "shell_desktop_changed";
+    };
+    fw::Disk disk(*st.user, *st.fileMemory, std::move(diskCfg), live, log);
     jf::UploadReceiver receiver(disk, fw::sha256(), live, log);
     std::optional<jf::Announcer> announcer;
     if (peerCaps & wire::caps::kAnnounce) {
@@ -757,6 +1020,29 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
         for (const auto& m : ms)
             if (!sendMsg(m)) return false;
         return true;
+    };
+    // Review of #106 r3 (item 4): an Explorer copy's announce and a Send to
+    // push's OFFER and ENTRYs go message by message, each write under the
+    // gate's lock right after it is asked (sendCheckedUnder,
+    // commitOnUserDesktop), as the clipboard's text does. Held back before
+    // any byte of a message went: jf::Put::Held, the connection as it was.
+    // A write that went cannot be taken back: a switch heard only after it
+    // counts as after the send.
+    const auto putGated = [&](jlh::desktopgate::Stretch& held, const wire::Message& m) -> jf::Put {
+        const auto bytes = wire::encode(m);
+        if (!bytes) return jf::Put::Failed;
+        const auto r = ac.sendCheckedUnder(
+            life.get(), "file", wire::typeOf(m), *bytes,
+            [&](const std::function<void()>& write) {
+                return jlh::desktopgate::commitOnUserDesktop(&held, write) != jlh::desktopgate::Commit::withheld;
+            },
+            kFileSendMs);
+        if (r == jlh::auth::CheckedSend::Withheld) return jf::Put::Held;
+        if (r == jlh::auth::CheckedSend::Refused) refusedSend = true;
+        return r == jlh::auth::CheckedSend::Sent ? jf::Put::Sent : jf::Put::Failed;
+    };
+    const auto sendGated = [&](const std::vector<wire::Message>& ms, jlh::desktopgate::Stretch& held) {
+        return jf::sendBatch(ms, [&](const wire::Message& m) { return putGated(held, m); });
     };
     if (!sendMsg(wire::HelloAck{wire::kVersion, jf::kHostCaps, wire::kMaxChunk, wire::kMaxTotalBytes})) {
         if (announcer) st.files->announceSession(-1);
@@ -793,14 +1079,40 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
                 if (!sendAll(push->abandon())) return "send_failed";
                 endPush();
             }
-            if (!push) {
+            // H7b: while the session is locked or another desktop takes the
+            // input, no Send to job starts and no Explorer copy is announced
+            // (they wait); REVEAL is skipped below. Review of #106 r1 (item
+            // 4): each asks the gate again, right before it starts or is
+            // sent, that it is still the same stretch of the user's desktop.
+            jlh::desktopgate::Stretch held;
+            const bool userDesk = jlh::desktopgate::userDesktop(&held);
+            if (!push && userDesk && jlh::desktopgate::stillUserDesktop(held)) {
                 if (auto job = st.pushBroker->take(pushSession, live)) {
                     push = std::make_unique<jf::PushSender>(job, jf::pushTransferId(++st.pushCounter), fw::sha256(),
                                                             live, log);
-                    if (!sendAll(push->start())) return "send_failed";
+                    const jf::BatchSend b = sendGated(push->start(), held);
+                    if (b.result == jf::BatchSend::Failed) return "send_failed";
+                    if (b.result == jf::BatchSend::HeldNone) {
+                        // Nothing of it went: the job waits for the user's
+                        // desktop again (the Send to client still waits).
+                        const uint32_t t = push->transfer();
+                        if (st.pushBroker->putBack(pushSession, push->job())) {
+                            push.reset();
+                            logf("file.push=held transfer=%u reason=desktop_changed", t);
+                        } else {
+                            endPush();
+                        }
+                    } else if (b.result == jf::BatchSend::HeldPart) {
+                        // Part of it went: the push is aborted (CANCEL, no
+                        // file data; the Send to client hears failed).
+                        logf("file.push=aborted transfer=%u reason=desktop_changed sent=%zu", push->transfer(),
+                             b.sent);
+                        if (!sendAll(push->abandon())) return "send_failed";
+                        endPush();
+                    }
                 }
             }
-            if (announcer) {
+            if (announcer && userDesk) {
                 const DWORD seq = fw::clip::sequence();
                 // Mid-paste the change waits (lastSeq stays), so the
                 // announce Explorer is reading stays served.
@@ -814,11 +1126,42 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
                         // The clipboard busy: next turn.
                     } else {
                         retries = 0;
-                        lastSeq = seq;
                         std::optional<jf::Manifest> m;
                         if (!paths.empty()) m = fw::buildManifest(*st.user, paths);
                         if (life->revoked()) return "voided";
-                        if (!sendAll(announcer->announce(m ? &*m : nullptr))) return "send_failed";
+                        // The copy was read and listed on the same stretch
+                        // of the user's desktop, asked again now; if not, it
+                        // waits (lastSeq stays) for the user's desktop.
+                        // Review of #106 r3 (item 4): sent under the gate
+                        // (sendGated) before the announce counts. Held
+                        // before any of it went: nothing changed, the copy
+                        // waits (lastSeq stays). Held part way: the new
+                        // announce is aborted (CANCEL if its OFFER went) and
+                        // the copy waits too, announced again later.
+                        if (jlh::desktopgate::stillUserDesktop(held)) {
+                            const jf::Manifest* mp = m ? &*m : nullptr;
+                            const std::vector<wire::Message> planned = announcer->plan(mp);
+                            const jf::BatchSend b = sendGated(planned, held);
+                            if (b.result == jf::BatchSend::Failed) return "send_failed";
+                            if (b.result == jf::BatchSend::HeldNone) {
+                                logf("file.announce=held reason=desktop_changed");
+                            } else {
+                                const bool cancels = announcer->current().has_value();
+                                announcer->announce(mp);
+                                if (b.result == jf::BatchSend::Sent) {
+                                    lastSeq = seq;
+                                } else {
+                                    const std::optional<uint32_t> id = announcer->current();
+                                    const bool offerWent = id && b.sent > (cancels ? 1u : 0u);
+                                    if (id) announcer->cancel(*id);
+                                    logf("file.announce=aborted transfer=%u reason=desktop_changed sent=%zu",
+                                         id ? *id : 0u, b.sent);
+                                    if (offerWent &&
+                                        !sendMsg(wire::Cancel{*id, wire::status::kCancelled}))
+                                        return "send_failed";
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -883,6 +1226,15 @@ const char* serveFiles(State& st, jlh::auth::AuthConn& ac, const jlh::auth::Auth
                 (offer && (offer->purpose == wire::purpose::kPaste || offer->purpose == wire::purpose::kSend)) ||
                 std::holds_alternative<wire::Entry>(*msg) || std::holds_alternative<wire::Data>(*msg) ||
                 std::holds_alternative<wire::FileEnd>(*msg) || std::holds_alternative<wire::Cancel>(*msg);
+            // H7b r1 (review of #106, item 4): no new upload at the lock or
+            // sign-in screen, nor while another desktop takes the input: the
+            // offer is refused (the viewer is told), nothing is written.
+            if (offer && upload && !jlh::desktopgate::userDesktop()) {
+                ++refused;
+                logf("file.offer=refused reason=not_user_desktop");
+                if (!sendMsg(wire::Reply{offer->transfer, wire::status::kDenied})) return "send_failed";
+                continue;
+            }
             if (upload) {
                 // The Mac r11/r13: the step (staging write, send-folder move,
                 // clipboard write) runs only while this connection counts,
@@ -1069,8 +1421,17 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
     // 2026-11-30: a control login starts without MR02 capture times, even
     // in a session generation an earlier connection asked for them in,
     // until its own VIDEO_CONFIG asks.
-    if (const auto gen = st.broker->announcedGeneration(owner)) st.captureTimeOptIn.note(*gen, false);
+    // H7b r1 (review of #106, item 2): and its input waits, in follow mode,
+    // for a frame shown on this connection (the session's viewer as its
+    // VIDEO_CONFIG says; a new session as an older viewer until then).
+    // Review of #106 r2 (item 1): a control login only (a ping line sends
+    // no FRAME_SHOWN), and the gate keeps this connection's token: only
+    // FRAME_SHOWN on it, for a frame sent from now on, counts.
     const bool isControl = ok->channel == jlh::auth::Channel::Control;
+    if (const auto gen = st.broker->announcedGeneration(owner)) {
+        st.captureTimeOptIn.note(*gen, false);
+        if (isControl) jlh::desktopgate::viewerLogin(*gen, owner);
+    }
     const char* role = jlh::auth::channelName(ok->channel);
     ++st.controlConnections;
     guard.established = true;
@@ -1142,29 +1503,48 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
             // why): an older viewer gets the ACK alone, as from H1.
             const int monitors = std::clamp(GetSystemMetrics(SM_CMONITORS), 0, 255);
             const auto out = jlh::videoConfigReply(
-                d, jlh::hostInfoPayload(jlh::kPlatformWindows, kHostCaps, uint8_t(monitors), JERISLINK_VERSION_STRING));
+                d, jlh::hostInfoPayload(jlh::kPlatformWindows, hostCaps(), uint8_t(monitors), JERISLINK_VERSION_STRING));
             if (!reply("video_config", out)) goto done;
             // 2026-11-30: MR02 capture times (caps 0x10) for the session this
             // connection announces, never one that took over meanwhile.
-            bool captureTime = false;
+            // H7b r1 (review of #106, item 2): whether this viewer sends
+            // FRAME_SHOWN (caps 0x20, read only when HOST_INFO said 0x40).
+            bool captureTime = false, frameShown = false;
             if (d.accepted) {
                 if (const auto gen = st.broker->announcedGeneration(owner)) {
                     st.captureTimeOptIn.note(*gen, d.captureTime);
                     captureTime = d.captureTime;
+                    frameShown = d.frameShown && (hostCaps() & jlh::kHostCapFrameShown) != 0;
+                    if (isControl) jlh::desktopgate::viewerShowsFrames(*gen, owner, frameShown);
                 }
             }
             logf("video.config peer=%s status=%u codec=h264 bitrate_mbps=%d flags=0x%02x size=%dx%d host_info=%s "
-                 "capture_time=%s",
+                 "capture_time=%s frame_shown=%s",
                  peer.c_str(), unsigned(d.ack[1]), d.bitrateMbps, unsigned(d.ack[3]), st.streamW.load(),
-                 st.streamH.load(), d.hostInfo ? "sent" : "not_asked", captureTime ? "on" : "off");
+                 st.streamH.load(), d.hostInfo ? "sent" : "not_asked", captureTime ? "on" : "off",
+                 frameShown ? "on" : "off");
             if (d.hostInfo && !hostInfoLogged) {
                 hostInfoLogged = true;
                 logf("host.info peer=%s platform=windows caps=0x%02x monitors=%d version=%s", peer.c_str(),
-                     unsigned(kHostCaps), monitors, JERISLINK_VERSION_STRING);
+                     unsigned(hostCaps()), monitors, JERISLINK_VERSION_STRING);
             }
             // r11 (Pepper's review of 5880264, item 1): asking for HOST_INFO
             // no longer arms the connection (r10 did): H2 r1 to r8 viewers
             // ask and never ping. Only a liveness ping does (above).
+            break;
+        }
+        case jlh::kMsgFrameShown: {
+            // H7b r1 (review of #106, item 2): the viewer presented frame
+            // `fid` (MRC1 0x28, 8 bytes). Not input: it neither arms nor
+            // takes ownership, and is never injected. It reaches the gate
+            // after every key and click this connection sent before it (one
+            // TCP stream), so those were refused if they came before the
+            // proof. For the session this connection announces only.
+            if (!isControl) break;
+            const auto fid = jlh::frameShownId(payload.data(), payload.size());
+            if (!fid) break;
+            if (const auto gen = st.broker->announcedGeneration(owner))
+                jlh::desktopgate::frameShown(*gen, owner, *fid);
             break;
         }
         case jlh::kMsgKey:
@@ -2161,11 +2541,21 @@ int runProbe(const Options& o) {
 // it leaves, the guard is asked again; a blocked viewer or a lockdown drops
 // it and every repair of that session still waiting (paceThenSend). The
 // test link (--test-*) may lose it as it may lose a frame packet.
+// H7b r3 (review of #106 r3, item 2): inside the send gate it goes only
+// while the desktop visit its frame shows is still the gate's
+// (desktopgate::sendOnVisit); a repair of an old visit is dropped, with
+// every other one of that visit and its frames in the cache (a NACK of
+// one then asks for a keyframe). Item 1: once it went, it counts as its
+// packet sent; a frame whose packets have all gone now counts as sent for
+// the gate (frameSent), outside the send gate. Review of #106 r4 (item
+// 1): "went" is the socket took it (netq::sendCounted); the test link's
+// loss stays a loss for the link simulation only and proves nothing.
 void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& viewer, const jlh::netq::Resend& r) {
     if (!sess || sess->generation != r.gen) {
         st.netq->dropSession(r.gen);
         return;
     }
+    std::optional<uint64_t> whole;
     jlh::netq::paceThenSend(
         *st.netq, r,
         [&](size_t bytes) {
@@ -2181,25 +2571,50 @@ void sendResend(State& st, const jlh::auth::UdpSession* sess, const in_addr& vie
             return true;
         },
         [&](const jlh::netq::Resend& rs) {
-            if (st.testLink && !st.testLink->pass(usSinceStart(), rs.packet.size() + jlh::auth::kTagBytes)) return;
             sockaddr_in to{};
             to.sin_family = AF_INET;
             to.sin_port = htons(kVideoPort);
             to.sin_addr = viewer;
             auto d = jlh::auth::DatagramSend::Failed;
             int err = 0;
-            if (!st.broker->sendIfCurrent(
-                    rs.gen, [&] { d = sendSealed(st.videoSock, *sess, rs.packet.data(), rs.packet.size(), to, &err); })) {
+            bool onVisit = true;
+            jlh::netq::PacketSend went;
+            if (!st.broker->sendIfCurrent(rs.gen, [&] {
+                    onVisit = jlh::desktopgate::sendOnVisit(rs.visit, [&] {
+                        went = jlh::netq::sendCounted(
+                            st.sentFrames, rs.gen, rs.frameId, rs.index,
+                            [&] {
+                                return !st.testLink ||
+                                       st.testLink->pass(usSinceStart(), rs.packet.size() + jlh::auth::kTagBytes);
+                            },
+                            [&] {
+                                d = sendSealed(st.videoSock, *sess, rs.packet.data(), rs.packet.size(), to, &err);
+                                return d == jlh::auth::DatagramSend::Sent;
+                            });
+                    });
+                })) {
                 st.netq->dropSession(rs.gen);
                 return;
             }
-            if (d == jlh::auth::DatagramSend::Sent) {
+            if (!onVisit) {
+                const size_t n = st.netq->dropVisit(rs.gen, rs.visit, true);
+                const uint64_t k = st.oldVisitResends.fetch_add(n) + n;
+                if (k == n || k / 100 != (k - n) / 100)
+                    logf("nack.resend_dropped reason=old_visit gen=%llu fid=%llu visit=%llu dropped=%zu total=%llu",
+                         (unsigned long long)rs.gen, (unsigned long long)rs.frameId, (unsigned long long)rs.visit, n,
+                         (unsigned long long)k);
+                return;
+            }
+            if (went.lost) return;  // it left as far as the simulation goes; the test link lost it
+            if (went.took) {
                 ++st.resendSent;
+                whole = went.whole;
             } else {
                 ++st.resendFail;
                 if (d == jlh::auth::DatagramSend::Dropped) st.sendDrops->drop("video_resend", err);
             }
         });
+    if (whole) jlh::desktopgate::frameSent(r.gen, r.frameId, *whole);
 }
 
 // H6: sends the repairs the MRM1 thread queued while the encode thread is
@@ -2238,8 +2653,19 @@ public:
     // H6 (the Mac UDPFrameSender): the frame's packets, as sealed but for
     // the tag, are kept for NACKs of this session before the first leaves,
     // and repairs waiting go before each packet.
+    // H7b r3 (review of #106 r3, item 2): `visit`, the desktop visit the
+    // frame's picture is of (0: none); inside the send gate each packet
+    // goes only while it is still the gate's visit (desktopgate::
+    // sendOnVisit), otherwise the frame ends there (`held`). Item 1: the
+    // frame counts as sent for the gate (frameSent) only once every one of
+    // its packets went, here or in a repair later (SentFrames); called
+    // here, after the last packet, outside the send gate. Review of #106
+    // r4 (item 1): "went" is the socket took it (netq::sendCounted); a
+    // packet the test link loses still counts in the link's simulated
+    // stats (bytes, and Sent to the frame loop) but proves nothing.
     jlh::auth::FrameSend send(const std::vector<uint8_t>& au, bool key, jlh::auth::SessionBroker& broker,
-                              const jlh::auth::UdpSession& sess, const in_addr& viewer, uint64_t captureUs = 0) {
+                              const jlh::auth::UdpSession& sess, const in_addr& viewer, uint64_t captureUs = 0,
+                              uint64_t visit = 0) {
         to_.sin_addr = viewer;
         // 2026-11-30: captureUs != 0 sends the frame's capture time (MR02
         // flag 0x08), only to a viewer that asked (CaptureTimeOptIn). Those
@@ -2250,8 +2676,10 @@ public:
             jlh::packetizeMr02ToSeal(frameId, au.data(), au.size(), key, jlh::auth::kTagBytes, captureUs));
         const auto& packets = *kept;
         st_.netq->noteFrameCadence(frameId, double(usSinceStart()) / 1000.0);
-        st_.netq->noteFrame(sess.generation, frameId, kept, uint64_t(usSinceStart()));
-        const auto r = jlh::auth::sendFrameWhileCurrent(
+        st_.netq->noteFrame(sess.generation, frameId, kept, uint64_t(usSinceStart()), visit);
+        st_.sentFrames.begin(sess.generation, frameId, visit, packets.size());
+        std::optional<uint64_t> whole;
+        const auto r = jlh::auth::sendFrameWhileCurrentUnder(
             broker, sess.generation, packets.size(),
             [&](size_t i) {
                 jlh::netq::Resend rs;
@@ -2260,17 +2688,24 @@ public:
             },
             [&](size_t i, int& err) {
                 const auto& p = packets[i];
-                if (st_.testLink && !st_.testLink->pass(usSinceStart(), p.size() + jlh::auth::kTagBytes)) {
-                    bytes_ += p.size() + jlh::auth::kTagBytes;  // it left; the test link lost it
-                    return jlh::auth::DatagramSend::Sent;
-                }
-                const auto d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
-                if (d == jlh::auth::DatagramSend::Sent) bytes_ += p.size() + jlh::auth::kTagBytes;
-                return d;
-            });
+                const size_t onWire = p.size() + jlh::auth::kTagBytes;
+                auto d = jlh::auth::DatagramSend::Failed;
+                const jlh::netq::PacketSend went = jlh::netq::sendCounted(
+                    st_.sentFrames, sess.generation, frameId, i,
+                    [&] { return !st_.testLink || st_.testLink->pass(usSinceStart(), onWire); },
+                    [&] {
+                        d = sendSealed(s_, sess, p.data(), p.size(), to_, &err);
+                        return d == jlh::auth::DatagramSend::Sent;
+                    });
+                if (went.whole) whole = went.whole;
+                if (went.lost || went.took) bytes_ += onWire;
+                return went.lost ? jlh::auth::DatagramSend::Sent : d;  // the test link's loss: it left
+            },
+            [&](const auto& write) { return jlh::desktopgate::sendOnVisit(visit, write); });
         failed_ += r.failed + r.dropped;
         if (r.failed) lastError_ = r.failErr;
         jlh::auth::logFrameDrops(drops_, "video", r);
+        if (whole) jlh::desktopgate::frameSent(sess.generation, frameId, *whole);
         return r;
     }
     uint64_t takeBytes() { const uint64_t b = bytes_; bytes_ = 0; return b; }
@@ -2315,6 +2750,9 @@ struct Grab {
     int width = 0, height = 0;
     jlh::DesktopRect desktop{};
     uint64_t captureUs = 0;  // CapturedFrame::captureUs (0: an old picture again, or unknown)
+    // H7b r1 (review of #106, item 2): the visit of the input desktop this
+    // picture shows (desktopgate::handOut; 0: none, or not follow mode).
+    uint64_t desktopVisit = 0;
 
     jlh::CapturedFrame frame() const {
         jlh::CapturedFrame f;
@@ -2448,6 +2886,18 @@ private:
         jlh::ScreenCapture& cap = *cap_;
         std::string err;
         cap.setStop(&stop_);  // DDA's readback poll ends at stop()
+        // H7b follow mode: this thread (new at each open, with no window)
+        // moves to the input desktop first, so DDA and GDI open on the UAC
+        // prompt or the sign-in screen when that is what shows. Review of
+        // #106 r1 (item 3): if it cannot, the open fails (no frame of a
+        // desktop that is not the input one) and the encode loop opens
+        // again after its back-off (ReopenBackoff).
+        if (!jlh::desktopgate::followCaptureThread(&err)) {
+            cap.setStop(nullptr);
+            openError_ = err;
+            opened.set_value(false);
+            return;
+        }
         if (!cap.open(mode_, err)) {
             cap.setStop(nullptr);
             openError_ = err;
@@ -2457,6 +2907,11 @@ private:
         openDescribe_ = cap.describe();
         backend_ = cap.backend();
         const bool dda = backend_ == "dda";
+        // PR #106 hand test: DDA was refused (access denied, the user's own
+        // desktop included); the capture.open line says where this thread
+        // stood, so a log can tell the desktop, the session and the access.
+        if (!dda && openDescribe_.find("dda_unavailable=") != std::string::npos)
+            openDescribe_ += " " + jlh::desktopgate::ddaContext();
         // DDA waits in AcquireNextFrame for a change, one interval at most and
         // never over 100 ms, so stop() and a new session are seen soon. GDI
         // has no change signal: every pass grabs.
@@ -2471,6 +2926,17 @@ private:
             // H7a, review of #102 r2: the desktop gate's count of closings
             // before the grab begins (0 with the gate off).
             const uint64_t closings = jlh::desktopgate::closings();
+            // H7b follow mode: the input desktop is another one now (a UAC
+            // prompt came or went, the lock, the sign-in), or (review of
+            // #106 r1, item 3) it cannot be named: lost, as DDA's
+            // ACCESS_LOST, and the capture opens again on a new thread
+            // that follows it. GDI has no such signal; DDA's may come later.
+            if (jlh::desktopgate::threadLeft(err)) {
+                std::lock_guard<std::mutex> l(m_);
+                lost_ = true;
+                lostError_ = err;
+                break;
+            }
             const auto t0 = Clock::now();
             jlh::CapturedFrame f;
             // A rotated DDA frame is turned straight into the grab (review of
@@ -2510,7 +2976,12 @@ private:
                 // #102 r3: put in the slot under the gate's lock, and counted
                 // (capture_total) only once it is there (a stale frame is
                 // neither).
-                if (jlh::desktopgate::handOut(closings, [&] { return slot_.putCurrent(work, epoch); })) {
+                // H7b r1 (review of #106, items 2 and 3): in follow mode only
+                // a frame of the input desktop goes, tagged with its visit.
+                if (jlh::desktopgate::handOut(closings, [&](uint64_t visit) {
+                        work.desktopVisit = visit;
+                        return slot_.putCurrent(work, epoch);
+                    })) {
                     {
                         std::lock_guard<std::mutex> l(m_);
                         ++grabs_;
@@ -2777,7 +3248,8 @@ void logNetStats(State& st, uint32_t rateKbps, uint64_t rateSets, uint64_t rateS
     logf("stats.net nack=%s nack_rx=%llu nack_packets_resent=%llu nack_bytes=%llu nack_miss=%llu "
          "nack_over_budget=%llu nack_held=%llu nack_rejected=%llu nack_keyframes=%llu nack_pace_waits=%llu "
          "nack_queue_full=%llu resend_sent=%llu resend_fail=%llu resend_dropped=%llu resend_expired=%llu "
-         "resend_refused=%llu resend_waiting=%zu resend_waiting_bytes=%zu cache_frames=%zu cache_bytes=%zu cache_resets=%llu "
+         "resend_refused=%llu resend_old_visit=%llu resend_waiting=%zu resend_waiting_bytes=%zu cache_frames=%zu "
+         "cache_bytes=%zu cache_resets=%llu "
          "budget_bytes=%zu pace_live=%.0fMbps rate_kbps=%u rate_set=%llu rate_set_errors=%llu "
          "abr_reports_rejected=%llu abr_reports_ignored=%llu %s%s",
          st.netq->enabled() ? "on" : "off", (unsigned long long)n.nackRx, (unsigned long long)n.packetsResent,
@@ -2786,7 +3258,8 @@ void logNetStats(State& st, uint32_t rateKbps, uint64_t rateSets, uint64_t rateS
          (unsigned long long)st.nackKeyframes.load(), (unsigned long long)st.resendPaceWaits.load(),
          (unsigned long long)n.queueFull, (unsigned long long)st.resendSent.load(),
          (unsigned long long)st.resendFail.load(), (unsigned long long)n.pendingDropped,
-         (unsigned long long)n.pendingExpired, (unsigned long long)n.pendingRefused, n.pending, n.pendingBytes,
+         (unsigned long long)n.pendingExpired, (unsigned long long)n.pendingRefused,
+         (unsigned long long)n.pendingOldVisit, n.pending, n.pendingBytes,
          n.cacheFrames, n.cacheBytes, (unsigned long long)n.cacheResets,
          n.budgetBytes, st.pacer->mbps(), unsigned(rateKbps), (unsigned long long)rateSets,
          (unsigned long long)rateSetErrors, (unsigned long long)st.abrReportsRejected.load(),
@@ -2846,8 +3319,46 @@ void videoLoop(State& st) {
     // when its frame went out (capture_to_send_ms_avg).
     uint64_t pictureCaptureUs = 0;
     jlh::CaptureTimeQueue captureTimes;
+    // H7b r1 (review of #106, item 2): the same for the visit of the input
+    // desktop the picture in `nv12` shows (Grab::desktopVisit; 0: none):
+    // once its frame went out, desktopgate::frameSent() may make it the
+    // frame the viewer has to show before input goes to that desktop. A
+    // frame whose sample time the encoder did not hand back proves nothing.
+    uint64_t pictureVisit = 0;
+    jlh::CaptureTimeQueue pictureVisits;
+    // H7b r3 (review of #106 r3, item 2): the visit is asked again where the
+    // picture leaves. A picture of a visit that is over is not encoded; what
+    // the encoder gives back of one is not sent; a frame whose visit ends
+    // part way stops there (sendOnVisit). Each makes the next frame an IDR
+    // of the new visit (needKey), and drops that visit's frames from the
+    // NACK cache and its repairs (dropVisit). Logged a few times, then
+    // every 100th: "stream.dropped_old_visit where=<picture|encoder|
+    // mid_frame> visit=<n> total=<n>".
+    const auto oldVisit = [&](const char* where, uint64_t v) {
+        needKey = true;
+        if (where[0] != 'p') st.netq->dropVisit(streamGen, v, false);
+        const uint64_t k = ++st.oldVisitFrames;
+        if (k <= 3 || k % 100 == 0)
+            logf("stream.dropped_old_visit where=%s visit=%llu total=%llu", where, (unsigned long long)v,
+                 (unsigned long long)k);
+    };
     uint64_t nCaptureTimed = 0, nCaptureKnown = 0;
     double captureToSendMsSum = 0;
+    // H7b: ES_DISPLAY_REQUIRED while a session holds the stream
+    // (--keep-display, on by default), asked and given back on this thread
+    // only (keep_display.hpp). Logged: "display.keep held|released|FAIL".
+    jlh::display::KeepDisplay keepDisplay(o.keepDisplay);
+    const auto keepDisplayDo = [&](jlh::display::Request r, const char* reason) {
+        if (r == jlh::display::Request::none) return;
+        const EXECUTION_STATE before = jlh::display::apply(r);
+        const bool ok = before != 0;
+        keepDisplay.applied(r, ok);
+        if (ok)
+            logf("display.keep %s reason=%s", r == jlh::display::Request::hold ? "held" : "released", reason);
+        else
+            logf("display.keep FAIL request=%s err=%lu (the stream goes on)", jlh::display::requestName(r),
+                 (unsigned long)GetLastError());
+    };
 
     while (st.running) {
         if (o.seconds > 0 && msSinceStart() > int64_t(o.seconds) * 1000) break;
@@ -2855,6 +3366,7 @@ void videoLoop(State& st) {
         // (SessionBroker::current), and goes only to that viewer.
         sv.refresh(*st.broker);
         const bool active = sv.s != nullptr;
+        keepDisplayDo(keepDisplay.update(active), active ? "session" : "no_session");
         if (!active) {
             if (streaming) {
                 logf("stream.idle reason=no_session");
@@ -2983,6 +3495,7 @@ void videoLoop(State& st) {
             jlh::bgraToNv12(f.bgra, f.width, f.height, f.stride, nv12.data(), w, h);
             nv12MsSum += msBetween(c0, Clock::now());
             pictureCaptureUs = f.captureUs;
+            pictureVisit = grab.desktopVisit;
             ++nConverted;
             st.streamW = w;
             st.streamH = h;
@@ -2997,6 +3510,12 @@ void videoLoop(State& st) {
         const bool keyAsked = st.keyframeRequested.load() && now - lastKey >= std::chrono::milliseconds(kKeyframeMinGapMs);
         const bool stale = now - lastSend >= std::chrono::milliseconds(kStaticRefreshMs);
         if (r != 1 && !keyAsked && !stale && !needKey) continue;
+        // H7b r3 (item 2): not a picture of a visit that is over; the next
+        // one handed out is of the new visit.
+        if (!jlh::desktopgate::visitHolds(pictureVisit)) {
+            oldVisit("picture", pictureVisit);
+            continue;
+        }
 
         const int bitrate = st.bitrateMbps.load();
         if (bitrate != ceilingMbps) {
@@ -3034,6 +3553,7 @@ void videoLoop(State& st) {
             jlh::EncoderConfig ec{w, h, o.fps, bitrate, o.fps};
             ec.bitrateKbps = int(videoKbps);
             captureTimes.clear();  // nothing the encoder held comes back from a new one
+            pictureVisits.clear();
             if (!enc.open(ec, err)) {
                 logf("encoder.open FAIL %s", err.c_str());
                 Sleep(1000);
@@ -3056,6 +3576,8 @@ void videoLoop(State& st) {
         // Only a picture new from capture has a capture time: a static
         // refresh or a keyframe of the picture again is not stamped.
         captureTimes.push(sampleTime, r == 1 ? pictureCaptureUs : 0);
+        // A refresh is the same picture, of the same visit.
+        pictureVisits.push(sampleTime, pictureVisit);
         int64_t outTime = -1;
         if (!enc.encode(nv12.data(), sampleTime, forceKey, au, key, err, &outTime)) {
             logf("encoder.error %s; reopening", err.c_str());
@@ -3066,6 +3588,14 @@ void videoLoop(State& st) {
         encMsSum += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         if (au.empty()) continue;
         const uint64_t captureUs = outTime >= 0 ? captureTimes.take(outTime) : 0;
+        const uint64_t visit = outTime >= 0 ? pictureVisits.take(outTime) : 0;
+        // H7b r3 (item 2): the encoder gave back a picture it took on a visit
+        // that is over (or one whose visit is not known, in follow mode):
+        // not sent, and the next frame is an IDR of the new visit.
+        if (!jlh::desktopgate::visitHolds(visit)) {
+            oldVisit("encoder", visit);
+            continue;
+        }
         if (key) { ++nKeys; lastKey = Clock::now(); needKey = false; }
         else if (needKey) continue;  // nothing but a keyframe may start a stream
         // Not to a session that ended while this frame was encoded: the
@@ -3079,11 +3609,18 @@ void videoLoop(State& st) {
         // for it in this session (VIDEO_CONFIG caps 0x10).
         const uint64_t wireCaptureUs = st.captureTimeOptIn.reads(sv.s->generation) ? captureUs : 0;
         const auto s0 = Clock::now();
-        const auto frameSent = sender.send(au, key, *st.broker, *sv.s, sv.addr, wireCaptureUs);
+        // H7b r3 (items 1 and 2): the frame counts as sent for the desktop
+        // gate (frameSent) inside send(), once all of its packets went.
+        const auto frameSent = sender.send(au, key, *st.broker, *sv.s, sv.addr, wireCaptureUs, visit);
         nPackets += frameSent.sent;
         if (frameSent.cut) {
             // H3 r2: the session moved mid-frame; the rest was not sent.
             ++nSessionDrops;
+            continue;
+        }
+        if (frameSent.held) {
+            // H7b r3 (item 2): the visit ended mid-frame; the rest was not sent.
+            oldVisit("mid_frame", visit);
             continue;
         }
         ++nEncoded;
@@ -3134,7 +3671,8 @@ void videoLoop(State& st) {
                  "audio_session_drops=%llu audio_encode_err=%llu audio_device_changes=%llu "
                  "backend=%s pipeline=%s capture_ms_avg=%.1f copy_ms_avg=%.1f nv12_ms_avg=%.1f send_ms_avg=%.1f "
                  "gap_ms_p50=%.1f gap_ms_p90=%.1f gap_ms_max=%.1f capture_dropped=%llu capture_timed=%llu "
-                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu%s",
+                 "capture_to_send_ms_avg=%.1f capture_total=%llu input_keys=%llu input_keys_fail=%llu "
+                 "key_hkl=0x%llx agent_hkl=0x%llx key_layout_differs=%u%s",
                  st.streamW.load(), st.streamH.load(), srcW, srcH, nCaptured / secs, nEncoded / secs,
                  sender.takeBytes() * 8.0 / 1e6 / secs, (unsigned long long)nKeys,
                  (unsigned long long)st.keyframeRequests.load(), nEncoded ? encMsSum / nEncoded : 0.0,
@@ -3169,7 +3707,9 @@ void videoLoop(State& st) {
                  (unsigned long long)capDropped, (unsigned long long)nCaptureTimed,
                  nCaptureKnown ? captureToSendMsSum / double(nCaptureKnown) : 0.0,
                  (unsigned long long)jlh::desktopgate::framesOut(), (unsigned long long)st.input.keysIn(),
-                 (unsigned long long)st.input.keysFailed(), gateRecord.c_str());
+                 (unsigned long long)st.input.keysFailed(), (unsigned long long)st.input.keyLayout(),
+                 (unsigned long long)st.input.agentLayout(), unsigned(st.input.layoutDiffers()),
+                 gateRecord.c_str());
             nEncoded = nKeys = nPackets = nConverted = nCaptureTimed = nCaptureKnown = 0;
             encMsSum = nv12MsSum = sendMsSum = captureToSendMsSum = 0;
             gaps.clear();
@@ -3177,6 +3717,7 @@ void videoLoop(State& st) {
             logFileStats(st);  // H5
         }
     }
+    keepDisplayDo(keepDisplay.stop(), "host_stop");
     if (pipe) pipe->stop();
     enc.close();
 }
@@ -3296,7 +3837,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: JerisLinkHost [--bind <tailnet ip>] [--fps N] [--bitrate Mbps] [--max-size WxH] "
                      "[--capture auto|dda|gdi] [--capture-output N|\\\\.\\DISPLAYn] [--gdi-captureblt on|off] [--log file] [--seconds N] "
-                     "[--snapshot file.bmp] [--no-audio]\n"
+                     "[--snapshot file.bmp] [--no-audio] [--keep-display on|off]\n"
                      "       JerisLinkHost --connection-settings\n"
                      "       JerisLinkHost --probe [--capture ...] [--capture-output ...] [--snapshot file.bmp]\n"
                      "       JerisLinkHost --video-bench N [--capture ...] [--capture-output ...] [--gdi-captureblt on|off] [--fps N] [--bitrate Mbps] "
@@ -3324,10 +3865,20 @@ int main(int argc, char** argv) {
          JERISLINK_VERSION_STRING);
     if (o.agent) {
         logf("agent.identity %s", jlh::service::processIdentity().c_str());
-        // Review of #102 (item 4): only the user's own desktop is captured
-        // and driven (desktop_gate_win.hpp); each switch is logged.
-        jlh::desktopgate::enable([](const std::string& line) { logf("%s", line.c_str()); });
-        logf("agent.desktop_gate on");
+        // Review of #102 (item 4): each switch of the input desktop is
+        // logged (desktop_gate_win.hpp). H7b: in follow mode (the default)
+        // capture and input follow it onto the UAC prompt, the lock screen
+        // and the sign-in screen; SecureDesktop "pause" keeps H7a's gate
+        // (only the user's own desktop, unlocked, is captured and driven).
+        // A settings key that could not be read, or a value nobody knows,
+        // is pause.
+        const jlh::config::Settings early = jlh::config::readSettings(jlh::config::Location{});
+        bool badMode = false;
+        const jlh::service::SecureDesktopMode mode = jlh::service::secureDesktopModeFrom(
+            early.secureDesktop, early.secureDesktopSet, badMode);
+        jlh::desktopgate::enable([](const std::string& line) { logf("%s", line.c_str()); }, mode);
+        logf("agent.desktop_gate on mode=%s%s", jlh::service::secureDesktopModeName(mode),
+             badMode ? " setting=unknown" : "");
     }
     if (o.probe) {
         const int rc = runProbe(o);
@@ -3434,8 +3985,11 @@ int main(int argc, char** argv) {
     // A void (a takeover, a password or whitelist change, a block) retires
     // a voided input owner at once: its keys and buttons go up, its MRM1
     // socket is unbound, and an injection of it already past its check
-    // finishes before the void returns (InputClaims::retire).
+    // finishes before the void returns (InputClaims::retire). Review of
+    // #106 r6 (item 3): so does a clipboard write of a voided viewer that
+    // passed its check, and none starts after (VoidFence).
     broker.onVoid([] {
+        st.clipboardFence.voided();
         bool retired = false;
         const size_t n = st.claims.retire([](uint64_t o) { return st.broker->live(o); },
                                           [](uint16_t v) { return st.input.upKey(v); },
@@ -3540,10 +4094,11 @@ int main(int argc, char** argv) {
     // voids every connection, a blacklisted address loses its own at once.
     static jlh::config::PolicyWatcher watcher(loc, [] { holder.tick(); });
     logf("listening control=tcp:%s:%u mrm1=udp:%s:%u video_to=<session viewer>:%u mode=%s auth=password "
-         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s nack=%s abr=%s",
+         "whitelist=%zu fps=%d bitrate_mbps=%d max=%dx%d audio=%s nack=%s abr=%s keep_display=%s",
          st.bindIp.c_str(), unsigned(kControlPort), st.bindIp.c_str(), unsigned(kMrm1Port), unsigned(kVideoPort),
          plan.mode.c_str(), settings.whitelist.size(), o.fps, o.bitrateMbps, o.maxW, o.maxH,
-         o.audio ? "on_request" : "off", o.nack ? "on" : "off", o.abr ? "on" : "off");
+         o.audio ? "on_request" : "off", o.nack ? "on" : "off", o.abr ? "on" : "off",
+         o.keepDisplay ? "on" : "off");
     std::thread(controlListener, std::ref(st), ctl).detach();
     std::thread(mrm1Listener, std::ref(st), mrm1).detach();
     std::thread(resendLoop, std::ref(st)).detach();  // H6

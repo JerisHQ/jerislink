@@ -15,8 +15,14 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <climits>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <thread>
 
 namespace jlh::fileswin {
@@ -79,9 +85,23 @@ namespace {
 
 constexpr UINT kRunOnOwner = WM_APP + 1;
 
+// One job for the owner thread (Owner::run): posted, and waited for.
+struct OwnerJob {
+    const std::function<void()>* f = nullptr;
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+};
+
 LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kRunOnOwner) {
-        (*reinterpret_cast<const std::function<void()>*>(lp))();
+        auto* job = reinterpret_cast<OwnerJob*>(lp);
+        (*job->f)();
+        // Notified with the lock held: the caller cannot see `done` and
+        // free the job before this is through with it.
+        std::lock_guard<std::mutex> g(job->m);
+        job->done = true;
+        job->cv.notify_one();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -91,7 +111,15 @@ LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // pumps messages for the whole run. Windows sends the owner
 // WM_DESTROYCLIPBOARD and, for delayed formats, WM_RENDERFORMAT; the host
 // renders nothing late (every SetClipboardData has its data), so the
-// default handling is right. Every clipboard call is sent to this thread.
+// default handling is right. Every clipboard call is run on this thread.
+// Review of #106 r6 (item 2): a call is posted to the thread's queue and
+// the caller waits for it there, holding none of the host's locks (the
+// desktop gate's is never held while a call waits its turn). Posted, not
+// sent: a thread that waits on a SendMessage of its own (GetClipboardData
+// sending WM_RENDERFORMAT to a program that renders late, EmptyClipboard
+// sending WM_DESTROYCLIPBOARD) still runs messages sent to it meanwhile,
+// so a sent call could run inside another call's open clipboard. Posted
+// calls run one after the other, from the thread's own loop.
 class Owner {
 public:
     static Owner& get() {
@@ -99,15 +127,20 @@ public:
         return *o;
     }
     HWND hwnd() const { return hwnd_; }
-    // Runs `f` on the owner thread (now, when called there). False when
-    // there is no owner window.
+    // Runs `f` on the owner thread (now, when called there) and returns
+    // once it ran. False when there is no owner window or the call could
+    // not be posted.
     bool run(const std::function<void()>& f) {
         if (!hwnd_) return false;
         if (GetCurrentThreadId() == thread_) {
             f();
             return true;
         }
-        SendMessageW(hwnd_, kRunOnOwner, 0, reinterpret_cast<LPARAM>(&f));
+        OwnerJob job;
+        job.f = &f;
+        if (!PostMessageW(hwnd_, kRunOnOwner, 0, reinterpret_cast<LPARAM>(&job))) return false;
+        std::unique_lock<std::mutex> g(job.m);
+        job.cv.wait(g, [&] { return job.done; });
         return true;
     }
 
@@ -178,45 +211,565 @@ HGLOBAL globalCopy(const void* p, size_t n) {
 
 HWND ownerWindow() { return Owner::get().hwnd(); }
 
+namespace {
+
+// CF_UNICODETEXT as UTF-8, with the clipboard already open (readText's
+// rules).
+std::optional<std::string> textWhileOpen() {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::nullopt;
+    std::wstring text;
+    bool got = false;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            const SIZE_T cap = GlobalSize(h) / sizeof(wchar_t);
+            size_t n = 0;
+            while (n < cap && p[n]) ++n;
+            text.assign(p, n);
+            GlobalUnlock(h);
+            got = true;
+        }
+    }
+    if (!got) return std::nullopt;
+    if (text.empty()) return std::string();
+    std::string utf8 = fsw::narrow(text);
+    if (utf8.empty()) return std::nullopt;   // unpaired surrogate
+    return utf8;
+}
+
+// `text` in code page `cp` (NUL included) as clipboard format `format`,
+// with the clipboard open. False when it could not be converted or set.
+bool putNarrowWhileOpen(UINT format, UINT cp, const std::wstring& text) {
+    if (text.size() >= size_t(INT_MAX)) return false;
+    const int wide = int(text.size() + 1);
+    const int n = WideCharToMultiByte(cp, 0, text.c_str(), wide, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return false;
+    std::string narrow(size_t(n), '\0');
+    if (WideCharToMultiByte(cp, 0, text.c_str(), wide, narrow.data(), n, nullptr, nullptr) != n) return false;
+    HGLOBAL h = globalCopy(narrow.data(), narrow.size());
+    if (!h) return false;
+    if (SetClipboardData(format, h)) return true;
+    GlobalFree(h);
+    return false;
+}
+
+// A locale's default code page (`what`: LOCALE_IDEFAULTANSICODEPAGE or
+// LOCALE_IDEFAULTCODEPAGE); `fallback` when it cannot be read. A locale
+// with no ANSI or OEM code page of its own gives 0 (CP_ACP) or 1
+// (CP_OEMCP), which WideCharToMultiByte takes as they are.
+UINT localeCodePage(LCID locale, LCTYPE what, UINT fallback) {
+    DWORD cp = 0;
+    if (GetLocaleInfoW(locale, what | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&cp),
+                       sizeof(cp) / sizeof(wchar_t)) == 0)
+        return fallback;
+    return UINT(cp);
+}
+
+// Empties the clipboard (it is open) and puts `text` on it: CF_UNICODETEXT,
+// CF_LOCALE (the current input language), and CF_TEXT and CF_OEMTEXT in
+// that locale's ANSI and OEM code pages.
+// Review of #106 r4 (item 3), found on the CI runner: with only
+// CF_UNICODETEXT, CloseClipboard adds CF_LOCALE, CF_TEXT and CF_OEMTEXT
+// itself, and each moves the sequence number once more (three in all),
+// after the write's own number was read; with all four set in the open,
+// the close moves it no more (the runner's numbers are in PR #106). So
+// they are set here, in the write's own open, and the number read before
+// CloseClipboard is the one the clipboard keeps, as for files. Windows'
+// own rule is followed: CF_LOCALE is what the close would set ("Standard
+// Clipboard Formats", CF_LOCALE: the current input language), and the
+// narrow text is converted with that locale's code pages, as Windows
+// converts the Unicode text for CF_TEXT and CF_OEMTEXT ("Clipboard
+// Formats", synthesized formats). A narrow form that cannot be made is
+// left out: the write still holds, the close adds that form and moves the
+// number, and the write's number then never matches, so nothing of it is
+// undone (undoWrite skips).
+bool putTextWhileOpen(const std::wstring& text);
+// Review of #106 r6 (item 2): the second half of putTextWhileOpen, on a
+// clipboard this open has emptied. SetClipboardData with the data in hand
+// sends no message and waits on no program.
+bool setTextWhileOpen(const std::wstring& text) {
+    HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    if (!h || !SetClipboardData(CF_UNICODETEXT, h)) {
+        if (h) GlobalFree(h);
+        return false;
+    }
+    const LANGID language = LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0)));
+    const LCID locale = MAKELCID(language, SORT_DEFAULT);
+    if (HGLOBAL l = globalCopy(&locale, sizeof(locale))) {
+        if (!SetClipboardData(CF_LOCALE, l)) GlobalFree(l);
+    }
+    putNarrowWhileOpen(CF_TEXT, localeCodePage(locale, LOCALE_IDEFAULTANSICODEPAGE, CP_ACP), text);
+    putNarrowWhileOpen(CF_OEMTEXT, localeCodePage(locale, LOCALE_IDEFAULTCODEPAGE, CP_OEMCP), text);
+    return true;
+}
+
+bool putTextWhileOpen(const std::wstring& text) { return EmptyClipboard() && setTextWhileOpen(text); }
+
+// Review of #106 r7 (item 1): everything the clipboard holds, every
+// format, copied with the clipboard open, so that a write that does not
+// stay once EmptyClipboard ran puts it all back in that same open: what
+// the clipboard held before the write, in the order it held it. Data in
+// global memory (text, files, DIBs, registered formats) is copied as
+// bytes; bitmaps, metafiles and palettes as copies of their own. Reading a
+// format a program renders late asks that program to render it
+// (GetClipboardData), with none of the host's locks held.
+// Review of #106 r8 (item 1): the backup is whole or the write does not
+// start. A format with no data of its own to copy (owner display: its
+// owner draws it; the private range: handles only their owner reads; the
+// GDI object range: objects of a kind not known here), data that could
+// not be had or copied, or more than kBackupMaxBytes in all: take() says
+// no, at the first such format, and nothing is emptied. Every handle the
+// put-back needs is made in take(), before EmptyClipboard; put() only
+// hands them to SetClipboardData, and counts each one it refuses
+// (`lost`), never silently.
+// Review of #106 r9: the limit counts every copy, not only global memory:
+// a bitmap (its rows by their width in bytes), an enhanced metafile or a
+// metafile picture's metafile (its bits), a palette (its entries), each
+// told before it is copied and refused when its size cannot be told or
+// would take the backup past kBackupMaxBytes.
+// Review of #106 r11: a bitmap's copy is the same bitmap, not one in the
+// screen's colour format (r10), so what is put back is what the clipboard
+// held: its bits a pixel and its pixels, a monochrome mask still a
+// monochrome mask.
+// Review of #106 r12: only a bitmap that is not a DIB section (device
+// dependent) is copied: CreateBitmap at its own width, height and bits a
+// pixel, from the bits GetBitmapBits reads, its dimension set as its
+// source's. It is counted before it is made (its bits, with room for them
+// three times while it is made: read out, copied in, read back), then
+// read back and compared with its source byte for byte: its BITMAP (type,
+// size, row width, planes, bits a pixel), its dimension and all its bits.
+// A DIB section is refused. GetObjectW tells only its BITMAPINFOHEADER
+// and three colour masks, not the V4 or V5 header it may have been made
+// from (alpha mask, colour space, end points, gamma, intent, profile), and
+// its bits may be another process's, so a copy of one could not be checked
+// whole (r11 made one from a BITMAPINFOHEADER and did not compare its
+// bits). A bitmap that cannot be copied this way (a DIB section, more than
+// one plane) or whose copy differs or is bigger than counted is refused,
+// before EmptyClipboard, like any format the backup cannot copy.
+std::atomic<UINT> gFailRestore{0};  // failRestoreForTest
+std::atomic<size_t> gBackupLimit{kBackupMaxBytes};  // backupLimitForTest
+std::atomic<bool> gBitmapDiffers{false};  // bitmapCopyDiffersForTest
+
+class Saved {
+public:
+    Saved() = default;
+    Saved(const Saved&) = delete;
+    Saved& operator=(const Saved&) = delete;
+    ~Saved() {
+        for (Item& i : items_) drop(i);
+    }
+
+    // The clipboard is open. True when every format was copied; false at
+    // the first that could not be (`uncopied`; 0: the formats could not
+    // be listed).
+    bool take() {
+        size_t bytes = 0;
+        UINT f = 0;
+        for (;;) {
+            SetLastError(ERROR_SUCCESS);
+            f = EnumClipboardFormats(f);
+            if (f == 0) return GetLastError() == ERROR_SUCCESS;  // the end, or a failure
+            Item i;
+            i.format = f;
+            const bool copyable = f != CF_OWNERDISPLAY && !(f >= CF_PRIVATEFIRST && f <= CF_PRIVATELAST) &&
+                                  !(f >= CF_GDIOBJFIRST && f <= CF_GDIOBJLAST);
+            const HANDLE h = copyable ? GetClipboardData(f) : nullptr;
+            if (!h || !copy(i, h, bytes)) {
+                uncopied_ = f;
+                return false;
+            }
+            items_.push_back(i);
+        }
+    }
+
+    // The clipboard is open and emptied: each format back, in its order.
+    // Only SetClipboardData, with handles made in take(): one it refuses
+    // is counted in lost() and freed with the backup.
+    void put() {
+        const UINT fail = gFailRestore.load();
+        for (Item& i : items_) {
+            if (!i.h) continue;
+            if (i.format != fail && SetClipboardData(i.format, i.h)) {
+                i.h = nullptr;  // the clipboard's now
+            } else {
+                ++lost_;
+            }
+        }
+    }
+
+    size_t formats() const { return items_.size(); }
+    UINT uncopied() const { return uncopied_; }
+    size_t lost() const { return lost_; }
+
+private:
+    enum class Kind { bytes, bitmap, enhmeta, metapict, palette };
+    struct Item {
+        UINT format = 0;
+        Kind kind = Kind::bytes;
+        HANDLE h = nullptr;  // ready for SetClipboardData; null once the clipboard has it
+    };
+
+    // Review of #106 r9: whether `n` bytes more keep the backup within its
+    // limit, every kind counted alike. 0: a size not told, so no.
+    static bool fits(size_t n, size_t bytes) {
+        const size_t limit = gBackupLimit.load();
+        return n != 0 && bytes <= limit && n <= limit - bytes;
+    }
+    // `a` times `b`, or SIZE_MAX when that does not fit in a size_t.
+    static size_t times(size_t a, size_t b) { return a != 0 && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
+    // The bytes a bitmap holds: its rows by their width in bytes, by its
+    // planes (0: not told).
+    static size_t bitmapBytes(HANDLE h) {
+        BITMAP bm{};
+        if (GetObjectW(h, int(sizeof(bm)), &bm) != int(sizeof(bm))) return 0;
+        if (bm.bmWidthBytes <= 0 || bm.bmHeight == 0 || bm.bmPlanes == 0) return 0;
+        const size_t rows = bm.bmHeight < 0 ? size_t(0) - size_t(bm.bmHeight) : size_t(bm.bmHeight);
+        return times(times(size_t(bm.bmWidthBytes), rows), bm.bmPlanes);
+    }
+    // Review of #106 r12: whether `h` is a bitmap that is not a DIB
+    // section, of one plane and a size told (`bm`: as GetObjectW tells
+    // it). A DIB section tells a DIBSECTION, or its bits; either: no.
+    static bool deviceBitmap(HBITMAP h, BITMAP& bm) {
+        DIBSECTION ds{};
+        if (GetObjectW(h, int(sizeof(ds)), &ds) != int(sizeof(BITMAP))) return false;
+        bm = ds.dsBm;
+        return bm.bmType == 0 && bm.bmBits == nullptr && bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidthBytes > 0 &&
+               bm.bmPlanes == 1 && bm.bmBitsPixel != 0;
+    }
+    // Review of #106 r12: `src` made again, the same bitmap byte for byte
+    // (null: it cannot be, or would take the backup past its limit). Only a
+    // bitmap that is not a DIB section can be: a DIB section is refused.
+    // `n`: the bytes counted for it, told before it is made (0: not told).
+    static HBITMAP sameBitmap(HBITMAP src, size_t& n, size_t bytes) {
+        n = 0;
+        BITMAP bm{};
+        if (!deviceBitmap(src, bm)) return nullptr;
+        const size_t bits = times(size_t(bm.bmWidthBytes), size_t(bm.bmHeight));
+        // Its bits three times while it is made (read out, copied in, read
+        // back); its copy counted after.
+        n = bits;
+        if (!fits(times(bits, 3), bytes) || bits > size_t(LONG_MAX)) return nullptr;
+        const std::unique_ptr<uint8_t[]> from(new (std::nothrow) uint8_t[bits]);
+        const std::unique_ptr<uint8_t[]> back(new (std::nothrow) uint8_t[bits]);
+        SIZE dim{};
+        if (!from || !back || GetBitmapBits(src, LONG(bits), from.get()) != LONG(bits) ||
+            !GetBitmapDimensionEx(src, &dim))
+            return nullptr;
+        HBITMAP out = CreateBitmap(bm.bmWidth, bm.bmHeight, 1, bm.bmBitsPixel, from.get());
+        if (!out) return nullptr;
+        // Read back whole: its BITMAP, its dimension and every byte of it.
+        BITMAP o{};
+        SIZE outDim{};
+        const bool dimSet = (dim.cx == 0 && dim.cy == 0) || SetBitmapDimensionEx(out, dim.cx, dim.cy, nullptr);
+        const bool same = dimSet && deviceBitmap(out, o) && o.bmType == bm.bmType && o.bmWidth == bm.bmWidth &&
+                          o.bmHeight == bm.bmHeight && o.bmWidthBytes == bm.bmWidthBytes &&
+                          o.bmPlanes == bm.bmPlanes && o.bmBitsPixel == bm.bmBitsPixel &&
+                          GetBitmapDimensionEx(out, &outDim) && outDim.cx == dim.cx && outDim.cy == dim.cy &&
+                          GetBitmapBits(out, LONG(bits), back.get()) == LONG(bits) &&
+                          std::memcmp(from.get(), back.get(), bits) == 0 && !gBitmapDiffers.load();
+        if (!same) {
+            DeleteObject(out);
+            return nullptr;
+        }
+        return out;
+    }
+    // A copy made (`i.h`): its `n` bytes are counted.
+    static bool counted(const Item& i, size_t n, size_t& bytes) {
+        if (!i.h) return false;
+        bytes += n;
+        return true;
+    }
+
+    // `i.h` set only when the copy is whole. Its size is told and checked
+    // against the limit before it is made (review of #106 r9).
+    static bool copy(Item& i, HANDLE h, size_t& bytes) {
+        switch (i.format) {
+        case CF_BITMAP:
+        case CF_DSPBITMAP: {
+            // Review of #106 r11: the same bitmap, counted before it is made.
+            // Review of #106 r12: a DIB section is refused (sameBitmap).
+            i.kind = Kind::bitmap;
+            size_t n = 0;
+            i.h = sameBitmap(static_cast<HBITMAP>(h), n, bytes);
+            if (i.h) {
+                const size_t made = bitmapBytes(i.h);
+                if (made == 0 || made > n) drop(i);  // not what was counted
+            }
+            return counted(i, n, bytes);
+        }
+        case CF_ENHMETAFILE:
+        case CF_DSPENHMETAFILE: {
+            i.kind = Kind::enhmeta;
+            const size_t n = GetEnhMetaFileBits(static_cast<HENHMETAFILE>(h), 0, nullptr);
+            if (!fits(n, bytes)) return false;
+            i.h = CopyEnhMetaFileW(static_cast<HENHMETAFILE>(h), nullptr);
+            return counted(i, n, bytes);
+        }
+        case CF_PALETTE: {
+            i.kind = Kind::palette;
+            WORD entries = 0;
+            if (GetObjectW(h, int(sizeof(entries)), &entries) != int(sizeof(entries)) || entries == 0) return false;
+            const size_t n = sizeof(LOGPALETTE) + entries * sizeof(PALETTEENTRY);
+            if (!fits(n, bytes)) return false;
+            std::vector<uint8_t> lp(n);
+            auto* pal = reinterpret_cast<LOGPALETTE*>(lp.data());
+            pal->palVersion = 0x300;
+            pal->palNumEntries = entries;
+            if (GetPaletteEntries(static_cast<HPALETTE>(h), 0, entries, pal->palPalEntry) != entries) return false;
+            i.h = CreatePalette(pal);
+            return counted(i, n, bytes);
+        }
+        case CF_METAFILEPICT:
+        case CF_DSPMETAFILEPICT: {
+            i.kind = Kind::metapict;
+            if (GlobalSize(h) < sizeof(METAFILEPICT)) return false;
+            const auto* p = static_cast<const METAFILEPICT*>(GlobalLock(h));
+            if (!p) return false;
+            METAFILEPICT mp = *p;
+            GlobalUnlock(h);
+            const UINT bits = GetMetaFileBitsEx(mp.hMF, 0, nullptr);
+            const size_t n = bits == 0 ? 0 : sizeof(mp) + size_t(bits);
+            if (!fits(n, bytes)) return false;
+            mp.hMF = CopyMetaFileW(mp.hMF, nullptr);
+            if (!mp.hMF) return false;
+            i.h = globalCopy(&mp, sizeof(mp));
+            if (!i.h) DeleteMetaFile(mp.hMF);
+            return counted(i, n, bytes);
+        }
+        default: {
+            const SIZE_T n = GlobalSize(h);
+            if (!fits(n, bytes)) return false;
+            const void* p = GlobalLock(h);
+            if (!p) return false;
+            i.h = globalCopy(p, n);
+            GlobalUnlock(h);
+            return counted(i, n, bytes);
+        }
+        }
+    }
+
+    // What an item still holds (not taken by the clipboard).
+    static void drop(Item& i) {
+        if (!i.h) return;
+        switch (i.kind) {
+        case Kind::bytes: GlobalFree(i.h); break;
+        case Kind::metapict: {
+            if (const auto* p = static_cast<const METAFILEPICT*>(GlobalLock(i.h))) {
+                DeleteMetaFile(p->hMF);
+                GlobalUnlock(i.h);
+            }
+            GlobalFree(i.h);
+            break;
+        }
+        case Kind::bitmap:
+        case Kind::palette: DeleteObject(i.h); break;
+        case Kind::enhmeta: DeleteEnhMetaFile(static_cast<HENHMETAFILE>(i.h)); break;
+        }
+        i.h = nullptr;
+    }
+
+    std::vector<Item> items_;
+    UINT uncopied_ = 0;
+    size_t lost_ = 0;
+};
+
+
+}  // namespace
+
 std::optional<std::string> readText() {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::nullopt;
     return onOwner<std::optional<std::string>>(std::nullopt, [] () -> std::optional<std::string> {
         if (!openClipboard()) return std::nullopt;
-        std::wstring text;
-        bool got = false;
-        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-            if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
-                const SIZE_T cap = GlobalSize(h) / sizeof(wchar_t);
-                size_t n = 0;
-                while (n < cap && p[n]) ++n;
-                text.assign(p, n);
-                GlobalUnlock(h);
-                got = true;
-            }
-        }
+        std::optional<std::string> text = textWhileOpen();
         CloseClipboard();
-        if (!got) return std::nullopt;
-        if (text.empty()) return std::string();
-        std::string utf8 = fsw::narrow(text);
-        if (utf8.empty()) return std::nullopt;   // unpaired surrogate
-        return utf8;
+        return text;
     });
 }
 
-bool writeText(const std::string& utf8) {
+bool writeText(const std::string& utf8, DWORD* seqOut) {
     const std::wstring text = fsw::widen(utf8);
     if (text.empty() && !utf8.empty()) return false;
     return onOwner<bool>(false, [&] {
         if (!openClipboard()) return false;
-        bool ok = false;
-        if (EmptyClipboard()) {
-            if (HGLOBAL h = globalCopy(text.c_str(), (text.size() + 1) * sizeof(wchar_t))) {
-                ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
-                if (!ok) GlobalFree(h);
-            }
-        }
+        const bool ok = putTextWhileOpen(text);
+        // Review of #106 r4 (item 3): read before CloseClipboard, so it is
+        // this write's number, never that of a program's write right after.
+        if (ok && seqOut) *seqOut = GetClipboardSequenceNumber();
         CloseClipboard();
         return ok;
+    });
+}
+
+TextWrite replaceText(const std::string& utf8) {
+    TextWrite w;
+    const std::wstring text = fsw::widen(utf8);
+    if (text.empty() && !utf8.empty()) return w;
+    return onOwner<TextWrite>(w, [&] {
+        TextWrite out;
+        if (!openClipboard()) {
+            out.err = GetLastError();
+            return out;
+        }
+        out.before = textWhileOpen();
+        if (out.before == utf8) {
+            out.ok = true;
+        } else {
+            out.ok = out.wrote = putTextWhileOpen(text);
+            if (!out.ok) out.err = GetLastError();
+        }
+        if (out.ok) out.seq = GetClipboardSequenceNumber();
+        CloseClipboard();
+        return out;
+    });
+}
+
+TextBefore readTextBefore() {
+    return onOwner<TextBefore>(TextBefore{}, [] {
+        TextBefore out;
+        if (!openClipboard()) {
+            out.err = GetLastError();
+            return out;
+        }
+        out.text = textWhileOpen();
+        out.seq = GetClipboardSequenceNumber();
+        out.ok = true;
+        CloseClipboard();
+        return out;
+    });
+}
+
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before) {
+    return replaceTextIfUnchanged(utf8, before, Landing{});
+}
+
+namespace {
+
+// The steps every write a Landing can hold back takes, the clipboard open
+// (replaceTextIfUnchanged and writeFiles): the first check, the backup,
+// the check again, EmptyClipboard, then `set` under land() and, when the
+// write did not stay, the backup put back before CloseClipboard.
+struct Steps {
+    bool withheld = false, changed = false, refused = false, emptied = false, ran = false;
+    UINT uncopied = 0;
+    DWORD restored = 0, err = 0;
+    size_t formats = 0, lost = 0;
+};
+
+// `set` returns whether the write is on the clipboard.
+Steps writeWhileOpen(const Landing& landing, const std::function<bool()>& set) {
+    Steps out;
+    if (landing.may && !landing.may()) {
+        out.withheld = true;  // nothing touched
+        return out;
+    }
+    Saved saved;
+    if (landing.land) {
+        // Review of #106 r7 (item 1): what goes back if the write does not
+        // stay: all of it, every format. Review of #106 r8 (item 1): only
+        // a whole backup lets the write start.
+        if (!saved.take()) {
+            out.refused = true;  // nothing touched
+            out.uncopied = saved.uncopied();
+            return out;
+        }
+        out.formats = saved.formats();
+        // Review of #106 r8 (item 2): the backup may have waited on a
+        // program that renders late; a takeover or a lock meanwhile is
+        // seen here, before anything is emptied.
+        if (landing.may && !landing.may()) {
+            out.withheld = true;  // nothing touched
+            return out;
+        }
+    }
+    // Review of #106 r6 (item 2): with none of the checks' locks held: the
+    // old owner gets WM_DESTROYCLIPBOARD here and may take its time.
+    if (!EmptyClipboard()) {
+        out.err = GetLastError();
+        return out;
+    }
+    out.emptied = true;
+    bool ok = false;
+    const auto put = [&] {
+        out.ran = true;
+        ok = set();
+        if (!ok) out.err = GetLastError();
+    };
+    Landed l = Landed::landed;
+    if (landing.land) l = landing.land(put);
+    else put();
+    if (!landing.land || (l == Landed::landed && ok)) return out;
+    // The write does not stay: held back (set() never ran: the clipboard
+    // is still empty), taken back (review of #106 r8, item 3: the desktop
+    // changed once it was set) or failed part-way. What set() put there
+    // leaves, and what the clipboard held goes back, in this same open:
+    // nobody saw the clipboard empty or the write on it.
+    out.withheld = l == Landed::withheld;
+    out.changed = l == Landed::changed;
+    if (out.ran && !EmptyClipboard()) {
+        out.err = GetLastError();  // the write is still there: restored stays 0
+        return out;
+    }
+    saved.put();
+    out.lost = saved.lost();
+    out.restored = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+    return out;
+}
+
+}  // namespace
+
+TextWrite replaceTextIfUnchanged(const std::string& utf8, const TextBefore& before, const Landing& landing) {
+    TextWrite w;
+    const std::wstring text = fsw::widen(utf8);
+    if (text.empty() && !utf8.empty()) return w;
+    return onOwner<TextWrite>(w, [&] {
+        TextWrite out;
+        if (!openClipboard()) {
+            out.err = GetLastError();
+            return out;
+        }
+        if (GetClipboardSequenceNumber() != before.seq) {
+            out.stale = true;
+            CloseClipboard();
+            return out;
+        }
+        out.before = before.text;
+        if (out.before == utf8) {
+            // Already there: nothing is written, the checks still answer.
+            // Changed: nothing of this call's to take back.
+            const auto held = [&] {
+                out.ok = true;
+                out.seq = GetClipboardSequenceNumber();
+            };
+            Landed l = Landed::landed;
+            if (landing.land) l = landing.land(held);
+            else held();
+            out.withheld = l == Landed::withheld;
+            out.changed = l == Landed::changed;
+            if (l != Landed::landed) {
+                out.ok = false;
+                out.seq = 0;
+            }
+            CloseClipboard();
+            return out;
+        }
+        DWORD seq = 0;
+        const Steps st = writeWhileOpen(landing, [&] {
+            if (!setTextWhileOpen(text)) return false;
+            seq = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+            return true;
+        });
+        out.withheld = st.withheld;
+        out.changed = st.changed;
+        out.refused = st.refused;
+        out.uncopied = st.uncopied;
+        out.restored = st.restored;
+        out.formats = st.formats;
+        out.lost = st.lost;
+        out.err = st.err;
+        out.wrote = st.ran && seq != 0;
+        out.ok = out.wrote && st.restored == 0 && !st.changed;
+        out.seq = out.ok || (st.changed && st.restored == 0) ? seq : 0;
+        CloseClipboard();
+        return out;
     });
 }
 
@@ -249,7 +802,13 @@ std::vector<std::wstring> readFiles() {
     });
 }
 
-bool writeFiles(const std::vector<std::wstring>& paths) {
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut) {
+    return writeFiles(paths, seqOut, Landing{});
+}
+
+bool writeFiles(const std::vector<std::wstring>& paths, DWORD* seqOut, const Landing& landing, HeldBack* held) {
+    if (held) *held = HeldBack{};
+    if (seqOut) *seqOut = 0;
     if (paths.empty()) return false;
     size_t chars = 1;   // the closing NUL
     for (const auto& p : paths) chars += p.size() + 1;
@@ -266,22 +825,75 @@ bool writeFiles(const std::vector<std::wstring>& paths) {
     const DWORD effect = DROPEFFECT_COPY;
     return onOwner<bool>(false, [&] {
         if (!openClipboard()) return false;
-        bool ok = false;
-        if (EmptyClipboard()) {
-            if (HGLOBAL h = globalCopy(buf.data(), buf.size())) {
-                ok = SetClipboardData(CF_HDROP, h) != nullptr;
-                if (!ok) GlobalFree(h);
+        DWORD seq = 0;
+        // As replaceTextIfUnchanged (writeWhileOpen): review of #106 r6
+        // (item 2), r7 (item 1) and r8 (items 1 to 3).
+        const Steps st = writeWhileOpen(landing, [&] {
+            // SetClipboardData with the data in hand waits on no program.
+            HGLOBAL h = globalCopy(buf.data(), buf.size());
+            if (!h) return false;
+            if (!SetClipboardData(CF_HDROP, h)) {
+                GlobalFree(h);
+                return false;
             }
-            if (ok && effectFormat) {
+            if (effectFormat) {
                 if (HGLOBAL e = globalCopy(&effect, sizeof(effect))) {
                     if (!SetClipboardData(effectFormat, e)) GlobalFree(e);
                 }
             }
+            seq = GetClipboardSequenceNumber();  // before CloseClipboard (r4, item 3)
+            return true;
+        });
+        const bool wrote = st.ran && seq != 0;
+        const bool ok = wrote && st.restored == 0 && !st.changed;
+        if (held) {
+            held->withheld = st.withheld;
+            held->changed = st.changed;
+            held->wrote = wrote;
+            held->refused = st.refused;
+            held->uncopied = st.uncopied;
+            held->restored = st.restored;
+            held->formats = st.formats;
+            held->lost = st.lost;
         }
+        // Changed and not taken back (EmptyClipboard failed): the files
+        // are still there, under this number.
+        if (seqOut) *seqOut = ok || (st.changed && st.restored == 0) ? seq : 0;
         CloseClipboard();
         return ok;
     });
 }
+
+Undo undoWrite(DWORD seq, const std::optional<std::string>* before, DWORD* seqOut) {
+    if (seqOut) *seqOut = 0;
+    std::wstring text;
+    const bool restore = before && before->has_value();
+    if (restore) {
+        text = fsw::widen(**before);
+        if (text.empty() && !(*before)->empty()) return Undo::failed;
+    }
+    return onOwner<Undo>(Undo::failed, [&] {
+        if (!openClipboard()) return Undo::failed;
+        // Checked and acted on with the clipboard open: nobody can write
+        // between the check and EmptyClipboard.
+        Undo out = Undo::skipped;
+        if (undoMatches(GetClipboardOwner(), Owner::get().hwnd(), GetClipboardSequenceNumber(), seq)) {
+            if (restore) out = putTextWhileOpen(text) ? Undo::done : Undo::failed;
+            else out = EmptyClipboard() ? Undo::done : Undo::failed;
+            // Review of #106 r4 (item 3): the number the undo left, read
+            // before CloseClipboard.
+            if (out == Undo::done && seqOut) *seqOut = GetClipboardSequenceNumber();
+        }
+        CloseClipboard();
+        return out;
+    });
+}
+
+void failRestoreForTest(UINT format) { gFailRestore = format; }
+
+void backupLimitForTest(size_t bytes) { gBackupLimit = bytes ? bytes : kBackupMaxBytes; }
+
+void bitmapCopyDiffersForTest(bool differs) { gBitmapDiffers = differs; }
 
 }  // namespace clip
 
@@ -1032,7 +1644,8 @@ public:
         for (const std::string& t : tops) paths.push_back(at + L"\\" + fsw::widen(t));
         // The clipboard is the session's, written by the owner thread (clip).
         const auto& set = disk_.config().setClipboardFiles;
-        const DWORD seq = set ? set(paths) : (clip::writeFiles(paths) ? clip::sequence() : 0);
+        DWORD own = 0;
+        const DWORD seq = set ? set(paths) : (clip::writeFiles(paths, &own) ? own : 0);
         if (seq == 0) return false;
         disk_.memory().noteOwnWrite(seq);
         return true;
@@ -1421,29 +2034,63 @@ const char* Disk::showFolder(const SentFolder& f, uint32_t transfer) {
     // process's token is not file work. The files stay where they landed.
     DWORD pid = 0;
     if (const char* shell = cfg_.shellCheck ? cfg_.shellCheck(pid) : desktopShellVerdict(pid, ctx_)) return shell;
+    // H7b r2 (review of #106 r2, item 3): the step that hands the folder
+    // to the shell runs inside openUnder, which checks right then (not
+    // before) that it may (host_main.cpp: the user's own desktop,
+    // unlocked, under the desktop gate's lock).
+    const auto under = [&](const std::function<void()>& open, const std::function<void()>& undo) -> const char* {
+        if (cfg_.openUnder) return cfg_.openUnder(open, undo);
+        open();
+        return nullptr;
+    };
     if (cfg_.openFolder) {
-        cfg_.openFolder(f.path);   // still held
+        if (const char* skipped = under([&] { cfg_.openFolder(f.path); }, [] {})) return skipped;  // still held
     } else if (ctx_.startsExplorer()) {
         // The agent (SYSTEM): Explorer started with the user's own
         // restricted token (SessionContext::startExplorer), not the shell
         // COM path. It hands the folder to the user's shell checked above
         // and ends; the folder stays held until then and 3 s more (at most
-        // 13 s), as openInUserShell does.
-        HANDLE process = nullptr;
+        // 13 s), as openInUserShell does. It is made suspended, and only
+        // its resume runs inside openUnder: held back, it is ended before
+        // any of it ran; when the input desktop moved while it was resumed,
+        // it is ended at once.
+        // Review of #106 r3 (item 3): that ending is best effort. Explorer
+        // started this way hands the folder to the user's running shell
+        // (another Explorer process) and may already have done so when it
+        // is ended: a request already handed to an existing Explorer cannot
+        // be taken back, and that window opens.
+        HANDLE process = nullptr, thread = nullptr;
         DWORD err = 0;
-        if (const char* failed = ctx_.startExplorer(f.path, process, err)) {
+        if (const char* failed = ctx_.startExplorer(f.path, process, thread, err)) {
             log(fmt("file.open_folder=failed transfer=%u step=%s err=%lu", transfer, failed, (unsigned long)err));
             return "open_failed";
         }
+        fsw::Handle p(process), t(thread);
+        DWORD resumed = 0;
+        const char* skipped = under([&] { resumed = ResumeThread(t.get()); },
+                                    [&] { TerminateProcess(p.get(), ERROR_CANCELLED); });
+        if (skipped) {
+            TerminateProcess(p.get(), ERROR_CANCELLED);  // held back: never ran
+            return skipped;
+        }
+        if (resumed == DWORD(-1)) {
+            err = GetLastError();
+            TerminateProcess(p.get(), ERROR_CANCELLED);
+            log(fmt("file.open_folder=failed transfer=%u step=resume err=%lu", transfer, (unsigned long)err));
+            return "open_failed";
+        }
         log(fmt("file.open_folder=started transfer=%u how=explorer pid=%lu", transfer,
-                (unsigned long)GetProcessId(process)));
-        std::thread([p = fsw::Handle(process), h = std::move(held)]() mutable {
+                (unsigned long)GetProcessId(p.get())));
+        std::thread([p = std::move(p), h = std::move(held)]() mutable {
             WaitForSingleObject(p.get(), 10000);
             Sleep(3000);
             h.reset();
         }).detach();
     } else {
-        openInUserShell(f.path, std::move(held), pid, log_, transfer);
+        // The user's own Explorer asked over COM on a thread of its own
+        // (not the agent's way, so never with the desktop gate on).
+        if (const char* skipped = under([&] { openInUserShell(f.path, std::move(held), pid, log_, transfer); }, [] {}))
+            return skipped;
     }
     return "ok";
 }

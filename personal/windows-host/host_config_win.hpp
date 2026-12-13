@@ -371,6 +371,11 @@ struct Settings {
     bool passwordSet = false;
     std::string theme = "green";
     std::string logPath;
+    // H7b: SecureDesktop ("follow" or "pause"; host_service.hpp,
+    // secureDesktopModeFrom, reads it). Set when the value is there, or
+    // when the key or the value could not be read (which means pause).
+    std::string secureDesktop;
+    bool secureDesktopSet = false;
     std::string whitelistProblem;  // AllowedIPs did not read, or holds a non-tailnet address
     std::string problem;           // the first other value that did not read
 };
@@ -382,6 +387,7 @@ inline Settings readSettings(const Location& loc) {
     if (r == ERROR_FILE_NOT_FOUND) return s;
     if (r != ERROR_SUCCESS) {
         s.problem = s.whitelistProblem = "settings_open_error_" + std::to_string(r);
+        s.secureDesktopSet = true;  // could not be read: pause (H7b)
         return s;
     }
     s.exists = true;
@@ -400,6 +406,17 @@ inline Settings readSettings(const Location& loc) {
     str(L"BindIP", s.bindIp);
     str(L"Theme", s.theme);
     str(L"LogPath", s.logPath);
+    {
+        Raw raw;
+        const LONG q = queryValue(k.get(), L"SecureDesktop", raw);
+        if (q != ERROR_FILE_NOT_FOUND) {
+            // Unreadable counts as set to a value nobody knows: pause.
+            s.secureDesktopSet = true;
+            const auto v = q == ERROR_SUCCESS ? asString(raw) : std::nullopt;
+            if (v) s.secureDesktop = *v;
+            else if (s.problem.empty()) s.problem = "SecureDesktop_unreadable";
+        }
+    }
     {
         Raw raw;
         const LONG q = queryValue(k.get(), L"AllowedIPs", raw);

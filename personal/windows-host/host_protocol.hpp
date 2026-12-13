@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -327,6 +328,15 @@ constexpr uint8_t kAckExtHostInfo = 0x01;  // ACK payload [10]: one MRC1 0x06 HO
 // and HOST_INFO are unchanged (the flag on each packet is the answer). The
 // macOS host ignores the bit and never stamps.
 constexpr uint8_t kViewerCapCaptureTime = 0x10;
+// H7b (review of #106 r1, item 2): caps 0x20 says "this viewer sends MRC1
+// 0x28 FRAME_SHOWN" (kMsgFrameShown) for each frame it has put on screen,
+// on its control connection, when this host's HOST_INFO has
+// kHostCapFrameShown. Only on an accepted VIDEO_CONFIG; follow mode then
+// lets input onto a desktop the viewer has just switched to only once the
+// viewer has shown a frame of that desktop (service::LockGate). Without
+// it, input goes in only while the gate is open, as in H7a. The macOS host
+// ignores the bit.
+constexpr uint8_t kViewerCapFrameShown = 0x20;
 // H4: ACK flag 0x80, as the macOS host sets it: this host sends MRA1 audio
 // when the viewer asks with MRM1 0x45. Only on an accepted VIDEO_CONFIG,
 // and not with --no-audio.
@@ -344,6 +354,7 @@ struct VideoConfigDecision {
     bool accepted = false;
     bool hostInfo = false;     // the viewer asked for HOST_INFO (caps 0x08)
     bool captureTime = false;  // accepted, and the viewer reads MR02 capture times (caps 0x10)
+    bool frameShown = false;   // accepted, and the viewer sends FRAME_SHOWN (caps 0x20)
     int bitrateMbps = 25;
     bool bitrateChanged = false;
 };
@@ -378,6 +389,7 @@ inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int cur
     ack(0, flags, selected, sized ? width : 0, sized ? height : 0);
     d.accepted = true;
     d.captureTime = (caps & kViewerCapCaptureTime) != 0;
+    d.frameShown = (caps & kViewerCapFrameShown) != 0;
     d.bitrateMbps = selected;
     return d;
 }
@@ -411,6 +423,7 @@ constexpr uint32_t kHostCapCursorShape = 0x04;  // MRM1 0x31 cursor state is sen
 constexpr uint32_t kHostCapTaskManager = 0x08;  // MRC1 0x60 opens Task Manager (Ctrl+Shift+Esc)
 // 0x10 is kept for the secure desktop (UAC, lock screen; design D1, not in H2).
 constexpr uint32_t kHostCapPointerSync = 0x20;  // MRC1 0x27 POINTER_SYNC is taken (decodeInput)
+constexpr uint32_t kHostCapFrameShown = 0x40;   // MRC1 0x28 FRAME_SHOWN is read (kViewerCapFrameShown)
 constexpr size_t kHostInfoMaxVersion = 64;
 
 inline std::vector<uint8_t> hostInfoPayload(uint8_t platform, uint32_t caps, uint8_t monitors,
@@ -446,6 +459,24 @@ constexpr uint8_t kMsgForceQuitOpen = 0x60;
 // position only, no seq mark.
 constexpr uint8_t kMsgPointerSync = 0x27;
 constexpr uint16_t kPointerSyncBytes = 10;
+// H7b (review of #106 r1, item 2), viewer -> host, only from a viewer this
+// host's HOST_INFO told (kHostCapFrameShown): [frame id BE64], the MR02
+// frame id of the newest frame the viewer has put on screen. Sent on the
+// control connection, the same one as keys and clicks, so TCP keeps it in
+// order with them: input the viewer sent before it saw a frame of a new
+// desktop reaches the host before this, and is refused. Not input: it
+// takes no ownership and counts as no input.
+constexpr uint8_t kMsgFrameShown = 0x28;
+constexpr uint16_t kFrameShownBytes = 8;
+// The frame id in a FRAME_SHOWN payload; nullopt for any other length or
+// frame id 0 (MR02 frame ids start at 1).
+inline std::optional<uint64_t> frameShownId(const uint8_t* p, size_t n) {
+    if (n != kFrameShownBytes) return std::nullopt;
+    uint64_t fid = 0;
+    for (size_t i = 0; i < kFrameShownBytes; ++i) fid = (fid << 8) | p[i];
+    if (fid == 0) return std::nullopt;
+    return fid;
+}
 
 // One input frame, decoded. Integers on the wire are big-endian.
 struct InputEvent {
@@ -544,7 +575,7 @@ constexpr uint16_t Left = 0x25, Up = 0x26, Right = 0x27, Down = 0x28, Insert = 0
 constexpr uint16_t LWin = 0x5B, RWin = 0x5C, Numpad0 = 0x60, Numpad9 = 0x69;
 constexpr uint16_t Multiply = 0x6A, Add = 0x6B, Subtract = 0x6D, Decimal = 0x6E, Divide = 0x6F;
 constexpr uint16_t F1 = 0x70, F12 = 0x7B;
-constexpr uint16_t LShift = 0xA0, LControl = 0xA2, RControl = 0xA3, LMenu = 0xA4, RMenu = 0xA5;
+constexpr uint16_t LShift = 0xA0, RShift = 0xA1, LControl = 0xA2, RControl = 0xA3, LMenu = 0xA4, RMenu = 0xA5;
 constexpr uint16_t Oem1 = 0xBA, OemPlus = 0xBB, OemComma = 0xBC, OemMinus = 0xBD, OemPeriod = 0xBE;
 constexpr uint16_t Oem2 = 0xBF, Oem3 = 0xC0, Oem4 = 0xDB, Oem5 = 0xDC, Oem6 = 0xDD, Oem7 = 0xDE;
 }  // namespace vk
@@ -586,6 +617,158 @@ inline bool isExtendedVk(uint16_t v) {
         return false;
     }
 }
+
+// KEYEVENTF_* (no <windows.h>; input_win.cpp static_asserts them).
+namespace keyflag {
+constexpr uint32_t Extended = 0x0001, KeyUp = 0x0002, Unicode = 0x0004, ScanCode = 0x0008;
+}
+
+// One KEYBDINPUT for key `v`. The VK always goes in wVk, and the scan code
+// (`scan`, from the keyboard layout of the window that gets the key; 0 when
+// that layout has none) goes in wScan with it, never instead of it: no
+// KEYEVENTF_SCANCODE. With KEYEVENTF_SCANCODE alone Windows works the VK out
+// again from the scan code, so the key that lands would be up to the layout
+// the receiving desktop has at that moment; with the VK in wVk nothing has
+// to be worked out again. On the secure desktop some keys go as characters
+// instead (TypedKeys, below).
+struct KeyInject {
+    uint16_t vk = 0;
+    uint16_t scan = 0;
+    uint32_t flags = 0;
+};
+
+inline KeyInject keyInject(uint16_t v, bool down, uint16_t scan) {
+    KeyInject k;
+    k.vk = v;
+    k.scan = scan;
+    if (isExtendedVk(v)) k.flags |= keyflag::Extended;
+    if (!down) k.flags |= keyflag::KeyUp;
+    return k;
+}
+
+// One KEYBDINPUT that types character `ch` (KEYEVENTF_UNICODE, VK_PACKET):
+// no VK, the character in wScan. The window gets that character whatever
+// keyboard layout or input method its desktop has.
+inline KeyInject charInject(uint16_t ch, bool down) {
+    KeyInject k;
+    k.scan = ch;
+    k.flags = keyflag::Unicode;
+    if (!down) k.flags |= keyflag::KeyUp;
+    return k;
+}
+
+// The character a US layout types for key `v`, with Shift down or not; 0
+// for a key that types none here, which then goes as a key. The viewer
+// sends keys by their place on a US-shaped keyboard (semanticToVk), so this
+// is the character its user meant on a US keyboard. Only the keys whose
+// character does not depend on Caps Lock or Num Lock: the digit row, the
+// punctuation keys, the numpad's operators, and the numpad's digits and
+// decimal point without Shift (Shift turns those into navigation keys on a
+// keyboard). Letters, Space and every key that is not a character are not
+// here.
+inline uint16_t usLayoutChar(uint16_t v, bool shift) {
+    static const char kShiftedDigits[] = ")!@#$%^&*(";
+    if (v >= '0' && v <= '9') return uint16_t(shift ? kShiftedDigits[v - '0'] : char(v));
+    if (v >= vk::Numpad0 && v <= vk::Numpad9) return shift ? uint16_t(0) : uint16_t('0' + (v - vk::Numpad0));
+    struct Key {
+        uint16_t v;
+        char plain, shifted;  // 0: that one goes as a key
+    };
+    static const Key kKeys[] = {
+        {vk::Oem1, ';', ':'},      {vk::OemPlus, '=', '+'},  {vk::OemComma, ',', '<'}, {vk::OemMinus, '-', '_'},
+        {vk::OemPeriod, '.', '>'}, {vk::Oem2, '/', '?'},     {vk::Oem3, '`', '~'},     {vk::Oem4, '[', '{'},
+        {vk::Oem5, '\\', '|'},     {vk::Oem6, ']', '}'},     {vk::Oem7, '\'', '"'},    {vk::Multiply, '*', '*'},
+        {vk::Add, '+', '+'},       {vk::Subtract, '-', '-'}, {vk::Divide, '/', '/'},   {vk::Decimal, '.', 0},
+    };
+    for (const Key& k : kKeys)
+        if (k.v == v) return uint16_t(uint8_t(shift ? k.shifted : k.plain));
+    return 0;
+}
+
+// The modifier keys this host holds down, one bit each (TypedKeys::mods).
+namespace keymod {
+constexpr uint8_t Shift = 0x03, Control = 0x0C, Alt = 0x30, Win = 0xC0;
+inline uint8_t bit(uint16_t v) {
+    switch (v) {
+    case vk::LShift: return 0x01;
+    case vk::RShift: return 0x02;
+    case vk::LControl: return 0x04;
+    case vk::RControl: return 0x08;
+    case vk::LMenu: return 0x10;
+    case vk::RMenu: return 0x20;
+    case vk::LWin: return 0x40;
+    case vk::RWin: return 0x80;
+    default: return 0;
+    }
+}
+}  // namespace keymod
+
+// The character to send for a key down on the secure desktop, with modifier
+// keys `mods` (keymod) down; 0: send the key. With Control, Alt or Win down
+// the key is a shortcut (or AltGr), and goes as a key.
+inline uint16_t secureChar(uint16_t v, uint8_t mods) {
+    if (mods & uint8_t(keymod::Control | keymod::Alt | keymod::Win)) return 0;
+    return usLayoutChar(v, (mods & keymod::Shift) != 0);
+}
+
+// PR #106: the secure desktop (the sign-in, lock and UAC screens, Windows'
+// "Winlogon" desktop) has the machine's keyboard layout and input method
+// (the .DEFAULT user's), not the signed-in user's. A hand test with a
+// Chinese (Traditional) one there typed '-' for Shift+'=' sent as a key, VK
+// and scan code both right, while the same keys typed '+' on the user's
+// desktop. So there the keys usLayoutChar knows go as the character the
+// viewer's user meant (secureChar, charInject), which no layout or input
+// method on that desktop turns into another one; all the other keys go as
+// keys (keyInject). Letters stay keys: their case depends on Caps Lock,
+// which this host cannot read on that desktop (its thread gets no keyboard
+// input there), and the layouts that type Latin letters have them on the
+// same VKs.
+//
+// A key keeps the way its first down went until its up: a key held down
+// as a key (a VK) goes as that key on every repeated down and on its up,
+// and a key held down as a character repeats that same character and has
+// it for its up, even when the desktop or the modifier keys changed in
+// between (a key pressed on the user's desktop and still held when the
+// secure desktop came up, Control let go while a digit is held). So every
+// VK down has a VK up and every character down a character up. Only what
+// Windows took counts (sent()); a key or up Windows refused leaves things
+// as they were, for the retry.
+class TypedKeys {
+public:
+    // The KEYBDINPUT for key `v`; `secure`: the thread sends to the secure
+    // desktop now; `scan`: the scan code for keyInject.
+    KeyInject plan(uint16_t v, bool down, bool secure, uint16_t scan) const {
+        if (v < chars_.size()) {
+            const uint16_t held = chars_[v].load();
+            if (held) return charInject(held, down);
+            if (down && secure && !keys_[v].load()) {
+                const uint16_t ch = secureChar(v, mods_.load());
+                if (ch) return charInject(ch, true);
+            }
+        }
+        return keyInject(v, down, scan);
+    }
+    // Windows took `k`, planned for key `v`.
+    void sent(uint16_t v, bool down, const KeyInject& k) {
+        if (v >= chars_.size()) return;
+        if (k.flags & keyflag::Unicode) {
+            chars_[v].store(down ? k.scan : uint16_t(0));
+            keys_[v].store(false);
+            return;
+        }
+        chars_[v].store(0);
+        keys_[v].store(down);
+        const uint8_t b = keymod::bit(v);
+        if (down) mods_.fetch_or(b);
+        else mods_.fetch_and(uint8_t(~b));
+    }
+    uint8_t mods() const { return mods_.load(); }
+
+private:
+    std::array<std::atomic<uint16_t>, 256> chars_{};  // held as this character
+    std::array<std::atomic<bool>, 256> keys_{};       // held as a key (VK)
+    std::atomic<uint8_t> mods_{0};
+};
 
 // Keys and buttons this host has pressed and not released, and which
 // control connections hold them, so a viewer that goes away (connection

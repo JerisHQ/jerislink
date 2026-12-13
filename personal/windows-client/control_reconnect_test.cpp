@@ -50,7 +50,9 @@
 // connection answers after 150 ms, before the transition probe would go.
 #include "control_channel.hpp"
 #include "read_only_session.hpp"
+#include "video_datagram.hpp"
 #include "udp_plan.hpp"
+#include "wait_status.hpp"
 #include "../windows-host/host_protocol.hpp"
 
 #include <atomic>
@@ -2136,7 +2138,8 @@ void prcR4ReadOnlyTests() {
 // H2: caps 0x08, this viewer reads a HOST_INFO behind the ACK (a Mac ignores it).
 // 2026-11-30: caps 0x10, it reads MR02 capture times (A/V sync; a host that
 // does not know the bit ignores it).
-const Bytes kRenegotiateRequest{1, 1, 0x01 | 0x04 | 0x08 | 0x10, 0, 0, 25};  // h264, h264 decoder, audio wanted, 25 Mbps
+// H7b: caps 0x20, it sends FRAME_SHOWN to a host that asks for it.
+const Bytes kRenegotiateRequest{1, 1, 0x01 | 0x04 | 0x08 | 0x10 | 0x20, 0, 0, 25};  // h264, h264 decoder, audio wanted, 25 Mbps
 
 void prcR5RenegotiateTest() {
     Secret sec;
@@ -2792,8 +2795,9 @@ void h2OldViewerReconnectTest() {
         control.setIoTimeoutMs(100);
         control.setBackgroundReconnect(true);
         Bytes old = ControlChannel::videoConfigPayload("h264", true, false, 25, true);
-        // 0.4.x knows neither caps 0x08 nor 0x10 (MR02 capture times).
-        old[2] = uint8_t(old[2] & ~(jl::hostinfo::kViewerCapHostInfo | jl::hostinfo::kViewerCapCaptureTime));
+        // 0.4.x knows none of caps 0x08, 0x10 (MR02 capture times) and 0x20 (FRAME_SHOWN).
+        old[2] = uint8_t(old[2] & ~(jl::hostinfo::kViewerCapHostInfo | jl::hostinfo::kViewerCapCaptureTime |
+                                     jl::hostinfo::kViewerCapFrameShown));
         control.setRenegotiatePayloadForTest(old);
         constexpr int kSessions = 3;
         std::atomic<int> accepted{0};
@@ -3445,9 +3449,395 @@ void h2R10StartupPingTest() {
     }
 }
 
+// H7b (review of #106 r1, item 2): to a Windows host whose HOST_INFO has
+// cap 0x40 the channel sends MRC1 0x28 FRAME_SHOWN [frame id BE64] from the
+// UI thread (frameShownTick), on the connection keys go on: only for a
+// frame id other than the one last told (an older one: the host started
+// again, review of cf10212), at most every kFrameShownGapMs, never counted
+// as input.
+// To a host without the cap, none.
+void h7bFrameShownTest() {
+    for (const bool reads : {true, false}) {
+        const std::string name = reads ? "h7b frame shown, host reads it" : "h7b frame shown, host without the cap";
+        const Secret sec = h2Secret();
+        Listener l;
+        std::atomic<int> terminals{0};
+        std::atomic<int> lastOutcome{-1};
+        auto client = makeClient(terminals, lastOutcome);
+        setCurrent(client);
+        ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+        control.setIoTimeoutMs(1000);
+        const Bytes info = jlh::hostInfoPayload(jlh::kPlatformWindows, reads ? 0x6F : 0x2F, 1, "0.4.1-h7b");
+        const Bytes live{'L', 'I', 'V', 'E'};
+        std::vector<std::pair<uint8_t, Bytes>> got;
+        bool auth0 = false, asked = false;
+        std::thread host([&] {
+            SOCKET s = l.accept(8000);
+            if (s == INVALID_SOCKET) return;
+            auth0 = hostAuth(s, sec, Answer::Ok, 50);
+            const auto ping = readFrames(s, 1, 3000);  // the start-up ping
+            if (ping.size() == 1 && ping[0].first == 0x01)
+                sendAllBytes(s, frame(0x02, ping[0].second.data(), ping[0].second.size()));
+            const auto req = readFrames(s, 1, 3000);
+            if (req.size() == 1 && req[0].first == 0x40) {
+                asked = (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+                const auto d = jlh::decideVideoConfig(req[0].second.data(), req[0].second.size(), 25, 1024, 768);
+                sendAllBytes(s, jlh::videoConfigReply(d, info));
+            }
+            got = readFrames(s, reads ? 6 : 2, 3000);
+            Sleep(200);
+            closesocket(s);
+        });
+        const bool pinged = control.ping();
+        const auto vc = control.negotiateVideo("h264", true, false, 25, false);
+        control.setBackgroundReconnect(true);  // one liveness ping as it adopts the connection
+        const uint64_t events0 = control.sentEvents();
+        const auto t = std::chrono::steady_clock::now();
+        const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
+        // #106 r13 item 1, r15: frames checked against the UDP session this
+        // connection's AUTH published.
+        const uint64_t g = jl::udptag::generation();
+        const bool sent[] = {
+            control.frameShownTick(ms(0), 5, g),    // the first
+            control.frameShownTick(ms(10), 6, g),   // too soon
+            control.frameShownTick(ms(60), 6, g),
+            control.frameShownTick(ms(120), 6, g),  // the same
+            control.frameShownTick(ms(180), 0, g),  // none on screen
+            control.frameShownTick(ms(240), 9, g),
+            control.frameShownTick(ms(300), 2, g),  // older: the host started again
+        };
+        const uint64_t events1 = control.sentEvents();
+        const bool down = control.sendKey(true, 0x0041);
+        host.join();
+        const auto rs = control.reconnectStats();
+        const bool started = auth0 && pinged && vc.acked && vc.hostInfo && asked;
+        if (reads) {
+            expect(started && control.frameShown() && sent[0] && !sent[1] && sent[2] && !sent[3] && !sent[4] &&
+                       sent[5] && sent[6] && rs.framesShown == 4,
+                   name + ": frames 5, 6, 9 and then 2 (older: the host started again) told, nothing too soon, "
+                          "the same or none (" +
+                       std::to_string(rs.framesShown) + " sent)");
+            expect(down && got.size() == 6 && isFrame(got[0], 0x01, live) &&
+                       isFrame(got[1], 0x28, jl::hostinfo::frameShownPayload(5)) &&
+                       isFrame(got[2], 0x28, Bytes{0, 0, 0, 0, 0, 0, 0, 6}) &&
+                       isFrame(got[3], 0x28, jl::hostinfo::frameShownPayload(9)) &&
+                       isFrame(got[4], 0x28, jl::hostinfo::frameShownPayload(2)) &&
+                       isFrame(got[5], 0x10, Bytes{1, 0, 0x41}),
+                   name + ": on the control connection, in order with the key (" + std::to_string(got.size()) +
+                       " frames)");
+        } else {
+            expect(started && !control.frameShown() && !sent[0] && !sent[2] && !sent[5] && !sent[6] &&
+                       rs.framesShown == 0,
+                   name + ": none sent");
+            expect(down && got.size() == 2 && isFrame(got[0], 0x01, live) && isFrame(got[1], 0x10, Bytes{1, 0, 0x41}),
+                   name + ": the key alone (" + std::to_string(got.size()) + " frames)");
+        }
+        expect(events1 == events0, name + ": not counted as input");
+        expect(g > 1 && jl::udptag::current()->mode == jl::udptag::Mode::Keyed,
+               name + ": the adopted connection is bound to the keyed session its AUTH published (" +
+                   std::to_string(g) + ")");
+        control.stop();
+        setCurrent(nullptr);
+        clearKnownModesForTest();
+    }
+}
+
+// Review of #106 r13 (item 1): the host process starts again and numbers
+// its frames from 1 again. The old process's frame 5 was told and is still
+// on screen when the channel connects again; the new process's frame 5 has
+// the same id but is not on screen yet. Ticks with the old frame (its
+// generation: the UDP session the first connection's AUTH published, r15)
+// send nothing on the new connection; the new frame 5 (the session the new
+// connection's AUTH published) is told there, once. Before r13 the old
+// frame 5 was told on the new connection at once, and the new host took it
+// as proof of its own frame 5.
+void h7bFrameShownGenerationTest() {
+    const std::string name = "h7b r13 frame shown generation";
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+    control.setIoTimeoutMs(100);
+    control.setBackgroundReconnect(true);
+    // As the viewer for a host that reads FRAME_SHOWN (cf10212): VIDEO_CONFIG
+    // on every new connection.
+    control.setRenegotiateOnReconnect("h264", true, false, 25, false);
+    const Bytes info = jlh::hostInfoPayload(jlh::kPlatformWindows, 0x6F, 1, "0.4.1-h7b");
+    const auto reply = [&](const Bytes& req) {
+        return jlh::videoConfigReply(jlh::decideVideoConfig(req.data(), req.size(), 25, 1024, 768), info);
+    };
+    std::atomic<int> step{0};
+    std::vector<std::pair<uint8_t, Bytes>> c1, c2, c2after;
+    bool auth0 = false, auth1 = false, asked1 = false, asked2 = false;
+    std::thread host([&] {
+        SOCKET s = l.accept(8000);
+        if (s == INVALID_SOCKET) { step = 9; return; }
+        auth0 = hostAuth(s, sec, Answer::Ok, 50);
+        auto req = readFrames(s, 1, 3000);
+        asked1 = req.size() == 1 && req[0].first == 0x40 &&
+                 (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+        if (!asked1) { closesocket(s); step = 9; return; }
+        sendAllBytes(s, reply(req[0].second));
+        c1 = readInput(s, 2, 5000);  // the key, the old process's frame 5
+        closesocket(s);              // the host process goes away
+        step = 1;
+        s = l.accept(8000);
+        if (s == INVALID_SOCKET) { step = 9; return; }
+        auth1 = hostAuth(s, sec, Answer::Ok, 50);
+        req = readFrames(s, 1, 3000);
+        asked2 = req.size() == 1 && req[0].first == 0x40 &&
+                 (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+        if (asked2) sendAllBytes(s, reply(req[0].second));
+        c2 = readInput(s, 2, 5000);  // the key, the new process's frame 5
+        step = 2;
+        c2after = readInput(s, 1, 700);
+        closesocket(s);
+        step = 3;
+    });
+    UiClock ui;
+    auto waitLive = [&] {
+        return waitFor([&] {
+            ui.call([&] { control.pollHostNotice(); control.takeRenegotiated(); return true; });
+            const auto rs = control.reconnectStats();
+            return rs.live && !rs.connecting;
+        }, 8000);
+    };
+    const auto t = std::chrono::steady_clock::now();
+    const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
+    bool down = false, up = false, s1 = false, s2 = false, s3 = false, s4 = false, s5 = false, s6 = false;
+    // No connection yet: the key is queued (sendKey false: not sent at
+    // once) and asks for one.
+    ui.call([&] { return down = control.sendKey(true, 0x0041); });
+    const bool live1 = waitLive();
+    const uint64_t g1 = jl::udptag::generation();  // r15: its AUTH's session
+    ui.call([&] { return s1 = control.frameShownTick(ms(0), 5, g1); });  // the old process's frame 5
+    waitFor([&] { return step >= 1; }, 8000);
+    Sleep(150);  // the close has arrived
+    ui.call([&] { control.pollHostNotice(); return true; });
+    ui.call([&] { return up = control.sendKey(false, 0x0041); });  // queued: asks for a connection
+    const bool live2 = waitLive();
+    const uint64_t g2 = jl::udptag::generation();
+    // The old frame 5 still on screen: the same id as the new process's
+    // frame 5, never told on the new connection.
+    ui.call([&] { return s2 = control.frameShownTick(ms(100), 5, g1); });
+    ui.call([&] { return s3 = control.frameShownTick(ms(200), 5, g1); });
+    // The new process's frame 5 on screen: told, once.
+    ui.call([&] { return s4 = control.frameShownTick(ms(300), 5, g2); });
+    ui.call([&] { return s5 = control.frameShownTick(ms(400), 5, g2); });
+    waitFor([&] { return step >= 2; }, 8000);
+    // A frame of the old connection, whatever its id: never.
+    ui.call([&] { return s6 = control.frameShownTick(ms(500), 6, g1); });
+    host.join();
+    const auto rs = control.reconnectStats();
+    expect(auth0 && asked1 && live1 && !down && s1 && c1.size() == 2 && isFrame(c1[0], 0x10, Bytes{1, 0, 0x41}) &&
+               isFrame(c1[1], 0x28, jl::hostinfo::frameShownPayload(5)),
+           name + ": the old process's frame 5 told on the first connection (" + std::to_string(c1.size()) +
+               " frames; auth " + std::to_string(auth0) + ", asked " + std::to_string(asked1) + ", live " +
+               std::to_string(live1) + ", key sent at once " + std::to_string(down) + ", told " +
+               std::to_string(s1) + ")");
+    expect(auth1 && asked2 && live2 && !up && g2 > g1,
+           name + ": connected again, a new UDP session " + std::to_string(g1) + " -> " + std::to_string(g2) + " (auth " +
+               std::to_string(auth1) + ", asked " + std::to_string(asked2) + ", live " + std::to_string(live2) +
+               ", key sent at once " + std::to_string(up) + ")");
+    expect(!s2 && !s3, name + ": the old frame 5 (the same id) not told on the new connection");
+    expect(s4 && !s5 && c2.size() == 2 && isFrame(c2[0], 0x10, Bytes{0, 0, 0x41}) &&
+               isFrame(c2[1], 0x28, jl::hostinfo::frameShownPayload(5)),
+           name + ": the new frame 5 told once it is on screen, after the key (" + std::to_string(c2.size()) +
+               " frames)");
+    expect(!s6 && c2after.empty() && rs.framesShown == 2,
+           name + ": nothing else (" + std::to_string(rs.framesShown) + " sent)");
+    expect(ui.maxMs < kUiBudgetMs, name + ": the UI thread never waits (max " + std::to_string(int(ui.maxMs)) + " ms)");
+    control.stop();
+    setCurrent(nullptr);
+    clearKnownModesForTest();
+}
+
+// Review of #106 r15: a video datagram of the old host process is checked
+// against the old connection's UDP session, and the reconnect to the new
+// process completes before the viewer gives it its stream generation
+// (checkVideoDatagram, the viewer's own step, with the reconnect in
+// afterCheck). The new process numbers its frames from 1 again and has
+// its own frame 5. The old frame 5 on screen is never told on the new
+// connection; the new frame 5 is told there once it is on screen. In r13
+// the generation was read after the check (the connection live by then),
+// so the old frame took the new connection's and was told at once.
+void h7bFrameShownCheckRaceTest() {
+    const std::string name = "h7b r15 reconnect between the tag check and the generation";
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+    control.setIoTimeoutMs(100);
+    control.setBackgroundReconnect(true);
+    control.setRenegotiateOnReconnect("h264", true, false, 25, false);
+    const Bytes info = jlh::hostInfoPayload(jlh::kPlatformWindows, 0x6F, 1, "0.4.1-h7b");
+    const auto reply = [&](const Bytes& req) {
+        return jlh::videoConfigReply(jlh::decideVideoConfig(req.data(), req.size(), 25, 1024, 768), info);
+    };
+    std::atomic<int> step{0};
+    std::atomic<bool> checked{false};
+    std::atomic<bool> seen1{false};
+    std::vector<std::pair<uint8_t, Bytes>> c1, c2, c2after;
+    bool auth0 = false, auth1 = false, asked1 = false, asked2 = false;
+    std::thread host([&] {
+        SOCKET s = l.accept(8000);
+        if (s == INVALID_SOCKET) { step = 9; return; }
+        auth0 = hostAuth(s, sec, Answer::Ok, 50);
+        auto req = readFrames(s, 1, 3000);
+        asked1 = req.size() == 1 && req[0].first == 0x40 &&
+                 (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+        if (!asked1) { closesocket(s); step = 9; return; }
+        sendAllBytes(s, reply(req[0].second));
+        c1 = readInput(s, 1, 5000);  // the key
+        // Open until the viewer has seen this connection live and taken its
+        // UDP key, then the host process goes away.
+        waitFor([&] { return seen1.load(); }, 8000);
+        closesocket(s);
+        step = 1;
+        s = l.accept(8000);
+        if (s == INVALID_SOCKET) { step = 9; return; }
+        // The new process answers once the viewer checked the old datagram:
+        // its AUTH (the new UDP key) lands between the check and the rest.
+        waitFor([&] { return checked.load(); }, 8000);
+        auth1 = hostAuth(s, sec, Answer::Ok, 50);
+        req = readFrames(s, 1, 3000);
+        asked2 = req.size() == 1 && req[0].first == 0x40 &&
+                 (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
+        if (asked2) sendAllBytes(s, reply(req[0].second));
+        c2 = readInput(s, 2, 5000);  // the key, the new process's frame 5
+        step = 2;
+        c2after = readInput(s, 1, 700);
+        closesocket(s);
+        step = 3;
+    });
+    UiClock ui;
+    auto waitLive = [&] {
+        return waitFor([&] {
+            ui.call([&] { control.pollHostNotice(); control.takeRenegotiated(); return true; });
+            const auto rs = control.reconnectStats();
+            return rs.live && !rs.connecting;
+        }, 8000);
+    };
+    const auto t = std::chrono::steady_clock::now();
+    const auto ms = [&](int n) { return t + std::chrono::milliseconds(n); };
+    // The receiver as the viewer's: each frame it gives out, with its
+    // stream generation (what the decoder and presenter carry to the tick).
+    std::vector<std::pair<uint64_t, uint64_t>> frames;
+    jl::ReceiverHooks hooks;
+    hooks.streamGeneration = [&frames](uint64_t fid, uint64_t gen) { frames.push_back({fid, gen}); };
+    jl::VideoReceiver receiver(jl::ReceiverConfig{}, hooks);
+    receiver.start();
+    jl::udptag::View view;
+    // A one-packet key frame, sealed with the h2v key of `s` as the host
+    // seals it (empty when `s` is not keyed).
+    const auto datagram = [](uint64_t fid, const std::shared_ptr<const jl::udptag::Session>& s) {
+        Bytes raw{'M', 'R', '0', '2', 1, 0x03};
+        for (int i = 7; i >= 0; --i) raw.push_back(uint8_t(fid >> (8 * i)));
+        raw.insert(raw.end(), {0, 0, 0, 1, 0, 8});
+        for (uint8_t i = 0; i < 8; ++i) raw.push_back(uint8_t(fid + i));
+        Bytes sealed(raw.size() + jl::udptag::kTagBytes);
+        const size_t n = s && s->mode == jl::udptag::Mode::Keyed
+                             ? s->verifier->seal(raw.data(), raw.size(), sealed.data())
+                             : 0;
+        sealed.resize(n);
+        return sealed;
+    };
+    // As viewer.cpp onDatagram: the check, then the receiver.
+    const auto take = [&](Bytes d, double nowMs, long long gapMs, const std::function<void()>& afterCheck) {
+        int n = int(d.size());
+        const auto v = jl::checkVideoDatagram(view, receiver, d.data(), n, afterCheck);
+        if (v != jl::udptag::Verdict::Ok) return false;
+        receiver.onPacket(d.data(), size_t(n), nowMs, gapMs);
+        return true;
+    };
+    bool down = false, up = false, live2 = false, s1 = false, s2 = false, s3 = false, s4 = false;
+    ui.call([&] { return down = control.sendKey(true, 0x0041); });  // queued: asks for a connection
+    const bool live1 = waitLive();
+    const auto session1 = jl::udptag::current();  // connection 1's AUTH: its UDP key
+    seen1 = true;
+    // The old process's frame 5, sent just before it went away.
+    const Bytes oldFive = datagram(5, session1);
+    waitFor([&] { return step >= 1; }, 8000);
+    Sleep(150);  // the close has arrived
+    ui.call([&] { control.pollHostNotice(); return true; });
+    ui.call([&] { return up = control.sendKey(false, 0x0041); });  // queued: asks for a connection
+    // The old frame 5 arrives now: checked against connection 1's session,
+    // and the new connection is live before the viewer goes on with it.
+    const bool tookOld = take(oldFive, 100, 0, [&] {
+        checked = true;
+        live2 = waitLive();
+    });
+    const auto session2 = jl::udptag::current();  // connection 2's AUTH
+    const uint64_t oldGen = frames.size() == 1 && frames[0].first == 5 ? frames[0].second : 0;
+    // The old frame 5 on screen, the new process's frame 5 not yet: nothing
+    // told on the new connection.
+    ui.call([&] { return s1 = control.frameShownTick(ms(0), 5, oldGen); });
+    ui.call([&] { return s2 = control.frameShownTick(ms(100), 5, oldGen); });
+    // The new process's frames 1 to 5; its frame 5 on screen: told, once.
+    bool tookNew = true;
+    for (uint64_t f = 1; f <= 5; ++f)
+        tookNew = take(datagram(f, session2), 400.0 + 20.0 * double(f), f == 1 ? 300 : 20, {}) && tookNew;
+    const uint64_t newGen = frames.size() == 6 && frames[5].first == 5 ? frames[5].second : 0;
+    ui.call([&] { return s3 = control.frameShownTick(ms(200), 5, newGen); });
+    ui.call([&] { return s4 = control.frameShownTick(ms(300), 5, newGen); });
+    waitFor([&] { return step >= 2; }, 8000);
+    host.join();
+    const auto rs = control.reconnectStats();
+    expect(auth0 && asked1 && live1 && !down && c1.size() == 1 && isFrame(c1[0], 0x10, Bytes{1, 0, 0x41}) &&
+               session1 && session1->mode == jl::udptag::Mode::Keyed && !oldFive.empty(),
+           name + ": connected, the UDP key published (" + std::to_string(c1.size()) + " frames; auth " +
+               std::to_string(auth0) + ", asked " + std::to_string(asked1) + ", live " + std::to_string(live1) + ")");
+    expect(auth1 && asked2 && live2 && !up && session1 && session2 && session2->mode == jl::udptag::Mode::Keyed &&
+               session2->generation > session1->generation,
+           name + ": connected again, a new UDP key (auth " + std::to_string(auth1) + ", asked " +
+               std::to_string(asked2) + ", live " + std::to_string(live2) + ", key sent at once " +
+               std::to_string(up) + ")");
+    expect(tookOld && tookNew && frames.size() == 6,
+           name + ": the old frame 5 and the new frames 1 to 5 taken (" + std::to_string(frames.size()) + ")");
+    expect(oldGen != newGen, name + ": the old frame 5 keeps the session it was checked against (old " +
+                                 std::to_string(oldGen) + ", new " + std::to_string(newGen) + ")");
+    expect(!s1 && !s2, name + ": the old frame 5 (the same id) not told on the new connection");
+    expect(s3 && !s4 && c2.size() == 2 && isFrame(c2[0], 0x10, Bytes{0, 0, 0x41}) &&
+               isFrame(c2[1], 0x28, jl::hostinfo::frameShownPayload(5)),
+           name + ": the new frame 5 told once it is on screen, after the key (" + std::to_string(c2.size()) +
+               " frames)");
+    expect(c2after.empty() && rs.framesShown == 1,
+           name + ": nothing else (" + std::to_string(rs.framesShown) + " sent)");
+    control.stop();
+    setCurrent(nullptr);
+    clearKnownModesForTest();
+}
+
+// The viewer window before its first picture (wait_status.hpp).
+void waitStatusTests() {
+    using jl::viewer::WaitStatus;
+    using jl::viewer::waitStatusFor;
+    using jl::viewer::waitStatusName;
+    expect(waitStatusFor(0, false, false, 0) == WaitStatus::connecting, "wait: connecting at first");
+    expect(waitStatusFor(0, false, false, 4999) == WaitStatus::connecting, "wait: connecting up to 5 s");
+    expect(waitStatusFor(0, false, false, 5000) == WaitStatus::unreachable, "wait: unreachable after 5 s");
+    expect(waitStatusFor(0, false, true, 0) == WaitStatus::unreachable, "wait: start-up failed is unreachable at once");
+    expect(waitStatusFor(0, true, true, 60000) == WaitStatus::waiting_picture, "wait: control back, no picture yet");
+    expect(waitStatusFor(0, true, false, 0) == WaitStatus::waiting_picture, "wait: control up, no picture yet");
+    expect(waitStatusFor(1, false, true, 60000) == WaitStatus::none, "wait: none once a picture was shown");
+    expect(waitStatusFor(1, true, false, 0) == WaitStatus::none, "wait: none with control and a picture");
+    expect(std::string(waitStatusName(WaitStatus::unreachable)) == "unreachable" &&
+               std::string(waitStatusName(WaitStatus::waiting_picture)) == "waiting_picture" &&
+               std::string(waitStatusName(WaitStatus::connecting)) == "connecting" &&
+               std::string(waitStatusName(WaitStatus::none)) == "none",
+           "wait: names");
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    waitStatusTests();
     reconnectTests();
     stopTests();
     staleInputTests();
@@ -3473,6 +3863,9 @@ int main() {
     h2R9PointerBindTest();
     h2R9MacUnchangedTest();
     h2R10StartupPingTest();
+    h7bFrameShownTest();
+    h7bFrameShownGenerationTest();
+    h7bFrameShownCheckRaceTest();
     WSACleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

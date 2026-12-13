@@ -450,8 +450,10 @@ std::wstring SessionContext::userSid() {
 // primary) on the user's desktop. With the user's shell running, that
 // Explorer hands the folder to it and ends. Nothing runs elevated or as
 // SYSTEM, and the agent never activates a shell COM object.
-const char* SessionContext::startExplorer(const std::wstring& folder, HANDLE& process, DWORD& err) {
+const char* SessionContext::startExplorer(const std::wstring& folder, HANDLE& process, HANDLE& thread,
+                                          DWORD& err) {
     process = nullptr;
+    thread = nullptr;
     err = 0;
     // One quoted argument: no quote inside it, and no trailing backslash
     // (it would escape the closing quote).
@@ -498,12 +500,12 @@ const char* SessionContext::startExplorer(const std::wstring& folder, HANDLE& pr
     si.wShowWindow = SW_SHOWNORMAL;
     PROCESS_INFORMATION pi{};
     const BOOL made = CreateProcessAsUserW(primary.h, exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                                           CREATE_UNICODE_ENVIRONMENT, env, dir.c_str(), &si, &pi);
+                                           CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env, dir.c_str(), &si, &pi);
     err = made ? 0 : GetLastError();
     DestroyEnvironmentBlock(env);
     if (!made) return "create_process";
-    CloseHandle(pi.hThread);
     process = pi.hProcess;
+    thread = pi.hThread;
     return nullptr;
 }
 

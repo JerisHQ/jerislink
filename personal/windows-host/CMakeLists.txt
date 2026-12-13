@@ -95,10 +95,20 @@ target_link_libraries(JerisLinkHostFileTest PRIVATE ${JERISLINK_HOST_LIBS})
 add_executable(JerisLinkHostRotationTest capture_rotation_test.cpp)
 target_compile_definitions(JerisLinkHostRotationTest PRIVATE ${JERISLINK_HOST_DEFS})
 
+# H7b: DDA on a thread moved to the input desktop. Prints, per desktop
+# access mask, whether DuplicateOutput works on a thread set to the input
+# desktop opened with it, then checks the capture thread's own follow path
+# (desktop_gate_win.hpp). The runner's own desktop: one duplication opened
+# and released per mask, nothing captured, no input sent.
+add_executable(JerisLinkHostDesktopTest desktop_access_test.cpp)
+target_compile_definitions(JerisLinkHostDesktopTest PRIVATE ${JERISLINK_HOST_DEFS})
+target_link_libraries(JerisLinkHostDesktopTest PRIVATE ${JERISLINK_HOST_LIBS})
+
 if(MSVC)
     target_compile_options(JerisLinkHost PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostRotationTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostAuthTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostFileTest PRIVATE /W3 /utf-8)
+    target_compile_options(JerisLinkHostDesktopTest PRIVATE /W3 /utf-8)
 endif()

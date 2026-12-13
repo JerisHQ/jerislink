@@ -246,7 +246,7 @@ struct FakeSink : VideoWorkerSink {
     HWND finishSendTo = nullptr;  // finish() SendMessage()s here (DXGI-like)
 
     ~FakeSink() override { CloseHandle(entered); }
-    void submit(uint64_t fid, const std::vector<uint8_t>& frame, bool disc, bool key) override {
+    void submit(uint64_t fid, uint64_t /*streamGen*/, const std::vector<uint8_t>& frame, bool disc, bool key) override {
         if (fid == throwFid) throw std::runtime_error("decoder exploded");
         if (fid == stallFid) {
             SetEvent(entered);
@@ -526,7 +526,7 @@ struct PresenterSink : VideoWorkerSink {
         ops.nowMs = [] { return 0.0; };  // never hit the 50 ms latency cap
         return ops;
     }
-    void submit(uint64_t fid, const std::vector<uint8_t>&, bool, bool) override {
+    void submit(uint64_t fid, uint64_t /*streamGen*/, const std::vector<uint8_t>&, bool, bool) override {
         if (fid == holdFid) {
             SetEvent(entered);
             WaitForSingleObject(release, 5000);

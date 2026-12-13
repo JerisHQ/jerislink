@@ -96,6 +96,11 @@ struct ReceiverHooks {
     // flag 0x08; 0 when its packets carried none), called right before
     // submit for that frame, on the same thread.
     std::function<void(uint64_t fid, uint64_t captureUs)> captureTime;
+    // Review of #106 r13 (item 1): the stream generation of the frame about
+    // to be submitted: the one set (setStreamGeneration) when its first
+    // packet arrived. Called right before submit for that frame, on the
+    // same thread.
+    std::function<void(uint64_t fid, uint64_t streamGen)> streamGeneration;
 };
 
 struct ReceiverStats {
@@ -350,6 +355,12 @@ public:
         }
     }
 
+    // Review of #106 r13 (item 1) and r15: the stream generation of the
+    // datagrams passed to onPacket from now on: the UDP session the next
+    // one was checked against (checkVideoDatagram). A frame keeps the one of
+    // its first packet: the oldest, as sessions only go up.
+    void setStreamGeneration(uint64_t gen) { packetGen_ = gen; }
+
     // One UDP datagram from the allowed host. packetGapMs: time since the
     // previous datagram (0 for the first one), used by restart detection.
     void onPacket(const uint8_t* buf, size_t n, double nowMs, long long packetGapMs) {
@@ -452,6 +463,7 @@ private:
         bool wholeRequested = false;  // placeholder was asked for as a whole frame
         bool expired = false;      // deadline already missed: no NACK, no repair
         uint64_t captureUs = 0;    // 2026-11-30: MR02 flag 0x08, from any of its packets
+        uint64_t streamGen = 0;    // #106 r13 item 1: setStreamGeneration() at its first packet
 
         void init(uint16_t cnt) {
             count = cnt;
@@ -460,12 +472,13 @@ private:
             requested.assign(cnt, 0);
             missSinceMs.assign(cnt, -1.0);
         }
-        bool add(uint16_t index, const uint8_t* data, size_t size, bool k, uint64_t cap = 0) {
+        bool add(uint16_t index, const uint8_t* data, size_t size, bool k, uint64_t cap = 0, uint64_t gen = 0) {
             if (index >= count || present[index]) return false;
             parts[index].assign(data, data + size);
             present[index] = true;
             key = key || k;
             if (cap) captureUs = cap;
+            if (received == 0) streamGen = gen;
             ++received;
             maxIndex = std::max(maxIndex, int(index));
             return true;
@@ -487,6 +500,7 @@ private:
     void submit(uint64_t fid, const Frame& f, bool disc) {
         if (f.captureUs) ++st_.framesCaptureTimed;
         if (h_.captureTime) h_.captureTime(fid, f.captureUs);
+        if (h_.streamGeneration) h_.streamGeneration(fid, f.streamGen);
         if (h_.submit) h_.submit(fid, f.join(), disc, f.key);
         ++st_.complete;
         submittedMax_ = std::max(submittedMax_, fid);
@@ -570,7 +584,7 @@ private:
             it->second.init(cnt);
         }
         if (it->second.count != cnt) { ++st_.bad; assembling_.erase(it); return; }
-        if (it->second.add(idx, payload, len, (flags & 0x01) != 0, packetCaptureUs_) && (flags & 0x04)) {
+        if (it->second.add(idx, payload, len, (flags & 0x01) != 0, packetCaptureUs_, packetGen_) && (flags & 0x04)) {
             loss_.repaired(fid, idx, cnt);
             syncLoss();
         }
@@ -664,7 +678,7 @@ private:
             ++st_.latePacketsIgnored;
             return;
         }
-        if (!fr.add(idx, payload, len, key, packetCaptureUs_)) {
+        if (!fr.add(idx, payload, len, key, packetCaptureUs_, packetGen_)) {
             ++st_.duplicatePackets;
             return;
         }
@@ -911,6 +925,7 @@ private:
     bool settling_ = false;      // NACK paused, held frames still on their deadline
     PacketLossCounter loss_;
     uint64_t packetCaptureUs_ = 0;  // the packet onPacket is handling (MR02 flag 0x08)
+    uint64_t packetGen_ = 0;        // setStreamGeneration()
     std::map<uint64_t, Frame> carried_;  // keyframes dropped by a fallback, for a rebuild
 };
 

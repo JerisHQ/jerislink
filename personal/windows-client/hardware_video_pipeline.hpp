@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "present_confirm.hpp"
 #include "video_decoder_factory.hpp"
 
 class HardwareVideoPipeline {
@@ -26,7 +27,8 @@ public:
     HardwareVideoPipeline(const HardwareVideoPipeline&) = delete;
     HardwareVideoPipeline& operator=(const HardwareVideoPipeline&) = delete;
 
-    void submit(uint64_t frameId, const std::vector<uint8_t>& annexB, bool discontinuity);
+    // streamGen: the stream generation the frame came in (jl::StreamFrame).
+    void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB, bool discontinuity);
     void resetForNewStream();
     void finish();
     void abandon() noexcept;
@@ -54,6 +56,26 @@ public:
     uint64_t hiddenDrops() const;
     // Present() calls that returned DXGI_STATUS_OCCLUDED.
     uint64_t occludedPresents() const;
+    // H7b: the MR02 frame id of the newest frame DXGI frame statistics
+    // say reached the screen (review r5 item 1: a successful Present() is
+    // only queued, and a later present can replace it); 0: none yet. For
+    // FRAME_SHOWN. Moves on in servicePresent() as the statistics catch up.
+    // Review of #106 r13 (item 1): with the stream generation that frame
+    // came in, carried with it through the decoder.
+    jl::StreamFrame presentedFrame() const;
+    // Review of #106 r6 (item 1): frames went to the visible window, while
+    // it was the foreground window, for jl::ConfirmStall::kStallMs and the
+    // frame statistics named none of them, so presentedFrame() cannot
+    // move on (present_confirm.hpp).
+    bool confirmStalled() const;
+    // Hand test of #106 at b3e19f5: a Present() on this flip model swap
+    // chain succeeded at least once, so GDI no longer shows on the window
+    // (the CPU presenter cannot take it over; present_confirm.hpp).
+    // Review of #106 r13 (item 2): set as Present returns, so also when a
+    // check right after it threw (jl::FlipPresentMark).
+    bool flipPresented() const;
+    // For the log: "waited_ms=.. presents=.. confirmed=..".
+    std::string confirmStallNote() const;
     // Times presenting stopped because the window was hidden.
     uint64_t hiddenPeriods() const;
     // Max frame latency in use (0 = no waitable object).

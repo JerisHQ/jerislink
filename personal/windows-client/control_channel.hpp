@@ -108,6 +108,8 @@ public:
             s_ = INVALID_SOCKET;
             a->pointerSync = pointerSync_.load(std::memory_order_relaxed);
             a->liveness = liveness_.load(std::memory_order_relaxed);
+            a->frameShown = frameShown_.load(std::memory_order_relaxed);
+            a->liveUdp = udp_;  // r15: the start-up connection's session
             // H2 r10 (Pepper's review of f919167, item 1): the start-up
             // connection gets a liveness ping as it is adopted, before the
             // UI thread can send any input on it (viewer.cpp pumps messages
@@ -133,6 +135,7 @@ public:
             closeSocket(a->s);
             pointerSync_.store(a->pointerSync, std::memory_order_relaxed);
             liveness_.store(a->liveness, std::memory_order_relaxed);
+            frameShown_.store(a->frameShown, std::memory_order_relaxed);
         }
     }
 
@@ -160,6 +163,7 @@ public:
         uint64_t livenessPings = 0;      // H2 r9: liveness pings sent (UI thread, and two per new connection)
         uint64_t pongs = 0;              // H2 r9: their pongs, read and dropped
         uint64_t pointerBinds = 0;       // H2 r9: MRM1 sockets named to the host (0x27 then 0x24)
+        uint64_t framesShown = 0;        // H7b: FRAME_SHOWN sent (UI thread)
         bool pausedNow = false;    // r6: paused right now
         bool live = false;         // r14: a connection is up right now
         bool connecting = false;
@@ -390,6 +394,73 @@ public:
         return false;
     }
 
+    // H7b (review of #106 r1, item 2): a Windows host with HOST_INFO cap
+    // 0x40 lets input onto a desktop it has just switched to (a UAC prompt,
+    // the sign-in screen) only once this viewer has shown a frame of it.
+    // Set like liveness, from every ACK the channel reads; setFrameShown:
+    // tests.
+    void setFrameShown(bool on) {
+        if (!async_) {
+            frameShown_.store(on, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard<std::mutex> g(async_->m);
+        async_->frameShown = on;
+    }
+    bool frameShown() const {
+        if (!async_) return frameShown_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> g(async_->m);
+        return async_->frameShown;
+    }
+    // The UI thread, the one that sends input, calls this from its loop
+    // with the MR02 frame id of the newest frame on screen (0: none yet)
+    // and the UDP session its first datagram was checked against
+    // (jl::udptag::View::open, carried by the receiver to the present). It
+    // sends MRC1 0x28 FRAME_SHOWN [frame id BE64] on the live control
+    // connection when that frame's session is the one this connection is
+    // bound to and either the connection is new or the frame differs from
+    // the one last told (jl::hostinfo::frameShownDue), at most every
+    // kFrameShownGapMs. Each connection is bound, as it goes live, to the
+    // UDP session its AUTH published (its key), or to a new one published
+    // then (no password: jl::udptag::publishEpoch), never to one read
+    // afterwards, so a frame checked against an earlier connection's
+    // session is never told, even when its id matches one the host sent
+    // since and even when the reconnect completed between its check and
+    // the receiver taking it: a restarted host numbers its frames from 1
+    // again (review of #106 r13 item 1, r15). On the same connection as
+    // keys and clicks, from the same thread: what was sent before reaches
+    // the host before it. Never queued, and not while a reconnect runs or
+    // input waits for one (the next tick tells the new connection). Not
+    // input: sentEvents() does not count it. True when one went out.
+    static constexpr int kFrameShownGapMs = 50;
+    bool frameShownTick(std::chrono::steady_clock::time_point now, uint64_t shownFid, uint64_t shownGen) {
+        std::shared_ptr<Async> a = async_;
+        if (!a || shownFid == 0) return false;
+        SOCKET live = INVALID_SOCKET;
+        bool failNow = false;  // tests
+        {
+            std::lock_guard<std::mutex> g(a->m);
+            if (!a->frameShown || a->stopping || a->connecting || !a->queue.empty() || a->s == INVALID_SOCKET)
+                return false;
+            if (!jl::hostinfo::frameShownDue(shownFid, shownGen, a->liveUdp, a->shownFid, a->shownGen)) return false;
+            if (now - a->lastFrameShown < std::chrono::milliseconds(kFrameShownGapMs)) return false;
+            live = a->s;
+            a->shownFid = shownFid;
+            a->shownGen = a->liveUdp;
+            a->lastFrameShown = now;
+            if (a->failLiveSends > 0) { --a->failLiveSends; failNow = true; }
+        }
+        if (!failNow && sendAllOn(live, packet(jl::hostinfo::kFrameShownType, jl::hostinfo::frameShownPayload(shownFid)))) {
+            std::lock_guard<std::mutex> g(a->m);
+            ++a->stats.framesShown;
+            return true;
+        }
+        // As a failed input send: the worker reads a notice still arriving
+        // and closes it; the next input reconnects.
+        std::lock_guard<std::mutex> g(a->m);
+        handOverForNoticeLocked(*a, live);
+        return false;
+    }
     // H2 r9 (Pepper's review of 0d74abe, item 2): a Windows host takes MRM1
     // pointer moves only from its input owner's own UDP socket, the one a
     // POINTER_SYNC (0x27) on the owner's control connection named; until
@@ -556,6 +627,9 @@ public:
         // H2: this viewer reads a HOST_INFO behind the ACK (a Windows host
         // sends one only when asked; the macOS host ignores the bit).
         caps |= jl::hostinfo::kViewerCapHostInfo;
+        // H7b: this viewer sends MRC1 0x28 FRAME_SHOWN to a host whose
+        // HOST_INFO has kCapFrameShown (frameShownTick); others ignore the bit.
+        caps |= jl::hostinfo::kViewerCapFrameShown;
         // 2026-11-30: this viewer reads MR02 capture times (A/V sync); a
         // host that does not know the bit ignores it.
         caps |= jl::hostinfo::kViewerCapCaptureTime;
@@ -676,6 +750,7 @@ public:
         } else {
             setPointerSync(jl::hostinfo::pointerSyncFor(result.hostInfo));  // item 5b
             setLiveness(jl::hostinfo::livenessFor(result.hostInfo));        // H2 r9, item 1
+            setFrameShown(jl::hostinfo::frameShownFor(result.hostInfo));    // H7b
         }
         return result;
     }
@@ -879,8 +954,22 @@ private:
 
     bool ensureConnected() {
         if (s_ != INVALID_SOCKET) return true;
+        jl::udptag::takePublished();  // r15: only what this AUTH publishes
         s_ = openSocket(localIp_, remoteIp_, port_, ioTimeoutMs_, authChannel_);
-        return s_ != INVALID_SOCKET;
+        if (s_ == INVALID_SOCKET) return false;
+        udp_ = bindUdpSession(authChannel_);
+        return true;
+    }
+
+    // Review of #106 r15: the UDP session a control connection that has
+    // just connected is bound to (Async::liveUdp), on the thread that ran
+    // its AUTH: the one that AUTH published (its key), or a new one
+    // published now when it published none (no password). 0 off the
+    // control channel, a session no frame is told for.
+    static uint64_t bindUdpSession(jl::auth::Channel ch) {
+        const uint64_t published = jl::udptag::takePublished();
+        if (ch != jl::auth::Channel::Control) return 0;
+        return published ? published : jl::udptag::publishEpoch();
     }
 
     // TCP connect, then the connection password (v0.4.0) before the first
@@ -1040,6 +1129,15 @@ private:
         uint64_t liveGen = 1;
         uint64_t boundGen = 0;
         uint16_t boundPort = 0;
+        // H7b: the host reads MRC1 0x28 FRAME_SHOWN (the newest ACK said so,
+        // HOST_INFO cap 0x40); the UDP session the live connection is bound
+        // to (review of #106 r15, bindUdpSession; 0: none), the frame id and
+        // the session last told, and when (frameShownTick).
+        bool frameShown = false;
+        uint64_t liveUdp = 0;
+        uint64_t shownFid = 0;
+        uint64_t shownGen = 0;
+        std::chrono::steady_clock::time_point lastFrameShown{};
         std::function<void()> beforeRenegotiate;  // tests only (r5)
         ReconnectStats stats;
     };
@@ -1501,7 +1599,11 @@ private:
                 noChallenge.reset();
             }
             lk.unlock();
+            jl::udptag::takePublished();  // r15: only what this AUTH publishes
             SOCKET s = openSocket(localIp, remoteIp, port, timeout, ch, onSocket);
+            // r15: on the thread that ran the AUTH, before the lock; bound
+            // as it goes live (below).
+            const uint64_t authUdp = s != INVALID_SOCKET ? bindUdpSession(ch) : uint64_t(0);
             lk.lock();
             a->pending = INVALID_SOCKET;
             if (a->stopping) { closeSocket(s); break; }
@@ -1566,6 +1668,7 @@ private:
                 // Item 5b: the queue below goes out as this ACK says.
                 a->pointerSync = jl::hostinfo::pointerSyncFor(vc.hostInfo);
                 a->liveness = jl::hostinfo::livenessFor(vc.hostInfo);  // H2 r9
+                a->frameShown = jl::hostinfo::frameShownFor(vc.hostInfo);  // H7b
             }
             bool alive = true;
             if (a->liveness) {
@@ -1636,6 +1739,7 @@ private:
             closeSocket(a->s);
             a->s = s;
             ++a->liveGen;  // H2 r9: its MRM1 socket is not named yet (notePointerUdp)
+            a->liveUdp = authUdp;  // review of #106 r15 (bindUdpSession)
             ++a->stats.reconnects;
         }
     }
@@ -1809,11 +1913,13 @@ private:
     SOCKET s_ = INVALID_SOCKET;
     DWORD ioTimeoutMs_ = 100;
     jl::auth::Channel authChannel_ = jl::auth::Channel::Control;
+    uint64_t udp_ = 0;  // r15: the UDP session s_ is bound to (bindUdpSession)
     std::shared_ptr<Async> async_;
     std::atomic<uint64_t> lastPointer_{0};  // 1 << 32 | nx << 16 | ny once known
     std::atomic<uint64_t> lastPointerUdp_{0};  // H2: MRM1 port << 32 | seq of that position (0: TCP)
     std::atomic<bool> pointerSync_{false};     // H2: POINTER_SYNC before buttons (Async::pointerSync once async)
     std::atomic<bool> liveness_{false};        // H2 r9: liveness pings (Async::liveness once async)
+    std::atomic<bool> frameShown_{false};      // H7b: FRAME_SHOWN (Async::frameShown once async)
     uint64_t sentEvents_ = 0;
     uint64_t failures_ = 0;
 };

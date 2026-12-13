@@ -20,6 +20,7 @@
 #include <wrl/client.h>
 #include "control_channel.hpp"
 #include "udp_plan.hpp"
+#include "wait_status.hpp"
 #include "read_only_session.hpp"
 #include "auth_ui.hpp"
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include "clipboard_channel.hpp"
 #include "file_session.hpp"
 #include "hardware_video_pipeline.hpp"
+#include "present_confirm.hpp"
 #include "resource.h"
 #include "version.h"
 #include "viewer_options.hpp"
@@ -46,9 +48,11 @@
 #include "h264_nal_summary.hpp"
 #include "cpu_frame.hpp"
 #include "picture_fit.hpp"
+#include "picture_scale.hpp"
 #include "keymap.hpp"
 #include "key_holdback.hpp"
 #include "udp_tag.hpp"
+#include "video_datagram.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -486,6 +490,9 @@ struct VideoInfoMailbox {
     UINT32 width = 0, height = 0;
     bool backendChanged = false;
     std::string backend, decoder, adapter;
+    // Review of #106 r6 (item 1): the video thread moved to the CPU path,
+    // which waits for a keyframe; the main thread asks the host for one.
+    bool keyframeWanted = false;
 };
 static VideoInfoMailbox gVideoInfo;
 
@@ -2065,11 +2072,31 @@ static std::wstring codecDisplayName(const std::string& codec) {
     return utf8ToWide(codec);
 }
 
+// Until the first picture: what the viewer waits for (see the waiting card).
+namespace vw = jl::viewer;
+static vw::WaitStatus gWaitStatus = vw::WaitStatus::none;
+static bool gWaitDone = false;  // the first frame was presented: never again
+static std::wstring gWaitHost;
+
+static std::wstring waitHeadline() {
+    switch (gWaitStatus) {
+    case vw::WaitStatus::connecting: return L"Connecting to " + gWaitHost + L"\u2026";
+    case vw::WaitStatus::unreachable: return L"Can't reach " + gWaitHost;
+    case vw::WaitStatus::waiting_picture: return L"Connected. Waiting for the picture\u2026";
+    default: return L"";
+    }
+}
+
 static void updateViewerTitle(HWND hwnd) {
     if (!hwnd) return;
     std::wostringstream title;
-    title << L"JerisLink \u2014 " << codecDisplayName(gConnectionInfo.effectiveCodec)
-          << L" \u00b7 " << gConnectionInfo.effectiveBitrateMbps << L" Mbps";
+    title << L"JerisLink \u2014 ";
+    if (gWaitStatus != vw::WaitStatus::none) {
+        title << waitHeadline();
+    } else {
+        title << codecDisplayName(gConnectionInfo.effectiveCodec) << L" \u00b7 "
+              << gConnectionInfo.effectiveBitrateMbps << L" Mbps";
+    }
     SetWindowTextW(hwnd, title.str().c_str());
 }
 
@@ -2897,6 +2924,168 @@ static void overlayDestroy() {
     gOverlaySwallowUp.reset();
 }
 
+// ---- Waiting card -----------------------------------------------------------
+//
+// Until the first picture is on screen, a card in the middle of the viewer
+// says what it waits for: the host to answer, that the host cannot be
+// reached (at once when the start-up exchange failed, else after
+// vw::kUnreachableAfterMs), or the first picture once the host answered.
+// The video presenter owns the client area, so this is a layered,
+// non-activating, click-through popup owned by the viewer, drawn with GDI
+// like the overlay. It goes for good with the first presented frame.
+
+static HWND gWaitCard = nullptr;
+
+static const wchar_t* waitDetail() {
+    switch (gWaitStatus) {
+    case vw::WaitStatus::connecting: return L"Waiting for the JerisLink host to answer.";
+    case vw::WaitStatus::unreachable:
+        return L"Check that the JerisLink host is running on that computer and that this PC can "
+               L"reach it (Tailscale on, same tailnet). Still trying\u2026";
+    case vw::WaitStatus::waiting_picture: return L"The host answered; the first picture is on its way.";
+    default: return L"";
+    }
+}
+
+static void waitCardReposition() {
+    if (!gWaitCard || !gViewerHwnd || IsIconic(gViewerHwnd)) return;
+    const UINT dpi = jl::ui::windowDpi(gViewerHwnd);
+    RECT c{};
+    GetClientRect(gViewerHwnd, &c);
+    const int cw = c.right - c.left, ch = c.bottom - c.top;
+    MapWindowPoints(gViewerHwnd, nullptr, reinterpret_cast<POINT*>(&c), 2);
+    const int w = std::max(1, std::min(ov::scale(460, dpi), cw - ov::scale(32, dpi)));
+    const int h = ov::scale(120, dpi);
+    SetWindowPos(gWaitCard, nullptr, c.left + (cw - w) / 2, c.top + (ch - h) / 2, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    // Also after a restore: a card made while minimised was never shown.
+    if (gWaitStatus != vw::WaitStatus::none && !IsWindowVisible(gWaitCard)) {
+        ShowWindow(gWaitCard, SW_SHOWNOACTIVATE);
+    }
+}
+
+static void paintWaitCard(HWND hwnd) {
+    namespace c = jl::ui::color;
+    PAINTSTRUCT ps{};
+    HDC wdc = BeginPaint(hwnd, &ps);
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max<LONG>(1, client.right), std::max<LONG>(1, client.bottom));
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    const UINT dpi = jl::ui::windowDpi(hwnd);
+    if (gOverlayThemeDpi != dpi || !gOverlayTheme.text) {
+        gOverlayTheme.build(hwnd, 9);
+        gOverlayThemeDpi = dpi;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    jl::ui::fillRect(dc, client, c::kBody);
+    jl::ui::roundRect(dc, client, ov::scale(10, dpi), c::kBody, c::kBorder, 1);
+    const int pad = ov::scale(16, dpi);
+    RECT head{client.left + pad, client.top + pad, client.right - pad, client.top + pad + ov::scale(24, dpi)};
+    const COLORREF fg = gWaitStatus == vw::WaitStatus::unreachable ? c::kError : c::kText;
+    overlayText(dc, waitHeadline(), head, gOverlayTheme.label, fg, DT_LEFT | DT_VCENTER);
+    RECT body{head.left, head.bottom + ov::scale(6, dpi), head.right, client.bottom - pad};
+    HGDIOBJ oldFont = SelectObject(dc, gOverlayTheme.smallText);
+    SetTextColor(dc, c::kMuted);
+    DrawTextW(dc, waitDetail(), -1, &body, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+    BitBlt(wdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK WaitCardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_WINDOWPOSCHANGING: {
+        // Owned by the viewer, so Windows shows it again when the viewer is
+        // restored (see FileChipWndProc); never once the wait is over.
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+        if (gWaitStatus == vw::WaitStatus::none && (wp->flags & SWP_SHOWWINDOW)) {
+            wp->flags &= ~UINT(SWP_SHOWWINDOW);
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        paintWaitCard(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (gWaitCard == hwnd) gWaitCard = nullptr;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void waitCardCreate(HWND viewer) {
+    if (gWaitCard || !viewer) return;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = WaitCardWndProc;
+        wc.hInstance = hi;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"JerislinkWaitCard";
+        registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }
+    gWaitCard = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                                L"JerislinkWaitCard", L"JerisLink status", WS_POPUP, 0, 0, 1, 1, viewer,
+                                nullptr, hi, nullptr);
+    if (!gWaitCard) {
+        logLine("viewer.wait_card_create_failed error=" + std::to_string(GetLastError()));
+        return;
+    }
+    if (!SetLayeredWindowAttributes(gWaitCard, 0, 235, LWA_ALPHA)) {
+        logLine("viewer.wait_card_alpha_failed error=" + std::to_string(GetLastError()));
+    }
+    DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(gWaitCard, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+}
+
+// A new viewer window: wait again.
+static void waitStatusReset(const std::string& hostIp) {
+    if (gWaitCard && IsWindow(gWaitCard)) DestroyWindow(gWaitCard);
+    gWaitCard = nullptr;
+    gWaitStatus = vw::WaitStatus::none;
+    gWaitDone = false;
+    gWaitHost = wideFromAscii(hostIp);
+}
+
+// UI thread, at start and every 250 ms until the first presented frame.
+static void waitStatusTick(HWND viewer, uint64_t presentedFrames, bool controlUp, bool startupFailed,
+                           double waitedMs) {
+    if (gWaitDone) return;
+    const vw::WaitStatus s = vw::waitStatusFor(presentedFrames, controlUp, startupFailed, waitedMs);
+    if (s == vw::WaitStatus::none) gWaitDone = true;
+    if (s == gWaitStatus) return;
+    logLine(std::string("viewer.wait_status=") + vw::waitStatusName(s) + " was=" +
+            vw::waitStatusName(gWaitStatus) + " waited_ms=" + std::to_string(static_cast<long long>(waitedMs)) +
+            " frames=" + std::to_string(presentedFrames));
+    gWaitStatus = s;
+    if (s == vw::WaitStatus::none) {
+        if (gWaitCard && IsWindow(gWaitCard)) DestroyWindow(gWaitCard);
+        gWaitCard = nullptr;
+    } else {
+        waitCardCreate(viewer);
+        if (gWaitCard) {
+            InvalidateRect(gWaitCard, nullptr, FALSE);
+            waitCardReposition();
+        }
+    }
+    updateViewerTitle(viewer);
+}
+
 // ---- F2 Windows->Mac paste: Cmd+V hold, progress chip, disconnect confirm ----
 //
 // Cmd+V with files on the Windows clipboard (newer than the last upload)
@@ -3296,7 +3485,7 @@ static void onFilePullNotice(WPARAM kind) {
     if (gChipMode == ChipMode::Running) return;
     switch (static_cast<N>(kind)) {
     case N::MacPermission:
-        gChipNotice = L"Mac blocked file access — click Allow on the Mac and copy again";
+        gChipNotice = L"Mac blocked file access \u2014 click Allow on the Mac and copy again";
         logLine("file.pull_notice=mac_permission");
         break;
     case N::PullFailed:
@@ -4136,6 +4325,7 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_MOVE:
         overlayReposition();
         fileUiReposition();
+        waitCardReposition();
         break;
     case WM_MR_FILE_UPLOAD_DONE:
         onFileUploadDone();
@@ -4374,6 +4564,7 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (type == SIZE_MINIMIZED) overlayHide("minimized");
         else overlayReposition();
         fileUiReposition();
+        waitCardReposition();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -4567,6 +4758,53 @@ static void pumpMessages() {
     }
 }
 
+// H7b r1 (review item 5): the start-up pings (up to three attempts, 4 s
+// timeout each) run on a worker so the window and its waiting card stay live
+// meanwhile. This thread pumps messages and ticks the card, which says
+// "Can't reach" after 5 s as it does before the first frame. A window closed
+// in that time stops further attempts; the one in flight finishes first.
+struct StartupPings {
+    bool ready = false;
+    double rttMs = 0.0;
+    bool windowClosed = false;
+};
+
+static StartupPings startupPings(ControlChannel& control, HWND hwnd, double waitStartMs) {
+    StartupPings r;
+    std::atomic<bool> done{false};
+    std::atomic<bool> stop{false};
+    std::thread worker([&] {
+        try {
+            for (int attempt = 1; attempt <= 3 && !stop.load(); ++attempt) {
+                double rtt = 0.0;
+                if (control.ping(&rtt)) {
+                    r.ready = true;
+                    r.rttMs = rtt;
+                    break;
+                }
+                logLine("control.startup_retry attempt=" + std::to_string(attempt));
+                if (attempt < 3 && !stop.load()) Sleep(250);
+            }
+        } catch (const std::exception& e) {
+            logLine(std::string("control.startup_ping_failed reason=") + e.what());
+        }
+        done.store(true);
+    });
+    while (!done.load()) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+        if (r.windowClosed) continue;
+        pumpMessages();
+        if (gWindowClosed) {
+            r.windowClosed = true;
+            stop.store(true);
+        } else {
+            waitStatusTick(hwnd, 0, false, false, steadyMsNow() - waitStartMs);
+        }
+    }
+    worker.join();  // r.ready and r.rttMs are read only after this
+    return r;
+}
+
 // Windows 11 may slow a process whose window is in the background
 // (EcoQoS) and ignore its 1 ms timer request while the window is occluded.
 // The viewer keeps receiving video and NACK timing in the background, so
@@ -4595,21 +4833,73 @@ static void optOutOfPowerThrottling() {
             (ok ? "" : " error=" + std::to_string(GetLastError())));
 }
 
+// How the CPU presenter draws the picture smaller than it is (--cpu-scale,
+// review of #106 r5, item 3). Area: averaged on the video thread into a
+// picture the drawn size (jl::AreaScaler), which WM_PAINT copies 1:1.
+// Halftone: StretchDIBits HALFTONE inside WM_PAINT with frameMu_ held, as r4
+// did (26.7 ms for 1920x1080 -> 1793x1008 in the lab, on the UI thread).
+// Nearest: COLORONCOLOR, cheap but drops 1-pixel strokes (a '+' read as '-').
+// At its own size or larger every mode draws nearest pixel in WM_PAINT.
+enum class CpuScaleMode { Area, Halftone, Nearest };
+
+static CpuScaleMode cpuScaleModeFromString(const std::string& s) {
+    if (s == "halftone") return CpuScaleMode::Halftone;
+    if (s == "nearest") return CpuScaleMode::Nearest;
+    return CpuScaleMode::Area;
+}
+
+static const char* cpuScaleModeName(CpuScaleMode m) {
+    switch (m) {
+    case CpuScaleMode::Halftone: return "halftone";
+    case CpuScaleMode::Nearest: return "nearest";
+    default: return "area";
+    }
+}
+
+// The CPU presenter's timings for the stats line and SUMMARY: pictures
+// WM_PAINT put on the window (each converted frame once), the longest
+// WM_PAINT and the longest video-thread scale, in microseconds. The *Win
+// maxima are reset by each stats line.
+struct CpuPaintStats {
+    std::atomic<uint64_t> painted{0};
+    std::atomic<uint32_t> paintUsWin{0}, paintUsAll{0};
+    std::atomic<uint32_t> scaleUsWin{0}, scaleUsAll{0};
+};
+static CpuPaintStats gCpuStats;
+
+static void raiseMaxUs(std::atomic<uint32_t>& m, double ms) {
+    const uint32_t v = static_cast<uint32_t>(std::min(ms * 1000.0, 4.0e9));
+    uint32_t cur = m.load(std::memory_order_relaxed);
+    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+
+// Area mode: WM_PAINT found no picture scaled to the window's size (the
+// window was resized since). Main thread only; the main loop asks the video
+// thread for one (CpuPresenter::rescale) and WM_PAINT draws nearest pixel
+// until it is there.
+static bool gCpuRescaleRequested = false;
+
 class CpuPresenter {
 public:
     // srcW x srcH is only the starting size (the default or negotiated one).
     // The decoder's output type sets the real picture through setLayout().
-    CpuPresenter(HWND hwnd, UINT32 srcW, UINT32 srcH, UINT32 outW, UINT32 outH)
-        : hwnd_(hwnd), outW_(outW), outH_(outH) {
+    CpuPresenter(HWND hwnd, UINT32 srcW, UINT32 srcH, UINT32 outW, UINT32 outH, CpuScaleMode mode)
+        : hwnd_(hwnd), outW_(outW), outH_(outH), mode_(mode) {
         std::memset(&bmi_, 0, sizeof(bmi_));
         bmi_.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi_.bmiHeader.biPlanes = 1;
         bmi_.bmiHeader.biBitCount = 32;
         bmi_.bmiHeader.biCompression = BI_RGB;
+        scaledBmi_ = bmi_;
         applyLayout(jl::Nv12Layout{srcW, srcH, srcW, srcH});
         gCpuPresenter = this;
         ensureBackBuffer(static_cast<int>(outW_), static_cast<int>(outH_));
         logLine("present.path=cpu-nv12-gdi-doublebuffer");
+        logLine(std::string("present.cpu_scale=") + cpuScaleModeName(mode_) +
+                (mode_ == CpuScaleMode::Area
+                     ? std::string(" simd=") + (jl::AreaScaler::simdAvailable() ? "sse2" : "none")
+                     : std::string()));
     }
 
     ~CpuPresenter() {
@@ -4629,6 +4919,9 @@ public:
             std::lock_guard<std::mutex> lk(frameMu_);
             resized = applyLayout(layout);
         }
+        // The old picture is gone (nothing drawn until the next convert):
+        // hands over "not scaled" so WM_PAINT stops drawing it too.
+        if (resized && mode_ == CpuScaleMode::Area) scaleForWindow();
         std::ostringstream os;
         os << "cpu.nv12_layout stride=" << layout.stride << " storageHeight=" << layout.storageHeight
            << " picture=" << layout.width << "x" << layout.height << "+" << layout.offsetX << "+"
@@ -4648,11 +4941,19 @@ public:
 
     uint64_t presented() const { return presented_; }
     uint64_t busyDrops() const { return 0; }
+    // H7b: the MR02 frame id and stream generation of the newest frame
+    // WM_PAINT drew (fid 0: none).
+    jl::StreamFrame presentedFrame() const {
+        std::lock_guard<std::mutex> lk(paintedMu_);
+        return paintedFrame_;
+    }
     uint64_t nonDxgiDrops() const { return bufferDrops_; }
     double avgPresentMs() const { return presented_ ? totalMs_ / double(presented_) : 0.0; }
     double maxPresentMs() const { return maxMs_; }
 
-    void present(IMFSample* sample) {
+    // frame: the MR02 frame id (0: unknown) and stream generation of the
+    // picture, for FRAME_SHOWN once paintToDc has put it on screen.
+    void present(IMFSample* sample, jl::StreamFrame frame) {
         if (!sample || gWindowClosed) return;
         ComPtr<IMFMediaBuffer> buffer;
         if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) {
@@ -4678,11 +4979,14 @@ public:
                 ++bufferDrops_;
                 return;
             }
+            pendingFrame_ = frame;
+            pendingSeq_ = ++convertedSeq_;
             if (presented_ == 0) logFirstFrameStats(data, curLen);
             // The BMP is a picture of the Mac screen: debug mode only.
             if (presented_ == 0 && debugMode()) dumpFirstFrameBmp();
         }
         buffer->Unlock();
+        if (mode_ == CpuScaleMode::Area) scaleForWindow();
         drawFrame();
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();
@@ -4697,7 +5001,16 @@ public:
         }
     }
 
+    // Video thread (VideoPipeline::repaint): area mode, WM_PAINT found no
+    // picture scaled to the window's size. Scales the newest frame again.
+    void rescale() {
+        if (mode_ != CpuScaleMode::Area || gWindowClosed) return;
+        scaleForWindow();
+        drawFrame();
+    }
+
     void paintToDc(HDC dc) {
+        const auto paintStart = std::chrono::steady_clock::now();
         RECT client{};
         GetClientRect(hwnd_, &client);
         const int cw = std::max<LONG>(1, client.right - client.left);
@@ -4707,18 +5020,29 @@ public:
 
         RECT fill{0, 0, cw, ch};
         FillRect(memDC_, &fill, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        std::lock_guard<std::mutex> lk(frameMu_);
-        if (frame_.hasPicture()) {
-            const int srcW = static_cast<int>(frame_.width());
-            const int srcH = static_cast<int>(frame_.height());
-            // The pointer maps through the same rectangle (sendAbsolutePointer).
-            const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
-            SetStretchBltMode(memDC_, COLORONCOLOR);
-            StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
-                0, 0, srcW, srcH,
-                frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
+        // H7b: FRAME_SHOWN. Review of #106 r2 (item 2): the frame counts as
+        // shown only once it was drawn into the back buffer and that went
+        // to the window, both without error; not when the paint began.
+        jl::StreamFrame drawn;
+        uint64_t drawnSeq = 0;
+        if (!drawScaled(cw, ch, drawn, drawnSeq)) {
+            std::lock_guard<std::mutex> lk(frameMu_);
+            drawFromFrame(cw, ch, drawn, drawnSeq);
         }
-        BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY);
+        if (BitBlt(dc, 0, 0, cw, ch, memDC_, 0, 0, SRCCOPY) && drawnSeq != 0) {
+            if (drawn.fid != 0) {
+                std::lock_guard<std::mutex> lk(paintedMu_);
+                paintedFrame_ = drawn;
+            }
+            if (drawnSeq != paintedSeq_) {
+                paintedSeq_ = drawnSeq;
+                gCpuStats.painted.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - paintStart).count();
+        raiseMaxUs(gCpuStats.paintUsWin, ms);
+        raiseMaxUs(gCpuStats.paintUsAll, ms);
     }
 
 private:
@@ -4728,6 +5052,134 @@ private:
         bmi_.bmiHeader.biWidth = static_cast<LONG>(layout.width);
         bmi_.bmiHeader.biHeight = -static_cast<LONG>(layout.height);
         return resized;
+    }
+
+    // Video thread, area mode: scales the newest frame to the size WM_PAINT
+    // draws it in and hands it over. frame_ is written on this thread only,
+    // so it is read here without frameMu_ (WM_PAINT only reads it as well).
+    // Drawn at its own size or larger, or with no picture, it hands over
+    // "not scaled" and WM_PAINT draws frame_ itself.
+    void scaleForWindow() {
+        work_.scaled = false;
+        RECT client{};
+        if (frame_.hasPicture() && GetClientRect(hwnd_, &client)) {
+            const int cw = std::max<LONG>(1, client.right - client.left);
+            const int ch = std::max<LONG>(1, client.bottom - client.top);
+            const int srcW = static_cast<int>(frame_.width());
+            const int srcH = static_cast<int>(frame_.height());
+            // The rectangle WM_PAINT and the pointer use (sendAbsolutePointer).
+            const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
+            if (jl::pictureScale(r, srcW, srcH) == jl::PictureScale::Average &&
+                scaler_.prepare(srcW, srcH, r.w, r.h)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                work_.px.resize(static_cast<size_t>(r.w) * static_cast<size_t>(r.h) * 4);
+                scaler_.scale(frame_.bgra().data(), static_cast<size_t>(srcW) * 4, work_.px.data(),
+                              static_cast<size_t>(r.w) * 4);
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                raiseMaxUs(gCpuStats.scaleUsWin, ms);
+                raiseMaxUs(gCpuStats.scaleUsAll, ms);
+                work_.scaled = true;
+                work_.w = r.w;
+                work_.h = r.h;
+                work_.srcW = srcW;
+                work_.srcH = srcH;
+                work_.frame = pendingFrame_;
+                work_.seq = pendingSeq_;
+                if (r.w != scaleLoggedW_ || r.h != scaleLoggedH_ || srcW != scaleLoggedSrcW_ ||
+                    srcH != scaleLoggedSrcH_) {
+                    scaleLoggedW_ = r.w;
+                    scaleLoggedH_ = r.h;
+                    scaleLoggedSrcW_ = srcW;
+                    scaleLoggedSrcH_ = srcH;
+                    std::ostringstream os;
+                    os << "present.scale=area picture=" << srcW << "x" << srcH << " drawn=" << r.w << "x"
+                       << r.h << " scale_ms=" << ms << " thread=video";
+                    logLine(os.str());
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(scaledMu_);
+        std::swap(work_, ready_);
+        readyFresh_ = true;
+    }
+
+    // Paint thread, area mode: takes the newest picture the video thread
+    // handed over and copies it 1:1 when it was made for this window size.
+    // False: the caller draws from frame_.
+    bool drawScaled(int cw, int ch, jl::StreamFrame& drawn, uint64_t& drawnSeq) {
+        if (mode_ != CpuScaleMode::Area) return false;
+        {
+            std::lock_guard<std::mutex> lk(scaledMu_);
+            if (readyFresh_) {
+                std::swap(ready_, ui_);
+                readyFresh_ = false;
+            }
+        }
+        if (!ui_.scaled) return false;
+        const jl::FitRect r = jl::fitPicture(cw, ch, ui_.srcW, ui_.srcH);
+        if (r.w != ui_.w || r.h != ui_.h) return false;  // resized since; drawFromFrame asks again
+        scaledBmi_.bmiHeader.biWidth = static_cast<LONG>(ui_.w);
+        scaledBmi_.bmiHeader.biHeight = -static_cast<LONG>(ui_.h);
+        SetStretchBltMode(memDC_, COLORONCOLOR);
+        const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h, 0, 0, ui_.w, ui_.h, ui_.px.data(),
+                                        &scaledBmi_, DIB_RGB_COLORS, SRCCOPY);
+        if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) {
+            drawn = ui_.frame;
+            drawnSeq = ui_.seq;
+        }
+        return true;
+    }
+
+    // Paint thread, frameMu_ held: draws frame_ itself. Halftone mode
+    // averages here, as r4 did. Otherwise nearest pixel: exact at the
+    // picture's own size or larger, and in area mode drawn smaller only
+    // until the video thread has a picture of the new size.
+    void drawFromFrame(int cw, int ch, jl::StreamFrame& drawn, uint64_t& drawnSeq) {
+        if (!frame_.hasPicture()) return;
+        const int srcW = static_cast<int>(frame_.width());
+        const int srcH = static_cast<int>(frame_.height());
+        // The pointer maps through the same rectangle (sendAbsolutePointer).
+        const jl::FitRect r = jl::fitPicture(cw, ch, srcW, srcH);
+        // Drawn smaller than it is, nearest pixel (COLORONCOLOR) drops
+        // whole picture columns and a 1-pixel stroke with them (a '+'
+        // read as '-'); HALFTONE averages the pixels each one covers.
+        const bool smaller = jl::pictureScale(r, srcW, srcH) == jl::PictureScale::Average;
+        const bool halftone = smaller && mode_ == CpuScaleMode::Halftone;
+        const bool stopgap = smaller && mode_ == CpuScaleMode::Area;
+        if (stopgap) gCpuRescaleRequested = true;
+        if (halftone) {
+            SetStretchBltMode(memDC_, HALFTONE);
+            SetBrushOrgEx(memDC_, 0, 0, nullptr);  // required after setting HALFTONE
+        } else {
+            SetStretchBltMode(memDC_, COLORONCOLOR);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int lines = StretchDIBits(memDC_, r.x, r.y, r.w, r.h,
+            0, 0, srcW, srcH,
+            frame_.bgra().data(), &bmi_, DIB_RGB_COLORS, SRCCOPY);
+        // 0 (or GDI_ERROR): nothing drawn; a count, negative for a
+        // mirrored picture, otherwise.
+        if (lines != 0 && lines != static_cast<int>(GDI_ERROR)) {
+            drawn = pendingFrame_;
+            drawnSeq = pendingSeq_;
+        }
+        const char* name = halftone ? "halftone" : "nearest";
+        if (name != loggedName_ || stopgap != loggedStopgap_ || r.w != loggedW_ || r.h != loggedH_ ||
+            srcW != loggedSrcW_ || srcH != loggedSrcH_) {
+            loggedName_ = name;
+            loggedStopgap_ = stopgap;
+            loggedW_ = r.w;
+            loggedH_ = r.h;
+            loggedSrcW_ = srcW;
+            loggedSrcH_ = srcH;
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::ostringstream os;
+            os << "present.scale=" << name << " picture=" << srcW << "x" << srcH << " drawn=" << r.w << "x"
+               << r.h << " stretch_ms=" << ms << " thread=paint" << (stopgap ? " until=rescaled" : "");
+            logLine(os.str());
+        }
     }
 
     void ensureBackBuffer(int width, int height) {
@@ -4815,12 +5267,44 @@ private:
     HBITMAP oldBitmap_ = nullptr;
     int backW_ = 0;
     int backH_ = 0;
-    std::mutex frameMu_;  // frame_ and bmi_
+    std::mutex frameMu_;  // frame_, bmi_, pendingFrame_ and pendingSeq_ (written on the video thread)
     jl::Nv12ToBgra frame_;
+    jl::StreamFrame pendingFrame_;            // the frame id and stream generation of frame_
+    uint64_t pendingSeq_ = 0;                 // frame_'s convert (1, 2, ...; 0: none)
+    uint64_t convertedSeq_ = 0;               // video thread
+    mutable std::mutex paintedMu_;           // paintedFrame_: the paint thread writes, the UI thread reads
+    jl::StreamFrame paintedFrame_;            // H7b: of the newest frame painted to the window
+    uint64_t paintedSeq_ = 0;                 // paint thread: the convert last counted as painted
     uint64_t presented_ = 0;
     uint64_t bufferDrops_ = 0;
     double totalMs_ = 0.0;
     double maxMs_ = 0.0;
+    // The draw and sizes last logged as present.scale (paint thread only).
+    const char* loggedName_ = nullptr;
+    bool loggedStopgap_ = false;
+    int loggedW_ = -1, loggedH_ = -1, loggedSrcW_ = -1, loggedSrcH_ = -1;
+
+    // Area mode. The video thread scales into work_ and swaps it with
+    // ready_; WM_PAINT swaps the newest ready_ into ui_ and copies that.
+    // scaledMu_ guards ready_ and readyFresh_ only (pointer swaps), so
+    // WM_PAINT never waits for a convert or a scale.
+    struct Scaled {
+        std::vector<uint8_t> px;  // w x h top-down BGRA
+        bool scaled = false;      // false: WM_PAINT draws frame_ itself
+        int w = 0, h = 0;
+        int srcW = 0, srcH = 0;   // the picture it was made from
+        jl::StreamFrame frame;
+        uint64_t seq = 0;
+    };
+    CpuScaleMode mode_ = CpuScaleMode::Area;
+    jl::AreaScaler scaler_;  // video thread
+    Scaled work_;            // video thread
+    Scaled ready_;           // scaledMu_
+    bool readyFresh_ = false;  // scaledMu_
+    std::mutex scaledMu_;
+    Scaled ui_;              // paint thread
+    BITMAPINFO scaledBmi_{};  // paint thread
+    int scaleLoggedW_ = -1, scaleLoggedH_ = -1, scaleLoggedSrcW_ = -1, scaleLoggedSrcH_ = -1;  // video thread
 };
 
 static void paintCpuFrame(HWND hwnd) {
@@ -4895,7 +5379,9 @@ public:
         logLine("decoder.stream_reset");
     }
 
-    void submit(uint64_t frameId, const std::vector<uint8_t>& annexB, bool discontinuity) {
+    // streamGen: the control connection generation of the frame's first
+    // packet (Review of #106 r13, item 1).
+    void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB, bool discontinuity) {
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
         check(MFCreateSample(&sample), "MFCreateSample");
@@ -4908,7 +5394,11 @@ public:
         check(buffer->SetCurrentLength(static_cast<DWORD>(annexB.size())), "SetCurrentLength");
         check(sample->AddBuffer(buffer.Get()), "AddBuffer");
 
-        const LONGLONG t = static_cast<LONGLONG>((frameId - 1) * 10000000ULL / fps_);
+        // The decoder keeps only the sample time: it carries a decode
+        // number, which finds the frame id and stream generation again on
+        // output (FrameTags). Review of #106 r13 (item 1).
+        const LONGLONG t = static_cast<LONGLONG>(
+            jl::hostinfo::frameSampleTime(tags_.submit(jl::StreamFrame{frameId, streamGen}), fps_));
         const LONGLONG d = static_cast<LONGLONG>(10000000ULL / fps_);
         sample->SetSampleTime(t);
         sample->SetSampleDuration(d);
@@ -4961,7 +5451,12 @@ private:
             check(hr, "decoder ProcessOutput");
             if (odb.pSample) {
                 ++decodedFrames_;
-                presenter_.present(odb.pSample);
+                LONGLONG sampleTime = 0;
+                const jl::StreamFrame frame =
+                    SUCCEEDED(odb.pSample->GetSampleTime(&sampleTime))
+                        ? tags_.find(jl::hostinfo::frameIdFromSampleTime(sampleTime, fps_))
+                        : jl::StreamFrame{};
+                presenter_.present(odb.pSample, frame);
             }
             if (odb.pSample && odb.pSample != clientSample.Get()) odb.pSample->Release();
         }
@@ -5066,6 +5561,7 @@ private:
 
     CpuPresenter& presenter_;
     UINT32 width_, height_, fps_;
+    jl::FrameTags tags_;  // decode number -> frame id and stream generation
     // The current output type (setOutputType) and the SPS size hint.
     bool haveOutput_ = false;
     UINT32 outW_ = 0, outH_ = 0, outStride_ = 0;
@@ -5083,8 +5579,9 @@ class VideoPipeline {
 public:
     VideoPipeline(HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
                   const std::string& requestedBackend, const std::string& codecName,
-                  const std::string& presentMode)
-        : hwnd_(hwnd), width_(width), height_(height), fps_(fps),
+                  const std::string& presentMode,
+                  const std::string& cpuScale = "area")
+        : hwnd_(hwnd), width_(width), height_(height), fps_(fps), cpuScale_(cpuScaleModeFromString(cpuScale)),
           requestedBackend_(requestedBackend), codec_(jerisVideoCodecFromString(codecName)) {
         logLine("video.backend.requested=" + requestedBackend_);
         logLine(std::string("video.codec=") + jerisVideoCodecName(codec_));
@@ -5115,12 +5612,12 @@ public:
         gHardwarePresenterActive = false;
     }
 
-    void submit(uint64_t frameId, const std::vector<uint8_t>& annexB,
+    void submit(uint64_t frameId, uint64_t streamGen, const std::vector<uint8_t>& annexB,
                 bool discontinuity, bool keyFrame) {
         noteH264Frame(frameId, annexB, discontinuity, keyFrame);
         if (hardware_) {
             try {
-                hardware_->submit(frameId, annexB, discontinuity);
+                hardware_->submit(frameId, streamGen, annexB, discontinuity);
                 reportActiveSize(hardware_->activeWidth(), hardware_->activeHeight());
                 return;
             } catch (const std::exception& e) {
@@ -5132,7 +5629,12 @@ public:
 
         if (waitingForCpuKeyframe_) {
             if (!keyFrame) {
-                ++keyframeWaitDrops_;
+                // Review of #106 r6 (item 1): ask again now and then (the
+                // request is a datagram).
+                if (++keyframeWaitDrops_ % 30 == 0) {
+                    std::lock_guard<std::mutex> lk(gVideoInfo.mu);
+                    gVideoInfo.keyframeWanted = true;
+                }
                 return;
             }
             waitingForCpuKeyframe_ = false;
@@ -5141,7 +5643,7 @@ public:
         }
         try {
             cpuDecoder_->setSizeHint(spsW_, spsH_);
-            cpuDecoder_->submit(frameId, annexB, discontinuity);
+            cpuDecoder_->submit(frameId, streamGen, annexB, discontinuity);
         } catch (const std::exception& e) {
             noteDecodeError("cpu", frameId, annexB, e.what());
             throw;
@@ -5221,17 +5723,25 @@ public:
     }
 
     // Hardware path only (the CPU path paints synchronously). Non-blocking.
-    void servicePresent() {
+    // hostReadsFrameShown: the host lets input onto a new desktop only after
+    // FRAME_SHOWN (review of #106 r6, item 1: a stalled confirmation is
+    // bounded, recoverConfirm()).
+    void servicePresent(bool hostReadsFrameShown) {
         if (!hardware_) return;
         try {
             hardware_->servicePresent();
         } catch (const std::exception& e) {
             logLine(std::string("gpu.runtime_failure reason=") + e.what());
             fallbackToCpu();
+            return;
         }
+        recoverConfirm(hostReadsFrameShown);
     }
     void repaint() {
-        if (!hardware_) return;
+        if (!hardware_) {
+            if (cpuPresenter_) cpuPresenter_->rescale();
+            return;
+        }
         try {
             hardware_->repaint();
         } catch (const std::exception& e) {
@@ -5318,6 +5828,12 @@ public:
     uint64_t occludedPresents() const {
         return hardwareOccludedSaved_ + (hardware_ ? hardware_->occludedPresents() : 0);
     }
+    // H7b: the MR02 frame id and stream generation of the newest frame on
+    // screen (fid 0: none yet), for FRAME_SHOWN. Video thread.
+    jl::StreamFrame presentedFrame() const {
+        if (hardware_) return hardware_->presentedFrame();
+        return cpuPresenter_ ? cpuPresenter_->presentedFrame() : jl::StreamFrame{};
+    }
     uint64_t hiddenPeriods() const {
         return hardwareHiddenPeriodsSaved_ + (hardware_ ? hardware_->hiddenPeriods() : 0);
     }
@@ -5371,7 +5887,7 @@ private:
     void startCpu() {
         gHardwarePresenterActive = false;
         cpuPresenter_ = std::make_unique<CpuPresenter>(
-            hwnd_, width_, height_, width_, height_);
+            hwnd_, width_, height_, width_, height_, cpuScale_);
         cpuDecoder_ = std::make_unique<MfCpuDecoder>(*cpuPresenter_, width_, height_, fps_, codec_);
         logLine("decoder.d3d11_aware=NO");
         logLine("video.backend.active=cpu-gdi");
@@ -5397,21 +5913,61 @@ private:
         hardwarePresentMaxSaved_ = std::max(hardwarePresentMaxSaved_, hardware_->maxPresentMs());
     }
 
-    void fallbackToCpu() {
+    // Review of #106 r6 (item 1): the frame statistics named none of the
+    // frames presented, while the viewer was in front, for
+    // jl::ConfirmStall::kStallMs, so FRAME_SHOWN cannot move on and a host
+    // in follow mode would refuse input for good, on the user's own desktop
+    // too. The host's rule stays: input onto a new desktop waits for a
+    // confirmed frame of it. Hand test of #106 at b3e19f5: the CPU presenter
+    // cannot take over a window the GPU presenter presented on (GDI shows
+    // nothing there, present_confirm.hpp), so such a stall ends the session
+    // (end_session) and says why; fallbackToCpu() decides. Once per
+    // pipeline: the CPU path does not come back here.
+    void recoverConfirm(bool hostReadsFrameShown) {
+        const jl::ConfirmRecovery r =
+            jl::confirmRecovery(hostReadsFrameShown, hardware_->confirmStalled(),
+                                codec_ != JerisVideoCodec::HEVC, hardware_->flipPresented());
+        if (r == jl::ConfirmRecovery::none) return;
+        if (r == jl::ConfirmRecovery::unavailable) {
+            if (confirmStallLogged_) return;
+            confirmStallLogged_ = true;
+            logLine("present.confirm=stalled " + hardware_->confirmStallNote() + " recovery=none codec=hevc");
+            return;
+        }
+        logLine("present.confirm=stalled " + hardware_->confirmStallNote() +
+                (r == jl::ConfirmRecovery::cpu ? " recovery=cpu-gdi" : " recovery=end_session"));
+        fallbackToCpu("present_confirm");
+    }
+
+    void fallbackToCpu(const char* reason = "runtime") {
         if (codec_ == JerisVideoCodec::HEVC) {
             throw std::runtime_error("HEVC hardware pipeline failed; CPU HEVC fallback is disabled");
+        }
+        // Hand test of #106 at b3e19f5: after a successful flip model
+        // present, GDI no longer shows on this window, even once the swap
+        // chain is gone (present_confirm.hpp, ConfirmRecovery). A CPU
+        // presenter here would leave the picture as it was while it
+        // reported each frame it drew as shown (FRAME_SHOWN). End the
+        // session instead: the video thread's error goes to the launch
+        // screen ("JerisLink stopped: ..."), and the next session has a new
+        // window.
+        if (hardware_ && hardware_->flipPresented()) {
+            logLine(std::string("gpu.fallback=none reason=") + reason + " flip_presented=yes action=end_session");
+            throw std::runtime_error(std::string("the GPU video presenter stopped (") + reason +
+                                     ") and the CPU presenter cannot draw on this window after it; connect again");
         }
         snapshotHardware();
         gHardwarePresenterActive = false;
         hardware_->abandon();
         hardware_.reset();
         ++fallbacks_;
-        logLine("gpu.fallback=cpu-gdi reason=runtime");
+        logLine(std::string("gpu.fallback=cpu-gdi reason=") + reason);
         startCpu();
         {
             // Applied to gConnectionInfo on the main thread.
             std::lock_guard<std::mutex> lk(gVideoInfo.mu);
             gVideoInfo.backendChanged = true;
+            gVideoInfo.keyframeWanted = true;
             gVideoInfo.backend = activeBackend();
             gVideoInfo.decoder = decoderName();
             gVideoInfo.adapter.clear();
@@ -5423,6 +5979,7 @@ private:
     UINT32 width_ = 0;
     UINT32 height_ = 0;
     UINT32 fps_ = 0;
+    CpuScaleMode cpuScale_ = CpuScaleMode::Area;
     UINT32 reportedW_ = width_, reportedH_ = height_;  // last size sent to the main thread
     UINT32 spsW_ = 0, spsH_ = 0;  // newest SPS picture size (H.264), the CPU path's crop hint
     std::string requestedBackend_;
@@ -5432,6 +5989,7 @@ private:
     std::unique_ptr<CpuPresenter> cpuPresenter_;
     std::unique_ptr<MfCpuDecoder> cpuDecoder_;
     bool waitingForCpuKeyframe_ = false;
+    bool confirmStallLogged_ = false;
     static constexpr int kCappedLines = 20;
     jl::h264::SliceLogBudget sliceLog_;
     int decodeErrorLines_ = 0;
@@ -5460,12 +6018,13 @@ private:
 class PipelineSink : public jl::VideoWorkerSink {
 public:
     explicit PipelineSink(VideoPipeline& video) : video_(video) {}
-    void submit(uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) override {
-        video_.submit(fid, frame, discontinuity, keyFrame);
+    void submit(uint64_t fid, uint64_t streamGen, const std::vector<uint8_t>& frame, bool discontinuity,
+                bool keyFrame) override {
+        video_.submit(fid, streamGen, frame, discontinuity, keyFrame);
     }
     void resetForNewStream() override { video_.resetForNewStream(); }
     void repaint() override { video_.repaint(); }
-    void servicePresent() override { video_.servicePresent(); }
+    void servicePresent() override { video_.servicePresent(hostReadsFrameShown.load(std::memory_order_relaxed)); }
     bool presentPending() override { return video_.presentPending(); }
     HANDLE presentWaitHandle() override { return video_.presentWaitHandle(); }
     void onPresentWaitSignaled() override { video_.onPresentWaitSignaled(); }
@@ -5477,6 +6036,11 @@ public:
         busyRetries.store(video_.busyRetries(), std::memory_order_relaxed);
         hiddenDrops.store(video_.hiddenDrops(), std::memory_order_relaxed);
         occludedPresents.store(video_.occludedPresents(), std::memory_order_relaxed);
+        {
+            const jl::StreamFrame shown = video_.presentedFrame();
+            std::lock_guard<std::mutex> lk(shownMu_);
+            shown_ = shown;
+        }
         scratch_.clear();
         video_.takeDisplayLatencyMs(scratch_);
         if (!scratch_.empty()) {
@@ -5496,9 +6060,21 @@ public:
 
     std::atomic<uint64_t> decoded{0}, presented{0}, busyDrops{0}, busyRetries{0};
     std::atomic<uint64_t> hiddenDrops{0}, occludedPresents{0};
+    // H7b: the MR02 frame id and stream generation of the newest frame on
+    // screen; the main loop tells the host (ControlChannel::frameShownTick).
+    jl::StreamFrame shownFrame() const {
+        std::lock_guard<std::mutex> lk(shownMu_);
+        return shown_;
+    }
+    // Review of #106 r6 (item 1): the host reads FRAME_SHOWN (set by the
+    // main loop from ControlChannel::frameShown()); a stalled confirmation
+    // then moves the video thread to the CPU presenter.
+    std::atomic<bool> hostReadsFrameShown{false};
 
 private:
     VideoPipeline& video_;
+    mutable std::mutex shownMu_;
+    jl::StreamFrame shown_;  // shownMu_
     std::vector<float> scratch_;  // worker thread only
     std::mutex displayMu_;
     std::vector<float> displayLatencyMs_;
@@ -5506,7 +6082,7 @@ private:
 
 // Main thread: take what the video thread found (decoded size, CPU fallback).
 static void applyVideoInfo(HWND hwnd) {
-    bool size = false, backend = false;
+    bool size = false, backend = false, keyframe = false;
     UINT32 w = 0, h = 0;
     std::string be, dec, ad;
     {
@@ -5524,6 +6100,7 @@ static void applyVideoInfo(HWND hwnd) {
             ad = gVideoInfo.adapter;
             gVideoInfo.backendChanged = false;
         }
+        keyframe = std::exchange(gVideoInfo.keyframeWanted, false);
     }
     if (size) {
         gRemoteWidth = w;
@@ -5538,6 +6115,13 @@ static void applyVideoInfo(HWND hwnd) {
     }
     if (size || backend) updateViewerTitle(hwnd);
     if (size) overlayReposition();  // the menu bar offset follows the stream size
+    // Review of #106 r6 (item 1): the CPU path the video thread moved to
+    // waits for a keyframe; asked for from this thread, as the receiver's
+    // own requests are (hooks.requestKeyframe).
+    if (keyframe && gMouseMoveUdp) {
+        gMouseMoveUdp->requestKeyframe();
+        logLine("gpu.fallback_keyframe_request");
+    }
 }
 
 static std::vector<std::string> commandArgs(int argc, char** argv) {
@@ -6379,6 +6963,24 @@ static int appMain(int argc, char** argv) {
         std::unique_ptr<MouseMoveUdpChannel> mouseMoveUdp;
         // Declared after mouseMoveUdp so it is destroyed (threads joined) first.
         std::unique_ptr<jl::audio::AudioPlayer> audio;
+        // The start-up exchange got no answer: the waiting card says at once
+        // that the host cannot be reached.
+        bool controlStartupFailed = false;
+        // H7b r1 (review item 5): the window, its title and the waiting card
+        // are up before the start-up exchange, so "Connecting to <host>..."
+        // shows from the first moment, not after up to three 4 s attempts.
+        // The attempts run on a worker (startupPings) while this thread keeps
+        // the window painting and the keyboard hook answered. Every session
+        // global (gControl, gClipboard, gFileSession, gMouseMoveUdp) is still
+        // null then, so a key, click, drop or Send to in that time goes
+        // nowhere: nothing is queued to land once the session is up.
+        HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
+        waitStatusReset(o.sourceIp);
+        const double waitStartMs = steadyMsNow();
+        ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
+        UpdateWindow(hwnd);
+        logLine(o.startMaximized ? "window.start=maximized" : "window.start=normal");
+        waitStatusTick(hwnd, 0, false, false, 0.0);
         // r2 (Pepper's PR-C review, item 5): --no-control is a read-only
         // view, not a session without control. The control connection is
         // still made, authenticated and kept: the Mac sends video and audio
@@ -6388,7 +6990,10 @@ static int appMain(int argc, char** argv) {
         // sent, and there is no mouse UDP, clipboard or file transfer.
         {
             control = std::make_unique<ControlChannel>(o.bindIp, o.sourceIp, o.controlPort);
-            gControl = o.controlEnabled ? control.get() : nullptr;
+            // gControl is set once the start-up pings are over (below): the
+            // window is already up, and nothing on this thread may use the
+            // channel while the worker does.
+            gControl = nullptr;
             // H2: a Mac until the host says otherwise (HOST_INFO); keys wait
             // until an ACK said which (item 4).
             gHostWindows = false;
@@ -6404,14 +7009,20 @@ static int appMain(int argc, char** argv) {
             control->setIoTimeoutMs(4000);
             double controlRtt = 0.0;
             bool controlReady = false;
-            for (int attempt = 1; attempt <= 3 && !controlReady; ++attempt) {
-                if (control->ping(&controlRtt)) {
-                    controlReady = true;
-                    break;
-                }
-                logLine("control.startup_retry attempt=" + std::to_string(attempt));
-                Sleep(250);
+            const StartupPings pings = startupPings(*control, hwnd, waitStartMs);
+            controlRtt = pings.rttMs;
+            controlReady = pings.ready;
+            if (pings.windowClosed) {
+                // Closed while connecting: nothing else was started yet.
+                logLine(std::string("viewer.closed_during_startup control_ready=") + (controlReady ? "yes" : "no"));
+                control->stop();
+                control.reset();
+                if (wsaStarted) { WSACleanup(); wsaStarted = false; }
+                if (mfStarted) { MFShutdown(); mfStarted = false; }
+                CoUninitialize();
+                return 0;
             }
+            gControl = o.controlEnabled ? control.get() : nullptr;
             if (controlReady) {
                 std::ostringstream ctl;
                 ctl << "control.connected rtt_ms=" << controlRtt;
@@ -6478,6 +7089,7 @@ static int appMain(int argc, char** argv) {
                 }
             } else {
                 gConnectionInfo.controlConnected = false;
+                controlStartupFailed = true;
                 logLine("control.initial_connect_failed; will reconnect on input");
                 effectiveCodec = "h264";
                 effectiveBitrateMbps = 25;
@@ -6534,15 +7146,11 @@ static int appMain(int argc, char** argv) {
             logLine("clipboard.disabled");
         }
 
-        HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
-        ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
-        UpdateWindow(hwnd);
-        logLine(o.startMaximized ? "window.start=maximized" : "window.start=normal");
         logLine("present.mode=" + o.presentMode);
         std::unique_ptr<VideoPipeline> video;
         try {
             video = std::make_unique<VideoPipeline>(
-                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode);
+                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale);
         } catch (const std::exception& e) {
             if (effectiveCodec != "hevc" || !control) throw;
             logLine(std::string("video.hevc_init_failed reason=") + e.what());
@@ -6557,7 +7165,7 @@ static int appMain(int argc, char** argv) {
             logLine("video.fallback_selected codec=h264 bitrate_mbps=" +
                     std::to_string(effectiveBitrateMbps));
             video = std::make_unique<VideoPipeline>(
-                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode);
+                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale);
         }
 
         // From here a lost control connection (and its AUTH) is re-made off
@@ -6571,13 +7179,19 @@ static int appMain(int argc, char** argv) {
         // H2 (Pepper's H2 review, item 4): so does an interactive view whose
         // start-up exchange got no ACK, until one says what the host is; the
         // loop below then turns it off.
-        if (control && (!o.controlEnabled || !gHostPlatformKnown)) {
+        // Hand test of #106 at b3e19f5: so does an interactive view whose
+        // host reads FRAME_SHOWN, so that a session the viewer makes again
+        // on its own says caps 0x20 to the host again (host_info.hpp,
+        // renegotiateOnReconnect).
+        if (control && jl::hostinfo::renegotiateOnReconnect(o.controlEnabled, gHostPlatformKnown, control->frameShown())) {
             const bool hevcNow = effectiveCodec == "hevc";
             const uint16_t bitrateNow = videoNegotiatedAtStart ? effectiveBitrateMbps : o.bitrateMbps;
             control->setRenegotiateOnReconnect(effectiveCodec, h264Supported, hevcNow, bitrateNow, o.audio == "on");
             logLine("video.renegotiate_on_reconnect codec=" + effectiveCodec +
                     " bitrate_mbps=" + std::to_string(bitrateNow) +
-                    (o.controlEnabled ? " reason=host_platform_unknown" : ""));
+                    (!o.controlEnabled    ? ""
+                     : !gHostPlatformKnown ? " reason=host_platform_unknown"
+                                           : " reason=frame_shown"));
         }
         // Hand tests only: JERISLINK_TEST_FLUSH_HOLD_MS (1-5000) holds each
         // event the reconnect worker took from the queue for that long
@@ -6607,6 +7221,8 @@ static int appMain(int argc, char** argv) {
         logLine("viewer.title_status codec=" + effectiveCodec +
                 " bitrate_mbps=" + std::to_string(effectiveBitrateMbps));
 
+        // Before the first frame can come: the waiting card and title.
+        waitStatusTick(hwnd, 0, control && control->connected(), controlStartupFailed, steadyMsNow() - waitStartMs);
         logLine("viewer.waiting_for_stream");
         const bool strictLossRecovery = o.lossRecovery == "strict";
         logLine("loss.recovery=" + o.lossRecovery);
@@ -6744,9 +7360,14 @@ static int appMain(int argc, char** argv) {
         // carry on and the receiver never resets (#87 r3).
         uint64_t submitCaptureUs = 0;
         hooks.captureTime = [&submitCaptureUs](uint64_t, uint64_t captureUs) { submitCaptureUs = captureUs; };
+        // Review of #106 r13 (item 1): the control connection generation of
+        // the frame's first packet goes with it to the present, so
+        // FRAME_SHOWN never confirms a frame from an earlier connection.
+        uint64_t submitStreamGen = 0;
+        hooks.streamGeneration = [&submitStreamGen](uint64_t, uint64_t gen) { submitStreamGen = gen; };
         hooks.submit = [&](uint64_t fid, const std::vector<uint8_t>& frame, bool discontinuity, bool keyFrame) {
             videoWorker.pushFrame(fid, frame, discontinuity, keyFrame, std::exchange(submitCaptureUs, 0),
-                                  avSyncLink.generation());
+                                  avSyncLink.generation(), std::exchange(submitStreamGen, 0));
         };
         hooks.resetForNewStream = [&] {
             videoWorker.pushReset();
@@ -6779,6 +7400,7 @@ static int appMain(int argc, char** argv) {
         jl::PresentedFpsSampler presentedFps;
         // Present counters at the previous stats line (window deltas).
         uint64_t prevDecoded = 0, prevPresented = 0, prevBusyDrops = 0, prevBusyRetries = 0;
+        uint64_t prevCpuPainted = 0;  // gCpuStats.painted at the last stats line
         uint64_t prevHiddenDrops = 0, prevOccluded = 0;
         bool loggedStartupInput = false;
         auto firstPacket = start;
@@ -6850,6 +7472,16 @@ static int appMain(int argc, char** argv) {
             // the host lets go of its keys and buttons. Not a read-only view
             // (no gControl: it never holds anything).
             if (gControl) gControl->livenessTick(now);
+            // H7b (review of #106 r1, item 2): to a Windows host that reads
+            // it, the newest frame on screen (MRC1 0x28 FRAME_SHOWN), from
+            // this thread, on the connection keys and clicks go on: the
+            // host lets input onto a desktop it switched to only after it.
+            videoSink.hostReadsFrameShown.store(gControl && gControl->frameShown(), std::memory_order_relaxed);
+            // Review of #106 r13 (item 1): only a frame from this connection.
+            if (gControl) {
+                const jl::StreamFrame shown = videoSink.shownFrame();
+                gControl->frameShownTick(now, shown.fid, shown.gen);
+            }
             if (audio && now - lastAudioRequest >= std::chrono::seconds(1)) {
                 // Keep-alive: the host stops capturing 3 s after the last request.
                 mouseMoveUdp->sendAudioRequest(true, audio->port());
@@ -6869,7 +7501,10 @@ static int appMain(int argc, char** argv) {
             // PR-C: a datagram without a good tag is dropped before it counts
             // as a sign of life or reaches the receiver.
             if (peer.sin_addr.s_addr == allowed.s_addr) {
-                const auto v = videoTag.open(buf.data(), n);
+                // Review of #106 r15: the check, and the stream generation
+                // the receiver gives the frame: the UDP session that checked
+                // it (checkVideoDatagram).
+                const auto v = jl::checkVideoDatagram(videoTag, receiver, buf.data(), n);
                 if (v != jl::udptag::Verdict::Ok) {
                     ++videoTagDrops;
                     videoTagLog.note("mr02", v, [](const std::string& m) { logLine(m); });
@@ -6951,6 +7586,12 @@ static int appMain(int argc, char** argv) {
                 const auto pausedAc = jl::auth::current();
                 const uint32_t paused = pausedAc ? pausedAc->takePausedChannels() : 0;
                 if (paused) showChannelPaused(paused);
+                // Until the first presented frame: the waiting card.
+                if (!gWaitDone) {
+                    waitStatusTick(hwnd, videoSink.presented.load(std::memory_order_relaxed),
+                                   control && control->connected(), controlStartupFailed,
+                                   steadyMsNow() - waitStartMs);
+                }
                 // r2: the Mac said another viewer took the session: halts the
                 // attempt (gAuthHalt, next iteration), no reconnect.
                 if (control) {
@@ -7012,11 +7653,35 @@ static int appMain(int argc, char** argv) {
                         // brought back here as for a read-only view.
                         if (const auto vc = control->takeRenegotiated()) {
                             noteHostPlatform(vc->hostInfo, "renegotiate");
-                            control->clearRenegotiateOnReconnect();
-                            logLine(std::string("video.renegotiate_on_reconnect off reason=host_platform_known negotiated=") +
-                                    (vc->negotiated ? "yes" : "no"));
+                            // Hand test of #106 at b3e19f5: a host that
+                            // reads FRAME_SHOWN keeps getting it.
+                            if (jl::hostinfo::renegotiateOnReconnect(true, gHostPlatformKnown, control->frameShown())) {
+                                logLine(std::string("video.renegotiate_on_reconnect on reason=frame_shown negotiated=") +
+                                        (vc->negotiated ? "yes" : "no"));
+                            } else {
+                                control->clearRenegotiateOnReconnect();
+                                logLine(std::string("video.renegotiate_on_reconnect off reason=host_platform_known negotiated=") +
+                                        (vc->negotiated ? "yes" : "no"));
+                            }
                         } else {
                             control->keepSession();
+                        }
+                    } else if (const auto vc = control->takeRenegotiated()) {
+                        // Hand test of #106 at b3e19f5: the worker sent
+                        // VIDEO_CONFIG again on a new control session, for a
+                        // host that reads FRAME_SHOWN (caps 0x20 for that
+                        // session). Audio and the UDP plan stay as the start
+                        // set them; a host that no longer reads FRAME_SHOWN
+                        // gets no more.
+                        const bool stillReads = control->frameShown();
+                        logLine(std::string("video.renegotiated codec=") + vc->codec +
+                                " bitrate_mbps=" + std::to_string(vc->bitrateMbps) +
+                                " negotiated=" + (vc->negotiated ? "yes" : "no") +
+                                " restarted=" + (vc->streamRestarted ? "yes" : "no") +
+                                " frame_shown=" + (stillReads ? "yes" : "no") + " reason=frame_shown audio=unchanged");
+                        if (!jl::hostinfo::renegotiateOnReconnect(true, true, stillReads)) {
+                            control->clearRenegotiateOnReconnect();
+                            logLine("video.renegotiate_on_reconnect off reason=frame_shown_off");
                         }
                     }
                 }
@@ -7036,8 +7701,9 @@ static int appMain(int argc, char** argv) {
             pumpMessages();
             markPhase(jl::IterPhase::Pump);
             if (gWindowClosed) break;
-            if (gHardwareRepaintRequested) {
+            if (gHardwareRepaintRequested || gCpuRescaleRequested) {
                 gHardwareRepaintRequested = false;
+                gCpuRescaleRequested = false;
                 videoWorker.requestRepaint();
             }
             applyVideoInfo(hwnd);
@@ -7138,6 +7804,7 @@ static int appMain(int argc, char** argv) {
                 takeVideoSamples(videoWorker);
                 const uint64_t decodedNow = videoSink.decoded.load();
                 const uint64_t presentedNow = videoSink.presented.load();
+                const uint64_t cpuPaintedNow = gCpuStats.painted.load();
                 const uint64_t busyDropsNow = videoSink.busyDrops.load();
                 const uint64_t busyRetriesNow = videoSink.busyRetries.load();
                 const uint64_t hiddenDropsNow = videoSink.hiddenDrops.load();
@@ -7205,8 +7872,12 @@ static int appMain(int argc, char** argv) {
                      << " loop_modal_ms=" << gModal.takeWindowMs()
                      << " capture_timed_frames=" << (st.framesCaptureTimed - prevCaptureTimed)
                      << " av_sync_skew_ms=" << avSync.lastSkewMs()
-                     << " av_sync_extra_ms=" << avSync.extraMs();
+                     << " av_sync_extra_ms=" << avSync.extraMs()
+                     << " cpu_painted_fps=" << static_cast<double>(cpuPaintedNow - prevCpuPainted) / windowSec
+                     << " cpu_paint_ms_max=" << gCpuStats.paintUsWin.exchange(0) / 1000.0
+                     << " cpu_scale_ms_max=" << gCpuStats.scaleUsWin.exchange(0) / 1000.0;
                 prevCaptureTimed = st.framesCaptureTimed;
+                prevCpuPainted = cpuPaintedNow;
                 logLine(line.str());
                 gInputDeliveryWindowMaxMs = 0.0;
                 decodeWindowMs.clear();
@@ -7333,6 +8004,10 @@ static int appMain(int argc, char** argv) {
                 << " present_avg_ms=" << video->avgPresentMs()
                 << " present_max_ms=" << video->maxPresentMs()
                 << " non_dxgi_drops=" << video->nonDxgiDrops()
+                << " cpu_scale=" << o.cpuScale
+                << " cpu_painted_frames=" << gCpuStats.painted.load()
+                << " cpu_paint_ms_max=" << gCpuStats.paintUsAll.load() / 1000.0
+                << " cpu_scale_ms_max=" << gCpuStats.scaleUsAll.load() / 1000.0
                 << " stale_incomplete_dropped=" << rst.incompleteDropped
                 << " strict_recovery_events=" << rst.strictRecoveryEvents
                 << " late_frames_dropped=" << rst.lateFramesDropped

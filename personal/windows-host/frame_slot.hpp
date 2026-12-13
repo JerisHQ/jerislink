@@ -272,6 +272,26 @@ bool injectUnder(Mutex& m, GateRecord& record, Ask&& ask, Send&& send) {
     return send();
 }
 
+// H7b r4 (review of #106 r4, item 2): one packet of a frame of desktop
+// visit `visit` (0: of none), or a NACK repair of one, right before the
+// socket write, under the gate's lock `m`. Pacing may have waited a while
+// by then, so the input desktop is named again here (`nameNow()`, empty
+// when it cannot be opened or named) and the gate told of it
+// (`hear(name)`: a new name is a new visit); `epoch()` is the gate's visit
+// after that. `send()` runs, with `m` still held, only when the name is
+// known and the visit is still `visit`. False: held back, send() not
+// called. Lock order: `m`, then what send() takes; send() takes none of
+// the gate's locks.
+template <class Mutex, class NameNow, class Hear, class Epoch, class Send>
+bool sendOnVisitUnder(Mutex& m, uint64_t visit, NameNow&& nameNow, Hear&& hear, Epoch&& epoch, Send&& send) {
+    std::lock_guard<Mutex> g(m);
+    const auto name = nameNow();
+    hear(name);
+    if (visit == 0 || name.empty() || epoch() != visit) return false;
+    send();
+    return true;
+}
+
 // The same for DDA's staging copy (capture.cpp, repeat()): it holds the
 // desktop as it was when the copy was made, under `closingsAtCopy`. It may
 // go out again only while the gate is open and has not closed since; once

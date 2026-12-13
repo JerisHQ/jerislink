@@ -41,7 +41,9 @@
 #include <mfapi.h>
 #include <objbase.h>
 #include <shellapi.h>  // H7a: CommandLineToArgvW
+#include "input_kind_win.hpp"  // review of e7647b3: a key's INPUT and the kind the gate logs
 #endif
+#include "keep_display.hpp"  // H7b: --keep-display
 
 #include <algorithm>
 #include <atomic>
@@ -414,6 +416,67 @@ static void testCaptureTimeConfig() {
     CHECK(!jlh::decideVideoConfig(asks, 5, 25, 1920, 1080).captureTime);  // malformed
 }
 
+// H7b (review of #106 r1, item 2): FRAME_SHOWN on both sides. Caps 0x20
+// on an accepted VIDEO_CONFIG says the viewer sends it; the viewer sends
+// it only to a Windows host with HOST_INFO cap 0x40; the host reads back
+// the frame id the viewer wrote, and the viewer gets the frame id back
+// from the sample time its decoders stamp.
+static void testFrameShownProtocol() {
+    CHECK(jlh::kMsgFrameShown == jl::hostinfo::kFrameShownType && jlh::kFrameShownBytes == jl::hostinfo::kFrameShownBytes);
+    CHECK(jlh::kViewerCapFrameShown == jl::hostinfo::kViewerCapFrameShown);
+    CHECK(jlh::kHostCapFrameShown == jl::hostinfo::kCapFrameShown);
+    const uint8_t plain[6] = {1, 0, 0x1D, 0, 0, 0};
+    const uint8_t shows[6] = {1, 0, 0x3D, 0, 0, 0};
+    const auto d0 = jlh::decideVideoConfig(plain, 6, 25, 1920, 1080);
+    const auto d1 = jlh::decideVideoConfig(shows, 6, 25, 1920, 1080);
+    CHECK(d0.accepted && !d0.frameShown);
+    CHECK(d1.accepted && d1.frameShown && d1.captureTime && d1.hostInfo);
+    CHECK(d1.ack == d0.ack);  // the ACK does not change
+    const uint8_t refused[6] = {1, 3, 0x21, 0, 0, 0};
+    CHECK(!jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).frameShown);
+    CHECK(!jlh::decideVideoConfig(shows, 5, 25, 1920, 1080).frameShown);  // malformed
+
+    for (const uint64_t fid : {uint64_t(1), uint64_t(2), uint64_t(0x0102030405060708), ~uint64_t(0)}) {
+        const auto p = jl::hostinfo::frameShownPayload(fid);
+        CHECK(p.size() == 8);
+        CHECK(jlh::frameShownId(p.data(), p.size()) == fid);
+    }
+    const auto five = jl::hostinfo::frameShownPayload(5);
+    CHECK(five == (std::vector<uint8_t>{0, 0, 0, 0, 0, 0, 0, 5}));
+    CHECK(!jlh::frameShownId(five.data(), 7));
+    CHECK(!jlh::frameShownId(five.data(), 0));
+    const auto zero = jl::hostinfo::frameShownPayload(0);
+    CHECK(!jlh::frameShownId(zero.data(), zero.size()));  // MR02 frame ids start at 1
+    const uint8_t nine[9] = {0, 0, 0, 0, 0, 0, 0, 1, 0};
+    CHECK(!jlh::frameShownId(nine, sizeof(nine)));
+
+    // Sample time and back, at the rates the viewer runs.
+    for (const uint32_t fps : {24u, 25u, 30u, 50u, 59u, 60u, 75u, 90u, 120u, 144u, 165u, 240u}) {
+        bool ok = true;
+        for (uint64_t fid = 1; fid < 20000; ++fid)
+            if (jl::hostinfo::frameIdFromSampleTime(jl::hostinfo::frameSampleTime(fid, fps), fps) != fid) ok = false;
+        const uint64_t late = 60ull * 60 * 24 * 30 * fps;  // a month of frames
+        if (jl::hostinfo::frameIdFromSampleTime(jl::hostinfo::frameSampleTime(late, fps), fps) != late) ok = false;
+        CHECK(ok);
+    }
+    CHECK(jl::hostinfo::frameSampleTime(1, 60) == 0);
+    CHECK(jl::hostinfo::frameIdFromSampleTime(-1, 60) == 0);
+    CHECK(jl::hostinfo::frameIdFromSampleTime(0, 0) == 0);
+
+    jl::hostinfo::Info win;
+    win.format = 1;
+    win.platform = jl::hostinfo::kPlatformWindows;
+    win.caps = 0x6F;
+    CHECK(jl::hostinfo::frameShownFor(win));
+    win.caps = 0x2F;  // a host before H7b r1
+    CHECK(!jl::hostinfo::frameShownFor(win));
+    jl::hostinfo::Info mac = win;
+    mac.platform = jl::hostinfo::kPlatformMac;
+    mac.caps = 0x6F;
+    CHECK(!jl::hostinfo::frameShownFor(mac));
+    CHECK(!jl::hostinfo::frameShownFor(std::nullopt));
+}
+
 // The opt-in follows the session generation: a takeover (admission of the
 // next generation) turns it off, and a VIDEO_CONFIG of the old viewer that
 // raced the takeover cannot turn it on for the new one.
@@ -575,6 +638,117 @@ static void testKeysAgainstViewer() {
 template <class T>
 static bool same(const std::vector<T>& v, std::initializer_list<T> want) {
     return v == std::vector<T>(want);
+}
+
+// Symbols typed the way a type-in tool types them (VkKeyScanW on a US
+// layout; per character Shift down, key down, key up, Shift up), through the
+// viewer's translator (Windows host: pass-through), the MRC1 key frame and the
+// host's decode, to the KEYBDINPUT the host sends. Every event carries its VK
+// and never KEYEVENTF_SCANCODE, so the receiving desktop does not work the key
+// out again from a scan code; Shift is down for exactly the characters that
+// need it; and a US layout reading those events types the same text back. A
+// hand test on the sign-in screen typed "_+-=" and got '-' for the '+'.
+static void testTypedSymbolsAsVk() {
+    namespace km = jl::keymap;
+    struct UsKey {
+        uint16_t vk;
+        bool shift;
+    };
+    static const char kShiftedDigits[] = ")!@#$%^&*(";
+    auto usKey = [](char c) -> UsKey {
+        if (c >= '0' && c <= '9') return {uint16_t(c), false};
+        const char* at = c ? std::strchr(kShiftedDigits, c) : nullptr;
+        if (at) return {uint16_t('0' + (at - kShiftedDigits)), true};
+        switch (c) {
+        case '-': return {jlh::vk::OemMinus, false};
+        case '_': return {jlh::vk::OemMinus, true};
+        case '=': return {jlh::vk::OemPlus, false};
+        case '+': return {jlh::vk::OemPlus, true};
+        default: CHECK(false); return {0, false};
+        }
+    };
+    auto usChar = [](uint16_t v, bool shift) -> char {
+        if (v >= '0' && v <= '9') return shift ? kShiftedDigits[v - '0'] : char(v);
+        if (v == jlh::vk::OemMinus) return shift ? '_' : '-';
+        if (v == jlh::vk::OemPlus) return shift ? '+' : '=';
+        return '?';
+    };
+    // What MapVirtualKeyExW gives on a US layout, for these keys.
+    auto usScan = [](uint16_t v) -> uint16_t {
+        if (v >= '1' && v <= '9') return uint16_t(0x02 + (v - '1'));
+        switch (v) {
+        case '0': return 0x0B;
+        case jlh::vk::OemMinus: return 0x0C;
+        case jlh::vk::OemPlus: return 0x0D;
+        case jlh::vk::LShift: return 0x2A;
+        default: return 0;
+        }
+    };
+    auto pack = [](bool down, uint16_t v) { return (uint32_t(down) << 16) | v; };
+
+    for (const char* text : {"_+-=", "!@#$%^&*()_+-=", "+_=-+", "-=_+", "++--==__", "0123456789"}) {
+        km::Translator t;
+        t.setPassthrough(true);
+        km::Held held;
+        std::vector<km::KeyEvent> wire;
+        auto viewerKey = [&](uint32_t key, bool down) {
+            if (key == km::vk::Shift) held.shift = down;
+            const km::Output out = down ? t.keyDown(key, false, held) : t.keyUp(key, held);
+            CHECK(out.handled && out.events.size() == 1);
+            wire.insert(wire.end(), out.events.begin(), out.events.end());
+        };
+        size_t shiftedChars = 0;
+        for (const char* c = text; *c; ++c) {
+            const UsKey k = usKey(*c);
+            if (k.shift) {
+                ++shiftedChars;
+                viewerKey(km::vk::Shift, true);
+            }
+            viewerKey(k.vk, true);
+            viewerKey(k.vk, false);
+            if (k.shift) viewerKey(km::vk::Shift, false);
+        }
+
+        std::string typed;
+        std::vector<uint32_t> sent;
+        bool shift = false;
+        for (const km::KeyEvent& ev : wire) {
+            const auto f = jlh::mrc1Frame(jlh::kMsgKey, {uint8_t(ev.down ? 1 : 0), uint8_t(ev.semantic >> 8),
+                                                         uint8_t(ev.semantic)});
+            const auto h = jlh::parseMrc1Header(f.data());
+            CHECK(h && f.size() == jlh::kMrc1HeaderBytes + h->length);
+            if (!h) continue;
+            const auto e = jlh::decodeInput(*h, f.data() + jlh::kMrc1HeaderBytes);
+            CHECK(e && e->kind == jlh::InputEvent::Kind::Key && e->down == ev.down && e->semantic == ev.semantic);
+            if (!e) continue;
+            const uint16_t v = jlh::semanticToVk(e->semantic);
+            const jlh::KeyInject in = jlh::keyInject(v, e->down, usScan(v));
+            CHECK(v != 0 && in.vk == v && in.scan == usScan(v));
+            CHECK(!(in.flags & jlh::keyflag::ScanCode) && !(in.flags & jlh::keyflag::Extended));
+            CHECK(bool(in.flags & jlh::keyflag::KeyUp) == !e->down);
+            sent.push_back(pack(e->down, in.vk));
+            if (in.vk == jlh::vk::LShift)
+                shift = e->down;
+            else if (e->down)
+                typed += usChar(in.vk, shift);
+        }
+        CHECK(typed == text);
+        CHECK(!shift);
+        CHECK(sent.size() == 2 * std::strlen(text) + 2 * shiftedChars);
+        if (std::strcmp(text, "!@#$%^&*()_+-=") == 0) CHECK(sent.size() == 52);
+        if (std::strcmp(text, "_+-=") == 0) {
+            const uint16_t S = jlh::vk::LShift, M = jlh::vk::OemMinus, P = jlh::vk::OemPlus;
+            CHECK(same(sent, {pack(true, S), pack(true, M), pack(false, M), pack(false, S),    // _
+                              pack(true, S), pack(true, P), pack(false, P), pack(false, S),    // +
+                              pack(true, M), pack(false, M), pack(true, P), pack(false, P)})); // - =
+        }
+    }
+
+    // The flags for the other kinds of key: extended keys keep the E0 flag.
+    const jlh::KeyInject left = jlh::keyInject(jlh::vk::Left, false, 0x4B);
+    CHECK(left.vk == jlh::vk::Left && left.scan == 0x4B && left.flags == (jlh::keyflag::Extended | jlh::keyflag::KeyUp));
+    const jlh::KeyInject a = jlh::keyInject('A', true, 0);
+    CHECK(a.vk == 'A' && a.scan == 0 && a.flags == 0);
 }
 
 static void testHeldInput() {
@@ -4585,6 +4759,109 @@ static void testRetransmitter() {
     CHECK(!cad.abrWindow().sendSlope.valid);
 }
 
+// H7b r3 (review of #106 r3, item 1): a frame counts as sent (and so may
+// prove its desktop visit) only once each of its packets went at least
+// once, in its own send or in a NACK repair; a frame none of whose packets
+// went never counts.
+static void testSentFramesWhole() {
+    jlh::netq::SentFrames f;
+    f.begin(1, 10, 7, 0);  // no packets: not kept
+    CHECK(f.size() == 0 && !f.sent(1, 10, 0));
+    // Nothing went (sent == 0): never complete.
+    f.begin(1, 11, 7, 3);
+    CHECK(f.size() == 1);
+    // All of it in its own send: once, with its visit.
+    f.begin(1, 12, 7, 2);
+    CHECK(!f.sent(1, 12, 0));
+    const auto whole = f.sent(1, 12, 1);
+    CHECK(whole && *whole == 7);
+    CHECK(!f.sent(1, 12, 1) && !f.sent(1, 12, 0));  // again: not twice
+    // Part in its own send, the rest by repair (any order, duplicates).
+    f.begin(1, 13, 8, 3);
+    CHECK(!f.sent(1, 13, 0) && !f.sent(1, 13, 2));
+    CHECK(!f.sent(1, 13, 0));       // a repair of a packet that went
+    CHECK(!f.sent(1, 13, 3));       // past the frame
+    CHECK(!f.sent(2, 13, 1));       // another session's frame 13
+    const auto repaired = f.sent(1, 13, 1);
+    CHECK(repaired && *repaired == 8);
+    // Frame 11 is still not complete.
+    CHECK(!f.sent(1, 11, 0) && !f.sent(1, 11, 1));
+    // Kept: the newest kKept frames only; an older one never completes.
+    for (uint64_t i = 0; i < jlh::netq::SentFrames::kKept; ++i) f.begin(1, 100 + i, 9, 1);
+    CHECK(f.size() == jlh::netq::SentFrames::kKept);
+    CHECK(!f.sent(1, 11, 2));
+    const auto last = f.sent(1, 100 + jlh::netq::SentFrames::kKept - 1, 0);
+    CHECK(last && *last == 9);
+}
+
+// H7b r4 (review of #106 r4, item 1): only a packet the socket took counts
+// toward its frame (netq::sendCounted); one the test link lost before the
+// socket, or one the socket refused, never does, so the frame proves its
+// visit only once a repair of that packet is taken.
+static void testSendCounted() {
+    using jlh::netq::sendCounted;
+    jlh::netq::SentFrames f;
+    f.begin(1, 20, 5, 3);
+    int writes = 0;
+    const auto pass = [] { return true; };
+    const auto lose = [] { return false; };
+    const auto take = [&] { ++writes; return true; };
+    const auto refuse = [&] { ++writes; return false; };
+    auto r = sendCounted(f, 1, 20, 0, pass, take);
+    CHECK(r.took && !r.lost && !r.whole && writes == 1);
+    r = sendCounted(f, 1, 20, 1, lose, take);  // the test link lost it
+    CHECK(r.lost && !r.took && !r.whole && writes == 1);  // the socket never saw it
+    r = sendCounted(f, 1, 20, 2, pass, refuse);  // the socket refused it
+    CHECK(!r.lost && !r.took && !r.whole && writes == 2);
+    // Packets 1 and 2 never reached the socket: their repairs complete it.
+    r = sendCounted(f, 1, 20, 1, lose, take);  // a repair the link lost too
+    CHECK(r.lost && !r.whole);
+    r = sendCounted(f, 1, 20, 1, pass, take);
+    CHECK(r.took && !r.whole);
+    r = sendCounted(f, 1, 20, 2, pass, take);
+    CHECK(r.took && r.whole && *r.whole == 5);
+    // Every packet lost by the link: the frame never counts.
+    f.begin(1, 21, 6, 2);
+    CHECK(!sendCounted(f, 1, 21, 0, lose, take).whole && !sendCounted(f, 1, 21, 1, lose, take).whole);
+    CHECK(!f.sent(1, 21, 0));  // packet 1 still missing
+}
+
+// H7b r3 (review of #106 r3, item 2): a resend carries its frame, its
+// index and its desktop visit; once the visit is over its waiting resends
+// and cached frames go (dropVisit), and a NACK of one then misses.
+static void testRetransmitVisit() {
+    using jlh::netq::NackResult;
+    using jlh::netq::Resend;
+    const double T = 1000.0 / 60;
+    jlh::netq::Retransmitter r(true, 18000, T);
+    const auto a = h6Packets(30, 3000, true);
+    const auto b = h6Packets(31, 3000, false);
+    const auto c = h6Packets(32, 3000, false);
+    CHECK(a->size() >= 3 && b->size() >= 2 && c->size() >= 2);
+    r.noteFrame(5, 30, a, 0, 4);  // visit 4
+    r.noteFrame(5, 31, b, 0, 4);
+    r.noteFrame(5, 32, c, 0, 6);  // visit 6
+    size_t n = 0;
+    CHECK(r.onNack(5, 30, {{1, 2}}, 1000, false, &n) == NackResult::Sent && n == 2);
+    CHECK(r.onNack(5, 32, {{0, 1}}, 1000, false, &n) == NackResult::Sent && n == 1);
+    Resend out;
+    CHECK(r.takeResend(out, 1000) && out.frameId == 30 && out.index == 1 && out.visit == 4);
+    // Visit 4 is over: the one in hand, the one waiting and frames 30, 31
+    // go; visit 6's resend and frame stay.
+    CHECK(r.dropVisit(5, 4, true) == 2);
+    auto s = r.stats();
+    CHECK(s.pending == 1 && s.pendingOldVisit == 2 && s.cacheFrames == 1);
+    CHECK(r.onNack(5, 31, {{0, 1}}, 2000) == NackResult::Miss);
+    CHECK(r.takeResend(out, 2000) && out.frameId == 32 && out.index == 0 && out.visit == 6);
+    CHECK(r.onNack(5, 32, {{1, 1}}, 2000) == NackResult::Sent);
+    // Another session's visit 6 is not this one's.
+    CHECK(r.dropVisit(9, 6, false) == 0 && r.stats().pending == 1);
+    CHECK(r.dropVisit(5, 6, false) == 1);
+    s = r.stats();
+    CHECK(s.pending == 0 && s.pendingBytes == 0 && s.pendingOldVisit == 3 && s.cacheFrames == 0);
+    CHECK(!r.takeResend(out, 2000));
+}
+
 // Pepper's H6 r1 review, item 3: a sender that stalls (nothing taken) does
 // not pile up repairs. A resend queued more than 250 ms ago (the cache's
 // age) is dropped at dequeue (takeResend, waitResend) and when the next
@@ -6117,6 +6394,7 @@ static void testServiceOptionRefusal() {
     CHECK(!serviceOptionRefusal({}));
     CHECK(!serviceOptionRefusal({"--bind", "100.64.0.1", "--fps", "60", "--log", "C:\\x\\host.log", "--no-audio"}));
     CHECK(!serviceOptionRefusal({"--capture", "dda", "--capture-output", "0", "--nack", "off"}));
+    CHECK(!serviceOptionRefusal({"--keep-display", "off"}));  // H7b: the service passes it on to the agent
     const char* refused[] = {"--probe",       "--connection-settings", "--audio-probe",
                              "--video-bench", "--snapshot",            "--seconds",
                              "--send-to",     "--send-to-too-many",    "--install-send-to",
@@ -6436,6 +6714,534 @@ static void testServiceGateLock() {
     }
 }
 
+// H7b: --keep-display. ES_DISPLAY_REQUIRED is asked once when a session
+// holds the stream (on only), given back once when none does or the host
+// stops; a takeover keeps it; a hold Windows refused is asked again only
+// in the next session.
+static void testKeepDisplay() {
+    using namespace jlh::display;
+    {
+        KeepDisplay k(true);  // the default
+        CHECK(k.on() && !k.held());
+        CHECK(k.update(false) == Request::none);
+        CHECK(k.update(true) == Request::hold);
+        k.applied(Request::hold, true);
+        CHECK(k.held());
+        CHECK(k.update(true) == Request::none);  // the same session, or a takeover
+        CHECK(k.update(true) == Request::none);
+        CHECK(k.update(false) == Request::release);
+        k.applied(Request::release, true);
+        CHECK(!k.held());
+        CHECK(k.update(false) == Request::none);
+        CHECK(k.update(true) == Request::hold);  // the next session
+        k.applied(Request::hold, true);
+        CHECK(k.stop() == Request::release);     // the host stops while one streams
+        k.applied(Request::release, true);
+        CHECK(!k.held() && k.stop() == Request::none);
+    }
+    {
+        KeepDisplay k(false);  // --keep-display off: never asks
+        CHECK(!k.on());
+        CHECK(k.update(true) == Request::none);
+        CHECK(k.update(false) == Request::none);
+        CHECK(k.update(true) == Request::none);
+        CHECK(!k.held() && k.stop() == Request::none);
+    }
+    {
+        KeepDisplay k(true);  // Windows refused the hold
+        CHECK(k.update(true) == Request::hold);
+        k.applied(Request::hold, false);
+        CHECK(!k.held());
+        CHECK(k.update(true) == Request::none);   // not asked again in this session
+        CHECK(k.update(false) == Request::none);  // nothing to give back
+        CHECK(k.update(true) == Request::hold);   // asked again in the next
+        k.applied(Request::hold, true);
+        CHECK(k.held());
+        // A release Windows refused still counts as given back: the thread
+        // asks nothing more of it.
+        CHECK(k.update(false) == Request::release);
+        k.applied(Request::release, false);
+        CHECK(!k.held() && k.stop() == Request::none);
+    }
+    CHECK(std::string(requestName(Request::hold)) == "hold");
+    CHECK(std::string(requestName(Request::release)) == "release");
+    CHECK(std::string(requestName(Request::none)) == "none");
+}
+
+#ifdef _WIN32
+// The real call on this thread: SetThreadExecutionState answers with the
+// thread's state before, so a hold then a release show what each set.
+static void testKeepDisplayWindows() {
+    using namespace jlh::display;
+    SetThreadExecutionState(ES_CONTINUOUS);  // nothing asked on this thread
+    CHECK(apply(Request::hold) == ES_CONTINUOUS);
+    CHECK(apply(Request::hold) == (ES_CONTINUOUS | ES_DISPLAY_REQUIRED));  // held
+    CHECK(apply(Request::release) == (ES_CONTINUOUS | ES_DISPLAY_REQUIRED));
+    CHECK(apply(Request::release) == ES_CONTINUOUS);  // given back
+    CHECK(apply(Request::none) == 0);
+    // The loop's own order on this thread, as videoLoop drives it.
+    KeepDisplay k(true);
+    Request r = k.update(true);
+    k.applied(r, apply(r) != 0);
+    CHECK(k.held());
+    r = k.update(false);
+    CHECK(r == Request::release);
+    const EXECUTION_STATE before = apply(r);
+    k.applied(r, before != 0);
+    CHECK(before == (ES_CONTINUOUS | ES_DISPLAY_REQUIRED) && !k.held());
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS) == ES_CONTINUOUS);
+}
+#endif
+
+// H7b: SecureDesktop's value (secureDesktopModeFrom), and follow mode's input
+// (LockGate::followInput). Review of #106 r1, item 2: whichever the input
+// desktop is, locked or not, input goes in only once the newest session's
+// viewer showed a frame captured on this visit of it (FRAME_SHOWN), never
+// on time alone; a viewer that sends no FRAME_SHOWN gets H7a's rule.
+static void testServiceFollowMode() {
+    using namespace jlh::service;
+    bool bad = true;
+    CHECK(secureDesktopModeFrom("", false, bad) == SecureDesktopMode::follow && !bad);  // not set
+    CHECK(secureDesktopModeFrom("follow", true, bad) == SecureDesktopMode::follow && !bad);
+    CHECK(secureDesktopModeFrom("FOLLOW", true, bad) == SecureDesktopMode::follow && !bad);
+    CHECK(secureDesktopModeFrom("pause", true, bad) == SecureDesktopMode::pause && !bad);
+    CHECK(secureDesktopModeFrom("Pause", true, bad) == SecureDesktopMode::pause && !bad);
+    // Set but empty or unreadable, or a value nobody knows: pause.
+    CHECK(secureDesktopModeFrom("", true, bad) == SecureDesktopMode::pause && bad);
+    CHECK(secureDesktopModeFrom("on", true, bad) == SecureDesktopMode::pause && bad);
+    CHECK(secureDesktopModeFrom(" follow", true, bad) == SecureDesktopMode::pause && bad);
+    CHECK(std::string(secureDesktopModeName(SecureDesktopMode::follow)) == "follow");
+    CHECK(std::string(secureDesktopModeName(SecureDesktopMode::pause)) == "pause");
+    CHECK(std::string(followInputName(FollowInput::on)) == "on");
+    CHECK(std::string(followInputName(FollowInput::await_frame)) == "await_frame");
+    CHECK(std::string(followInputName(FollowInput::user_only)) == "user_only");
+    CHECK(std::string(followInputName(FollowInput::settle)) == "settle");
+    CHECK(std::string(followInputName(FollowInput::dropped)) == "dropped");
+
+    // The line for input that went to a secure desktop: a line per button
+    // press, keys one a second at most, nothing for the user's own desktop
+    // or for moves, and never what was pressed (the call is not even told).
+    {
+        SecureInputLog in;
+        CHECK(in.sent(L"Default", 1, SentInput::button, 0).empty());
+        CHECK(in.sent(L"default", 1, SentInput::key, 0).empty());
+        CHECK(in.sent(L"", 1, SentInput::button, 0).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::other, 100).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::button, 100) == "desktop.input sent=button desktop=Winlogon visit=3 n=1");
+        CHECK(in.sent(L"Winlogon", 3, SentInput::button, 150) == "desktop.input sent=button desktop=Winlogon visit=3 n=2");
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 200) == "desktop.input sent=key desktop=Winlogon visit=3");
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 700).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 1199).empty());
+        CHECK(in.sent(L"Winlogon", 3, SentInput::key, 1200) == "desktop.input sent=key desktop=Winlogon visit=3");
+        // A new visit counts from 1 and logs its first key at once.
+        CHECK(in.sent(L"Winlogon", 4, SentInput::key, 1300) == "desktop.input sent=key desktop=Winlogon visit=4");
+        CHECK(in.sent(L"Winlogon", 4, SentInput::button, 1300) == "desktop.input sent=button desktop=Winlogon visit=4 n=1");
+        // A name with odd characters is written printable only.
+        CHECK(in.sent(L"Win logoné", 4, SentInput::button, 1400) ==
+              "desktop.input sent=button desktop=Win?logon? visit=4 n=2");
+    }
+
+    // A UAC prompt, with a viewer that sends FRAME_SHOWN: nothing goes in
+    // until it showed a frame of the prompt, however long the name stays;
+    // a frame of the desktop before, or one sent before the switch, proves
+    // nothing. The gate itself (clipboard and files) stays closed. Review
+    // of #106 r2 (item 1): only the id of a frame sent on this visit
+    // proves it, said on the connection of the session's latest control
+    // login; an id not sent (higher or lower) proves nothing.
+    {
+        LockGate g;  // no lock watch yet: the gate is closed
+        g.login(7, 100);
+        g.viewer(7, 100, true);
+        CHECK(g.showsFrames());
+        CHECK(g.epoch() == 1);
+        CHECK(g.followInput(0) == FollowInput::await_frame);  // nothing shown to this session yet
+        CHECK(g.check(L"Default", 0) == GateWhy::events_pending);
+        CHECK(g.epoch() == 1);            // the same name: the same visit
+        CHECK(!g.frameShown(7, 100, 1));  // no frame of this visit was sent yet
+        CHECK(!g.frameSent(7, 1, 0));     // captured off the input desktop: of no visit
+        CHECK(g.proofFid() == 0);
+        CHECK(g.frameSent(7, 2, 1));
+        CHECK(g.proofFid() == 2);
+        CHECK(!g.frameSent(7, 3, 1));     // kept, not the first
+        CHECK(g.proofFid() == 2);         // the first one stays
+        CHECK(!g.frameShown(7, 100, 1));  // never kept (of no visit)
+        CHECK(!g.frameShown(7, 100, 4));  // not sent (yet): higher than every id sent
+        CHECK(!g.frameShown(7, 100, ~uint64_t(0)));
+        CHECK(!g.frameShown(7, 100, 0));
+        CHECK(!g.frameShown(6, 100, 2));  // another session
+        CHECK(!g.frameShown(7, 101, 2));  // another connection of this session
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(g.frameShown(7, 100, 3));   // a frame sent on this visit, not only the first
+        CHECK(!g.frameShown(7, 100, 2));  // proven already
+        CHECK(g.followInput(0) == FollowInput::on);
+        CHECK(!g.frameSent(7, 4, 1));     // proven: nothing more is kept
+        // The prompt comes up: a new visit, refused at once and for as long
+        // as no frame of it is shown (no wait lets input through).
+        CHECK(g.check(L"Winlogon", 100) == GateWhy::events_pending);
+        CHECK(g.epoch() == 2);
+        CHECK(g.proofFid() == 0);
+        CHECK(g.followInput(100) == FollowInput::await_frame);
+        CHECK(g.followInput(60000) == FollowInput::await_frame);
+        CHECK(!g.frameShown(7, 100, 3));  // a frame of Default, sent before the switch
+        CHECK(!g.frameSent(7, 5, 1));     // still Default's visit: proves nothing
+        CHECK(g.proofFid() == 0);
+        CHECK(!g.frameShown(7, 100, 5));  // sent, but a picture of the visit before
+        CHECK(g.frameSent(7, 6, 2));
+        CHECK(!g.frameShown(7, 100, 7));  // a later id, not sent: proves nothing (r1 took it)
+        CHECK(!g.frameShown(7, 100, 5));
+        CHECK(g.followInput(200) == FollowInput::await_frame);
+        CHECK(g.frameShown(7, 100, 6));   // exactly the frame sent
+        CHECK(g.followInput(200) == FollowInput::on);
+        CHECK(g.check(L"Winlogon", 300) == GateWhy::events_pending);
+        CHECK(g.followInput(300) == FollowInput::on);  // the same visit
+        CHECK(g.check(L"", 400) == GateWhy::events_pending);  // could not be named
+        CHECK(g.followInput(400) == FollowInput::dropped);
+        // The prompt answered: Default again, another visit.
+        CHECK(g.check(L"Default", 500) == GateWhy::events_pending);
+        CHECK(g.epoch() == 4);
+        CHECK(g.followInput(500) == FollowInput::await_frame);
+        CHECK(!g.frameShown(7, 100, 6));  // a frame of the prompt
+        g.frameSent(7, 7, 4);
+        CHECK(g.frameShown(7, 100, 7));
+        CHECK(g.followInput(500) == FollowInput::on);
+    }
+
+    // A prompt that came and went between two frames: Default's frames from
+    // before it do not prove the visit after it.
+    {
+        LockGate g;
+        g.login(1, 10);
+        g.viewer(1, 10, true);
+        g.frameSent(1, 10, 1);
+        CHECK(g.frameShown(1, 10, 10));
+        CHECK(g.check(L"Winlogon", 0) == GateWhy::events_pending);
+        CHECK(g.check(L"Default", 50) == GateWhy::events_pending);
+        CHECK(g.epoch() == 3);
+        g.frameSent(1, 11, 1);
+        CHECK(!g.frameShown(1, 10, 11));
+        CHECK(g.followInput(50) == FollowInput::await_frame);
+        g.frameSent(1, 12, 3);
+        CHECK(g.frameShown(1, 10, 12));
+        CHECK(g.followInput(50) == FollowInput::on);
+    }
+
+    // Review of #106 r2 (item 1): a frame sent on a visit that has ended
+    // proves no later one, even one the viewer really showed; nor does an
+    // id of the new visit before that frame was sent.
+    {
+        LockGate g;
+        g.login(1, 10);
+        g.viewer(1, 10, true);
+        CHECK(g.frameSent(1, 20, 1));
+        CHECK(g.check(L"Winlogon", 0) == GateWhy::events_pending);  // before frame 20 was shown
+        CHECK(!g.frameShown(1, 10, 20));  // sent on visit 1
+        CHECK(g.frameSent(1, 21, 2));
+        CHECK(!g.frameShown(1, 10, 22));  // not sent
+        CHECK(g.check(L"Default", 50) == GateWhy::events_pending);
+        CHECK(g.epoch() == 3);
+        CHECK(!g.frameShown(1, 10, 21));  // sent on visit 2
+        CHECK(!g.frameShown(1, 10, 20));
+        CHECK(g.followInput(50) == FollowInput::await_frame);
+        CHECK(g.frameSent(1, 22, 3));
+        CHECK(g.frameShown(1, 10, 22));
+        CHECK(g.followInput(50) == FollowInput::on);
+    }
+
+    // The ids kept are the newest LockGate::kSentKept sent on the visit;
+    // an older one is no longer known and proves nothing.
+    {
+        LockGate g;
+        g.login(1, 10);
+        g.viewer(1, 10, true);
+        for (uint64_t fid = 1; fid <= LockGate::kSentKept + 10; ++fid) g.frameSent(1, fid, 1);
+        CHECK(g.proofFid() == 1);
+        CHECK(!g.frameShown(1, 10, 10));  // pushed out by newer ones
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(g.frameShown(1, 10, 11));   // the oldest still kept
+        CHECK(g.followInput(0) == FollowInput::on);
+    }
+
+    // Sessions: a takeover starts with nothing shown, the old viewer's
+    // FRAME_SHOWN and frames sent to the old session prove nothing, and a
+    // late note for the old session changes nothing. Review of #106 r2
+    // (item 1): a reconnect of the same session proves the visit again
+    // with a frame sent since that login, said on the new connection; the
+    // connection it replaced is not heard any more.
+    {
+        LockGate g;
+        g.login(1, 100);
+        g.viewer(1, 100, true);
+        g.frameSent(1, 1, 1);
+        CHECK(g.frameShown(1, 100, 1));
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.login(2, 200);  // a takeover
+        g.viewer(2, 200, true);
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(!g.frameShown(1, 100, 1));  // the old viewer
+        CHECK(!g.frameShown(2, 200, 1));  // a frame sent to the old session
+        g.frameSent(1, 2, 1);             // to the old session still
+        CHECK(!g.frameShown(2, 200, 2));
+        g.frameSent(2, 3, 1);
+        CHECK(g.proofFid() == 3);
+        CHECK(!g.frameShown(2, 100, 3));  // said on the old session's connection
+        CHECK(g.frameShown(2, 200, 3));
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.viewer(1, 100, false);  // late, for the old session: ignored
+        CHECK(g.showsFrames());
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.viewer(2, 200, true);   // the same VIDEO_CONFIG again
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.login(2, 201);          // the same viewer reconnecting: proves the visit again
+        CHECK(g.showsFrames());
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        g.viewer(2, 200, false);  // late, on the connection it replaced: ignored
+        CHECK(g.showsFrames());
+        g.viewer(2, 201, true);   // its VIDEO_CONFIG on the new connection
+        CHECK(!g.frameShown(2, 201, 3));  // sent (and shown) before this login
+        g.frameSent(2, 4, 1);
+        CHECK(!g.frameShown(2, 200, 4));  // said on the connection it replaced
+        CHECK(g.frameShown(2, 201, 4));   // sent since the login, said on it
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.login(1, 300);          // late, for the old session: ignored
+        CHECK(g.followInput(0) == FollowInput::on);
+        CHECK(!g.frameShown(1, 300, 4));
+        g.login(3, 400);          // a takeover: no FRAME_SHOWN until its VIDEO_CONFIG, so H7a's rule
+        CHECK(!g.showsFrames());
+        CHECK(g.followInput(0) == FollowInput::user_only);  // no lock watch yet: the gate is closed
+        CHECK(!g.frameShown(3, 400, 4));
+        g.viewer(3, 400, true);
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(!g.frameShown(3, 400, 4));  // sent to session 2
+        g.frameSent(3, 5, 1);
+        CHECK(g.frameShown(3, 400, 5));
+        CHECK(g.followInput(0) == FollowInput::on);
+    }
+
+    // Win+L on Windows 11, with a viewer that sends FRAME_SHOWN: Winlogon,
+    // then the lock screen on Default. Its password box takes keys once a
+    // frame of it was shown; the gate stays closed until the unlock.
+    // Review of #106 r2 (item 2): the lock event is a new visit by itself,
+    // and so is the unlock, though the desktop is "Default" before and
+    // after it: no key goes to the desktop after the unlock until a frame
+    // captured after it was shown.
+    {
+        LockGate g;
+        g.login(3, 30);
+        g.viewer(3, 30, true);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+        const uint64_t first = g.epoch();
+        g.frameSent(3, 1, g.epoch());
+        CHECK(g.frameShown(3, 30, 1));
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.event(kWtsSessionLock);
+        CHECK(g.epoch() == first + 1);
+        CHECK(g.followInput(0) == FollowInput::await_frame);
+        CHECK(g.check(L"Winlogon", 10) == GateWhy::lock_event);
+        CHECK(g.followInput(10) == FollowInput::await_frame);
+        g.frameSent(3, 2, g.epoch());
+        CHECK(g.check(L"Default", 600) == GateWhy::lock_event);
+        CHECK(!g.frameShown(3, 30, 2));  // the Winlogon frame, after the lock screen came
+        CHECK(g.followInput(600) == FollowInput::await_frame);
+        g.frameSent(3, 3, g.epoch());
+        CHECK(g.frameShown(3, 30, 3));
+        CHECK(g.followInput(600) == FollowInput::on);
+        CHECK(g.check(L"Default", 1600) == GateWhy::lock_event);
+        CHECK(g.followInput(1600) == FollowInput::on);
+        const uint64_t lockScreen = g.epoch();
+        g.event(kWtsSessionUnlock);
+        CHECK(g.epoch() == lockScreen + 1);
+        CHECK(g.followInput(1600) == FollowInput::await_frame);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2000);
+        CHECK(g.epoch() == lockScreen + 1);  // the answer agrees with the event: no new visit
+        CHECK(g.check(L"Default", 2000) == GateWhy::open);
+        CHECK(g.followInput(2000) == FollowInput::await_frame);  // open, but nothing shown yet
+        CHECK(!g.frameShown(3, 30, 3));             // the lock screen's frame
+        CHECK(!g.frameSent(3, 4, lockScreen));      // grabbed before the unlock
+        CHECK(!g.frameShown(3, 30, 4));
+        g.frameSent(3, 5, g.epoch());
+        CHECK(g.frameShown(3, 30, 5));
+        CHECK(g.followInput(2000) == FollowInput::on);
+    }
+
+    // Review of #106 r2 (item 2): a lock and an unlock that never change
+    // the input desktop's name (the lock screen on "Default" from the
+    // start): each is a new visit all the same, and input waits for a
+    // frame of it each time.
+    {
+        LockGate g;
+        g.login(1, 10);
+        g.viewer(1, 10, true);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+        const uint64_t v = g.epoch();
+        g.frameSent(1, 1, v);
+        CHECK(g.frameShown(1, 10, 1));
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.event(kWtsSessionLock);
+        CHECK(g.epoch() == v + 1);
+        CHECK(g.check(L"Default", 10) == GateWhy::lock_event);
+        CHECK(g.epoch() == v + 1);        // the same name: no visit more
+        CHECK(g.followInput(10) == FollowInput::await_frame);
+        CHECK(!g.frameShown(1, 10, 1));   // the desktop before the lock
+        CHECK(!g.frameSent(1, 2, v));     // grabbed before the lock
+        CHECK(!g.frameShown(1, 10, 2));
+        CHECK(g.frameSent(1, 3, v + 1));
+        CHECK(g.frameShown(1, 10, 3));    // the lock screen shown: its password box may take keys
+        CHECK(g.followInput(10) == FollowInput::on);
+        g.event(kWtsSessionUnlock);
+        CHECK(g.epoch() == v + 2);
+        CHECK(g.followInput(10) == FollowInput::await_frame);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 20);
+        CHECK(g.check(L"Default", 20) == GateWhy::open);
+        CHECK(g.epoch() == v + 2);
+        CHECK(g.followInput(20) == FollowInput::await_frame);
+        CHECK(!g.frameShown(1, 10, 3));   // the lock screen's
+        g.frameSent(1, 4, v + 2);
+        CHECK(g.frameShown(1, 10, 4));
+        CHECK(g.followInput(20) == FollowInput::on);
+    }
+
+    // Review of #106 r2 (item 2): a lock or an unlock the session's answers
+    // show before (or without) its event is a new visit too, once; the
+    // first answer, and answers that cannot tell, start none. A lock event
+    // is a new visit whatever an answer said before it.
+    {
+        LockGate g;
+        g.eventsOn();
+        const uint64_t v = g.epoch();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(g.epoch() == v);            // the first answer: nothing to move from
+        g.answer(SessionLock::unlocked, LockScreen::absent, 300);
+        CHECK(g.epoch() == v);
+        g.answer(SessionLock::unknown, LockScreen::unknown, 600);
+        CHECK(g.epoch() == v);            // cannot tell
+        g.answer(SessionLock::locked, LockScreen::absent, 900);
+        CHECK(g.epoch() == v + 1);        // locked, its event not here yet
+        g.answer(SessionLock::unlocked, LockScreen::shown, 1200);
+        CHECK(g.epoch() == v + 1);        // the lock screen still up: still locked
+        g.event(kWtsSessionLock);         // the event, late
+        CHECK(g.epoch() == v + 2);
+        g.answer(SessionLock::locked, LockScreen::shown, 1500);
+        CHECK(g.epoch() == v + 2);        // agrees
+        g.event(kWtsSessionUnlock);
+        CHECK(g.epoch() == v + 3);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1800);
+        CHECK(g.epoch() == v + 3);        // agrees
+        g.answer(SessionLock::unlocked, LockScreen::shown, 2100);
+        CHECK(g.epoch() == v + 4);        // the lock screen again, no event (yet)
+        g.answer(SessionLock::unlocked, LockScreen::absent, 2400);
+        CHECK(g.epoch() == v + 5);        // and gone
+    }
+
+    // The same with a viewer that sends no FRAME_SHOWN: H7a's rule, input
+    // only while the gate is open; none to Winlogon or the lock screen,
+    // and held while the user's desktop settles after the unlock.
+    {
+        LockGate g;
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        CHECK(!g.showsFrames());
+        CHECK(g.check(L"Default", 0) == GateWhy::open);
+        CHECK(g.followInput(0) == FollowInput::on);
+        g.event(kWtsSessionLock);
+        CHECK(g.check(L"Winlogon", 10) == GateWhy::lock_event);
+        CHECK(g.followInput(10) == FollowInput::user_only);
+        g.frameSent(0, 1, g.epoch());
+        CHECK(!g.frameShown(0, 0, 1));  // it proves nothing
+        CHECK(g.check(L"Default", 600) == GateWhy::lock_event);  // the lock screen on Default
+        CHECK(g.followInput(600) == FollowInput::user_only);
+        CHECK(g.followInput(60000) == FollowInput::user_only);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 1000);
+        CHECK(g.check(L"Default", 1000) == GateWhy::settle);
+        CHECK(g.followInput(1000) == FollowInput::settle);
+        CHECK(g.check(L"Default", 1600) == GateWhy::open);
+        CHECK(g.followInput(1600) == FollowInput::on);
+    }
+}
+
+// H7b r1 (review item 4): the stretch a clipboard or file step holds from
+// its gate check to its write or send. It stays while the gate stays open on
+// the same visit, and moves on a desktop switch (also one that comes back to
+// the same name), a lock or unlock (at once, before any check) and any
+// closing.
+static void testServiceStretch() {
+    using namespace jlh::service;
+    auto opened = [](LockGate& g, uint64_t now) {
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, now);
+        return g.check(L"Default", now);
+    };
+    // Open the whole time, asked again in between: the same stretch.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        CHECK(g.check(L"Default", 500) == GateWhy::open);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 600);
+        CHECK(g.check(L"Default", 700) == GateWhy::open);
+        CHECK(g.stretch() == held);
+    }
+    // A UAC prompt and back: open again on "Default", but not the stretch
+    // that was held before the prompt.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        CHECK(g.check(L"Winlogon", 100) == GateWhy::desktop);
+        CHECK(g.stretch() != held);
+        CHECK(g.check(L"Default", 200) == GateWhy::settle);
+        CHECK(g.check(L"Default", 1200) == GateWhy::open);
+        CHECK(g.stretch() != held);
+        CHECK(g.stretch().epoch == held.epoch + 2);
+        const LockGate::Stretch again = g.stretch();
+        CHECK(g.check(L"Default", 1300) == GateWhy::open);
+        CHECK(g.stretch() == again);
+    }
+    // Win+L: the lock event moves it before any check sees the desktop (a
+    // new visit since review of #106 r2, item 2); an unlock and an unlocked
+    // answer open the gate on a new stretch.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        g.event(kWtsSessionLock);
+        CHECK(g.stretch() != held);
+        CHECK(g.stretch().epoch == held.epoch + 1);
+        CHECK(g.check(L"Default", 100) == GateWhy::lock_event);
+        g.event(kWtsSessionUnlock);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 200);
+        CHECK(g.check(L"Default", 200) == GateWhy::open);
+        CHECK(g.stretch() != held);
+    }
+    // The session says locked for a moment, same desktop: the closing moves
+    // it, and (review of #106 r2, item 2) the answers start a new visit at
+    // the lock and another at the unlock.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        g.answer(SessionLock::locked, LockScreen::absent, 10);
+        CHECK(g.check(L"Default", 10) == GateWhy::locked);
+        g.answer(SessionLock::unlocked, LockScreen::absent, 20);
+        CHECK(g.check(L"Default", 20) == GateWhy::open);
+        CHECK(g.stretch().epoch == held.epoch + 2);
+        CHECK(g.stretch() != held);
+    }
+    // The lock watch ends: closed, and the stretch moves.
+    {
+        LockGate g;
+        CHECK(opened(g, 0) == GateWhy::open);
+        const LockGate::Stretch held = g.stretch();
+        g.eventsOff();
+        CHECK(g.stretch() != held);
+        CHECK(g.check(L"Default", 100) == GateWhy::events_off);
+    }
+}
+
 // Review of #102 r2: a frame goes out only while the gate is open and has
 // not closed since its grab began, and DDA's staging copy is never handed
 // out again once the gate closed after it was made. Driven as the capture
@@ -6500,6 +7306,69 @@ static void testGateHandOut() {
     CHECK(o);
     CHECK(!gateHandOut(o, atGrab2, g.closings()));
     CHECK(!stagedCopyUsable(true, after, o, g.closings()));
+}
+
+// H7b r4 (review of #106 r4, item 2): right before the socket write, under
+// the gate's lock, the input desktop is named again and the gate told of
+// it (sendOnVisitUnder): a UAC prompt that came up during the pacing wait
+// holds the packet back and moves the visit, as does a name that cannot be
+// read; the same desktop and visit send.
+static void testSendOnVisitUnder() {
+    using namespace jlh::service;
+    using jlh::sendOnVisitUnder;
+    struct SeenLock {  // a mutex that says whether it is held
+        std::mutex m;
+        bool held = false;
+        void lock() {
+            m.lock();
+            held = true;
+        }
+        void unlock() {
+            held = false;
+            m.unlock();
+        }
+    } m;
+    LockGate g;
+    {
+        std::lock_guard<SeenLock> l(m);
+        g.eventsOn();
+        g.answer(SessionLock::unlocked, LockScreen::absent, 0);
+        g.check(L"Default", 0);
+    }
+    const uint64_t visit = g.epoch();
+    CHECK(visit != 0);
+    std::wstring input = L"Default";  // what OpenInputDesktop names now
+    int sent = 0, namedUnderLock = 0, sentUnderLock = 0;
+    const auto nameNow = [&] {
+        if (m.held) ++namedUnderLock;
+        return input;
+    };
+    const auto hear = [&](const std::wstring& name) { g.check(name, 10); };
+    const auto epoch = [&] { return g.epoch(); };
+    const auto send = [&] {
+        ++sent;
+        if (m.held) ++sentUnderLock;
+    };
+    // Same desktop, same visit: it goes, named and sent under the lock.
+    CHECK(sendOnVisitUnder(m, visit, nameNow, hear, epoch, send));
+    CHECK(sent == 1 && sentUnderLock == 1 && namedUnderLock == 1 && g.epoch() == visit);
+    // Visit 0 (a picture of no visit): never.
+    CHECK(!sendOnVisitUnder(m, 0, nameNow, hear, epoch, send) && sent == 1);
+    // The UAC prompt came up during pacing, no event and no frame check
+    // since: held back, and the gate's visit moved at this very check.
+    input = L"Winlogon";
+    CHECK(!sendOnVisitUnder(m, visit, nameNow, hear, epoch, send));
+    CHECK(sent == 1 && g.epoch() != visit && g.desktop() == L"Winlogon");
+    // A repair of the old visit after that: still held back.
+    CHECK(!sendOnVisitUnder(m, visit, nameNow, hear, epoch, send) && sent == 1);
+    // A packet of the prompt's visit goes.
+    const uint64_t prompt = g.epoch();
+    CHECK(sendOnVisitUnder(m, prompt, nameNow, hear, epoch, send) && sent == 2);
+    // The input desktop cannot be named: held back.
+    input.clear();
+    CHECK(!sendOnVisitUnder(m, prompt, nameNow, hear, epoch, send) && sent == 2);
+    CHECK(!sendOnVisitUnder(m, g.epoch(), nameNow, hear, epoch, send) && sent == 2);
+    CHECK(sentUnderLock == sent && namedUnderLock == 7);
 }
 
 // Review of #102 r3: the check, the publish into the slot and the count of
@@ -6969,10 +7838,391 @@ static void testServiceParentFolders() {
         CHECK(installFolders(p).empty());
 }
 
+// PR #106: on the secure desktop, digits and punctuation go as the
+// characters a US layout types for them (KEYEVENTF_UNICODE), so the desktop's
+// own layout and input method cannot turn '+' into '-'; letters, Space, the
+// keys that are not characters, modifiers and shortcuts go as keys; a key's
+// up goes the way its down went (host_protocol.hpp, TypedKeys).
+static void testSecureDesktopChars() {
+    namespace km = jl::keymap;
+    namespace vk = jlh::vk;
+    namespace keymod = jlh::keymod;
+    using jlh::usLayoutChar;
+
+    // A US keyboard, key by key: the plain and the shifted character.
+    struct UsRow {
+        std::vector<uint16_t> vks;
+        const char* plain;
+        const char* shifted;
+    };
+    const UsRow rows[] = {
+        {{vk::Oem3, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', vk::OemMinus, vk::OemPlus},
+         "`1234567890-=", "~!@#$%^&*()_+"},
+        {{vk::Oem4, vk::Oem6, vk::Oem5}, "[]\\", "{}|"},
+        {{vk::Oem1, vk::Oem7}, ";'", ":\""},
+        {{vk::OemComma, vk::OemPeriod, vk::Oem2}, ",./", "<>?"},
+    };
+    std::map<char, std::pair<uint16_t, bool>> usKey;  // character -> key, Shift
+    for (const UsRow& r : rows) {
+        CHECK(r.vks.size() == std::strlen(r.plain) && r.vks.size() == std::strlen(r.shifted));
+        for (size_t i = 0; i < r.vks.size(); ++i) {
+            CHECK(usLayoutChar(r.vks[i], false) == uint8_t(r.plain[i]));
+            CHECK(usLayoutChar(r.vks[i], true) == uint8_t(r.shifted[i]));
+            CHECK(jlh::semanticToVk(r.vks[i]) == r.vks[i]);
+            usKey[r.plain[i]] = {r.vks[i], false};
+            usKey[r.shifted[i]] = {r.vks[i], true};
+        }
+    }
+    // Every printable ASCII character but the letters and the space.
+    for (int c = 0x21; c < 0x7F; ++c)
+        CHECK((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || usKey.count(char(c)) == 1);
+    CHECK(usKey.size() == 94 - 52);
+    // The numpad: operators whatever Shift; digits and the point only
+    // without it.
+    for (uint16_t d = 0; d < 10; ++d) {
+        CHECK(usLayoutChar(uint16_t(vk::Numpad0 + d), false) == '0' + d);
+        CHECK(usLayoutChar(uint16_t(vk::Numpad0 + d), true) == 0);
+    }
+    for (bool sh : {false, true}) {
+        CHECK(usLayoutChar(vk::Multiply, sh) == '*' && usLayoutChar(vk::Add, sh) == '+');
+        CHECK(usLayoutChar(vk::Subtract, sh) == '-' && usLayoutChar(vk::Divide, sh) == '/');
+    }
+    CHECK(usLayoutChar(vk::Decimal, false) == '.' && usLayoutChar(vk::Decimal, true) == 0);
+    // No character for any other key the host presses.
+    for (uint32_t s = 1; s < 0x10000; ++s) {
+        const uint16_t v = jlh::semanticToVk(uint16_t(s));
+        if (!v) continue;
+        const bool typed = (v >= '0' && v <= '9') || (v >= vk::Numpad0 && v <= vk::Numpad9) ||
+                           (v >= vk::Oem1 && v <= vk::Oem3) || (v >= vk::Oem4 && v <= vk::Oem7) ||
+                           v == vk::Multiply || v == vk::Add || v == vk::Subtract || v == vk::Decimal ||
+                           v == vk::Divide;
+        CHECK(typed == (usLayoutChar(v, false) != 0));
+        if (!typed) CHECK(usLayoutChar(v, true) == 0);
+    }
+    for (uint16_t v : {uint16_t('A'), uint16_t('Z'), vk::Space, vk::Return, vk::Back, vk::Tab, vk::Escape,
+                       vk::Left, vk::Delete, vk::F1, vk::LShift, vk::LControl, vk::LMenu, vk::LWin, vk::Capital})
+        CHECK(usLayoutChar(v, false) == 0 && usLayoutChar(v, true) == 0);
+
+    // Shortcuts and AltGr stay keys; either Shift shifts.
+    CHECK(jlh::secureChar(vk::OemPlus, 0) == '=');
+    CHECK(jlh::secureChar(vk::OemPlus, keymod::bit(vk::LShift)) == '+');
+    CHECK(jlh::secureChar(vk::OemPlus, keymod::bit(vk::RShift)) == '+');
+    for (uint16_t m : {vk::LControl, vk::RControl, vk::LMenu, vk::RMenu, vk::LWin, vk::RWin}) {
+        CHECK(keymod::bit(m) != 0);
+        CHECK(jlh::secureChar(vk::OemPlus, keymod::bit(m)) == 0);
+        CHECK(jlh::secureChar('1', uint8_t(keymod::bit(m) | keymod::bit(vk::LShift))) == 0);
+    }
+    CHECK(keymod::bit('A') == 0 && keymod::bit(vk::Space) == 0);
+
+    // A character's KEYBDINPUT: no VK, the character in wScan, no scan
+    // code flag, no E0.
+    const jlh::KeyInject plusDown = jlh::charInject('+', true), plusUp = jlh::charInject('+', false);
+    CHECK(plusDown.vk == 0 && plusDown.scan == '+' && plusDown.flags == jlh::keyflag::Unicode);
+    CHECK(plusUp.vk == 0 && plusUp.scan == '+' && plusUp.flags == (jlh::keyflag::Unicode | jlh::keyflag::KeyUp));
+
+    // Typed through the viewer (Windows preset, pass-through), the MRC1 key
+    // frame and the host's decode, to what the host sends: on the secure
+    // desktop the text comes out as characters, Shift as a key; elsewhere
+    // every event is the key, as before.
+    auto wireFor = [&](const char* text) {
+        km::Translator t;
+        t.setPassthrough(true);
+        km::Held held;
+        std::vector<std::pair<uint16_t, bool>> out;  // host VK, down
+        auto viewerKey = [&](uint32_t key, bool down) {
+            if (key == km::vk::Shift) held.shift = down;
+            const km::Output o = down ? t.keyDown(key, false, held) : t.keyUp(key, held);
+            CHECK(o.handled && o.events.size() == 1);
+            for (const km::KeyEvent& ev : o.events) {
+                const auto f = jlh::mrc1Frame(jlh::kMsgKey, {uint8_t(ev.down ? 1 : 0), uint8_t(ev.semantic >> 8),
+                                                             uint8_t(ev.semantic)});
+                const auto h = jlh::parseMrc1Header(f.data());
+                const auto e = h ? jlh::decodeInput(*h, f.data() + jlh::kMrc1HeaderBytes) : std::nullopt;
+                CHECK(e && e->kind == jlh::InputEvent::Kind::Key);
+                if (e) out.push_back({jlh::semanticToVk(e->semantic), e->down});
+            }
+        };
+        for (const char* c = text; *c; ++c) {
+            const auto k = usKey.at(*c);
+            if (k.second) viewerKey(km::vk::Shift, true);
+            viewerKey(k.first, true);
+            viewerKey(k.first, false);
+            if (k.second) viewerKey(km::vk::Shift, false);
+        }
+        return out;
+    };
+    for (const char* text : {"!@#$%^&*()_+-=", "!@#$%^&_+-=", "!@#$%^&*_+-=", "+_=-+", "`~[{]}\\|;:'\",<.>/?",
+                             "0123456789"}) {
+        const auto wire = wireFor(text);
+        for (bool secure : {true, false}) {
+            jlh::TypedKeys typed;
+            std::string chars, keyText;
+            size_t keyEvents = 0;
+            bool shift = false;
+            for (const auto& [v, down] : wire) {
+                const jlh::KeyInject k = typed.plan(v, down, secure, 0x11);
+                CHECK(!(k.flags & jlh::keyflag::ScanCode));
+                CHECK(bool(k.flags & jlh::keyflag::KeyUp) == !down);
+                if (k.flags & jlh::keyflag::Unicode) {
+                    CHECK(secure && v != vk::LShift && k.vk == 0);
+                    if (down) chars += char(k.scan);
+                } else {
+                    CHECK(k.vk == v && k.scan == 0x11);
+                    ++keyEvents;
+                    if (v == vk::LShift) shift = down;
+                    else if (down) keyText += char(usLayoutChar(v, shift));
+                }
+                typed.sent(v, down, k);
+            }
+            CHECK(typed.mods() == 0);
+            if (secure) {
+                CHECK(chars == text && keyText.empty());
+            } else {
+                CHECK(chars.empty() && keyText == text && keyEvents == wire.size());
+            }
+            if (secure && std::strcmp(text, "!@#$%^&*()_+-=") == 0) CHECK(wire.size() == 52 && keyEvents == 24);
+        }
+    }
+
+    // The case from the hand test, event by event: Shift down (a key),
+    // '=' down and up (as '+'), Shift up (a key).
+    {
+        jlh::TypedKeys t;
+        auto step = [&](uint16_t v, bool down, bool secure) {
+            const jlh::KeyInject k = t.plan(v, down, secure, 0);
+            t.sent(v, down, k);
+            return k;
+        };
+        CHECK(step(vk::LShift, true, true).vk == vk::LShift && t.mods() == keymod::bit(vk::LShift));
+        const jlh::KeyInject d = step(vk::OemPlus, true, true);
+        CHECK(d.vk == 0 && d.scan == '+' && d.flags == jlh::keyflag::Unicode);
+        // Shift goes up first; the '=' key's up is still the '+' it typed,
+        // and still a character when the thread is off the secure desktop.
+        CHECK(step(vk::LShift, false, true).vk == vk::LShift && t.mods() == 0);
+        const jlh::KeyInject u = step(vk::OemPlus, false, false);
+        CHECK(u.vk == 0 && u.scan == '+' && u.flags == (jlh::keyflag::Unicode | jlh::keyflag::KeyUp));
+        // Its next up, with nothing down, is a key.
+        CHECK(step(vk::OemPlus, false, true).vk == vk::OemPlus);
+        // Letters and Space stay keys, with Shift too; so do shortcuts.
+        CHECK(step(vk::LShift, true, true).vk == vk::LShift);
+        CHECK(step('A', true, true).vk == 'A' && step('A', false, true).vk == 'A');
+        CHECK(step(vk::Space, true, true).vk == vk::Space && step(vk::Space, false, true).vk == vk::Space);
+        CHECK(step(vk::LShift, false, true).vk == vk::LShift);
+        CHECK(step(vk::LControl, true, true).vk == vk::LControl);
+        CHECK(step('1', true, true).vk == '1' && step('1', false, true).vk == '1');
+        CHECK(step(vk::LControl, false, true).vk == vk::LControl && t.mods() == 0);
+        CHECK(step(vk::Return, true, true).vk == vk::Return && step(vk::Return, false, true).vk == vk::Return);
+    }
+    // What Windows refused changes nothing: a down it did not take leaves
+    // the up a key; an up it did not take is tried again as the same
+    // character; a modifier it did not take is not counted as down.
+    {
+        jlh::TypedKeys t;
+        CHECK(t.plan(vk::OemMinus, true, true, 0).scan == '-');  // refused: no sent()
+        CHECK(t.plan(vk::OemMinus, false, true, 0).vk == vk::OemMinus);
+        const jlh::KeyInject d = t.plan(vk::OemMinus, true, true, 0);
+        t.sent(vk::OemMinus, true, d);
+        CHECK(t.plan(vk::OemMinus, false, true, 0).scan == '-');  // refused
+        const jlh::KeyInject u = t.plan(vk::OemMinus, false, false, 0);
+        CHECK(u.scan == '-' && (u.flags & jlh::keyflag::Unicode));
+        t.sent(vk::OemMinus, false, u);
+        CHECK(t.plan(vk::OemMinus, false, true, 0).vk == vk::OemMinus);
+        t.plan(vk::LControl, true, true, 0);  // refused
+        CHECK(t.mods() == 0 && t.plan(vk::OemMinus, true, true, 0).scan == '-');
+    }
+
+    // A key keeps the way its first down went until its up. Held as a key
+    // (pressed on the user's desktop, or with Control down) and repeated on
+    // the secure desktop or after Control went up: every repeat and the up
+    // are that key, so its VK down has a VK up. Held as a character and
+    // repeated off the secure desktop, or after Shift or Control changed:
+    // every repeat and the up are that same character.
+    {
+        using jlh::keyflag::Unicode;
+        using jlh::keyflag::KeyUp;
+        jlh::TypedKeys t;
+        auto step = [&](uint16_t v, bool down, bool secure) {
+            const jlh::KeyInject k = t.plan(v, down, secure, 0x22);
+            t.sent(v, down, k);
+            return k;
+        };
+        auto isKey = [](const jlh::KeyInject& k, uint16_t v, bool down) {
+            return k.vk == v && k.scan == 0x22 && !(k.flags & Unicode) && bool(k.flags & KeyUp) == !down;
+        };
+        auto isChar = [](const jlh::KeyInject& k, uint16_t ch, bool down) {
+            return k.vk == 0 && k.scan == ch && k.flags == (down ? Unicode : uint32_t(Unicode | KeyUp));
+        };
+        for (uint16_t v : {uint16_t('1'), vk::OemPlus, vk::Oem2, uint16_t(vk::Numpad0 + 5), vk::Add, vk::Decimal}) {
+            const uint16_t ch = usLayoutChar(v, false);
+            CHECK(ch != 0);
+            // Down on the user's desktop, repeats on the secure desktop.
+            CHECK(isKey(step(v, true, false), v, true));
+            for (int r = 0; r < 3; ++r) CHECK(isKey(step(v, true, true), v, true));
+            CHECK(isKey(step(v, false, true), v, false));
+            // Let go, the next down there is the character again.
+            CHECK(isChar(step(v, true, true), ch, true));
+            // Down as a character, repeats off the secure desktop.
+            for (int r = 0; r < 3; ++r) CHECK(isChar(step(v, true, false), ch, true));
+            CHECK(isChar(step(v, false, false), ch, false));
+            // Let go, a key again off the secure desktop.
+            CHECK(isKey(step(v, true, false), v, true) && isKey(step(v, false, false), v, false));
+        }
+        // Control down, '1' down (a key), Control up, '1' repeats: still
+        // the key; then Shift down and up while it repeats.
+        CHECK(isKey(step(vk::LControl, true, true), vk::LControl, true));
+        CHECK(isKey(step('1', true, true), '1', true));
+        CHECK(isKey(step(vk::LControl, false, true), vk::LControl, false) && t.mods() == 0);
+        CHECK(isKey(step('1', true, true), '1', true));
+        CHECK(isKey(step(vk::LShift, true, true), vk::LShift, true));
+        CHECK(isKey(step('1', true, true), '1', true));
+        CHECK(isKey(step(vk::LShift, false, true), vk::LShift, false));
+        CHECK(isKey(step('1', false, true), '1', false));
+        // '=' down as '=', then Shift and Control down while it repeats:
+        // still '=' (not '+', not a key), and its up is '='.
+        CHECK(isChar(step(vk::OemPlus, true, true), '=', true));
+        CHECK(isKey(step(vk::LShift, true, true), vk::LShift, true));
+        CHECK(isChar(step(vk::OemPlus, true, true), '=', true));
+        CHECK(isKey(step(vk::RControl, true, true), vk::RControl, true));
+        CHECK(isChar(step(vk::OemPlus, true, true), '=', true));
+        CHECK(isChar(step(vk::OemPlus, false, true), '=', false));
+        CHECK(isKey(step(vk::RControl, false, true), vk::RControl, false));
+        CHECK(isKey(step(vk::LShift, false, true), vk::LShift, false) && t.mods() == 0);
+
+        // Any order of downs, repeats and ups, on and off the secure
+        // desktop, with modifiers going down and up in between: an event
+        // for a held key goes the way its first down went, an up for a key
+        // not held is a key, and once all is let go nothing stays held.
+        const uint16_t keys[] = {uint16_t('1'), vk::OemPlus, uint16_t(vk::Numpad0 + 5), 'A', vk::LShift, vk::LControl, vk::RMenu};
+        enum class Held { None, Key, Char };
+        std::map<uint16_t, std::pair<Held, uint16_t>> model;
+        uint32_t seed = 0x2545F491u;
+        auto next = [&](uint32_t n) {
+            seed = seed * 1664525u + 1013904223u;
+            return (seed >> 8) % n;
+        };
+        size_t keyDowns = 0, keyUps = 0, charDowns = 0, charUps = 0;
+        auto check = [&](uint16_t v, bool down, bool secure) {
+            auto& [held, heldCh] = model[v];
+            const jlh::KeyInject k = step(v, down, secure);
+            if (held == Held::Key) {
+                CHECK(isKey(k, v, down));
+            } else if (held == Held::Char) {
+                CHECK(isChar(k, heldCh, down));
+            } else if (!down) {
+                CHECK(isKey(k, v, false));
+            }
+            if (k.flags & Unicode) {
+                if (down && held != Held::Char) ++charDowns;
+                if (!down && held == Held::Char) ++charUps;
+                held = down ? Held::Char : Held::None;
+                heldCh = down ? k.scan : 0;
+            } else {
+                if (down && held != Held::Key) ++keyDowns;
+                if (!down && held == Held::Key) ++keyUps;
+                held = down ? Held::Key : Held::None;
+            }
+        };
+        for (int i = 0; i < 4000; ++i) {
+            // Modifiers mostly up, so plenty of keys go down without them.
+            const uint16_t v = keys[next(sizeof(keys) / sizeof(keys[0]))];
+            check(v, keymod::bit(v) ? next(4) == 0 : next(3) != 0, next(2) != 0);
+        }
+        for (uint16_t v : keys) check(v, false, next(2) != 0);
+        for (uint16_t v : keys) CHECK(model[v].first == Held::None);
+        CHECK(keyDowns == keyUps && charDowns == charUps && keyDowns > 100 && charDowns > 100);
+        CHECK(t.mods() == 0);
+    }
+
+    // The secure desktop's name, any case; no other desktop.
+    using jlh::service::winlogonDesktop;
+    CHECK(winlogonDesktop(L"Winlogon") && winlogonDesktop(L"winlogon") && winlogonDesktop(L"WINLOGON"));
+    CHECK(!winlogonDesktop(L"Default") && !winlogonDesktop(L"") && !winlogonDesktop(L"Winlogon2") &&
+          !winlogonDesktop(L"Winlogo") && !winlogonDesktop(L"Screen-saver"));
+}
+
+#ifdef _WIN32
+// Review of e7647b3 (item 1): the kind the desktop gate logs for a batch is
+// read before prepare, so a key's INPUT carries its up flag from the start
+// (input_kind_win.hpp, keyInput). A key up, a move and a button up are not
+// presses; a key down and a button down are.
+static void testSentInputKind() {
+    using jlh::service::SentInput;
+    for (uint32_t s = 1; s < 0x10000; ++s) {
+        const uint16_t v = jlh::semanticToVk(uint16_t(s));
+        if (!v) continue;
+        for (bool down : {true, false}) {
+            INPUT in = jlh::keyInput(v, down);
+            CHECK(in.type == INPUT_KEYBOARD && in.ki.wVk == v && in.ki.wScan == 0);
+            CHECK(bool(in.ki.dwFlags & KEYEVENTF_KEYUP) == !down);
+            CHECK(bool(in.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == jlh::isExtendedVk(v));
+            CHECK(!(in.ki.dwFlags & KEYEVENTF_SCANCODE));
+            CHECK(jlh::sentInputKind(&in, 1) == (down ? SentInput::key : SentInput::other));
+        }
+    }
+    // The INPUT as it used to start (no flags) reads as a press: what the
+    // review found.
+    INPUT blank{};
+    blank.type = INPUT_KEYBOARD;
+    CHECK(jlh::sentInputKind(&blank, 1) == SentInput::key);
+
+    // The Task Manager chord: its three downs are presses, its three ups not.
+    {
+        jlh::HeldInput held;
+        std::vector<SentInput> kinds;
+        const bool chord = jlh::taskManagerChord(held, [&](uint16_t v, bool down) {
+            const INPUT in = jlh::keyInput(v, down);
+            kinds.push_back(jlh::sentInputKind(&in, 1));
+            return true;
+        });
+        CHECK(chord);
+        CHECK(kinds.size() == 6);
+        for (size_t i = 0; i < kinds.size(); ++i) CHECK(kinds[i] == (i < 3 ? SentInput::key : SentInput::other));
+    }
+
+    // Mouse: a button down is a press, a button up, a move or a wheel turn not.
+    auto mouse = [](DWORD f) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = f;
+        return in;
+    };
+    for (DWORD f : {DWORD(MOUSEEVENTF_LEFTDOWN), DWORD(MOUSEEVENTF_RIGHTDOWN), DWORD(MOUSEEVENTF_MIDDLEDOWN)}) {
+        const INPUT in = mouse(f);
+        CHECK(jlh::sentInputKind(&in, 1) == SentInput::button);
+    }
+    for (DWORD f : {DWORD(MOUSEEVENTF_LEFTUP), DWORD(MOUSEEVENTF_RIGHTUP), DWORD(MOUSEEVENTF_MIDDLEUP),
+                    DWORD(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE), DWORD(MOUSEEVENTF_WHEEL), DWORD(MOUSEEVENTF_HWHEEL)}) {
+        const INPUT in = mouse(f);
+        CHECK(jlh::sentInputKind(&in, 1) == SentInput::other);
+    }
+    {
+        INPUT two[2] = {jlh::keyInput('A', false), jlh::keyInput('A', true)};
+        CHECK(jlh::sentInputKind(two, 2) == SentInput::key);
+        INPUT mixed[2] = {jlh::keyInput('A', true), mouse(MOUSEEVENTF_LEFTDOWN)};
+        CHECK(jlh::sentInputKind(mixed, 2) == SentInput::button);
+        CHECK(jlh::sentInputKind(nullptr, 0) == SentInput::other);
+    }
+
+    // Into the secure desktop's log: a key up there writes no line, so no
+    // "desktop.input sent=key" for a release (host_service.hpp).
+    {
+        jlh::service::SecureInputLog secure;
+        const INPUT shiftUp = jlh::keyInput(jlh::vk::LShift, false);
+        CHECK(secure.sent(L"Winlogon", 1, jlh::sentInputKind(&shiftUp, 1), 0).empty());
+        const INPUT plusUp = jlh::keyInput(jlh::vk::OemPlus, false);
+        CHECK(secure.sent(L"Winlogon", 1, jlh::sentInputKind(&plusUp, 1), 10).empty());
+        const INPUT plusDown = jlh::keyInput(jlh::vk::OemPlus, true);
+        CHECK(secure.sent(L"Winlogon", 1, jlh::sentInputKind(&plusDown, 1), 20) ==
+              "desktop.input sent=key desktop=Winlogon visit=1");
+    }
+}
+#endif
+
 int main() {
     testPacketizeRoundTrip();
     testCaptureTimePackets();
     testCaptureTimeConfig();
+    testFrameShownProtocol();
     testCaptureTimeOptIn();
     testCaptureTimeQueue();
     testQpcTicksToUs();
@@ -6984,6 +8234,11 @@ int main() {
     testHostInfo();
     testDecodeInput();
     testKeysAgainstViewer();
+    testTypedSymbolsAsVk();
+    testSecureDesktopChars();
+#ifdef _WIN32
+    testSentInputKind();
+#endif
     testHostInfoOnlyWhenAsked();
     testHeldInput();
     testTaskManagerRelease();
@@ -7033,6 +8288,9 @@ int main() {
     testRetransmitCache();
     testRetransmitBudget();
     testRetransmitter();
+    testSentFramesWhole();  // H7b r3
+    testRetransmitVisit();  // H7b r3
+    testSendCounted();      // H7b r4
     testResendQueueLimits();
     testResendRefusal();
     testAbrGoldenOnHost();
@@ -7053,8 +8311,12 @@ int main() {
     testServiceOptionRefusal();
     testServiceNormalDesktop();
     testServiceGateLock();
+    testServiceFollowMode();
+    testKeepDisplay();  // H7b: --keep-display
+    testServiceStretch();
     testGateHandOut();
     testGateHandOutUnder();
+    testSendOnVisitUnder();  // H7b r4
     testGateInjectUnder();
     testGateRecordOrder();
     testServiceQuoteArg();
@@ -7063,6 +8325,7 @@ int main() {
 #ifdef _WIN32
     testEncoderLoopback();
     testEncoderLiveBitrate();  // H6
+    testKeepDisplayWindows();  // H7b
 #endif
     if (gFailures) {
         std::printf("JerisLinkHostTest: %d failure(s)\n", gFailures);

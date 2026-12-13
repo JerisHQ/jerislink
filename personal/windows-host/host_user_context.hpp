@@ -79,12 +79,15 @@ public:
     // user's own logon, host_files_win.cpp exploreAsUser).
     virtual bool startsExplorer() const { return false; }
     // Starts %SystemRoot%\explorer.exe "<folder>" as this context's user,
-    // unelevated, on winsta0\default. nullptr when it started (`process`
-    // gets its handle, to close); else the failing step, `err` its Win32
-    // error.
-    virtual const char* startExplorer(const std::wstring& folder, HANDLE& process, DWORD& err) {
+    // unelevated, on winsta0\default, suspended: nothing of it runs until
+    // `thread` (its first thread) is resumed. nullptr when it was made
+    // (`process` and `thread` get its handles, to close; the caller resumes
+    // the thread, or ends the process); else the failing step, `err` its
+    // Win32 error.
+    virtual const char* startExplorer(const std::wstring& folder, HANDLE& process, HANDLE& thread, DWORD& err) {
         (void)folder;
         process = nullptr;
+        thread = nullptr;
         err = ERROR_NOT_SUPPORTED;
         return "not_supported";
     }
@@ -153,7 +156,7 @@ public:
     // deny-only, no privilege but SeChangeNotifyPrivilege, Medium), with
     // the user's own environment.
     bool startsExplorer() const override { return true; }
-    const char* startExplorer(const std::wstring& folder, HANDLE& process, DWORD& err) override;
+    const char* startExplorer(const std::wstring& folder, HANDLE& process, HANDLE& thread, DWORD& err) override;
 
     // "session" (the user's token was made), "none" (no user, or it could
     // not be made: everything fails).

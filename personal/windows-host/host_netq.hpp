@@ -80,9 +80,11 @@ public:
         std::shared_ptr<const Packets> packets;
         size_t bytes = 0;
         uint64_t insertedUs = 0;
+        uint64_t visit = 0;  // H7b r3: the desktop visit its picture is of (0: none)
     };
 
-    void insert(uint64_t gen, uint64_t frameId, std::shared_ptr<const Packets> packets, uint64_t nowUs) {
+    void insert(uint64_t gen, uint64_t frameId, std::shared_ptr<const Packets> packets, uint64_t nowUs,
+                uint64_t visit = 0) {
         if (!packets) return;
         if (!entries_.empty() && frameId <= entries_.back().frameId) {
             clear();
@@ -91,6 +93,7 @@ public:
         Entry e;
         e.gen = gen;
         e.frameId = frameId;
+        e.visit = visit;
         for (const auto& p : *packets) e.bytes += p.size();
         e.packets = std::move(packets);
         e.insertedUs = nowUs;
@@ -113,6 +116,21 @@ public:
             return &*it;
         }
         return nullptr;
+    }
+    // H7b r3 (review of #106 r3, item 2): forgets every frame of session
+    // `gen` and desktop visit `visit`; how many. A NACK of one then misses
+    // (the caller asks for a keyframe).
+    size_t dropVisit(uint64_t gen, uint64_t visit) {
+        const size_t before = entries_.size();
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->gen == gen && it->visit == visit) {
+                bytes_ -= it->bytes;
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return before - entries_.size();
     }
     void clear() {
         entries_.clear();
@@ -190,10 +208,17 @@ inline const char* nackResultName(NackResult r) {
 
 // A resend waiting for the pacer: the packet (flag 0x04 already set, no tag
 // yet), the session generation it may go to, and when it was queued.
+// H7b r3 (review of #106 r3, items 1 and 2): also its frame, its index in
+// that frame and the desktop visit the frame's picture is of (0: none), so
+// the sender drops it once that visit is over, and counts it as that
+// packet sent when it goes (SentFrames).
 struct Resend {
     uint64_t gen = 0;
     std::vector<uint8_t> packet;
     uint64_t queuedUs = 0;
+    uint64_t frameId = 0;
+    size_t index = 0;
+    uint64_t visit = 0;
 };
 
 // The state the video sender (encode thread), the MRM1 thread (NACKs,
@@ -221,6 +246,9 @@ public:
         // resends dropped because their viewer was refused (refuseSession,
         // or a held NACK), the one in hand included.
         uint64_t queueFull = 0, pendingExpired = 0, pendingRefused = 0;
+        // H7b r3: resends dropped because their desktop visit was over
+        // (dropVisit), the one in hand included.
+        uint64_t pendingOldVisit = 0;
     };
     struct AbrWindow {
         int queueMax = 0;
@@ -240,11 +268,13 @@ public:
         sendSlope_.onPacket(frameId, false, nowMs);
     }
     // Encode thread, before the frame's first packet leaves (as the Mac):
-    // keep it for NACKs of session `gen`.
-    void noteFrame(uint64_t gen, uint64_t frameId, std::shared_ptr<const Packets> packets, uint64_t nowUs) {
+    // keep it for NACKs of session `gen`. H7b r3: `visit`, the desktop
+    // visit its picture is of, goes with each of its resends.
+    void noteFrame(uint64_t gen, uint64_t frameId, std::shared_ptr<const Packets> packets, uint64_t nowUs,
+                   uint64_t visit = 0) {
         if (!enabled_) return;
         std::lock_guard<std::mutex> g(m_);
-        cache_.insert(gen, frameId, std::move(packets), nowUs);
+        cache_.insert(gen, frameId, std::move(packets), nowUs, visit);
     }
 
     // MRM1 thread, for a NACK of session `gen` the listener accepted (tag,
@@ -276,7 +306,7 @@ public:
             return NackResult::QueueFull;
         }
         if (!budget_.take(bytes, nowUs)) { ++stats_.overBudget; return NackResult::OverBudget; }
-        for (size_t i : idx) pending_.push_back(Resend{gen, retransmitCopy((*e->packets)[i]), nowUs});
+        for (size_t i : idx) pending_.push_back(Resend{gen, retransmitCopy((*e->packets)[i]), nowUs, frameId, i, e->visit});
         pendingBytes_ += bytes;
         stats_.packetsResent += idx.size();
         stats_.bytesResent += bytes;
@@ -316,6 +346,24 @@ public:
     void refuseSession(uint64_t gen) {
         std::lock_guard<std::mutex> g(m_);
         stats_.pendingRefused += purgeLocked(gen) + 1;
+    }
+    // H7b r3 (review of #106 r3, item 2): the desktop visit `visit` of
+    // session `gen` is over (a sender found so right before a packet of it
+    // would have left): its frames leave the cache and its waiting resends
+    // are dropped; `inHand`, one a sender took already counts too. How
+    // many resends were dropped.
+    size_t dropVisit(uint64_t gen, uint64_t visit, bool inHand) {
+        std::lock_guard<std::mutex> g(m_);
+        cache_.dropVisit(gen, visit);
+        const size_t before = pending_.size();
+        for (const auto& r : pending_)
+            if (r.gen == gen && r.visit == visit) pendingBytes_ -= r.packet.size();
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                      [&](const Resend& r) { return r.gen == gen && r.visit == visit; }),
+                       pending_.end());
+        const size_t n = before - pending_.size() + (inHand ? 1 : 0);
+        stats_.pendingOldVisit += n;
+        return n;
     }
     void wake() { cv_.notify_all(); }
 
@@ -418,6 +466,86 @@ bool paceThenSend(Retransmitter& q, const Resend& r, Pace&& pace, Refused&& refu
     }
     send(r);
     return true;
+}
+
+// H7b r3 (review of #106 r3, item 1): which frames went out whole. A frame
+// counts as sent to its viewer (the desktop gate's frameSent(), which lets
+// that viewer's FRAME_SHOWN for it prove the visit) only once each of its
+// packets went to the socket at least once: in the frame's own send or in
+// a NACK repair. A frame none of whose packets went (or one with a packet
+// that never did) never counts. A packet the test link (--test-*) lost
+// counts as gone, as it does in the frame's own count.
+// The encode thread (begin, the frame's packets) and the resend thread
+// (repairs) both call it; it has its own lock and takes no other.
+class SentFrames {
+public:
+    static constexpr size_t kKept = 128;
+
+    // Frame `frameId` of session `gen`, a picture of desktop visit `visit`,
+    // in `packets` packets, is about to go out. Ignored for no packets.
+    void begin(uint64_t gen, uint64_t frameId, uint64_t visit, size_t packets) {
+        if (packets == 0) return;
+        std::lock_guard<std::mutex> g(m_);
+        Entry e;
+        e.gen = gen;
+        e.frameId = frameId;
+        e.visit = visit;
+        e.went.assign(packets, false);
+        e.missing = packets;
+        frames_.push_back(std::move(e));
+        while (frames_.size() > kKept) frames_.pop_front();
+    }
+    // Packet `index` of that frame went. The frame's visit, once: when this
+    // packet is the last of it to go for the first time.
+    std::optional<uint64_t> sent(uint64_t gen, uint64_t frameId, size_t index) {
+        std::lock_guard<std::mutex> g(m_);
+        for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
+            if (it->gen != gen || it->frameId != frameId) continue;
+            if (index >= it->went.size() || it->went[index]) return std::nullopt;
+            it->went[index] = true;
+            if (--it->missing != 0) return std::nullopt;
+            return it->visit;
+        }
+        return std::nullopt;
+    }
+    size_t size() const {
+        std::lock_guard<std::mutex> g(m_);
+        return frames_.size();
+    }
+
+private:
+    struct Entry {
+        uint64_t gen = 0, frameId = 0, visit = 0;
+        std::vector<bool> went;
+        size_t missing = 0;
+    };
+    mutable std::mutex m_;
+    std::deque<Entry> frames_;  // oldest first
+};
+
+// H7b r4 (review of #106 r4, item 1): one packet of a frame, in its own
+// send or a NACK repair, through the test link (--test-*; `pass()`, true:
+// it goes on to the socket; true with no test link) and then the socket
+// (`write()`, true: the socket took it). A packet the test link loses is
+// gone as far as the link simulation's stats go (`lost`), but it never
+// reached the socket, so only a packet the socket took counts toward its
+// frame in `frames` (`whole`: the frame's visit when this packet was the
+// last of it to go).
+struct PacketSend {
+    bool lost = false;  // the test link dropped it before the socket
+    bool took = false;  // the socket took it
+    std::optional<uint64_t> whole;
+};
+template <class Pass, class Write>
+PacketSend sendCounted(SentFrames& frames, uint64_t gen, uint64_t frameId, size_t index, Pass&& pass, Write&& write) {
+    PacketSend r;
+    if (!pass()) {
+        r.lost = true;
+        return r;
+    }
+    r.took = write();
+    if (r.took) r.whole = frames.sent(gen, frameId, index);
+    return r;
 }
 
 // Windows only: the delay evidence for a host the viewer cannot measure

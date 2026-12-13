@@ -40,6 +40,10 @@ struct Options {
     std::string codec = "h264";
     uint16_t bitrateMbps = 25;
     std::string presentMode = "waitable";  // max frame latency 2; "waitable1": latency 1 (G2 behaviour); "nowait": no frame-latency object
+    // The CPU (GDI) presenter drawing the picture smaller (review of #106 r5, item 3).
+    // "area": averaged on the video thread, WM_PAINT copies it 1:1. "halftone": StretchDIBits
+    // HALFTONE in WM_PAINT, as r4 did. "nearest": COLORONCOLOR, drops 1-pixel strokes.
+    std::string cpuScale = "area";
     std::string lossRecovery = "strict";
     std::string nack = "on";  // on: use NACK when the host supports it (strict only)
     std::string abr = "on";   // on: send MRM1 0x42 receiver reports when the host supports ABR
@@ -121,6 +125,7 @@ inline LaunchRequest resolveLaunch(const std::vector<std::string>& args,
             else if (k == "--codec") o.codec = v;
             else if (k == "--bitrate-mbps") o.bitrateMbps = static_cast<uint16_t>(std::stoul(v));
             else if (k == "--present-mode") o.presentMode = v;
+            else if (k == "--cpu-scale") o.cpuScale = v;
             else if (k == "--loss-recovery") o.lossRecovery = v;
             else if (k == "--nack") o.nack = v;
             else if (k == "--abr") o.abr = v;
@@ -136,6 +141,8 @@ inline LaunchRequest resolveLaunch(const std::vector<std::string>& args,
 
     if (o.presentMode != "waitable" && o.presentMode != "waitable1" && o.presentMode != "nowait")
         return invalid("bad --present-mode");
+    if (o.cpuScale != "area" && o.cpuScale != "halftone" && o.cpuScale != "nearest")
+        return invalid("bad --cpu-scale");
     if (o.videoBackend != "auto" && o.videoBackend != "hardware" && o.videoBackend != "cpu")
         return invalid("bad --video-backend");
     if (o.codec != "auto" && o.codec != "h264" && o.codec != "hevc") return invalid("bad --codec");
