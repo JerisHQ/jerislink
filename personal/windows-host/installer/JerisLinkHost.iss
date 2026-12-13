@@ -356,10 +356,16 @@ begin
       ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
       ' then run this one again to remove ' + This + '.'
   else
+  begin
+    if Unins = '' then
+      Unins := 'the Apps entry names none'
+    else
+      Unins := Unins + ' is not there';
     Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
-      ' this uninstaller (in ' + This + ') would delete them. That install''s uninstaller (' + Unins + ') is not there:' +
+      ' this uninstaller (in ' + This + ') would delete them. That install''s uninstaller is missing (' + Unins + '):' +
       ' run the JerisLink Host setup again into ' + Owner + ' (it puts it back), uninstall that install, then run this one' +
       ' again to remove ' + This + '.';
+  end;
   Log('host-setup: ' + Why);
   SuppressibleMsgBox('JerisLink Host was not removed:' + #13#10#13#10 + Why + #13#10#13#10 + 'Nothing was deleted.',
     mbCriticalError, MB_OK, IDOK);
