@@ -969,6 +969,49 @@ jobs:
             Invoke-Uninstall 'stuck-again'
             Test-Removed 0
             Write-Host 'OK: uninstalling again, with the cause gone, removed everything'
+
+            # 10. Review of #107 (round 2, item 5): a Send to shortcut to this exe in another profile,
+            # checked as this install's, that cannot be deleted (read-only). Uninstall stops before it
+            # deletes anything (exit code not 0), the shortcut named in its log: the files, the Apps
+            # entry, the Start menu shortcut, the service, the firewall rules, the event source and the
+            # policy stay. Made writable again, uninstalling again removes everything, that shortcut too.
+            if ((Invoke-Setup 'sendto-stuck' '') -ne 0) { throw 'install for a Send to shortcut that cannot be deleted' }
+            $svc = Test-Installed 'Auto' 1
+            $stuckLnk = Join-Path $profiles "readonly\$sendTo"
+            New-Lnk $stuckLnk $exe
+            (Get-Item -LiteralPath $stuckLnk).Attributes = 'ReadOnly, Archive'
+            $k = "$profileList\$fakeSid-$(1001 + $fakeKeys.Count)"
+            New-Item -Path $k -Force | Out-Null
+            $fakeKeys.Add($k)
+            New-ItemProperty -LiteralPath $k -Name ProfileImagePath -PropertyType ExpandString -Value (Join-Path $profiles 'readonly') | Out-Null
+            Write-Host "made-up profile $k with a read-only $stuckLnk"
+            $log = Join-Path $env:RUNNER_TEMP 'jlh-uninstall-sendto-stuck.log'
+            $logs.Add($log)
+            $p = Start-Process -FilePath (Join-Path $dir 'unins000.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { throw 'the uninstall with a read-only Send to shortcut still running after 300 s' }
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Select-String -LiteralPath $log -SimpleMatch 'raised an exception (fatal)' -Quiet -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            Start-Sleep -Seconds 2
+            Write-Host "uninstall sendto-stuck: unins000.exe exit $($p.ExitCode)"
+            Show-Lines $log
+            if ($p.ExitCode -eq 0) { throw 'an uninstall that could not delete a Send to shortcut of this install ended with exit code 0' }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'Uninstall stopped before deleting any file: ')) { throw 'no stop line in the uninstall log' }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch "host-setup: error: could not remove the Send to shortcut to $exe`: $stuckLnk (")) { throw "no error naming $stuckLnk in the uninstall log" }
+            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), $startLnk, $stuckLnk) { if (-not (Test-Path -LiteralPath $f)) { throw "the stopped uninstall removed $f" } }
+            if (-not (Test-Path -LiteralPath $uninstallKey)) { throw 'the stopped uninstall removed its entry' }
+            $s = Get-Svc
+            if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc.ProcessId) { throw 'the stopped uninstall changed the service' }
+            foreach ($r in $rules) { if (-not (Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue)) { throw "the stopped uninstall removed firewall rule $($r[0])" } }
+            if (-not (Test-Path -LiteralPath $eventKey)) { throw 'the stopped uninstall removed the event source' }
+            if ((Get-Sas) -ne 1 -or (Get-Dword $setupKey 'SasSet') -ne 1) { throw 'the stopped uninstall changed the policy' }
+            Write-Host 'OK: a Send to shortcut of this install that could not be deleted stopped Uninstall before it deleted anything, exit code not 0'
+            (Get-Item -LiteralPath $stuckLnk).Attributes = 'Archive'
+            Invoke-Uninstall 'sendto-stuck-again'
+            Test-Removed 0
+            if (Test-Path -LiteralPath $stuckLnk) { throw "uninstalling again left $stuckLnk" }
+            Remove-FakeProfiles
+            Write-Host 'OK: uninstalling again, the shortcut writable, removed everything, that shortcut too'
             $passed = $true
           } finally {
             if ($sdOriginal) { $null = sc.exe sdset JerisLinkHost $sdOriginal }
