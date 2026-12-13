@@ -36,14 +36,18 @@
     - the service is started (unless -NoStart or it is disabled).
 
   -Uninstall (before Uninstall deletes the files):
-    - the JerisLinkHost service, when it runs this folder's exe, and the
-      event source;
-    - the two firewall rules;
-    - SoftwareSASGeneration back to what it was, if nobody changed it since;
-    - unless -KeepSettings: HKLM\SOFTWARE\Jeris\JerisLinkHost (settings,
-      password, recent failures), HKLM\SOFTWARE\Jeris when then empty, and
-      HKLM\SOFTWARE\JerisLinkHost (the file ledger key);
-    - every user's Send to > JerisLink shortcut that points at this exe.
+    - the two firewall rules, each when it is for this folder's exe;
+    - every user's Send to > JerisLink shortcut that points at this exe;
+    - when this folder's install is the one in use (the JerisLinkHost
+      service runs this folder's exe; with no service, Setup's uninstall
+      entry names no other folder), and only then:
+      - the JerisLinkHost service and the event source;
+      - SoftwareSASGeneration back to what it was, if nobody changed it
+        since;
+      - unless -KeepSettings: HKLM\SOFTWARE\Jeris\JerisLinkHost (settings,
+        password, recent failures), HKLM\SOFTWARE\Jeris when then empty,
+        and HKLM\SOFTWARE\JerisLinkHost (the file ledger key).
+    Another install's (Setup run again into another folder) stay.
   Files the host received for a user (Downloads\JerisLink) and its staging
   folder (%LOCALAPPDATA%\JerisLinkHost) are the user's and stay.
 
@@ -73,6 +77,9 @@ $SettingsKey = 'HKLM:\SOFTWARE\Jeris\JerisLinkHost'
 $VendorKey = 'HKLM:\SOFTWARE\Jeris'
 $LedgerKey = 'HKLM:\SOFTWARE\JerisLinkHost'
 $SetupKey = "$SettingsKey\Setup"
+# Setup's uninstall entry (JerisLinkHost.iss AppId): the folder it last
+# installed into.
+$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1'
 $PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $SasValue = 'SoftwareSASGeneration'
 $SasServices = 1
@@ -498,12 +505,20 @@ function Set-SasPolicy {
     Say "$SasValue=$want (was $(if ($null -eq $now) { 'not set' } else { $now }))"
 }
 
-function Remove-FirewallRules {
+# With -OnlyFor, a rule for another exe stays.
+function Remove-FirewallRules([string]$OnlyFor) {
     foreach ($r in $FirewallRules) {
-        if (Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue) {
-            Remove-NetFirewallRule -Name $r.Name
-            Say "removed firewall rule $($r.Name)"
+        $rule = Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue
+        if (-not $rule) { continue }
+        if ($OnlyFor) {
+            $program = [Environment]::ExpandEnvironmentVariables(($rule | Get-NetFirewallApplicationFilter).Program)
+            if (-not [string]::Equals($program, $OnlyFor, [StringComparison]::OrdinalIgnoreCase)) {
+                Say "kept firewall rule $($r.Name): it is for $program, not $OnlyFor"
+                continue
+            }
         }
+        Remove-NetFirewallRule -Name $r.Name
+        Say "removed firewall rule $($r.Name)"
     }
 }
 
@@ -644,20 +659,38 @@ function Invoke-Install([string]$Dir) {
     }
 }
 
+# Review of #107 (item 5): whether the install in $Dir is the one in use,
+# so the one the service, the event source, the policy record and the
+# settings (the password too) are for. Another install has them when the
+# service runs another exe (Setup run again into another folder, or a
+# service registered by hand), or, with no service, when Setup's uninstall
+# entry names another folder. $null when it is this one, else what says it
+# is not.
+function Get-OtherInstall([string]$Dir, [string]$Exe) {
+    $svc = Get-HostService
+    if ($svc) {
+        if ([string]::Equals((Get-ServiceExe $svc.PathName), $Exe, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        return "the $Name service runs $($svc.PathName)"
+    }
+    $k = Get-Item -LiteralPath $UninstallKey -ErrorAction SilentlyContinue
+    $app = if ($k) { $k.GetValue('Inno Setup: App Path', $null) } else { $null }
+    if (-not $app) { return $null }
+    $app = [IO.Path]::GetFullPath($app).TrimEnd('\')
+    if ([string]::Equals($app, $Dir, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return "Setup last installed into $app"
+}
+
 function Invoke-Uninstall([string]$Dir) {
     $exe = Join-Path $Dir $ExeName
-    $svc = Get-HostService
-    if (-not $svc) {
-        Say "no $Name service"
-        Unregister-EventSource
-    } elseif ([string]::Equals((Get-ServiceExe $svc.PathName), $exe, [StringComparison]::OrdinalIgnoreCase)) {
-        Remove-HostService | Out-Null
-        Say "removed the $Name service"
-        Unregister-EventSource
-    } else {
-        Say "kept the $Name service: it runs $($svc.PathName), not $exe"
+    Remove-FirewallRules $exe
+    Remove-SendToShortcuts $exe
+    $other = Get-OtherInstall $Dir $exe
+    if ($null -ne $other) {
+        Say "kept the $Name service, the event source, $SasValue and the settings ($SettingsKey, $LedgerKey): another install has them ($other, not $Dir)"
+        return
     }
-    Remove-FirewallRules
+    if (Remove-HostService) { Say "removed the $Name service" } else { Say "no $Name service" }
+    Unregister-EventSource
     Restore-SasPolicy
     if ($KeepSettings) {
         Remove-KeyIfEmpty $SetupKey | Out-Null
@@ -671,7 +704,6 @@ function Invoke-Uninstall([string]$Dir) {
         }
         if (Remove-KeyIfEmpty $VendorKey) { Say "removed $VendorKey" }
     }
-    Remove-SendToShortcuts $exe
 }
 
 try {

@@ -463,21 +463,22 @@ jobs:
             Show-Lines $log
             return $p.ExitCode
           }
-          function Invoke-Uninstall($tag) {
+          function Invoke-Uninstall($tag, $at) {
+            if (-not $at) { $at = $dir }
             $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$tag.log"
             $logs.Add($log)
-            $unins = Join-Path $dir 'unins000.exe'
+            $unins = Join-Path $at 'unins000.exe'
             if (-not (Test-Path -LiteralPath $unins)) { throw "no $unins" }
             $p = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
             $null = $p.Handle
             $p.WaitForExit()
             # The uninstaller goes on from a copy of itself: done when its key and the folder are gone.
             $deadline = (Get-Date).AddSeconds(120)
-            while (((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $dir)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            while (((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $at)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
             Write-Host "uninstall $tag`: unins000.exe exit $($p.ExitCode)"
             Show-Lines $log
             if (Test-Path -LiteralPath $uninstallKey) { throw "uninstall $tag`: its key is still there after 120 s" }
-            if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Force | ForEach-Object { Write-Host "  left: $($_.Name)" }; throw "uninstall $tag`: $dir is still there" }
+            if (Test-Path -LiteralPath $at) { Get-ChildItem -LiteralPath $at -Force | ForEach-Object { Write-Host "  left: $($_.Name)" }; throw "uninstall $tag`: $at is still there" }
           }
           function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'" }
           function Wait-Running($seconds) {
@@ -561,6 +562,10 @@ jobs:
           $unsafeInherit = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeInherit'
           $outside = Join-Path $env:ProgramData 'JerisLinkHostCiOutside'
           $victim = Join-Path $outside 'outside.txt'
+          # Review of #107 (item 5): a second install's folder.
+          $dirA = $dir
+          $exeA = $exe
+          $otherDir = Join-Path $env:ProgramFiles 'JerisLinkHostCiOther'
           # Review of #107 (item 4): made-up user profiles (ProfileList entries) with a Send to entry each.
           $profiles = Join-Path $env:ProgramData 'JerisLinkHostCiProfiles'
           $profileList = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
@@ -770,10 +775,51 @@ jobs:
             Invoke-Uninstall 'byhand'
             Test-Removed 0
             Write-Host 'OK: the policy value before put back, one changed by hand kept'
+
+            # 8. Review of #107 (item 5): Setup run again into another folder (/DIR) takes the service
+            # over. The first folder's uninstaller then removes that folder (and what Uninstall keeps
+            # for the app id: its entry and the Start menu shortcut), not the service, the firewall
+            # rules, the event source, the policy or the settings and the password the other install
+            # runs with; the other install's uninstaller removes those.
+            if ((Invoke-Setup 'first-folder' '') -ne 0) { throw 'install into the first folder' }
+            Test-Installed 'Auto' 1 | Out-Null
+            $dir = $otherDir
+            $exe = Join-Path $dir 'JerisLinkHost.exe'
+            if ((Invoke-Setup 'other-folder' "/DIR=`"$otherDir`"") -ne 0) { throw "install into $otherDir" }
+            $svcB = Test-Installed 'Auto' 1
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            $agentB = Wait-Listener 45
+            if (-not $agentB) { throw "the install in $otherDir does not listen" }
+            $settingsB = @((Get-Item -LiteralPath $settingsKey).GetValueNames() | Sort-Object) -join ','
+            $recordB = "SasSet=$(Get-Dword $setupKey 'SasSet') SasBefore=$(Get-Dword $setupKey 'SasBefore') SasBeforeAbsent=$(Get-Dword $setupKey 'SasBeforeAbsent')"
+            Write-Host "other install: service $($svcB.ProcessId), agent $($agentB.ProcessId); settings: $settingsB; $recordB"
+            Invoke-Uninstall 'first-folder' $dirA
+            if (-not (Select-String -LiteralPath $logs[-1] -SimpleMatch "another install has them (the JerisLinkHost service runs $($svcB.PathName), not $dirA)")) { throw 'no line in the uninstall log on keeping what another install has' }
+            $s = Get-Svc
+            if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId -or $s.PathName -cne $svcB.PathName) { throw "the first folder's uninstaller changed the other install's service" }
+            foreach ($r in $rules) {
+              $rule = Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue
+              if (-not $rule -or [Environment]::ExpandEnvironmentVariables(($rule | Get-NetFirewallApplicationFilter).Program) -ne $exe) { throw "the first folder's uninstaller removed firewall rule $($r[0])" }
+            }
+            if (-not (Test-Path -LiteralPath $eventKey)) { throw "the first folder's uninstaller removed the event source" }
+            if ((Get-Sas) -ne 1) { throw "the first folder's uninstaller changed SoftwareSASGeneration: $(Get-Sas)" }
+            $now = "SasSet=$(Get-Dword $setupKey 'SasSet') SasBefore=$(Get-Dword $setupKey 'SasBefore') SasBeforeAbsent=$(Get-Dword $setupKey 'SasBeforeAbsent')"
+            if ($now -ne $recordB) { throw "the first folder's uninstaller changed the policy record: $now" }
+            $k = Get-Item -LiteralPath $settingsKey -ErrorAction SilentlyContinue
+            if (-not $k -or (@($k.GetValueNames() | Sort-Object) -join ',') -ne $settingsB) { throw "the first folder's uninstaller changed the settings" }
+            $l = Get-Listener
+            if (-not $l -or $l.OwningProcess -ne $agentB.ProcessId) { throw "the other install's agent stopped listening" }
+            Write-Host 'OK: the first folder''s uninstaller left the other install''s service, rules, event source, policy and settings'
+            Invoke-Uninstall 'other-folder'
+            Test-Removed 0
+            $dir = $dirA
+            $exe = $exeA
+            Write-Host 'OK: the other install''s uninstaller removed them'
             $passed = $true
           } finally {
             foreach ($n in 'ci-hardlink.txt', 'ci-symlink.txt') { Remove-Item -LiteralPath (Join-Path $dir $n) -Force -ErrorAction SilentlyContinue }
-            if (Test-Path -LiteralPath (Join-Path $dir 'unins000.exe')) { try { Invoke-Uninstall 'cleanup' } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } }
+            foreach ($d in $dirA, $otherDir) { if (Test-Path -LiteralPath (Join-Path $d 'unins000.exe')) { try { Invoke-Uninstall "cleanup-$(Split-Path -Leaf $d)" $d } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } } }
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
