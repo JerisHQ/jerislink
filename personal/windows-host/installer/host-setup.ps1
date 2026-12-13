@@ -86,23 +86,46 @@ $FirewallRules = @(
 # its own unins###.exe / .dat / .msg.
 $ManagedFiles = @($ExeName, 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt')
 
-# Review of #107 (item 2): a file opened by its name without following a
-# link at that name, and looked at through that handle: a link, a folder,
-# a file with more than one name (a hard link), or one that is somewhere
-# else than its name says (a link on the way).
+# Review of #107 (items 2 and 4): a file opened by its name without
+# following a link at that name, and looked at through that handle: a
+# link, a folder, a file with more than one name (a hard link), or one
+# that is somewhere else than its name says (a link on the way). A
+# shortcut is read and deleted through that same handle.
 $NativeSource = @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace JerisLinkSetup
 {
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW
+    {
+        [PreserveSig]
+        int GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int length, IntPtr findData, uint flags);
+    }
+
+    [ComImport, Guid("00000109-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPersistStream
+    {
+        [PreserveSig] int GetClassID(out Guid id);
+        [PreserveSig] int IsDirty();
+        [PreserveSig] int Load(IStream stream);
+        [PreserveSig] int Save(IStream stream, int clearDirty);
+        [PreserveSig] int GetSizeMax(out long size);
+    }
+
     public sealed class PlainFile : IDisposable
     {
         const uint FILE_READ_ATTRIBUTES = 0x80;
+        const uint GENERIC_READ = 0x80000000;
+        const uint DELETE = 0x10000;
+        const uint FILE_SHARE_READ = 1;
         const uint FILE_SHARE_ALL = 7;
+        const int FILE_DISPOSITION_INFO = 4;
         const uint OPEN_EXISTING = 3;
         const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
         const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
@@ -124,6 +147,12 @@ namespace JerisLinkSetup
         static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfo info);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool ReadFile(SafeFileHandle file, byte[] buffer, uint length, out uint read, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, byte[] info, uint length);
+        [DllImport("shlwapi.dll")]
+        static extern IStream SHCreateMemStream(byte[] init, uint length);
 
         readonly SafeFileHandle handle;
 
@@ -195,6 +224,64 @@ namespace JerisLinkSetup
             PlainFile f = Open(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL);
             if (f == null) return "";
             using (f) return f.Problem;
+        }
+
+        // To read and then maybe delete: nobody else may write or delete it
+        // while it is open. null when nothing is at the path.
+        public static PlainFile OpenToDelete(string path)
+        {
+            return Open(path, GENERIC_READ | DELETE, FILE_SHARE_READ);
+        }
+
+        public byte[] Read(int max)
+        {
+            System.IO.MemoryStream m = new System.IO.MemoryStream();
+            byte[] chunk = new byte[65536];
+            while (true)
+            {
+                uint got;
+                if (!ReadFile(handle, chunk, (uint)chunk.Length, out got, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (got == 0) return m.ToArray();
+                m.Write(chunk, 0, (int)got);
+                if (m.Length > max) throw new System.IO.InvalidDataException("larger than " + max + " bytes");
+            }
+        }
+
+        // Deleted when this handle is closed.
+        public void Delete()
+        {
+            if (!SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, new byte[] { 1 }, 1))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        // The path a shortcut (.lnk bytes) points at, "" when none: read by
+        // the shell's ShellLink from memory, not resolved.
+        public static string LinkTarget(byte[] lnk)
+        {
+            object link = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046")));
+            try
+            {
+                IStream stream = SHCreateMemStream(lnk, (uint)lnk.Length);
+                if (stream == null) throw new OutOfMemoryException("SHCreateMemStream");
+                try
+                {
+                    int hr = ((IPersistStream)link).Load(stream);
+                    if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(stream);
+                }
+                StringBuilder path = new StringBuilder(32768);
+                int got = ((IShellLinkW)link).GetPath(path, path.Capacity, IntPtr.Zero, 0);
+                if (got < 0) Marshal.ThrowExceptionForHR(got);
+                return got == 0 ? path.ToString() : "";
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(link);
+            }
         }
 
         public void Dispose()
@@ -435,28 +522,39 @@ function Add-FirewallRules([string]$Exe) {
     }
 }
 
-# Send to > JerisLink of every user profile, when it points at $Exe. Only a
-# plain file at the profile's usual place: a link on the way is not followed.
+function Get-InnerMessage($ErrorRecord) {
+    $e = $ErrorRecord.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    return $e.Message
+}
+
+# Send to > JerisLink of every user profile, when it points at $Exe.
+# Review of #107 (item 4): opened once, by its usual path in the profile,
+# without following a link at its name, and kept unless it is a plain file
+# with one name at that very path (no link on the way, the profile folder
+# included). What it points at is read, and it is deleted, through that
+# same handle, so the file checked is the file deleted. One that cannot be
+# checked is kept, and the others are still looked at.
 function Remove-SendToShortcuts([string]$Exe) {
-    $shell = New-Object -ComObject WScript.Shell
+    Import-Native
     $profiles = Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     foreach ($p in $profiles) {
         $root = $p.GetValue('ProfileImagePath', $null)
         if (-not $root) { continue }
-        $root = [Environment]::ExpandEnvironmentVariables($root)
-        $path = $root
-        $plain = Test-Path -LiteralPath $path -PathType Container
-        foreach ($part in 'AppData', 'Roaming', 'Microsoft', 'Windows', 'SendTo', 'JerisLink.lnk') {
-            if (-not $plain) { break }
-            $path = Join-Path $path $part
-            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            $plain = $item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
-        }
-        if (-not $plain -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        $target = $shell.CreateShortcut($path).TargetPath
-        if ([string]::Equals($target, $Exe, [StringComparison]::OrdinalIgnoreCase)) {
-            Remove-Item -LiteralPath $path -Force
+        $path = [IO.Path]::Combine([Environment]::ExpandEnvironmentVariables($root), 'AppData\Roaming\Microsoft\Windows\SendTo\JerisLink.lnk')
+        $f = $null
+        try {
+            $f = [JerisLinkSetup.PlainFile]::OpenToDelete($path)
+            if (-not $f) { continue }
+            if ($null -ne $f.Problem) { Say "kept $path`: $($f.Problem)"; continue }
+            $target = [JerisLinkSetup.PlainFile]::LinkTarget($f.Read(1MB))
+            if (-not [string]::Equals($target, $Exe, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $f.Delete()
             Say "removed $path"
+        } catch {
+            Say "kept $path`: $(Get-InnerMessage $_)"
+        } finally {
+            if ($f) { $f.Dispose() }
         }
     }
 }

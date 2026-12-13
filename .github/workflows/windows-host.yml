@@ -561,6 +561,19 @@ jobs:
           $unsafeInherit = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeInherit'
           $outside = Join-Path $env:ProgramData 'JerisLinkHostCiOutside'
           $victim = Join-Path $outside 'outside.txt'
+          # Review of #107 (item 4): made-up user profiles (ProfileList entries) with a Send to entry each.
+          $profiles = Join-Path $env:ProgramData 'JerisLinkHostCiProfiles'
+          $profileList = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+          $fakeSid = 'S-1-5-21-0-0-' + (Get-Random -Minimum 1000000 -Maximum 2000000000)
+          $fakeKeys = New-Object System.Collections.Generic.List[string]
+          $sendTo = 'AppData\Roaming\Microsoft\Windows\SendTo\JerisLink.lnk'
+          function Remove-FakeProfiles {
+            foreach ($k in $fakeKeys) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
+            $fakeKeys.Clear()
+            # The junctions themselves first, not what they point at.
+            foreach ($j in 'rootlink', 'mid\AppData') { $p = Join-Path $profiles $j; if (Test-Path -LiteralPath $p) { [IO.Directory]::Delete($p) } }
+            if (Test-Path -LiteralPath $profiles) { Remove-Item -LiteralPath $profiles -Recurse -Force }
+          }
           & $authTest --ci-host-password clear
           if (Get-Svc) { throw 'a JerisLinkHost service is there before the first install' }
           $passed = $false
@@ -684,10 +697,49 @@ jobs:
             }
             Write-Host 'OK: host-setup.ps1 -Install refused a hard link and a link among its files, and changed nothing'
 
+            # Review of #107 (item 4): Send to entries in other profiles. Uninstall removes a plain
+            # shortcut to this exe at the profile's own path only (as it does this user's, which
+            # Test-Removed checks), and keeps one with a link on the way (the profile folder itself, or a
+            # folder in it), one that is a link or a hard link, and one to another program.
+            $wsh = New-Object -ComObject WScript.Shell
+            function New-Lnk($path, $target) { New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null; $l = $wsh.CreateShortcut($path); $l.TargetPath = $target; $l.Save() }
+            New-Lnk (Join-Path $profiles "rootreal\$sendTo") $exe
+            New-Item -ItemType Junction -Path (Join-Path $profiles 'rootlink') -Value (Join-Path $profiles 'rootreal') | Out-Null
+            New-Lnk (Join-Path $profiles "midreal\$sendTo") $exe
+            New-Item -ItemType Directory -Path (Join-Path $profiles 'mid') | Out-Null
+            New-Item -ItemType Junction -Path (Join-Path $profiles 'mid\AppData') -Value (Join-Path $profiles 'midreal\AppData') | Out-Null
+            New-Lnk (Join-Path $profiles "hard\$sendTo") $exe
+            New-Item -ItemType HardLink -Path (Join-Path $profiles 'hard\JerisLink-2.lnk') -Value (Join-Path $profiles "hard\$sendTo") | Out-Null
+            New-Lnk (Join-Path $profiles 'linked-to.lnk') $exe
+            New-Item -ItemType Directory -Path (Split-Path (Join-Path $profiles "linked\$sendTo")) -Force | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $profiles "linked\$sendTo") -Value (Join-Path $profiles 'linked-to.lnk') | Out-Null
+            New-Lnk (Join-Path $profiles "other\$sendTo") (Join-Path $env:windir 'System32\notepad.exe')
+            $fakes = @(
+              @('rootlink', "it is at $profiles\rootreal\$sendTo (a link on the way)"),
+              @('mid', "it is at $profiles\midreal\$sendTo (a link on the way)"),
+              @('hard', 'a hard link (2 names)'),
+              @('linked', 'a link (reparse point)'),
+              @('other', $null))
+            foreach ($f in $fakes) {
+              $k = "$profileList\$fakeSid-$(1001 + $fakeKeys.Count)"
+              New-Item -Path $k -Force | Out-Null
+              $fakeKeys.Add($k)
+              New-ItemProperty -LiteralPath $k -Name ProfileImagePath -PropertyType ExpandString -Value (Join-Path $profiles $f[0]) | Out-Null
+            }
+            Write-Host "made-up profiles in $profiles ($fakeSid-*): $(($fakes | ForEach-Object { $_[0] }) -join ', ')"
+
             # 5. Uninstall: nothing left, nothing listens.
             Invoke-Uninstall 'zero'
             Test-Removed $null
             Write-Host 'OK: uninstall left nothing'
+            foreach ($f in $fakes) {
+              $p = Join-Path $profiles "$($f[0])\$sendTo"
+              if (-not (Test-Path -LiteralPath $p)) { throw "uninstall removed $p" }
+              if ($null -ne $f[1] -and -not (Select-String -LiteralPath $logs[-1] -SimpleMatch "host-setup: kept $p`: $($f[1])")) { throw "no line 'kept $p`: $($f[1])' in the uninstall log" }
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $profiles 'linked-to.lnk'))) { throw 'uninstall removed what a link in a profile points at' }
+            Remove-FakeProfiles
+            Write-Host 'OK: uninstall kept the Send to entries with a link on the way, a link, a hard link, or another program'
 
             # 6. Review of #107 (item 3): a policy value set by hand after the first install (not
             # set before it, 1 after it, then 2 by hand): the upgrade makes it 3 and records 2 as
@@ -726,6 +778,7 @@ jobs:
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
             foreach ($d in $unsafe, $unsafeInherit, $outside) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+            Remove-FakeProfiles
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
