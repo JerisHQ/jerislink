@@ -312,36 +312,54 @@ begin
       Log('host-setup: could not remove ' + RunDir);
 end;
 
-// Review of #107 (round 2, item 4): the Apps entry and the Start menu
-// shortcut are one each for the app id, so they are the latest install's.
-// Once Setup has installed into another folder, the uninstaller left in
-// this one would delete them as it ends (and the other install would be
-// left without them). It stops before Uninstall begins instead (nothing
-// deleted, exit code not 0) while that other install's uninstaller is
-// there; with that install uninstalled first, it removes this folder.
+// Review of #107 (round 2, item 4; round 3, item 2): the Apps entry and the
+// Start menu shortcut are one each for the app id, so they are the latest
+// install's: the one in the folder the entry names ("Inno Setup: App Path",
+// else the folder of its UninstallString). Once Setup has installed into
+// another folder, the uninstaller left in this one would delete them as it
+// ends (and the other install would be left without them). It stops before
+// Uninstall begins instead (nothing deleted, exit code not 0) while that
+// folder is there, whether or not that install's uninstaller still is, and
+// when the entry names no folder at all. With that install uninstalled
+// first (or its folder gone), it removes this folder.
 function InitializeUninstall: Boolean;
 var
-  Key, This, Other, Unins, Why: String;
+  Key, This, Owner, Unins, Why: String;
 begin
   Result := True;
   Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1';
-  if not RegQueryStringValue(HKLM, Key, 'Inno Setup: App Path', Other) then
+  if not RegKeyExists(HKLM, Key) then
     Exit;
   This := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
-  Other := RemoveBackslashUnlessRoot(Other);
-  if (Other = '') or (CompareText(Other, This) = 0) then
-    Exit;
   Unins := '';
   if RegQueryStringValue(HKLM, Key, 'UninstallString', Unins) then
     Unins := RemoveQuotes(Unins);
-  if (Unins = '') or not FileExists(Unins) then
-  begin
-    Log('host-setup: the Apps entry names ' + Other + ', but its uninstaller (' + Unins + ') is not there: going on');
+  Owner := '';
+  if not RegQueryStringValue(HKLM, Key, 'Inno Setup: App Path', Owner) then
+    Owner := '';
+  if (Owner = '') and (Unins <> '') then
+    Owner := ExtractFileDir(Unins);
+  Owner := RemoveBackslashUnlessRoot(Owner);
+  if (Owner <> '') and (CompareText(Owner, This) = 0) then
     Exit;
-  end;
-  Why := 'JerisLink Host is installed in ' + Other + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
-    ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
-    ' then run this one again to remove ' + This + '.';
+  if Owner = '' then
+    Why := 'the Apps entry for JerisLink Host names no folder, so whether it and the Start menu shortcut are this install''s' +
+      ' cannot be told; this uninstaller (in ' + This + ') would delete them. Run the JerisLink Host setup again (it writes' +
+      ' the entry again), then uninstall.'
+  else if not DirExists(Owner) then
+  begin
+    Log('host-setup: the Apps entry names ' + Owner + ', which is gone: going on');
+    Exit;
+  end
+  else if (Unins <> '') and FileExists(Unins) then
+    Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
+      ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
+      ' then run this one again to remove ' + This + '.'
+  else
+    Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
+      ' this uninstaller (in ' + This + ') would delete them. That install''s uninstaller (' + Unins + ') is not there:' +
+      ' run the JerisLink Host setup again into ' + Owner + ' (it puts it back), uninstall that install, then run this one' +
+      ' again to remove ' + This + '.';
   Log('host-setup: ' + Why);
   SuppressibleMsgBox('JerisLink Host was not removed:' + #13#10#13#10 + Why + #13#10#13#10 + 'Nothing was deleted.',
     mbCriticalError, MB_OK, IDOK);
