@@ -723,26 +723,38 @@ jobs:
             if ($now -ne $victimAcl) { throw "the upgrade changed $victim through a link in $dir`: $now" }
             Remove-Item -LiteralPath (Join-Path $dir 'ci-hardlink.txt'), (Join-Path $dir 'ci-symlink.txt')
             Write-Host 'OK: the upgrade left the file outside alone'
-            # A file of Setup's that is a hard link or a link: host-setup.ps1 -Install (as Setup runs
-            # it) refuses it before it changes anything.
-            foreach ($t in @(@('USAGE.md', 'HardLink', 'a hard link (2 names)'), @('COPYING-opus.txt', 'SymbolicLink', 'a link (reparse point)'))) {
+            # Review of #107 (round 2, item 2): a file of Setup's that is a hard link or a link, the
+            # whole setup run over it: -Prepare refuses it (exit 7) before Setup opens its uninstall
+            # log or writes any file, and before the service is stopped. The uninstall log as a hard
+            # link to a copy of itself outside the folder (one Setup would append to): that copy is
+            # not changed either.
+            $datOutside = Join-Path $outside 'unins-outside.dat'
+            Copy-Item -LiteralPath (Join-Path $dir 'unins000.dat') -Destination $datOutside
+            $null = icacls.exe $datOutside /setowner '*S-1-5-18' /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $datOutside /setowner exit $LASTEXITCODE" }
+            $null = icacls.exe $datOutside /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "*$($nobodySid):R" /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $datOutside exit $LASTEXITCODE" }
+            $outsideFiles = @($victim, $datOutside)
+            function Get-OutsideState { @($outsideFiles | ForEach-Object { "$_ $((Get-Acl -LiteralPath $_).Sddl) $((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash)" }) -join ' | ' }
+            $outsideWas = Get-OutsideState
+            foreach ($t in @(@('USAGE.md', 'HardLink', $victim, 'a hard link (2 names)'), @('COPYING-opus.txt', 'SymbolicLink', $victim, 'a link (reparse point)'), @('unins000.dat', 'HardLink', $datOutside, 'a hard link (2 names)'))) {
               $f = Join-Path $dir $t[0]
               $keep = Join-Path $env:RUNNER_TEMP $t[0]
               Copy-Item -LiteralPath $f -Destination $keep -Force
               Remove-Item -LiteralPath $f
-              New-Item -ItemType $t[1] -Path $f -Value $victim | Out-Null
-              $out = @(& "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $dir 'host-setup.ps1') -Install -Folder $dir -CheckExe $exe -NoStart)
-              $code = $LASTEXITCODE
-              $out | ForEach-Object { Write-Host "  $_" }
+              New-Item -ItemType $t[1] -Path $f -Value $t[2] | Out-Null
+              $code = Invoke-Setup "refused-$($t[0])" '/MERGETASKS="!sas"'
               Remove-Item -LiteralPath $f
               Copy-Item -LiteralPath $keep -Destination $f
-              if ($code -ne 1 -or $out -notcontains "error: $f is not a plain file: $($t[2])") { throw "host-setup.ps1 -Install with $($t[0]) a $($t[1]): exit $code" }
-              $now = (Get-Acl -LiteralPath $victim).Sddl
-              if ($now -ne $victimAcl) { throw "host-setup.ps1 -Install changed $victim through $f`: $now" }
+              if ($code -ne 7) { throw "setup with $($t[0]) a $($t[1]): exit $code, want 7" }
+              if (-not (Select-String -LiteralPath $logs[-1] -SimpleMatch "host-setup: error: $f is not a plain file: $($t[3])")) { throw "no refusal line for $f in the setup log" }
+              if (Select-String -LiteralPath $logs[-1] -SimpleMatch ' -Install ') { throw "setup with $($t[0]) a $($t[1]) ran -Install" }
+              $now = Get-OutsideState
+              if ($now -ne $outsideWas) { throw "setup with $($t[0]) a $($t[1]) changed a file outside $dir`: $now" }
               $s = Get-Svc
-              if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc2.ProcessId) { throw "host-setup.ps1 -Install with $($t[0]) a $($t[1]) changed the service" }
+              if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc2.ProcessId) { throw "setup with $($t[0]) a $($t[1]) stopped or changed the service" }
             }
-            Write-Host 'OK: host-setup.ps1 -Install refused a hard link and a link among its files, and changed nothing'
+            Write-Host 'OK: setup refused a hard link and a link among its files (its uninstall log too) at -Prepare (exit 7), and changed nothing'
 
             # Review of #107 (item 4): Send to entries in other profiles. Uninstall removes a plain
             # shortcut to this exe at the profile's own path only (as it does this user's, which
