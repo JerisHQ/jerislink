@@ -292,6 +292,27 @@ namespace JerisLinkSetup
             return Open(path, GENERIC_READ | DELETE, FILE_SHARE_READ);
         }
 
+        // Review of #107 (round 3, item 1): to look at who may change it.
+        // Opened to read, so nobody else may write to it or delete it while
+        // it is open, and one open for that now makes this fail (a sharing
+        // violation, 32). null when nothing is at the path.
+        public static PlainFile OpenToCheck(string path)
+        {
+            return Open(path, GENERIC_READ, FILE_SHARE_READ);
+        }
+
+        // Its owner and DACL, read through this handle.
+        public byte[] Security()
+        {
+            uint need;
+            GetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, null, 0, out need);
+            if (need == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            byte[] got = new byte[need];
+            if (!GetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, got, need, out need))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return got;
+        }
+
         public byte[] Read(int max)
         {
             System.IO.MemoryStream m = new System.IO.MemoryStream();
@@ -516,6 +537,47 @@ function Import-Native {
     }
 }
 
+# Review of #107 (round 3, item 1): who may change a file, from its owner
+# and DACL read through one handle that nobody else may write to or delete
+# while it is open (refused when it is open for that now): $null when it is
+# owned by SYSTEM, Administrators or TrustedInstaller and no allow ACE gives
+# anyone else (OWNER RIGHTS aside: that is the owner) a right to change its
+# contents, attributes, ACL or owner, or to delete it; else why not.
+$TrustedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+# FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES,
+# DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
+$ChangeRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+$AllowAceTypes = @('AccessAllowed', 'AccessAllowedCompound', 'AccessAllowedObject', 'AccessAllowedCallback', 'AccessAllowedCallbackObject')
+function Get-UntrustedChange([string]$Path) {
+    try {
+        $f = [JerisLinkSetup.PlainFile]::OpenToCheck($Path)
+    } catch {
+        $e = $_.Exception
+        while ($e -and $e -isnot [ComponentModel.Win32Exception]) { $e = $e.InnerException }
+        if ($e -and $e.NativeErrorCode -eq 32) { return 'it is open in another program that may write to it or delete it' }
+        throw
+    }
+    if ($null -eq $f) { return 'it is gone' }
+    try {
+        if ($null -ne $f.Problem) { return $f.Problem }
+        $sd = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList $f.Security(), 0
+    } finally {
+        $f.Dispose()
+    }
+    if ($null -eq $sd.Owner) { return 'it has no owner' }
+    if ($TrustedSids -notcontains $sd.Owner.Value) { return "owned by $($sd.Owner.Value)" }
+    if ($null -eq $sd.DiscretionaryAcl) { return 'it has no DACL (anyone may change it)' }
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        $type = "$($ace.AceType)"
+        if ($ace -isnot [Security.AccessControl.KnownAce]) { return "an ACE of type $type this cannot read" }
+        if ($AllowAceTypes -notcontains $type -or ($ace.AccessMask -band $ChangeRights) -eq 0) { continue }
+        $sid = $ace.SecurityIdentifier.Value
+        if ($TrustedSids -contains $sid -or $sid -eq 'S-1-3-4') { continue }
+        return ('{0} may change it (0x{1:x})' -f $sid, $ace.AccessMask)
+    }
+    return $null
+}
+
 # Review of #107 (item 2): the files Setup put in the folder, and only
 # those: owned by Administrators, their ACL only what they inherit from the
 # folder. Each has to be a plain file with one name (no link, no hard link
@@ -523,7 +585,13 @@ function Import-Native {
 # (/L), so nothing outside the folder is changed.
 # Review of #107 (round 2, item 2): Setup's own files are every unins###.*,
 # the names Setup 6.7 looks for when it picks the uninstall log to append to.
-function Set-ManagedFileAcl([string]$Dir) {
+# Review of #107 (round 3, item 1): every file is checked before any is
+# changed. With -CheckReused (-Prepare: before Setup goes on with an earlier
+# install's unins###.*), each of those is refused unless only SYSTEM,
+# Administrators and TrustedInstaller own it or may change it, before its
+# owner and ACL are set: once set, what someone else wrote in it could no
+# longer be told.
+function Set-ManagedFileAcl([string]$Dir, [switch]$CheckReused) {
     Import-Native
     $inherited = @(foreach ($r in (New-FolderSecurity).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
         '{0} {1} 0x{2:x} 0 0 inherited' -f $r.IdentityReference.Value, $r.AccessControlType, [int]$r.FileSystemRights
@@ -531,6 +599,7 @@ function Set-ManagedFileAcl([string]$Dir) {
     [Array]::Sort($inherited)
     $wantFile = "owner S-1-5-32-544, protected False: $($inherited -join '; ')"
     $uninstaller = @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.' })
+    $files = New-Object System.Collections.Generic.List[string]
     foreach ($n in @($ManagedFiles) + $uninstaller) {
         $path = Join-Path $Dir $n
         $problem = [JerisLinkSetup.PlainFile]::Check($path)
@@ -538,6 +607,17 @@ function Set-ManagedFileAcl([string]$Dir) {
             if ($problem -eq '') { continue }
             throw "$path is not a plain file: $problem"
         }
+        if ($CheckReused -and $n -match '^unins\d{3}\.') {
+            $why = Get-UntrustedChange $path
+            if ($null -ne $why) {
+                throw ("$path is not safe to go on with: $why. Setup appends to that install's uninstall log, and Uninstall" +
+                    " runs what it lists as an administrator; nothing was changed. Delete the unins###.* files in $Dir" +
+                    ' (do not run that uninstaller), then run Setup again: it writes a new uninstall log.')
+            }
+        }
+        $files.Add($path)
+    }
+    foreach ($path in $files) {
         Invoke-Native 'icacls.exe' @($path, '/setowner', '*S-1-5-32-544', '/L', '/C', '/Q')
         Invoke-Native 'icacls.exe' @($path, '/reset', '/L', '/C', '/Q')
         # Review of #107 (round 2, item 1): and checked: owned by
@@ -726,7 +806,9 @@ function Invoke-Prepare([string]$Dir) {
     # (unins###.dat) and replaces its files before -Install runs, so they
     # are checked here, before Setup writes: each a plain file with one name
     # (refused when it is a link, a hard link or a folder), then set.
-    Set-ManagedFileAcl $Dir
+    # Review of #107 (round 3, item 1): an earlier install's unins###.* that
+    # someone else owns or may change is refused before that.
+    Set-ManagedFileAcl $Dir -CheckReused
     Say "checked the files Setup keeps in $Dir"
     $svc = Get-HostService
     if ($svc) {
