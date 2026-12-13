@@ -29,8 +29,10 @@
       JerisLinkHost-UDP-In (UDP 38412): inbound, this exe only, from
       100.64.0.0/10 and fd7a:115c:a1e0::/48 only, all profiles;
     - -SasPolicy: SoftwareSASGeneration gets the Services bit (1); the value
-      before is recorded once, under HKLM\SOFTWARE\Jeris\JerisLinkHost\Setup.
-      Without -SasPolicy a value this installer set earlier is put back;
+      before is recorded under HKLM\SOFTWARE\Jeris\JerisLinkHost\Setup: on
+      the first install, and again on an upgrade when someone changed it
+      since this installer set it. Without -SasPolicy a value this
+      installer set earlier is put back;
     - the service is started (unless -NoStart or it is disabled).
 
   -Uninstall (before Uninstall deletes the files):
@@ -393,9 +395,14 @@ function Restore-SasPolicy {
 
 function Set-SasPolicy {
     $now = Get-Dword $PolicyKey $SasValue
-    # Recorded once: an upgrade keeps what was there before the first install.
-    if ($null -eq (Get-Dword $SetupKey 'SasSet')) {
-        if ($null -eq $now) { Set-Dword $SetupKey 'SasBeforeAbsent' 1 }
+    $set = Get-Dword $SetupKey 'SasSet'
+    # Review of #107 (item 3): what Uninstall puts back is the latest value
+    # this installer did not set. An upgrade keeps the record while the
+    # value is still the one this installer set; one changed since (by
+    # hand, a policy) is recorded as the value before instead.
+    if ($null -eq $set -or $now -ne $set) {
+        if ($null -ne $set) { Say "$SasValue is $(if ($null -eq $now) { 'not set' } else { $now }), not $set as this installer set it: recorded as the value before" }
+        if ($null -eq $now) { Set-Dword $SetupKey 'SasBeforeAbsent' 1; Remove-Value $SetupKey 'SasBefore' }
         else { Set-Dword $SetupKey 'SasBefore' $now; Remove-Value $SetupKey 'SasBeforeAbsent' }
     }
     $want = $(if ($null -eq $now) { 0 } else { $now }) -bor $SasServices

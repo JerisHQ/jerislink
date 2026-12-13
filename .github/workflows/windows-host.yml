@@ -689,16 +689,23 @@ jobs:
             Test-Removed $null
             Write-Host 'OK: uninstall left nothing'
 
-            # 6. A policy value there before: 2 (Ease of Access) becomes 3 and comes back as 2.
+            # 6. Review of #107 (item 3): a policy value set by hand after the first install (not
+            # set before it, 1 after it, then 2 by hand): the upgrade makes it 3 and records 2 as
+            # the value before, and uninstall puts back 2, not "not set".
+            if ((Invoke-Setup 'sas-first' '') -ne 0) { throw 'install, the policy not set' }
+            Test-Installed 'Auto' 1 | Out-Null
             Set-Sas 2
-            if ((Invoke-Setup 'sas2' '') -ne 0) { throw 'install over 2' }
+            if ((Invoke-Setup 'sas2' '') -ne 0) { throw 'upgrade over 2 set by hand' }
             Test-Installed 'Auto' 3 | Out-Null
+            if ((Get-Dword $setupKey 'SasBefore') -ne 2 -or $null -ne (Get-Dword $setupKey 'SasBeforeAbsent') -or (Get-Dword $setupKey 'SasSet') -ne 3) { throw 'the upgrade did not record 2, set by hand since the install, as the value before' }
             Invoke-Uninstall 'sas2'
             Test-Removed 2
+            Write-Host 'OK: a policy value changed by hand between install and upgrade is the one put back'
             # 7. Changed by hand after the install: kept. Uninstalling twice (the script on its own
             # with -KeepSettings, then the uninstaller) is fine.
-            if ((Invoke-Setup 'byhand' '') -ne 0) { throw 'install over 2 again' }
+            if ((Invoke-Setup 'byhand' '') -ne 0) { throw 'install over 2' }
             Test-Installed 'Auto' 3 | Out-Null
+            if ((Get-Dword $setupKey 'SasBefore') -ne 2 -or (Get-Dword $setupKey 'SasSet') -ne 3) { throw 'a policy value there before the install is not recorded' }
             Set-Sas 0
             & $authTest --ci-host-password set
             if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
