@@ -403,6 +403,14 @@ jobs:
           $vi = (Get-Item -LiteralPath $setup).VersionInfo
           Write-Host "$setup ProductName=$("$($vi.ProductName)".Trim()) ProductVersion=$("$($vi.ProductVersion)".Trim())"
           if ("$($vi.ProductName)".Trim() -ne 'JerisLink' -or "$($vi.ProductVersion)".Trim() -ne $version) { throw 'setup version info' }
+          # The release workflow passes the version with /DMyAppVersion: that path too (then the extra setup goes).
+          & $iscc '/DMyAppVersion=9.8.7' installer\JerisLinkHost.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC /DMyAppVersion exit $LASTEXITCODE" }
+          $other = "installer\dist\JerisLinkHost-9.8.7-windows-x64-setup.exe"
+          $ovi = (Get-Item -LiteralPath $other).VersionInfo
+          if ("$($ovi.ProductName)".Trim() -ne 'JerisLink' -or "$($ovi.ProductVersion)".Trim() -ne '9.8.7') { throw "$other version info: $($ovi.ProductName) $($ovi.ProductVersion)" }
+          Remove-Item -LiteralPath $other
+          Write-Host "/DMyAppVersion=9.8.7 gives $other (ProductVersion 9.8.7)"
 
           # 1. The policy's values, from this Windows's own ADMX and its en-US text.
           $defs = Join-Path $env:windir 'PolicyDefinitions'
