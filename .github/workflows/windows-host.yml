@@ -629,10 +629,11 @@ jobs:
             $firstFile = [array]::FindIndex([string[]]$lines, [Predicate[string]] { param($l) $l -match ('Dest filename: ' + [regex]::Escape($dir) + '\\') })
             Write-Host "setup log: made at line $made, locked down at $locked, first file at $firstFile"
             if ($made -lt 0 -or $locked -lt $made -or $firstFile -lt $locked) { throw 'the folder was not made and locked down before Setup wrote in it' }
-            $run = @($lines | Where-Object { $_ -match 'host-setup: powershell\.exe .* -File "([^"]+)" -Install ' })
+            # Setup quotes the path only when it has a space in it.
+            $run = @($lines | Where-Object { $_ -match 'host-setup: powershell\.exe .* -File ("[^"]+"|\S+) -Install ' })
             if ($run.Count -ne 1) { throw "-Install runs: $($run.Count)" }
-            $null = $run[0] -match '-File "([^"]+)" -Install '
-            $ran = $Matches[1]
+            $null = $run[0] -match '-File ("[^"]+"|\S+) -Install '
+            $ran = $Matches[1].Trim('"')
             Write-Host "-Install ran $ran"
             if ($ran -notmatch '\\is-[^\\]+\.tmp\\host-setup\.ps1$' -or $ran.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { throw "-Install ran $ran, not Setup's temporary copy" }
             Write-Host 'OK: installed from zero'

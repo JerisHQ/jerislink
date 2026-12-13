@@ -596,7 +596,10 @@ function Invoke-Prepare([string]$Dir) {
         Say "made $Dir"
         Lock-InstallFolder $Dir
     }
-    $acl = Get-Acl -LiteralPath $Dir
+    # Read through .NET, not Get-Acl: Windows PowerShell started from
+    # PowerShell 7 finds 7's Microsoft.PowerShell.Security first on
+    # PSModulePath and cannot load it.
+    $acl = New-Object Security.AccessControl.DirectorySecurity -ArgumentList $Dir, ([Security.AccessControl.AccessControlSections]'Owner, Access')
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if (-not $acl.AreAccessRulesProtected -or $owner -ne 'S-1-5-32-544') {
         throw "refused to install into $Dir`: not locked down (owner $owner, protected $($acl.AreAccessRulesProtected))"
