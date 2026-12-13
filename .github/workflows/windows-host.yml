@@ -993,17 +993,23 @@ jobs:
             # folder above it and reading its attributes: GetFileAttributes fails with
             # ERROR_ACCESS_DENIED, so DirExists is False): it stops before it deletes anything (exit
             # code not 0), and the entry, the Start menu shortcut, the files and the service stay.
-            Add-Type -Namespace JlhCi -Name Attr -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFileAttributesW(string name); public static uint Get(string name, out int error) { uint a = GetFileAttributesW(name); error = Marshal.GetLastWin32Error(); return a; }'
+            Add-Type -Namespace JlhCi -Name Attr -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFileAttributesW(string name); [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool SetFileSecurityW(string name, int info, byte[] sd); public static uint Get(string name, out int error) { uint a = GetFileAttributesW(name); error = Marshal.GetLastWin32Error(); return a; } public static int SetDacl(string name, byte[] sd) { return SetFileSecurityW(name, 4, sd) ? 0 : Marshal.GetLastWin32Error(); }'
+            $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
             New-Item -ItemType Directory -Path $locked -Force | Out-Null
-            & icacls.exe $locked /deny '*S-1-1-0:(RA)' | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "icacls /deny $locked exit $LASTEXITCODE" }
-            & icacls.exe $lockedTop /deny '*S-1-1-0:(RD)' | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "icacls /deny $lockedTop exit $LASTEXITCODE" }
-            $err = 0
-            $attr = [JlhCi.Attr]::Get($locked, [ref]$err)
-            Write-Host ("{0}: GetFileAttributes 0x{1:x8}, error {2}; Directory.Exists {3}" -f $locked, $attr, $err, [IO.Directory]::Exists($locked))
-            if ($attr -ne [uint32]::MaxValue -or $err -ne 5) { throw "$locked`: GetFileAttributes 0x$('{0:x8}' -f $attr), error $err; this case needs 0xffffffff, error 5 (ERROR_ACCESS_DENIED)" }
             try {
+              # icacls goes through a folder's children after it writes the folder's DACL, and with
+              # listing denied to Everyone that fails (exit 2); SetFileSecurityW writes the DACL alone.
+              # The folder itself first: once its parent may not be listed, it cannot be looked up.
+              foreach ($d in @(@($locked, 'ReadAttributes'), @($lockedTop, 'ReadData'))) {
+                $acl = Get-Acl -LiteralPath $d[0]
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]($d[1]), [Security.AccessControl.AccessControlType]::Deny))
+                $e = [JlhCi.Attr]::SetDacl($d[0], $acl.GetSecurityDescriptorBinaryForm())
+                if ($e -ne 0) { throw "SetFileSecurityW $($d[0]) (deny Everyone $($d[1])): error $e" }
+              }
+              $err = 0
+              $attr = [JlhCi.Attr]::Get($locked, [ref]$err)
+              Write-Host ("{0}: GetFileAttributes 0x{1:x8}, error {2}; Directory.Exists {3}" -f $locked, $attr, $err, [IO.Directory]::Exists($locked))
+              if ($attr -ne [uint32]::MaxValue -or $err -ne 5) { throw "$locked`: GetFileAttributes 0x$('{0:x8}' -f $attr), error $err; this case needs 0xffffffff, error 5 (ERROR_ACCESS_DENIED)" }
               foreach ($c in 'first-folder-entry-no-folder', 'first-folder-entry-unreadable') {
                 if ($c -eq 'first-folder-entry-no-folder') {
                   Remove-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: App Path', UninstallString
@@ -1041,8 +1047,13 @@ jobs:
                 }
               }
             } finally {
-              $null = icacls.exe $lockedTop /remove:d '*S-1-1-0' 2>&1
-              $null = icacls.exe $locked /remove:d '*S-1-1-0' 2>&1
+              # The parent first, so that the folder can be looked up again.
+              foreach ($d in $lockedTop, $locked) {
+                $acl = Get-Acl -LiteralPath $d
+                $acl.RemoveAccessRuleAll([Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]::ReadData, [Security.AccessControl.AccessControlType]::Deny))
+                $e = [JlhCi.Attr]::SetDacl($d, $acl.GetSecurityDescriptorBinaryForm())
+                if ($e -ne 0) { Write-Host "SetFileSecurityW $d (Everyone deny rules removed): error $e" }
+              }
             }
             if (-not [IO.Directory]::Exists($locked)) { throw "$locked is not there (it was, unreadable, the whole time)" }
             Remove-Item -LiteralPath $lockedTop -Recurse -Force
