@@ -312,6 +312,42 @@ begin
       Log('host-setup: could not remove ' + RunDir);
 end;
 
+// Review of #107 (round 2, item 4): the Apps entry and the Start menu
+// shortcut are one each for the app id, so they are the latest install's.
+// Once Setup has installed into another folder, the uninstaller left in
+// this one would delete them as it ends (and the other install would be
+// left without them). It stops before Uninstall begins instead (nothing
+// deleted, exit code not 0) while that other install's uninstaller is
+// there; with that install uninstalled first, it removes this folder.
+function InitializeUninstall: Boolean;
+var
+  Key, This, Other, Unins, Why: String;
+begin
+  Result := True;
+  Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1';
+  if not RegQueryStringValue(HKLM, Key, 'Inno Setup: App Path', Other) then
+    Exit;
+  This := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Other := RemoveBackslashUnlessRoot(Other);
+  if (Other = '') or (CompareText(Other, This) = 0) then
+    Exit;
+  Unins := '';
+  if RegQueryStringValue(HKLM, Key, 'UninstallString', Unins) then
+    Unins := RemoveQuotes(Unins);
+  if (Unins = '') or not FileExists(Unins) then
+  begin
+    Log('host-setup: the Apps entry names ' + Other + ', but its uninstaller (' + Unins + ') is not there: going on');
+    Exit;
+  end;
+  Why := 'JerisLink Host is installed in ' + Other + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
+    ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
+    ' then run this one again to remove ' + This + '.';
+  Log('host-setup: ' + Why);
+  SuppressibleMsgBox('JerisLink Host was not removed:' + #13#10#13#10 + Why + #13#10#13#10 + 'Nothing was deleted.',
+    mbCriticalError, MB_OK, IDOK);
+  Result := False;
+end;
+
 // Before Uninstall deletes the files: the service, the firewall rules, the
 // event source and the policy go, then (unless kept) the settings.
 // A silent uninstall keeps nothing.
