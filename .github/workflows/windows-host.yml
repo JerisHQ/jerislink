@@ -411,6 +411,12 @@ jobs:
           if ("$($ovi.ProductName)".Trim() -ne 'JerisLink' -or "$($ovi.ProductVersion)".Trim() -ne '9.8.7') { throw "$other version info: $($ovi.ProductName) $($ovi.ProductVersion)" }
           Remove-Item -LiteralPath $other
           Write-Host "/DMyAppVersion=9.8.7 gives $other (ProductVersion 9.8.7)"
+          # Review of #107 (round 2, item 3): a setup built to expect another host-setup.ps1 (its
+          # SHA-256 all zeros), to check that a copy in the run folder that is not what the setup
+          # was built with stops it.
+          & $iscc "/DHostSetupSha256=$('0' * 64)" "/O$env:RUNNER_TEMP" '/FJerisLinkHost-wrong-hash-setup' installer\JerisLinkHost.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC /DHostSetupSha256 exit $LASTEXITCODE" }
+          $wrongHashSetup = Join-Path $env:RUNNER_TEMP 'JerisLinkHost-wrong-hash-setup.exe'
 
           # 1. The policy's values, from this Windows's own ADMX and its en-US text.
           $defs = Join-Path $env:windir 'PolicyDefinitions'
@@ -481,6 +487,11 @@ jobs:
             if (Test-Path -LiteralPath $at) { Get-ChildItem -LiteralPath $at -Force | ForEach-Object { Write-Host "  left: $($_.Name)" }; throw "uninstall $tag`: $at is still there" }
           }
           function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'" }
+          # Review of #107 (round 2, item 3): no run folder left in Windows' own Temp folder.
+          function Test-NoRunDir {
+            $left = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Temp') -Directory -Filter 'JerisLinkHostRun-*' -Force -ErrorAction SilentlyContinue)
+            if ($left.Count) { throw "run folder left: $($left.FullName -join ', ')" }
+          }
           function Wait-Running($seconds) {
             $deadline = (Get-Date).AddSeconds($seconds)
             do { $s = Get-Svc; if ($s -and $s.State -eq 'Running') { return $s }; Start-Sleep -Milliseconds 500 } while ((Get-Date) -lt $deadline)
@@ -648,6 +659,19 @@ jobs:
             if (Test-Path -LiteralPath $uninstallKey) { throw 'an uninstall entry was written' }
             if (@(Get-ChildItem -LiteralPath $creatorGroup -Force).Count) { throw "written in $creatorGroup" }
             Write-Host 'OK: a folder that passes a write right on to CREATOR GROUP refused before anything was written (exit 7)'
+            # 2d. Review of #107 (round 2, item 3): the copies in the run folder are checked against
+            # the hashes the setup was built with; a mismatch stops Setup before -Prepare (exit 7).
+            $setupWas = $setup
+            $setup = $wrongHashSetup
+            try { $code = Invoke-Setup 'refused-wrong-hash' '' } finally { $setup = $setupWas }
+            if ($code -ne 7) { throw "setup built for another host-setup.ps1: exit $code, want 7" }
+            if (-not (Select-String -LiteralPath $logs[-1] -Pattern ('host-setup: ' + [regex]::Escape("$env:windir\Temp\JerisLinkHostRun-") + '[0-9a-f]{32}\\host-setup\.ps1 is not the one this setup was built with'))) { throw 'no hash refusal line in the setup log' }
+            if (Select-String -LiteralPath $logs[-1] -SimpleMatch ' -Prepare ') { throw 'setup built for another host-setup.ps1 ran -Prepare' }
+            if (Get-Svc) { throw 'a service was registered' }
+            if (Test-Path -LiteralPath $uninstallKey) { throw 'an uninstall entry was written' }
+            if (Test-Path -LiteralPath $dir) { throw "$dir was made" }
+            Test-NoRunDir
+            Write-Host 'OK: a run folder copy that is not what the setup was built with stopped Setup before -Prepare (exit 7)'
 
             # 3. From zero: everything set up, the service running.
             $code = Invoke-Setup 'install' ''
@@ -662,13 +686,23 @@ jobs:
             $firstFile = [array]::FindIndex([string[]]$lines, [Predicate[string]] { param($l) $l -match ('Dest filename: ' + [regex]::Escape($dir) + '\\') })
             Write-Host "setup log: made at line $made, locked down at $locked, first file at $firstFile"
             if ($made -lt 0 -or $locked -lt $made -or $firstFile -lt $locked) { throw 'the folder was not made and locked down before Setup wrote in it' }
-            # Setup quotes the path only when it has a space in it.
-            $run = @($lines | Where-Object { $_ -match 'host-setup: powershell\.exe .* -File ("[^"]+"|\S+) -Install ' })
-            if ($run.Count -ne 1) { throw "-Install runs: $($run.Count)" }
-            $null = $run[0] -match '-File ("[^"]+"|\S+) -Install '
-            $ran = $Matches[1].Trim('"')
-            Write-Host "-Install ran $ran"
-            if ($ran -notmatch '\\is-[^\\]+\.tmp\\host-setup\.ps1$' -or $ran.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { throw "-Install ran $ran, not Setup's temporary copy" }
+            # Review of #107 (item 1; round 2, item 3): -Prepare and -Install ran the script copied to
+            # a run folder in Windows' own Temp folder (not Setup's temporary folder, not $dir), with
+            # the exe copied there, and the run folder is gone.
+            $runAt = '^' + [regex]::Escape("$env:windir\Temp\JerisLinkHostRun-") + '[0-9a-f]{32}\\'
+            $runs = @()
+            foreach ($step in '-Prepare', '-Install') {
+              $run = @($lines | Where-Object { $_ -match ('host-setup: powershell\.exe .* -File ("[^"]+"|\S+) ' + $step + ' ') })
+              if ($run.Count -ne 1) { throw "$step runs: $($run.Count)" }
+              $null = $run[0] -match ('-File ("[^"]+"|\S+) ' + $step + ' .* -CheckExe ("[^"]+"|\S+)')
+              $ran = $Matches[1].Trim('"')
+              $checkExe = $Matches[2].Trim('"')
+              Write-Host "$step ran $ran -CheckExe $checkExe"
+              if ($ran -notmatch ($runAt + 'host-setup\.ps1$') -or $checkExe -ne (Join-Path (Split-Path $ran) 'JerisLinkHost.exe')) { throw "$step ran $ran -CheckExe $checkExe, not the run folder's copies" }
+              $runs += Split-Path $ran
+            }
+            if ($runs[0] -ne $runs[1]) { throw "-Prepare and -Install ran from $($runs[0]) and $($runs[1])" }
+            Test-NoRunDir
             Write-Host 'OK: installed from zero'
             # --autostart off / on: the start type only; the running service stays.
             foreach ($c in @(@('off', 'Manual', 'autostart off'), @('on', 'Auto', 'autostart on'))) {
