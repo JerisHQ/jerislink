@@ -1,4 +1,4 @@
-# JerisLink Windows host (H1 to H6, dev only)
+# JerisLink Windows host (H1 to H8, dev only)
 
 Phase H1 of the Windows host design (2026-11-27): capture the screen, encode
 H.264 with the Media Foundation software encoder and send it as MR02 to one
@@ -29,7 +29,8 @@ quality below). Nothing changes in the viewer.
 
 Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen;
 H7b adds them to the service agent, see USAGE.md section 2a),
-HEVC, hardware encoders, service/installer. The viewer's requests for
+HEVC, hardware encoders. The service (H7a) and the unsigned installer
+(H8, `installer/`) are described in USAGE.md. The viewer's requests for
 those are refused or ignored the way an older macOS host would.
 
 ## Running (H4)

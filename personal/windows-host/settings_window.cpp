@@ -10,6 +10,7 @@
 #include "settings_window.hpp"
 
 #include "host_config_win.hpp"
+#include "service_autostart_win.hpp"
 
 #include "../windows-client/ui_theme.hpp"
 
@@ -44,6 +45,9 @@ enum : int {
     kSecTheme,
     kThemeGreen,
     kThemeBlue,
+    kSecAuto,
+    kAutoOn,
+    kAutoOff,
     kSecBlack,
     kBlackLabel,
     kBlackList,
@@ -70,7 +74,7 @@ constexpr int kClientW = 800, kClientH = 680;
 const Slot kSlots[] = {
     {kBanner, L"STATIC", SS_LEFT, kL, 14, kClientW - 2 * kL, 40},
     {kListen, L"STATIC", SS_LEFT | SS_NOPREFIX, kL, 58, kClientW - 2 * kL, 20},
-    // left: password, whitelist, theme
+    // left: password, whitelist, theme, autostart
     {kSecPassword, L"STATIC", SS_LEFT, kL, 96, kW, 20},
     {kPwStatus, L"STATIC", SS_LEFT, kL, 120, kW, 20},
     {kPwLabel1, L"STATIC", SS_LEFT, kL, 146, kW, 18},
@@ -83,9 +87,12 @@ const Slot kSlots[] = {
     {kWhiteLabel, L"STATIC", SS_LEFT, kL, 370, kW, 36},
     {kWhite, L"EDIT", WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, kL + 6, 414, kW - 12, 92},
     {kWhiteSave, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL, 516, 130, 32},
-    {kSecTheme, L"STATIC", SS_LEFT, kL, 566, kW, 20},
+    {kSecTheme, L"STATIC", SS_LEFT, kL, 566, 190, 20},
     {kThemeGreen, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL, 590, 90, 32},
     {kThemeBlue, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL + 100, 590, 90, 32},
+    {kSecAuto, L"STATIC", SS_LEFT, kL + 200, 566, 170, 20},
+    {kAutoOn, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL + 200, 590, 75, 32},
+    {kAutoOff, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL + 285, 590, 75, 32},
     // right: blacklist, failures
     {kSecBlack, L"STATIC", SS_LEFT, kR, 96, kW, 20},
     {kBlackLabel, L"STATIC", SS_LEFT, kR, 120, kW, 36},
@@ -204,7 +211,9 @@ private:
             const int id = int(di->CtlID);
             const bool primary = id == kPwSet || id == kWhiteSave || id == kBlockAdd ||
                                  (id == kThemeGreen && themeName_ == "green") ||
-                                 (id == kThemeBlue && themeName_ == "blue");
+                                 (id == kThemeBlue && themeName_ == "blue") ||
+                                 (id == kAutoOn && autostart_ == jlh::autostart::State::on) ||
+                                 (id == kAutoOff && autostart_ == jlh::autostart::State::off);
             ui::drawButton(*di, theme_, primary, ui::color::kBody);
             return TRUE;
         }
@@ -238,6 +247,9 @@ private:
         setText(kSecTheme, "主題");
         setText(kThemeGreen, "綠色");
         setText(kThemeBlue, "藍色");
+        setText(kSecAuto, "開機自動啟動");
+        setText(kAutoOn, "開");
+        setText(kAutoOff, "關");
         setText(kSecBlack, "黑名單");
         setText(kBlackLabel, "黑名單：永遠拒絕（優先過白名單）。錯密碼太多次會自動加入。揀一行再按解除封鎖。");
         setText(kUnblock, "解除封鎖");
@@ -262,6 +274,8 @@ private:
             SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         reload();
+        if (autostart_ == jlh::autostart::State::no_service)
+            show(0, "未安裝 JerisLinkHost service（用 installer 安裝）：開機自動啟動用唔到。");
         updateRules();
         SetFocus(item(kPw1));
     }
@@ -281,7 +295,8 @@ private:
             HWND c = item(s.id);
             MoveWindow(c, px(s.x), px(s.y), px(s.w), px(s.h), FALSE);
             HFONT f = theme_.text;
-            if (s.id == kSecPassword || s.id == kSecWhite || s.id == kSecTheme || s.id == kSecBlack || s.id == kSecFail)
+            if (s.id == kSecPassword || s.id == kSecWhite || s.id == kSecTheme || s.id == kSecAuto || s.id == kSecBlack ||
+                s.id == kSecFail)
                 f = theme_.section;
             else if (s.id == kPwStatus || s.id == kBanner)
                 f = theme_.label;
@@ -326,6 +341,7 @@ private:
         case kSecPassword:
         case kSecWhite:
         case kSecTheme:
+        case kSecAuto:
         case kSecBlack:
         case kSecFail: fg = ui::accent().accent; break;
         case kBanner: fg = bannerError_ ? ui::color::kError : ui::color::kWarning; break;
@@ -419,6 +435,12 @@ private:
         const LRESULT lines = SendMessageW(item(kFailList), EM_GETLINECOUNT, 0, 0);
         SendMessageW(item(kFailList), EM_LINESCROLL, 0, lines);
 
+        // H8: on or off is the service's start type; with no service, or one
+        // an administrator disabled, neither button is lit.
+        autostart_ = jlh::autostart::query();
+        EnableWindow(item(kAutoOn), autostart_ != jlh::autostart::State::no_service);
+        EnableWindow(item(kAutoOff), autostart_ != jlh::autostart::State::no_service);
+
         const std::string theme = s.theme == "blue" ? "blue" : "green";
         if (theme != themeName_) {
             themeName_ = theme;
@@ -497,6 +519,18 @@ private:
             show(o);
             break;
         }
+        case kAutoOn:
+        case kAutoOff: {
+            const bool on = id == kAutoOn;
+            const DWORD e = jlh::autostart::set(on);
+            reload();
+            if (e == 0)
+                show(1, on ? "已設定：開機自動啟動 host（下次開機生效）。"
+                           : "已設定：開機唔自動啟動 host。而家行緊嘅 host 唔受影響。");
+            else
+                show(2, "改唔到開機自動啟動（error " + std::to_string(e) + "）。");
+            break;
+        }
         }
     }
 
@@ -505,6 +539,7 @@ private:
     ui::DialogTheme theme_;
     HFONT mono_ = nullptr;
     std::string themeName_ = "green";
+    jlh::autostart::State autostart_ = jlh::autostart::State::unknown;
     std::vector<std::string> blockIps_;
     int statusKind_ = 0;
     bool bannerError_ = false;

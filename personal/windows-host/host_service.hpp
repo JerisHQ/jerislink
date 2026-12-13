@@ -369,7 +369,7 @@ inline std::optional<std::string> serviceOptionRefusal(const std::vector<std::st
                                            "--video-bench", "--snapshot",            "--seconds",
                                            "--send-to",     "--send-to-too-many",    "--install-send-to",
                                            "--service",     "--agent",               "--audio-probe-keepalive-fault",
-                                           "--check-service-path", "--check-service-folder"};
+                                           "--check-service-path", "--check-service-folder", "--autostart"};
     for (const auto& a : args)
         for (const char* r : kRefused)
             if (a == r) return a + " does not go with --service";

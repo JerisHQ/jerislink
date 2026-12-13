@@ -70,6 +70,8 @@
 //                     [--log file]
 //   JerisLinkHost.exe --send-to <files>     (Explorer's Send to; not elevated)
 //   JerisLinkHost.exe --install-send-to     (puts it in the Send to menu)
+//   JerisLinkHost.exe --autostart on|off|status  (H8: the service starts with
+//                     Windows or not; on and off need administrator rights)
 //
 // Runs elevated (the key is readable by SYSTEM and Administrators only).
 // Ports as the macOS host: control TCP 38400, MRM1 UDP 38412 on the bind
@@ -106,6 +108,7 @@
 #include "desktop_gate_win.hpp"    // H7a, review of #102 (item 4)
 #include "keep_display.hpp"        // H7b: ES_DISPLAY_REQUIRED while a viewer streams
 #include "host_service_win.hpp"  // H7a
+#include "service_autostart_win.hpp"  // H8
 #include "../windows-client/send_to_win.hpp"
 #include <shellapi.h>  // CommandLineToArgvW
 // H4: --audio-probe plays what it sends through the viewer's own parser
@@ -3804,6 +3807,38 @@ jl::sendto::Reply onSendTo(State& st, std::vector<std::wstring>&& items) {
     return jlh::fileswin::pipeReply(r);
 }
 
+// H8 (design D12): "--autostart status" prints whether the JerisLinkHost
+// service starts with Windows: "autostart on|off|disabled" (exit 0), or
+// "autostart no_service|unknown" (exit 1). "--autostart on|off" changes it
+// (administrator rights: 77 without them; 1 when it fails; the service is
+// neither started nor stopped).
+int runAutostart(int argc, char** argv) {
+    namespace as = jlh::autostart;
+    const std::string what = argc == 3 ? argv[2] : "";
+    if (what != "on" && what != "off" && what != "status") {
+        std::fprintf(stderr, "usage: JerisLinkHost --autostart on|off|status\n");
+        return 64;
+    }
+    if (what != "status") {
+        if (!jlh::config::isElevated()) {
+            std::fprintf(stderr, "JerisLinkHost: --autostart %s needs administrator rights\n", what.c_str());
+            return 77;
+        }
+        const DWORD e = as::set(what == "on");
+        if (e != 0) {
+            std::fprintf(stderr, "JerisLinkHost: autostart %s failed: %s (error %lu)\n", what.c_str(),
+                         e == ERROR_SERVICE_DOES_NOT_EXIST ? "no JerisLinkHost service" : "the SCM refused",
+                         (unsigned long)e);
+            return 1;
+        }
+    }
+    DWORD e = 0;
+    const as::State s = as::query(&e);
+    if (s == as::State::unknown) std::printf("autostart unknown (error %lu)\n", (unsigned long)e);
+    else std::printf("autostart %s\n", as::name(s));
+    return s == as::State::no_service || s == as::State::unknown ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3819,6 +3854,8 @@ int main(int argc, char** argv) {
     // Review of #102 (round 2, item 1): and, before it writes anything,
     // whether it may make or use the install folder.
     if (argc >= 2 && std::strcmp(argv[1], "--check-service-folder") == 0) return jlh::service::checkServiceFolder();
+    // H8: the service's start type (開機自動啟動).
+    if (argc >= 2 && std::strcmp(argv[1], "--autostart") == 0) return runAutostart(argc, argv);
     // H7a: the service. The host options after --service are its agent's;
     // the service refuses to start on any the host would refuse.
     if (argc >= 2 && std::strcmp(argv[1], "--service") == 0) {
@@ -3845,6 +3882,7 @@ int main(int argc, char** argv) {
                      "       JerisLinkHost --audio-probe N [--audio-probe-keepalive-fault FROM-TO] [--log file]\n"
                      "       JerisLinkHost --send-to <files>\n"
                      "       JerisLinkHost --install-send-to\n"
+                     "       JerisLinkHost --autostart on|off|status\n"
                      "       JerisLinkHost --service [host options] (as a Windows service only)\n");
         return 64;
     }

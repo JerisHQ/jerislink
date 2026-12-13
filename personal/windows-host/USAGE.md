@@ -1,6 +1,6 @@
 # JerisLink Windows host — usage guide
 
-> Status: experimental development build (phases H1–H6). Unsigned, not included in GitHub Releases yet, and not security audited. Use only on machines and a Tailscale tailnet you control.
+> Status: experimental development build (phases H1–H8). Unsigned, not included in a published GitHub Release yet, and not security audited. Use only on machines and a Tailscale tailnet you control.
 
 `JerisLinkHost.exe` streams a Windows PC's screen, sound, input, clipboard, and files to a JerisLink viewer over your [Tailscale](https://tailscale.com) tailnet. Like the macOS host, it adds no transport encryption of its own and listens only on a tailnet IPv4 address (`100.64.0.0/10`) unless explicitly configured for `loopback` testing.
 
@@ -18,6 +18,46 @@ cmake --build build --config Release --target JerisLinkHost
 
 The output binary is `build\Release\JerisLinkHost.exe`. The commands below assume your working directory is `personal\windows-host` (if you `cd build\Release` or copy the executable elsewhere, omit the `build\Release\` prefix).
 
+## Install with the installer (H8, unsigned)
+
+`JerisLinkHost-<version>-windows-x64-setup.exe` installs the host as a Windows service. CI builds it (artifact `jerislink-windows-host-setup-unsigned`); to build it yourself, build the host as above, install Inno Setup 6.7, and run `ISCC installer\JerisLinkHost.iss` (the setup lands in `installer\dist\`). It needs Windows 10 22H2 (build 19045) or Windows 11, x64, and administrator rights. Neither the setup nor `JerisLinkHost.exe` is code-signed yet, so SmartScreen warns before it runs.
+
+What Setup does (the Windows changes are made by `installer\host-setup.ps1`, run with Windows PowerShell):
+
+1. Before it writes anything, the new `JerisLinkHost.exe` checks the install folder (default `%ProgramFiles%\JerisLink Host`) and every folder above it the way the service checks itself when it starts (section 2a, code `2`): no link, and only SYSTEM, Administrators and TrustedInstaller may change them. A folder that fails stops Setup with exit code `7` and nothing installed; the setup log says why (`refused to install into …`). A running `JerisLinkHost` service is stopped so its exe can be replaced.
+2. Copies `JerisLinkHost.exe`, `USAGE.md`, `COPYING-opus.txt` and `host-setup.ps1`, and sets the folder: owned by Administrators, only SYSTEM and Administrators may write, Users read and run, nothing inherited from above.
+3. Registers the `JerisLinkHost` service as in section 2a: LocalSystem, `"<folder>\JerisLinkHost.exe" --service --log "<folder>\host.log"`, automatic start, restarted by Windows 5, 30 and 60 seconds after it fails, and the `JerisLinkHost` source in the Application event log.
+4. Adds two inbound Windows Firewall rules, `JerisLinkHost-TCP-In` (TCP `38400`) and `JerisLinkHost-UDP-In` (UDP `38412`), group `JerisLink Host`: for this exe only, from `100.64.0.0/10` and `fd7a:115c:a1e0::/48` only, all profiles.
+5. Task **Let services send Ctrl+Alt+Del** (on by default): adds Services to the machine policy *Disable or enable software Secure Attention Sequence* (`SoftwareSASGeneration` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`: `1`, or `3` when it already allowed Ease of Access programs) and records the value it found (registry `Setup` subkey below). Nothing in the host sends Ctrl+Alt+Del yet (see Known limitations); the policy is set now so a later version can. Running Setup again with the task off puts the value it found back, unless the policy was changed since.
+6. Starts the service and adds the Start menu shortcut **JerisLink Host Settings** (`--connection-settings`, section 1). The last page offers to open it: until a connection password is set the agent exits `78` and nothing listens.
+
+Unattended install, from an elevated prompt:
+
+```bat
+JerisLinkHost-<version>-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="%TEMP%\jerislink-host-setup.log"
+```
+
+Add `/MERGETASKS="!sas"` to leave the policy alone, and `/DIR="<folder>"` for another folder (it must pass the check in step 1). A silent install does not open the settings window; set the password with `"%ProgramFiles%\JerisLink Host\JerisLinkHost.exe" --connection-settings`. Exit codes: `0` installed; `7` the folder was refused (or another check before any file was written failed); `10` the files are in place but the service, the firewall rules or the policy were not set up (the log lines start with `host-setup:`; run Setup again or uninstall); Inno Setup's own codes otherwise.
+
+**Upgrade:** run a newer setup over the installed one. It keeps the folder, the connection password and settings, the autostart choice (on, off, or disabled in Services), and the task choice, and starts the service again unless it is disabled.
+
+**Autostart:** the settings window's **開機自動啟動** section (開 / 關), or `JerisLinkHost.exe --autostart on|off|status` from an elevated prompt. `off` sets the service to manual start; it does not stop a running service, and the service can still be started by hand (`sc start JerisLinkHost`). A service disabled in Services shows as disabled until you turn it on here.
+
+**Uninstall** (Settings > Apps, or `unins000.exe` in the install folder; `/VERYSILENT /SUPPRESSMSGBOXES` for no questions):
+
+- removes the `JerisLinkHost` service when it runs this folder's exe (a service that runs another exe, such as a `tools\host-service-dev.ps1` install, is kept), its event log source, and the two firewall rules;
+- puts `SoftwareSASGeneration` back to what it was before the first install (removed if it was not set), unless it was changed since;
+- asks whether to delete the settings and connection password (a silent uninstall deletes them): `HKLM\SOFTWARE\Jeris\JerisLinkHost` (and `HKLM\SOFTWARE\Jeris` when nothing else is in it) and `HKLM\SOFTWARE\JerisLinkHost`;
+- removes every user's **Send to > JerisLink** shortcut that points at this exe, then the install folder, `service.log` and `host.log` included.
+
+Files the host received for a user (`Downloads\JerisLink`) and the per-user staging folder (`%LOCALAPPDATA%\JerisLinkHost`) belong to that user and stay.
+
+Notes:
+
+- Remove a service installed with `tools\host-service-dev.ps1 -Uninstall` first: Setup replaces any `JerisLinkHost` service with its own and leaves the old folder in place.
+- Setup runs PowerShell with `-ExecutionPolicy Bypass`. A Group Policy that sets the PowerShell execution policy to `AllSigned` or `Restricted` overrides that: Setup then stops with exit code `7` before it writes anything, and Uninstall shows an error and leaves the service and the firewall rules behind (remove them with `sc delete JerisLinkHost` and `Remove-NetFirewallRule -Group "JerisLink Host"`).
+- Setup does not restart Windows and does not need to.
+
 ## Starting the host
 
 ### 1. Set a connection password (required)
@@ -30,7 +70,7 @@ Open the connection settings window:
 build\Release\JerisLinkHost.exe --connection-settings
 ```
 
-If started without administrator rights, `--connection-settings` prompts UAC once and relaunches itself elevated (if UAC is declined, it exits `77`). In the window:
+Installed with the installer, open **JerisLink Host Settings** from the Start menu instead (the same window). If started without administrator rights, `--connection-settings` prompts UAC once and relaunches itself elevated (if UAC is declined, it exits `77`). In the window:
 
 - **密碼 (Password):** Enter the password twice and save. It must be at least 10 NFC-normalized Unicode code points long (unlike the macOS host, which counts extended grapheme clusters after NFC normalization; ASCII passwords are checked identically, while non-ASCII combining sequences can count differently) and contain an uppercase ASCII letter (`A–Z`), a lowercase ASCII letter (`a–z`), and a symbol (not an ASCII letter, digit, or Unicode whitespace). There is no "clear password" button. Only the PBKDF2-SHA256 derived key (600,000 iterations) is stored, protected with machine-scope DPAPI under `HKLM\SOFTWARE\Jeris\JerisLinkHost\Secret\Key` (ACL restricted to `SYSTEM` and `Administrators`).
 - **白名單 (Whitelist, optional):** Tailscale IPv4 addresses (`100.64.0.0/10`) allowed to attempt authentication, separated by new lines, commas, spaces, or tabs. Leave empty to allow any address that can reach the listener to try the password.
@@ -56,6 +96,8 @@ Listen address selection order (in `tailnet` mode; when `--bind` is omitted and 
 The host never binds `0.0.0.0` or non-tailnet interfaces. In `tailnet` mode, any explicit `--bind` address (which forces `tailnet` mode) or registry `BindIP` address must be an active IPv4 address on this PC: if that specific address is not up, the host logs `net.waiting` once and retries every 2 seconds indefinitely without falling back to another active tailnet IPv4 (the same wait applies when no address is specified and no tailnet IPv4 is up). This bind-address wait runs before the streaming loop, so `--seconds` does not time it out. Setting registry `ListenMode` to `loopback` (no UI field; applies on next start when `--bind` is not passed) binds `127.0.0.1` directly for local testing without checking `BindIP`.
 
 ### 2a. Or run it as a Windows service (H7a, dev builds)
+
+The installer sets the service up this way (see Install with the installer); `tools\host-service-dev.ps1` below is for dev builds.
 
 The `JerisLinkHost` service runs as LocalSystem and never listens itself. It starts one **agent** (`JerisLinkHost.exe --agent`, the host itself, as SYSTEM) in the console session on `WinSta0\Default` and keeps it running:
 
@@ -154,6 +196,7 @@ Only one of `--connection-settings`, `--probe`, `--video-bench`, or `--audio-pro
 | `--video-bench` | `1`–`120` (seconds) | `0` (off) | Benchmarks the serial and threaded capture/convert/encode/pacing loops locally for `N` seconds each (no network). Needs no elevation or password. |
 | `--audio-probe` | `1`–`600` (seconds) | `0` (off) | Tests WASAPI loopback -> Opus -> MRA1 v2 over `127.0.0.1` -> viewer jitter buffer/decoder for `N` seconds. Needs no elevation or password. Cannot be combined with `--no-audio`. |
 | `--audio-probe-keepalive-fault` | `<FROM>-<TO>` (`0 <= FROM < TO <= N`) | Disabled (`-1`) | Test-only switch for `--audio-probe N`: simulates a broken silent keepalive stream from second `FROM` to `TO` and verifies gap-fill continuity and recovery. |
+| `--autostart` | `on`, `off` or `status` (`argv[1]`) | — | The `JerisLinkHost` service's start type: `on` automatic, `off` manual (neither starts nor stops it). Prints `autostart on`, `off`, `disabled` or `no_service`. `on` and `off` need elevation; `status` does not. |
 | `--install-send-to` | *(flag, `argv[1]`)* | — | Creates `JerisLink.lnk` in the current user's Explorer `Send to` folder pointing to this executable with `--send-to`. Run once as the normal user (not elevated). |
 | `--send-to` | `<file1> [file2 ...]` (`argv[1]`) | — | Sends up to 1,000 plain files to the running host over its per-user, per-session named pipe so the host pushes them to the connected viewer. Not elevated. Set `JERISLINK_SENDTO_QUIET=1` to suppress error dialogs. |
 | `--send-to-too-many` | *(flag, `argv[1]`)* | — | Internal overflow handler used when too many items are passed to `Send to`; displays the "too many items" dialog and exits. |
@@ -165,13 +208,13 @@ Removed H1 flags: `--dev-no-password` and `--allow` were removed in H3 and alway
 | Code | Meaning |
 | --- | --- |
 | `0` | Success (normal stop, probe/bench/install passed, or `--connection-settings` launched elevated child). |
-| `1` | Initialization failure (COM / Media Foundation), `--audio-probe` failed validation, or `--install-send-to` failed. |
+| `1` | Initialization failure (COM / Media Foundation), `--audio-probe` failed validation, `--install-send-to` failed, or `--autostart` could not set or read the start type (no `JerisLinkHost` service, or the service manager refused). |
 | `2` | Failed to bind network sockets (host mode), or capture open/acquire failed (`--probe` / `--video-bench`). |
 | `3` | Encoder failed (`--probe` / `--video-bench`), or `--audio-probe` could not initialize audio/sockets/Opus. |
 | `4` | `--video-bench` produced no frame within 10 seconds. |
 | `21`–`29` | `--send-to` / `--send-to-too-many` did not start a push (`20 + Reply` code, e.g. not connected, busy, too many items, bad request, not trusted, failed). |
 | `64` | Invalid, missing, removed, or conflicting command-line arguments; `--service` not started by the service control manager; `--agent` not run as SYSTEM (only the service starts it). |
-| `77` | Not elevated (host mode requires Administrator; `--connection-settings` UAC prompt refused). |
+| `77` | Not elevated (host mode requires Administrator; `--connection-settings` UAC prompt refused; `--autostart on` or `off`). |
 | `78` | No connection password set, or invalid `ListenMode` / `BindIP` registry configuration. |
 
 ## Choosing a capture mode
@@ -261,6 +304,7 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 | `Theme` | `REG_SZ` | `green` (default) or `blue` for `--connection-settings` |
 | `LogPath` | `REG_SZ` | Default log file path when `--log` is omitted |
 | `SecureDesktop` | `REG_SZ` | Service agent only (H7b): `follow` (default when absent) shows and drives UAC prompts, the lock screen and the sign-in screen; `pause` keeps the H7a gate. Anything else, or an unreadable value, means `pause`. Read when the agent starts |
+| `Setup\SasSet`, `Setup\SasBefore`, `Setup\SasBeforeAbsent` | `REG_DWORD` | Installer only (H8): the `SoftwareSASGeneration` value it set, and the value before its first install (`SasBeforeAbsent` `1` when there was none), so that Uninstall can put it back. The `Setup` subkey is removed when there is nothing to put back |
 | `Secret\Key` | `REG_BINARY` | DPAPI-protected password key, salt, iteration count, and host ID |
 
 ## Known limitations
@@ -270,7 +314,7 @@ Readable by Users; writable only by Administrators and SYSTEM (`Secret` subkey i
 - **Observed DDA capture artifact:** Horizontal black banding has been observed during DDA capture in certain environments.
 - **Secure desktop (H7b) only through the service:** UAC prompts, the lock screen and the sign-in screen are shown and driven only by the service's SYSTEM agent (section 2a); a host started by hand runs as the user and cannot open them. `Ctrl+Alt+Del` and `Win+L` (ignored by `SendInput`) cannot be sent from the viewer, the cursor shape may not update on those screens, and the sign-in screen right after a restart has not been hand-tested yet. Clipboard, sound, capture, input, and Explorer reveal from the SYSTEM agent have not yet been hand-tested at length on a real console session.
 - **UAC split-admin account not yet field-tested end to end:** `JerisLinkHostFileTest` checks `SelfContext` against whichever token branch matches the executing account's actual elevation type (`linked` only when `TokenElevationType` is `full`, otherwise `filtered`), so which branch automated runs cover depends on the runner account's elevation type, and full manual testing on a UAC split-admin account has not been completed yet. On accounts where Explorer runs elevated (such as the built-in Administrator), automatic Explorer folder opening and `REVEAL` after a file send are skipped (`reason=shell_elevated`).
-- **Unsigned development builds:** `JerisLinkHost.exe` is not code-signed yet, and no installer exists yet (the service is installed with `tools\host-service-dev.ps1`, dev builds only).
+- **Unsigned development builds:** `JerisLinkHost.exe` and its setup are not code-signed yet (SmartScreen warns). The installer (H8) is tested from zero on a CI runner (install, autostart off and on, upgrade, uninstall, a refused folder, the policy put back); a from-zero install on a real Windows 10 or 11 PC, and the service coming up after a restart, have not been verified yet. The setup sets the software Secure Attention Sequence policy, but nothing in the host sends Ctrl+Alt+Del yet.
 - **Capture and input edge cases:**
   - Rotated displays (portrait, or a tablet turned) are captured with DDA, and each frame is turned on the CPU before encoding: about 2–4 ms per frame at 1920x1200 and 11–21 ms at 3840x2160 (90 or 270 degrees; the low figures on an x86-64 CI runner, the high ones on an ARM development machine), so at 4K the turn can take most of a 60 fps frame budget (16.7 ms). A rotation change mid-session freezes the picture until DDA reopens; the first reopen is tried after 100 ms. Real rotated panels have not been field-tested yet: the Hyper-V test VMs cannot rotate their display, so rotation is covered by unit tests only.
   - AltGr characters on European keyboard layouts are not supported (Right Alt arrives as Alt).

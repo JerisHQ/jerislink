@@ -42,6 +42,7 @@
 #include <objbase.h>
 #include <shellapi.h>  // H7a: CommandLineToArgvW
 #include "input_kind_win.hpp"  // review of e7647b3: a key's INPUT and the kind the gate logs
+#include "service_autostart_win.hpp"  // H8: the service's start type (開機自動啟動)
 #endif
 #include "keep_display.hpp"  // H7b: --keep-display
 
@@ -6399,13 +6400,32 @@ static void testServiceOptionRefusal() {
                              "--video-bench", "--snapshot",            "--seconds",
                              "--send-to",     "--send-to-too-many",    "--install-send-to",
                              "--service",     "--agent",               "--audio-probe-keepalive-fault",
-                             "--check-service-path", "--check-service-folder"};
+                             "--check-service-path", "--check-service-folder", "--autostart"};
     for (const char* r : refused) {
         const auto why = serviceOptionRefusal({"--fps", "30", r, "1"});
         CHECK(why && why->find(r) == 0);
     }
     CHECK(!serviceOptionRefusal({"--probes"}));   // exact names only; the host's parser refuses the rest
 }
+
+#ifdef _WIN32
+// H8 (design D12): the service's start type as --autostart and the
+// 開機自動啟動 toggle read it; a driver's start types are not a service's.
+static void testAutostartStartType() {
+    using jlh::autostart::fromStartType;
+    using jlh::autostart::State;
+    CHECK(fromStartType(SERVICE_AUTO_START) == State::on);
+    CHECK(fromStartType(SERVICE_DEMAND_START) == State::off);
+    CHECK(fromStartType(SERVICE_DISABLED) == State::disabled);
+    CHECK(fromStartType(SERVICE_BOOT_START) == State::unknown);
+    CHECK(fromStartType(SERVICE_SYSTEM_START) == State::unknown);
+    CHECK(std::string(jlh::autostart::name(State::on)) == "on");
+    CHECK(std::string(jlh::autostart::name(State::off)) == "off");
+    CHECK(std::string(jlh::autostart::name(State::disabled)) == "disabled");
+    CHECK(std::string(jlh::autostart::name(State::no_service)) == "no_service");
+    CHECK(std::string(jlh::autostart::name(State::unknown)) == "unknown");
+}
+#endif
 
 // Review of #102 (item 4): the agent shows and drives only the user's own
 // desktop; the UAC prompt, lock and sign-in screens ("Winlogon"), a screen
@@ -8309,6 +8329,9 @@ int main() {
     testServiceSessionKey();
     testServiceSignOutCheck();
     testServiceOptionRefusal();
+#ifdef _WIN32
+    testAutostartStartType();
+#endif
     testServiceNormalDesktop();
     testServiceGateLock();
     testServiceFollowMode();

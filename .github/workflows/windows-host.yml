@@ -386,6 +386,265 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
+      - name: Installer (H8; installer/JerisLinkHost.iss with Inno Setup 6.7.1, unsigned; the policy "Disable or enable software Secure Attention Sequence" read from this Windows's own ADMX, 1 = services; a folder another group may change refused before anything is written (exit 7); from zero, a silent install sets up the LocalSystem service (automatic, restart on failure), the two tailnet-only firewall rules for this exe, the event source, SoftwareSASGeneration with what it was before, a locked-down folder the service's own check accepts, the Start menu shortcut and --autostart; with a CI-only password the installed service's agent listens; an upgrade keeps autostart off and the password and puts the policy back when its task is off; uninstall leaves no service, rule, event source, policy, settings, password, folder, shortcut or Send to entry, and nothing listens; a policy value there before is put back, one changed by hand since is kept)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --version 6.7.1 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup exit $LASTEXITCODE" }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
+          # No /DMyAppVersion here: the version from the VERSION file, as a local build gets it.
+          $version = (Get-Content -LiteralPath ..\..\VERSION -TotalCount 1).Trim()
+          & $iscc installer\JerisLinkHost.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC exit $LASTEXITCODE" }
+          $setup = (Resolve-Path "installer\dist\JerisLinkHost-$version-windows-x64-setup.exe").Path
+          $vi = (Get-Item -LiteralPath $setup).VersionInfo
+          Write-Host "$setup ProductName=$("$($vi.ProductName)".Trim()) ProductVersion=$("$($vi.ProductVersion)".Trim())"
+          if ("$($vi.ProductName)".Trim() -ne 'JerisLink' -or "$($vi.ProductVersion)".Trim() -ne $version) { throw 'setup version info' }
+
+          # 1. The policy's values, from this Windows's own ADMX and its en-US text.
+          $defs = Join-Path $env:windir 'PolicyDefinitions'
+          $admxFile = Get-ChildItem -LiteralPath $defs -Filter *.admx | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 'valueName="SoftwareSASGeneration"' } | Select-Object -First 1
+          if (-not $admxFile) { throw "no ADMX in $defs has SoftwareSASGeneration" }
+          $admx = [xml](Get-Content -LiteralPath $admxFile.FullName -Raw)
+          $adml = [xml](Get-Content -LiteralPath (Join-Path $defs ('en-US\' + $admxFile.BaseName + '.adml')) -Raw)
+          $enum = $admx.SelectSingleNode("//*[local-name()='enum'][@valueName='SoftwareSASGeneration']")
+          $policy = $enum.ParentNode.ParentNode
+          $key = if ($enum.GetAttribute('key')) { $enum.GetAttribute('key') } else { $policy.GetAttribute('key') }
+          function Get-AdmlText($ref) { $id = $ref -replace '^\$\(string\.(.+)\)$', '$1'; $adml.SelectSingleNode("//*[local-name()='string'][@id='$id']").InnerText }
+          Write-Host "$($admxFile.Name): policy $($policy.GetAttribute('name')) [$(Get-AdmlText $policy.GetAttribute('displayName'))] $($policy.GetAttribute('class')) $key"
+          $sasText = @{}
+          foreach ($item in $enum.SelectNodes("*[local-name()='item']")) {
+            $v = [int]$item.SelectSingleNode(".//*[local-name()='decimal']").GetAttribute('value')
+            $sasText[$v] = Get-AdmlText $item.GetAttribute('displayName')
+            Write-Host "  SoftwareSASGeneration=$v`: $($sasText[$v])"
+          }
+          if ($key -ne 'Software\Microsoft\Windows\CurrentVersion\Policies\System' -or $policy.GetAttribute('class') -ne 'Machine') { throw "the policy is $key ($($policy.GetAttribute('class')))" }
+          $svcOnly = $sasText[1] -match 'Services' -and $sasText[1] -notmatch 'Ease of Access'
+          $easeOnly = $sasText[2] -match 'Ease of Access' -and $sasText[2] -notmatch 'Services'
+          $both = $sasText[3] -match 'Services' -and $sasText[3] -match 'Ease of Access'
+          if ($sasText.Count -ne 4 -or $sasText[0] -notmatch 'None' -or -not $svcOnly -or -not $easeOnly -or -not $both) { throw 'SoftwareSASGeneration values are not 0 none, 1 services, 2 Ease of Access, 3 both' }
+          Write-Host 'OK: SoftwareSASGeneration 1 = Services (bit 1 is what the installer adds)'
+
+          $dir = Join-Path $env:ProgramFiles 'JerisLink Host'
+          $exe = Join-Path $dir 'JerisLinkHost.exe'
+          $svcLog = Join-Path $dir 'service.log'
+          $authTest = (Resolve-Path build\Release\JerisLinkHostAuthTest.exe).Path
+          $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1'
+          $settingsKey = 'HKLM:\SOFTWARE\Jeris\JerisLinkHost'
+          $setupKey = "$settingsKey\Setup"
+          $policyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          $eventKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\JerisLinkHost'
+          $startLnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\JerisLink Host Settings.lnk'
+          $sendToLnk = Join-Path ([Environment]::GetFolderPath('SendTo')) 'JerisLink.lnk'
+          $rules = @(@('JerisLinkHost-TCP-In', 'TCP', '38400'), @('JerisLinkHost-UDP-In', 'UDP', '38412'))
+          $logs = New-Object System.Collections.Generic.List[string]
+          function Get-Dword($k, $v) { $i = Get-Item -LiteralPath $k -ErrorAction SilentlyContinue; if ($i) { $i.GetValue($v, $null) } }
+          function Set-Sas($v) { if ($null -eq $v) { Remove-ItemProperty -LiteralPath $policyKey -Name SoftwareSASGeneration -ErrorAction SilentlyContinue } else { New-ItemProperty -LiteralPath $policyKey -Name SoftwareSASGeneration -PropertyType DWord -Value $v -Force | Out-Null } }
+          function Get-Sas { Get-Dword $policyKey 'SoftwareSASGeneration' }
+          function Show-Lines($log) { if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Where-Object { $_ -match 'host-setup|Exit code|exit code' } | ForEach-Object { Write-Host "  $_" } } }
+          function Invoke-Setup($tag, $more) {
+            $log = Join-Path $env:RUNNER_TEMP "jlh-setup-$tag.log"
+            $logs.Add($log)
+            $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $more /LOG=`"$log`"" -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { throw "setup $tag still running after 300 s" }
+            Write-Host "setup $tag ($more): exit $($p.ExitCode)"
+            Show-Lines $log
+            return $p.ExitCode
+          }
+          function Invoke-Uninstall($tag) {
+            $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$tag.log"
+            $logs.Add($log)
+            $unins = Join-Path $dir 'unins000.exe'
+            if (-not (Test-Path -LiteralPath $unins)) { throw "no $unins" }
+            $p = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $null = $p.Handle
+            $p.WaitForExit()
+            # The uninstaller goes on from a copy of itself: done when its key and the folder are gone.
+            $deadline = (Get-Date).AddSeconds(120)
+            while (((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $dir)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            Write-Host "uninstall $tag`: unins000.exe exit $($p.ExitCode)"
+            Show-Lines $log
+            if (Test-Path -LiteralPath $uninstallKey) { throw "uninstall $tag`: its key is still there after 120 s" }
+            if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Force | ForEach-Object { Write-Host "  left: $($_.Name)" }; throw "uninstall $tag`: $dir is still there" }
+          }
+          function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='JerisLinkHost'" }
+          function Wait-Running($seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do { $s = Get-Svc; if ($s -and $s.State -eq 'Running') { return $s }; Start-Sleep -Milliseconds 500 } while ((Get-Date) -lt $deadline)
+            throw "service not running after $seconds s: $($s.State)"
+          }
+          function Get-Listener { Get-NetTCPConnection -LocalPort 38400 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          function Wait-Listener($seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            do {
+              $l = Get-Listener
+              if ($l) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($l.OwningProcess)"; if ($p.ExecutablePath -eq $exe) { return $p } }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            return $null
+          }
+          function Test-Installed($startMode, $sas) {
+            $svc = Wait-Running 30
+            $want = "`"$exe`" --service --log `"$(Join-Path $dir 'host.log')`""
+            Write-Host "service: $($svc.StartName) $($svc.StartMode) $($svc.State) [$($svc.PathName)]"
+            if ($svc.StartName -ne 'LocalSystem' -or $svc.StartMode -ne $startMode -or $svc.PathName -cne $want) { throw "service: want LocalSystem $startMode [$want]" }
+            $failure = (sc.exe qfailure JerisLinkHost) -join "`n"
+            if ($failure -notmatch 'RESET_PERIOD \(in seconds\)\s*: 86400' -or $failure -notmatch 'RESTART -- Delay = 5000' -or $failure -notmatch 'RESTART -- Delay = 30000' -or $failure -notmatch 'RESTART -- Delay = 60000') { throw "failure actions: $failure" }
+            foreach ($r in $rules) {
+              $rule = Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue
+              if (-not $rule) { throw "no firewall rule $($r[0])" }
+              $port = $rule | Get-NetFirewallPortFilter
+              $app = $rule | Get-NetFirewallApplicationFilter
+              $remote = @(($rule | Get-NetFirewallAddressFilter).RemoteAddress)
+              Write-Host "rule $($r[0]): $($rule.Direction) $($rule.Action) enabled=$($rule.Enabled) profile=$($rule.Profile) $($port.Protocol) $($port.LocalPort) [$($app.Program)] from $($remote -join ', ')"
+              if ("$($rule.Direction)" -ne 'Inbound' -or "$($rule.Action)" -ne 'Allow' -or "$($rule.Enabled)" -ne 'True' -or "$($rule.Profile)" -ne 'Any') { throw "rule $($r[0])" }
+              if ($port.Protocol -ne $r[1] -or "$($port.LocalPort)" -ne $r[2]) { throw "rule $($r[0]) port" }
+              if ([Environment]::ExpandEnvironmentVariables($app.Program) -ne $exe) { throw "rule $($r[0]) program" }
+              $v4 = @($remote | Where-Object { $_ -in '100.64.0.0/10', '100.64.0.0/255.192.0.0' }).Count
+              $v6 = @($remote | Where-Object { $_ -eq 'fd7a:115c:a1e0::/48' }).Count
+              if ($remote.Count -ne 2 -or $v4 -ne 1 -or $v6 -ne 1) { throw "rule $($r[0]) remote addresses" }
+            }
+            if (-not (Test-Path -LiteralPath $eventKey)) { throw 'no event source' }
+            $now = Get-Sas
+            Write-Host "SoftwareSASGeneration=$now; setup record: SasSet=$(Get-Dword $setupKey 'SasSet') SasBefore=$(Get-Dword $setupKey 'SasBefore') SasBeforeAbsent=$(Get-Dword $setupKey 'SasBeforeAbsent')"
+            if ($now -ne $sas) { throw "SoftwareSASGeneration=$now, want $sas" }
+            # The folder: the service's own start check, owner, nothing inherited, only SYSTEM and Administrators may write.
+            $check = & $exe --check-service-path $exe
+            if ($LASTEXITCODE -ne 0 -or $check -ne "service path ok: $exe") { throw "check-service-path: $check" }
+            $acl = Get-Acl -LiteralPath $dir
+            $writeMask = [long][Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x50000000
+            $writers = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and ([long]$_.FileSystemRights -band $writeMask) } | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+            $ownerSid = ([Security.Principal.NTAccount]$acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+            Write-Host "folder: owner $ownerSid protected=$($acl.AreAccessRulesProtected) writers $($writers -join ' ')"
+            if ($ownerSid -ne 'S-1-5-32-544' -or -not $acl.AreAccessRulesProtected -or ($writers -join ' ') -ne 'S-1-5-18 S-1-5-32-544') { throw 'folder ACL' }
+            $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
+            if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe -or $lnk.Arguments -ne '--connection-settings') { throw "Start menu shortcut: [$($lnk.TargetPath)] [$($lnk.Arguments)]" }
+            $u = Get-ItemProperty -LiteralPath $uninstallKey
+            if ($u.DisplayName -ne 'JerisLink Host' -or $u.DisplayVersion -ne $version) { throw "uninstall entry: $($u.DisplayName) $($u.DisplayVersion)" }
+            $state = & $exe --autostart status
+            $want = if ($startMode -eq 'Auto') { 'autostart on' } else { 'autostart off' }
+            if ($LASTEXITCODE -ne 0 -or $state -ne $want) { throw "--autostart status: $state (exit $LASTEXITCODE), want $want" }
+            return $svc
+          }
+          function Test-Removed($sas) {
+            if (Get-Svc) { throw 'service still there' }
+            foreach ($r in $rules) { if (Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue) { throw "rule $($r[0]) still there" } }
+            if (Get-NetFirewallRule -Group 'JerisLink Host' -ErrorAction SilentlyContinue) { throw 'a JerisLink Host rule is still there' }
+            if (Test-Path -LiteralPath $eventKey) { throw 'event source still there' }
+            if ((Get-Sas) -ne $sas) { throw "SoftwareSASGeneration=$(Get-Sas), want $sas" }
+            foreach ($k in $settingsKey, 'HKLM:\SOFTWARE\JerisLinkHost') { if (Test-Path -LiteralPath $k) { throw "$k still there" } }
+            $vendor = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Jeris' -ErrorAction SilentlyContinue
+            if ($vendor -and $vendor.SubKeyCount -eq 0 -and $vendor.ValueCount -eq 0) { throw 'HKLM\SOFTWARE\Jeris left empty' }
+            foreach ($f in $dir, $startLnk, $sendToLnk) { if (Test-Path -LiteralPath $f) { throw "$f still there" } }
+            if (Get-Listener) { throw 'something listens on TCP 38400' }
+            if (Get-NetUDPEndpoint -LocalPort 38412 -ErrorAction SilentlyContinue) { throw 'something has UDP 38412' }
+            $left = @(Get-CimInstance Win32_Process -Filter "Name='JerisLinkHost.exe'")
+            if ($left.Count) { throw "JerisLinkHost.exe still running: $($left.ExecutablePath -join ', ')" }
+          }
+
+          $sasOriginal = Get-Sas
+          Write-Host "this runner: SoftwareSASGeneration=$sasOriginal"
+          $nobody = 'jlhnobody' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $unsafe = Join-Path $env:ProgramFiles 'JerisLinkHostCiUnsafeSetup'
+          & $authTest --ci-host-password clear
+          if (Get-Svc) { throw 'a JerisLinkHost service is there before the first install' }
+          $passed = $false
+          try {
+            Set-Sas $null
+            # 2. A folder another group may change (a local group made here, no members): refused
+            # before anything is written; Setup ends with 7.
+            $null = net.exe localgroup $nobody /add /comment:'JerisLinkHost CI: no members'
+            if ($LASTEXITCODE -ne 0) { throw "net localgroup $nobody /add exit $LASTEXITCODE" }
+            $nobodySid = ([Security.Principal.NTAccount]$nobody).Translate([Security.Principal.SecurityIdentifier]).Value
+            New-Item -ItemType Directory -Path $unsafe | Out-Null
+            $null = icacls.exe $unsafe /grant "*$($nobodySid):(OI)(CI)M" /Q
+            if ($LASTEXITCODE -ne 0) { throw "icacls $unsafe exit $LASTEXITCODE" }
+            $code = Invoke-Setup 'refused' "/DIR=`"$unsafe\JerisLink Host`""
+            if ($code -ne 7) { throw "setup into a folder another group may change: exit $code, want 7" }
+            if (-not (Select-String -LiteralPath $logs[-1] -SimpleMatch "refused to install into $unsafe\JerisLink Host: service path unsafe: $unsafe`: grant $nobodySid")) { throw 'no refusal line in the setup log' }
+            if (Get-Svc) { throw 'a service was registered' }
+            if (Test-Path -LiteralPath $uninstallKey) { throw 'an uninstall entry was written' }
+            if (@(Get-ChildItem -LiteralPath $unsafe -Force).Count) { throw "written in $unsafe" }
+            if ($null -ne (Get-Sas)) { throw 'the policy was set' }
+            foreach ($r in $rules) { if (Get-NetFirewallRule -Name $r[0] -ErrorAction SilentlyContinue) { throw "rule $($r[0]) added" } }
+            Write-Host 'OK: refused before anything was written (exit 7)'
+
+            # 3. From zero: everything set up, the service running.
+            $code = Invoke-Setup 'install' ''
+            if ($code -ne 0) { throw "install: exit $code" }
+            $svc = Test-Installed 'Auto' 1
+            if ((Get-Dword $setupKey 'SasBeforeAbsent') -ne 1 -or (Get-Dword $setupKey 'SasSet') -ne 1) { throw 'the policy before is not recorded' }
+            Write-Host 'OK: installed from zero'
+            # --autostart off / on: the start type only; the running service stays.
+            foreach ($c in @(@('off', 'Manual', 'autostart off'), @('on', 'Auto', 'autostart on'))) {
+              $out = & $exe --autostart $c[0]
+              $s = Get-Svc
+              Write-Host "--autostart $($c[0]): $out (exit $LASTEXITCODE); $($s.StartMode) $($s.State)"
+              if ($LASTEXITCODE -ne 0 -or $out -ne $c[2] -or $s.StartMode -ne $c[1] -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc.ProcessId) { throw "--autostart $($c[0])" }
+            }
+            # A password (CI only) and loopback: the installed service's agent listens.
+            $env:JLH_CI_PASSWORD = 'Ci-' + [guid]::NewGuid().ToString('N') + '!'
+            Write-Host "::add-mask::$env:JLH_CI_PASSWORD"
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            $agent = Wait-Listener 45
+            if (-not $agent) { Get-Content -LiteralPath $svcLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }; throw 'the installed host does not listen within 45 s of the password' }
+            Write-Host "OK: agent $($agent.ProcessId) ($($agent.ExecutablePath)) listens on TCP 38400"
+            $out = & $exe --install-send-to
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sendToLnk)) { throw "--install-send-to: $out" }
+
+            # 4. Upgrade (the same setup again) with autostart off and the policy task off:
+            # autostart and the password stay, the policy goes back to not set.
+            & $exe --autostart off | Out-Null
+            $code = Invoke-Setup 'upgrade' '/MERGETASKS="!sas"'
+            if ($code -ne 0) { throw "upgrade: exit $code" }
+            $svc2 = Test-Installed 'Manual' $null
+            if ($svc2.ProcessId -eq $svc.ProcessId) { throw 'the service was not restarted by the upgrade' }
+            if (Test-Path -LiteralPath $setupKey) { throw 'the setup record is still there with the policy put back' }
+            if (-not (Wait-Listener 45)) { throw 'no listener after the upgrade: the password did not stay' }
+            Write-Host 'OK: upgrade kept autostart off and the password, and put the policy back'
+
+            # 5. Uninstall: nothing left, nothing listens.
+            Invoke-Uninstall 'zero'
+            Test-Removed $null
+            Write-Host 'OK: uninstall left nothing'
+
+            # 6. A policy value there before: 2 (Ease of Access) becomes 3 and comes back as 2.
+            Set-Sas 2
+            if ((Invoke-Setup 'sas2' '') -ne 0) { throw 'install over 2' }
+            Test-Installed 'Auto' 3 | Out-Null
+            Invoke-Uninstall 'sas2'
+            Test-Removed 2
+            # 7. Changed by hand after the install: kept. Uninstalling twice (the script on its own
+            # with -KeepSettings, then the uninstaller) is fine.
+            if ((Invoke-Setup 'byhand' '') -ne 0) { throw 'install over 2 again' }
+            Test-Installed 'Auto' 3 | Out-Null
+            Set-Sas 0
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $dir 'host-setup.ps1') -Uninstall -Folder $dir -KeepSettings
+            if ($LASTEXITCODE -ne 0) { throw "host-setup.ps1 -Uninstall -KeepSettings exit $LASTEXITCODE" }
+            if (Get-Svc) { throw 'service still there after host-setup.ps1 -Uninstall' }
+            $kept = Get-Item -LiteralPath $settingsKey -ErrorAction SilentlyContinue
+            if (-not $kept -or $kept.ValueCount -eq 0) { throw '-KeepSettings removed the settings' }
+            if ((Get-Sas) -ne 0) { throw "a policy value changed by hand was not kept: $(Get-Sas)" }
+            Invoke-Uninstall 'byhand'
+            Test-Removed 0
+            Write-Host 'OK: the policy value before put back, one changed by hand kept'
+            $passed = $true
+          } finally {
+            if (Test-Path -LiteralPath (Join-Path $dir 'unins000.exe')) { try { Invoke-Uninstall 'cleanup' } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } }
+            if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
+            & $authTest --ci-host-password clear
+            Set-Sas $sasOriginal
+            if (Test-Path -LiteralPath $unsafe) { Remove-Item -LiteralPath $unsafe -Recurse -Force }
+            $null = net.exe localgroup $nobody /delete 2>&1
+          }
+          exit 0
       - name: Host desktop access as SYSTEM (H7b; the desktop access test again as SYSTEM in the console session on WinSta0\Default, started the way the service starts its agent, from a SYSTEM scheduled task; it has to pass on the user's desktop, then on the lock screen's desktop after the session is locked, where the capture thread's path has to open DDA; the last step that needs the desktop, as the session stays locked)
         shell: pwsh
         timeout-minutes: 8
@@ -458,3 +717,9 @@ jobs:
         with:
           name: jerislink-windows-host-desktop-probe-unsigned
           path: personal/windows-host/build/Release/JerisLinkHostDesktopTest.exe
+      # H8: the host installer (unsigned).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jerislink-windows-host-setup-unsigned
+          path: personal/windows-host/installer/dist/*.exe
+          if-no-files-found: error

@@ -1,0 +1,383 @@
+<#
+.SYNOPSIS
+  H8: what the JerisLink Host installer (JerisLinkHost.iss) does to Windows
+  besides copying files. Setup and Uninstall run it; it is not meant to be
+  run by hand.
+
+.DESCRIPTION
+  -Prepare (before Setup writes any file): JerisLinkHost.exe from Setup
+  itself (-CheckExe) checks the install folder with --check-service-folder
+  (the folder and every folder above it: no link, changeable only by
+  SYSTEM, Administrators and TrustedInstaller). Then a running
+  JerisLinkHost service is stopped, so its exe can be replaced. A refusal
+  stops Setup with nothing installed.
+
+  -Install (after Setup copied the files):
+    - the folder: owned by Administrators, only SYSTEM and Administrators
+      may write, Users read and run, nothing inherited; its files get only
+      what they inherit from it;
+    - --check-service-path on the installed exe (the service's own start
+      check), before the service is registered;
+    - the JerisLinkHost service: LocalSystem, the start type it had (else
+      automatic), restart on failure, the JerisLinkHost event source;
+    - firewall rules JerisLinkHost-TCP-In (TCP 38400) and
+      JerisLinkHost-UDP-In (UDP 38412): inbound, this exe only, from
+      100.64.0.0/10 and fd7a:115c:a1e0::/48 only, all profiles;
+    - -SasPolicy: SoftwareSASGeneration gets the Services bit (1); the value
+      before is recorded once, under HKLM\SOFTWARE\Jeris\JerisLinkHost\Setup.
+      Without -SasPolicy a value this installer set earlier is put back;
+    - the service is started (unless -NoStart or it is disabled).
+
+  -Uninstall (before Uninstall deletes the files):
+    - the JerisLinkHost service, when it runs this folder's exe, and the
+      event source;
+    - the two firewall rules;
+    - SoftwareSASGeneration back to what it was, if nobody changed it since;
+    - unless -KeepSettings: HKLM\SOFTWARE\Jeris\JerisLinkHost (settings,
+      password, recent failures), HKLM\SOFTWARE\Jeris when then empty, and
+      HKLM\SOFTWARE\JerisLinkHost (the file ledger key);
+    - every user's Send to > JerisLink shortcut that points at this exe.
+  Files the host received for a user (Downloads\JerisLink) and its staging
+  folder (%LOCALAPPDATA%\JerisLinkHost) are the user's and stay.
+
+  Prints what it did. A failure prints "error: <why>" and exits 1.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(ParameterSetName = 'Prepare', Mandatory = $true)][switch]$Prepare,
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)][switch]$Install,
+    [Parameter(ParameterSetName = 'Uninstall', Mandatory = $true)][switch]$Uninstall,
+    [Parameter(Mandatory = $true)][string]$Folder,
+    [Parameter(ParameterSetName = 'Prepare', Mandatory = $true)]
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)][string]$CheckExe,
+    [Parameter(ParameterSetName = 'Install')][switch]$SasPolicy,
+    [Parameter(ParameterSetName = 'Install')][switch]$NoStart,
+    [Parameter(ParameterSetName = 'Uninstall')][switch]$KeepSettings
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$Name = 'JerisLinkHost'
+$ExeName = 'JerisLinkHost.exe'
+$EventSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$Name"
+$SettingsKey = 'HKLM:\SOFTWARE\Jeris\JerisLinkHost'
+$VendorKey = 'HKLM:\SOFTWARE\Jeris'
+$LedgerKey = 'HKLM:\SOFTWARE\JerisLinkHost'
+$SetupKey = "$SettingsKey\Setup"
+$PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$SasValue = 'SoftwareSASGeneration'
+$SasServices = 1
+$TailnetRemote = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
+$FirewallRules = @(
+    @{ Name = 'JerisLinkHost-TCP-In'; DisplayName = 'JerisLink Host (TCP-In)'; Protocol = 'TCP'; Port = '38400' },
+    @{ Name = 'JerisLinkHost-UDP-In'; DisplayName = 'JerisLink Host (UDP-In)'; Protocol = 'UDP'; Port = '38412' }
+)
+
+# Straight to stdout (Setup logs it), never into a function's return value.
+function Say([string]$Text) { [Console]::Out.WriteLine($Text) }
+
+function Assert-Admin {
+    $p = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'needs administrator rights'
+    }
+}
+
+function Invoke-Native([string]$File, [string[]]$Arguments) {
+    $out = & $File @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') failed, exit $LASTEXITCODE`: $out" }
+}
+
+# One argument for the service's command line, as the C runtime reads it.
+function ConvertTo-ArgText([string]$a) {
+    if ($a -ne '' -and $a -notmatch '[\s"]') { return $a }
+    $q = $a -replace '(\\*)"', '$1$1\"'
+    $q = $q -replace '(\\+)$', '$1$1'
+    return '"' + $q + '"'
+}
+
+function Get-HostService { Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" }
+
+# The exe a service command line starts: the first argument.
+function Get-ServiceExe([string]$PathName) {
+    if ($PathName -match '^\s*"([^"]+)"') { return $Matches[1] }
+    if ($PathName -match '^\s*(\S+)') { return $Matches[1] }
+    return ''
+}
+
+function Stop-HostService {
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+    $procId = (Get-HostService).ProcessId
+    Stop-Service -Name $Name -Force
+    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    # "Stopped" comes before the process is gone, and its exe cannot be
+    # replaced while it runs; its agent ends with it.
+    if ($procId) { Wait-Process -Id $procId -Timeout 30 -ErrorAction SilentlyContinue }
+    if ($procId -and (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+        throw "service $Name stopped but its process $procId is still running"
+    }
+    Say "stopped the $Name service"
+}
+
+function Remove-HostService {
+    if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { return $false }
+    Stop-HostService
+    Invoke-Native 'sc.exe' @('delete', $Name)
+    for ($i = 0; $i -lt 50 -and (Get-Service -Name $Name -ErrorAction SilentlyContinue); $i++) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
+        throw "service $Name is marked for deletion but still there; close the Services window and try again"
+    }
+    return $true
+}
+
+# A file in the folder: owned by Administrators, its ACL only what it
+# inherits from the folder.
+function Set-InheritedAcl([string]$Path) {
+    Invoke-Native 'icacls.exe' @($Path, '/setowner', '*S-1-5-32-544', '/C', '/Q')
+    Invoke-Native 'icacls.exe' @($Path, '/reset', '/C', '/Q')
+}
+
+# The source the service's events are shown with: the .NET message file,
+# whose every event ID is "%1".
+function Register-EventSource {
+    if (-not (Test-Path -LiteralPath $EventSourceKey)) { New-Item -Path $EventSourceKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $EventSourceKey -Name EventMessageFile -PropertyType ExpandString -Force -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
+    New-ItemProperty -LiteralPath $EventSourceKey -Name TypesSupported -PropertyType DWord -Value 7 -Force | Out-Null
+}
+
+function Unregister-EventSource {
+    if (Test-Path -LiteralPath $EventSourceKey) {
+        Remove-Item -LiteralPath $EventSourceKey -Recurse -Force
+        Say "removed the $Name event source"
+    }
+}
+
+# A DWORD value, or $null when the key or the value is not there.
+function Get-Dword([string]$Key, [string]$Value) {
+    $k = Get-Item -LiteralPath $Key -ErrorAction SilentlyContinue
+    if (-not $k) { return $null }
+    $v = $k.GetValue($Value, $null)
+    if ($null -eq $v) { return $null }
+    return [int]$v
+}
+
+function Set-Dword([string]$Key, [string]$Value, [int]$Data) {
+    if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
+    New-ItemProperty -LiteralPath $Key -Name $Value -PropertyType DWord -Value $Data -Force | Out-Null
+}
+
+function Remove-Value([string]$Key, [string]$Value) {
+    if ($null -ne (Get-Dword $Key $Value)) { Remove-ItemProperty -LiteralPath $Key -Name $Value -Force }
+}
+
+# SoftwareSASGeneration back to what it was before this installer set it,
+# unless someone changed it since. Forgets what was recorded.
+function Restore-SasPolicy {
+    $set = Get-Dword $SetupKey 'SasSet'
+    if ($null -eq $set) { return }
+    $now = Get-Dword $PolicyKey $SasValue
+    if ($now -ne $set) {
+        Say "kept $SasValue=$now (changed since this installer set $set)"
+    } elseif ((Get-Dword $SetupKey 'SasBeforeAbsent') -eq 1) {
+        Remove-Value $PolicyKey $SasValue
+        Say "removed $SasValue (it was not set before)"
+    } elseif ($null -eq (Get-Dword $SetupKey 'SasBefore')) {
+        Remove-Value $PolicyKey $SasValue
+        Say "removed $SasValue (what it was before is not recorded)"
+    } else {
+        $before = Get-Dword $SetupKey 'SasBefore'
+        Set-Dword $PolicyKey $SasValue $before
+        Say "put $SasValue back to $before"
+    }
+    foreach ($v in 'SasSet', 'SasBefore', 'SasBeforeAbsent') { Remove-Value $SetupKey $v }
+}
+
+function Set-SasPolicy {
+    $now = Get-Dword $PolicyKey $SasValue
+    # Recorded once: an upgrade keeps what was there before the first install.
+    if ($null -eq (Get-Dword $SetupKey 'SasSet')) {
+        if ($null -eq $now) { Set-Dword $SetupKey 'SasBeforeAbsent' 1 }
+        else { Set-Dword $SetupKey 'SasBefore' $now; Remove-Value $SetupKey 'SasBeforeAbsent' }
+    }
+    $want = $(if ($null -eq $now) { 0 } else { $now }) -bor $SasServices
+    if ($now -ne $want) { Set-Dword $PolicyKey $SasValue $want }
+    Set-Dword $SetupKey 'SasSet' $want
+    Say "$SasValue=$want (was $(if ($null -eq $now) { 'not set' } else { $now }))"
+}
+
+function Remove-FirewallRules {
+    foreach ($r in $FirewallRules) {
+        if (Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue) {
+            Remove-NetFirewallRule -Name $r.Name
+            Say "removed firewall rule $($r.Name)"
+        }
+    }
+}
+
+function Add-FirewallRules([string]$Exe) {
+    Remove-FirewallRules
+    foreach ($r in $FirewallRules) {
+        New-NetFirewallRule -Name $r.Name -DisplayName $r.DisplayName -Group 'JerisLink Host' `
+            -Description 'JerisLink host: viewers on the tailnet only (installed by JerisLink Host setup).' `
+            -Direction Inbound -Action Allow -Enabled True -Profile Any -Program $Exe `
+            -Protocol $r.Protocol -LocalPort $r.Port -RemoteAddress $TailnetRemote | Out-Null
+        $app = Get-NetFirewallRule -Name $r.Name | Get-NetFirewallApplicationFilter
+        if (-not [string]::Equals([Environment]::ExpandEnvironmentVariables($app.Program), $Exe, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "firewall rule $($r.Name) is for [$($app.Program)], not [$Exe]"
+        }
+        Say "firewall rule $($r.Name): $($r.Protocol) $($r.Port) from $($TailnetRemote -join ', ')"
+    }
+}
+
+# Send to > JerisLink of every user profile, when it points at $Exe. Only a
+# plain file at the profile's usual place: a link on the way is not followed.
+function Remove-SendToShortcuts([string]$Exe) {
+    $shell = New-Object -ComObject WScript.Shell
+    $profiles = Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    foreach ($p in $profiles) {
+        $root = $p.GetValue('ProfileImagePath', $null)
+        if (-not $root) { continue }
+        $root = [Environment]::ExpandEnvironmentVariables($root)
+        $path = $root
+        $plain = Test-Path -LiteralPath $path -PathType Container
+        foreach ($part in 'AppData', 'Roaming', 'Microsoft', 'Windows', 'SendTo', 'JerisLink.lnk') {
+            if (-not $plain) { break }
+            $path = Join-Path $path $part
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            $plain = $item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        }
+        if (-not $plain -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $target = $shell.CreateShortcut($path).TargetPath
+        if ([string]::Equals($target, $Exe, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $path -Force
+            Say "removed $path"
+        }
+    }
+}
+
+function Remove-KeyIfEmpty([string]$Key) {
+    $k = Get-Item -LiteralPath $Key -ErrorAction SilentlyContinue
+    if ($k -and $k.SubKeyCount -eq 0 -and $k.ValueCount -eq 0) {
+        Remove-Item -LiteralPath $Key -Force
+        return $true
+    }
+    return $false
+}
+
+function Invoke-Prepare([string]$Dir) {
+    $check = (& $CheckExe --check-service-folder $Dir) -join ' '
+    $checkExit = $LASTEXITCODE
+    if ($checkExit -ne 0 -or $check -notmatch '^service folder ok: ') {
+        throw "refused to install into $Dir`: $check (exit $checkExit)"
+    }
+    Say $check
+    $svc = Get-HostService
+    if ($svc) {
+        Say "$Name service there: $($svc.State), $($svc.StartMode), $($svc.PathName)"
+        Stop-HostService
+    }
+}
+
+function Invoke-Install([string]$Dir) {
+    $exe = Join-Path $Dir $ExeName
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "no $exe" }
+    # Owned by Administrators; only SYSTEM and Administrators may write,
+    # Users read and run. Nothing inherited from above.
+    Invoke-Native 'icacls.exe' @($Dir, '/setowner', '*S-1-5-32-544', '/C', '/Q')
+    Invoke-Native 'icacls.exe' @($Dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/C', '/Q')
+    foreach ($f in Get-ChildItem -LiteralPath $Dir -Force -File) { Set-InheritedAcl $f.FullName }
+    Say "locked down $Dir"
+    # The check the service makes when it starts, before there is a service,
+    # by Setup's own exe. Only the path it prints is registered.
+    $check = (& $CheckExe --check-service-path $exe) -join ' '
+    $checkExit = $LASTEXITCODE
+    $verified = if ($checkExit -eq 0 -and $check -match '^service path ok: (.+)$') { $Matches[1] } else { $null }
+    if (-not $verified -or -not [string]::Equals($verified, $exe, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "refused to register the $Name service: $check (exit $checkExit)"
+    }
+    Say $check
+
+    # An upgrade keeps the start type the user chose (autostart on or off).
+    $startType = 'Automatic'
+    $old = Get-HostService
+    if ($old) {
+        $startType = switch ($old.StartMode) { 'Manual' { 'Manual' } 'Disabled' { 'Disabled' } default { 'Automatic' } }
+        Say "replacing the $Name service ($($old.PathName))"
+    }
+    Remove-HostService | Out-Null
+    Register-EventSource
+    $logPath = Join-Path (Split-Path -Parent $verified) 'host.log'
+    $binPath = @((ConvertTo-ArgText $verified), '--service', '--log', (ConvertTo-ArgText $logPath)) -join ' '
+    New-Service -Name $Name -BinaryPathName $binPath -DisplayName 'JerisLink Host' `
+        -Description 'JerisLink host: shows this PC to JerisLink viewers on the tailnet (starts the host in the console session).' `
+        -StartupType $startType | Out-Null
+    $registered = (Get-HostService).PathName
+    if ($registered -cne $binPath) {
+        Remove-HostService | Out-Null
+        throw "refused to register the $Name service: the SCM has [$registered], not [$binPath]"
+    }
+    # The service itself restarts its agent; this is for the service.
+    Invoke-Native 'sc.exe' @('failure', $Name, 'reset=', '86400', 'actions=', 'restart/5000/restart/30000/restart/60000')
+    Say "registered the $Name service ($startType): $binPath"
+
+    Add-FirewallRules $verified
+    if ($SasPolicy) { Set-SasPolicy } else { Restore-SasPolicy }
+    Remove-KeyIfEmpty $SetupKey | Out-Null
+
+    if (-not $NoStart -and $startType -ne 'Disabled') {
+        Start-Service -Name $Name
+        Say "started the $Name service"
+    }
+}
+
+function Invoke-Uninstall([string]$Dir) {
+    $exe = Join-Path $Dir $ExeName
+    $svc = Get-HostService
+    if (-not $svc) {
+        Say "no $Name service"
+        Unregister-EventSource
+    } elseif ([string]::Equals((Get-ServiceExe $svc.PathName), $exe, [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-HostService | Out-Null
+        Say "removed the $Name service"
+        Unregister-EventSource
+    } else {
+        Say "kept the $Name service: it runs $($svc.PathName), not $exe"
+    }
+    Remove-FirewallRules
+    Restore-SasPolicy
+    if ($KeepSettings) {
+        Remove-KeyIfEmpty $SetupKey | Out-Null
+        Say "kept the settings ($SettingsKey, $LedgerKey)"
+    } else {
+        foreach ($k in $SettingsKey, $LedgerKey) {
+            if (Test-Path -LiteralPath $k) {
+                Remove-Item -LiteralPath $k -Recurse -Force
+                Say "removed $k"
+            }
+        }
+        if (Remove-KeyIfEmpty $VendorKey) { Say "removed $VendorKey" }
+    }
+    Remove-SendToShortcuts $exe
+}
+
+try {
+    Assert-Admin
+    $dir = [IO.Path]::GetFullPath($Folder).TrimEnd('\')
+    if ($CheckExe) { $CheckExe = (Resolve-Path -LiteralPath $CheckExe).Path }
+    switch ($PSCmdlet.ParameterSetName) {
+        'Prepare' { Invoke-Prepare $dir }
+        'Install' { Invoke-Install $dir }
+        'Uninstall' { Invoke-Uninstall $dir }
+    }
+    Say 'done'
+    exit 0
+} catch {
+    Say "error: $($_.Exception.Message)"
+    exit 1
+}
