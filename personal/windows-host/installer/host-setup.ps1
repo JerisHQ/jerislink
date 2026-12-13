@@ -519,6 +519,8 @@ function Import-Native {
 # folder. Each has to be a plain file with one name (no link, no hard link
 # that is also a file somewhere else), and icacls changes that name itself
 # (/L), so nothing outside the folder is changed.
+# Review of #107 (round 2, item 2): Setup's own files are every unins###.*,
+# the names Setup 6.7 looks for when it picks the uninstall log to append to.
 function Set-ManagedFileAcl([string]$Dir) {
     Import-Native
     $inherited = @(foreach ($r in (New-FolderSecurity).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
@@ -526,7 +528,7 @@ function Set-ManagedFileAcl([string]$Dir) {
     })
     [Array]::Sort($inherited)
     $wantFile = "owner S-1-5-32-544, protected False: $($inherited -join '; ')"
-    $uninstaller = @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.(exe|dat|msg)$' })
+    $uninstaller = @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.' })
     foreach ($n in @($ManagedFiles) + $uninstaller) {
         $path = Join-Path $Dir $n
         $problem = [JerisLinkSetup.PlainFile]::Check($path)
@@ -706,6 +708,12 @@ function Invoke-Prepare([string]$Dir) {
     }
     Lock-InstallFolder $Dir
     Say "locked down $Dir; $(Test-ServiceFolder $Dir)"
+    # Review of #107 (round 2, item 2): Setup opens its uninstall log
+    # (unins###.dat) and replaces its files before -Install runs, so they
+    # are checked here, before Setup writes: each a plain file with one name
+    # (refused when it is a link, a hard link or a folder), then set.
+    Set-ManagedFileAcl $Dir
+    Say "checked the files Setup keeps in $Dir"
     $svc = Get-HostService
     if ($svc) {
         Say "$Name service there: $($svc.State), $($svc.StartMode), $($svc.PathName)"
