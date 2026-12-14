@@ -2442,6 +2442,22 @@ static void testSettingsTexts() {
     CHECK(st::failureSummaryText(f, "") == "最近 24 小時錯 0 次。");
     f.last24h = 3, f.lastIp = "100.64.0.9", f.capped = true;
     CHECK(st::failureSummaryText(f, "11-28 10:00") == "最近 24 小時錯至少 3 次；最後一個 IP：100.64.0.9（11-28 10:00）。");
+
+    // 確定 (#107 hand test of 2026-12-14): no password first, then a typed
+    // but unset password, then an unsaved whitelist; only then it closes.
+    using CC = st::CloseCheck;
+    CHECK(st::confirmClose(false, false, false) == CC::needPassword);
+    CHECK(st::confirmClose(false, true, true) == CC::needPassword);
+    CHECK(st::confirmClose(true, true, true) == CC::unsavedPassword);
+    CHECK(st::confirmClose(true, false, true) == CC::unsavedWhitelist);
+    CHECK(st::confirmClose(true, false, false) == CC::close);
+    CHECK(st::closeCheckText(CC::close).empty());
+    const auto firstLine = [](const std::string& t) { return t.substr(0, t.find('\n')); };
+    CHECK(firstLine(st::closeCheckText(CC::needPassword)) == "請先設定密碼。");
+    CHECK(firstLine(st::closeCheckText(CC::unsavedPassword)) == "新密碼仲未設定。");
+    CHECK(firstLine(st::closeCheckText(CC::unsavedWhitelist)) == "白名單有更改仲未儲存。");
+    CHECK(st::closeCheckText(CC::unsavedWhitelist).find("「離開」") != std::string::npos);
+    CHECK(st::kAskPassword == "請先設定密碼：輸入新密碼兩次，再按「設定／更改密碼」。");
 }
 
 static void testResolveListen() {

@@ -60,6 +60,8 @@ enum : int {
     kFailList,
     kRefresh,
     kStatus,
+    kOk,
+    kLeave,
 };
 
 // Logical (96 dpi) layout: two columns, 800 x 680.
@@ -105,7 +107,10 @@ const Slot kSlots[] = {
     {kFailLabel, L"STATIC", SS_LEFT, kR, 448, kW, 18},
     {kFailList, L"EDIT", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, kR + 6, 474, kW - 12, 106},
     {kRefresh, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kR, 590, 120, 32},
-    {kStatus, L"STATIC", SS_LEFT | SS_NOPREFIX, kL, 636, kClientW - 2 * kL, 36},
+    {kStatus, L"STATIC", SS_LEFT | SS_NOPREFIX, kL, 636, kClientW - 2 * kL - 250, 36},
+    // bottom right: leave the window (#107 hand test of 2026-12-14)
+    {kOk, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kClientW - kL - 230, 638, 110, 32},
+    {kLeave, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kClientW - kL - 110, 638, 110, 32},
 };
 // Fields get a drawn rounded border (the controls have none).
 constexpr int kFields[] = {kPw1, kPw2, kWhite, kBlackList, kBlockField, kFailList};
@@ -209,7 +214,7 @@ private:
         case WM_DRAWITEM: {
             const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             const int id = int(di->CtlID);
-            const bool primary = id == kPwSet || id == kWhiteSave || id == kBlockAdd ||
+            const bool primary = id == kPwSet || id == kWhiteSave || id == kBlockAdd || id == kOk ||
                                  (id == kThemeGreen && themeName_ == "green") ||
                                  (id == kThemeBlue && themeName_ == "blue") ||
                                  (id == kAutoOn && autostart_ == jlh::autostart::State::on) ||
@@ -257,6 +262,8 @@ private:
         setText(kSecFail, "最近 auth 失敗");
         setText(kFailLabel, "最近 auth 失敗（最新喺最底，最多 " + std::to_string(auth::kFailureRecordLimit) + " 條）");
         setText(kRefresh, "重新整理");
+        setText(kOk, "確定");
+        setText(kLeave, "離開");
         ui::applyWindowChrome(hwnd_);
         const auto s = cfg::readSettings(loc_);
         themeName_ = s.theme == "blue" ? "blue" : "green";
@@ -274,7 +281,11 @@ private:
             SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         reload();
-        if (autostart_ == jlh::autostart::State::no_service)
+        // With no password the status line asks for one, each time the window
+        // opens (離開 saves nothing, so the next open asks again).
+        if (!cfg::readSecret(loc_).secret)
+            show(2, st::kAskPassword);
+        else if (autostart_ == jlh::autostart::State::no_service)
             show(0, "未安裝 JerisLinkHost service（用 installer 安裝）：開機自動啟動用唔到。");
         updateRules();
         SetFocus(item(kPw1));
@@ -402,6 +413,7 @@ private:
             std::string wl;
             for (const auto& ip : s.whitelist) wl += ip + "\r\n";
             setText(kWhite, wl);
+            whiteShown_ = textOf(item(kWhite));
         }
 
         blockIps_.clear();
@@ -472,6 +484,26 @@ private:
         InvalidateRect(item(kPwRules), nullptr, TRUE);
     }
 
+    // 確定: closes the window only when a password is set and nothing typed is
+    // left unsaved; otherwise says what is missing and the window stays.
+    void confirmAndClose() {
+        std::wstring a = textOf(item(kPw1)), b = textOf(item(kPw2));
+        const bool typed = !a.empty() || !b.empty();
+        wipe(a);
+        wipe(b);
+        const bool set = cfg::readSecret(loc_).secret != nullptr;
+        const st::CloseCheck c = st::confirmClose(set, typed, textOf(item(kWhite)) != whiteShown_);
+        if (c == st::CloseCheck::close) {
+            DestroyWindow(hwnd_);
+            return;
+        }
+        const std::string text = st::closeCheckText(c);
+        show(2, text.substr(0, text.find('\n')));
+        MessageBoxW(hwnd_, W(text).c_str(), L"JerisLink 連線設定", MB_OK | MB_ICONWARNING);
+        SetFocus(item(c == st::CloseCheck::needPassword ? kPw1 : c == st::CloseCheck::unsavedPassword ? kPwSet : kWhiteSave));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     void command(int id, int code) {
         if ((id == kPw1 || id == kPw2) && code == EN_CHANGE) return updateRules();
         if (code == EN_SETFOCUS || code == EN_KILLFOCUS || code == LBN_SETFOCUS || code == LBN_KILLFOCUS) {
@@ -513,6 +545,9 @@ private:
             reload();
             show(0, "");
             break;
+        case kOk: confirmAndClose(); break;
+        // 離開, as the title bar's close box: closes and saves nothing typed.
+        case kLeave: DestroyWindow(hwnd_); break;
         case kThemeGreen:
         case kThemeBlue: {
             const auto o = cfg::setTheme(loc_, id == kThemeBlue ? "blue" : "green");
@@ -541,6 +576,7 @@ private:
     std::string themeName_ = "green";
     jlh::autostart::State autostart_ = jlh::autostart::State::unknown;
     std::vector<std::string> blockIps_;
+    std::wstring whiteShown_;  // the whitelist box as reload() last filled it
     int statusKind_ = 0;
     bool bannerError_ = false;
     bool rulesOk_ = false;

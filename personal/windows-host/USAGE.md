@@ -90,6 +90,7 @@ Installed with the installer, open **JerisLink Host Settings** from the Start me
 - **白名單 (Whitelist, optional):** Tailscale IPv4 addresses (`100.64.0.0/10`) allowed to attempt authentication, separated by new lines, commas, spaces, or tabs. Leave empty to allow any address that can reach the listener to try the password.
 - **黑名單 (Blacklist):** Manually add or remove blocked IPv4 addresses. Repeated wrong passwords also add addresses automatically (5th/10th/15th failure locks the IP for 5/10/15 minutes; 20th failure persists a blacklist entry; 20 failures from any IPs within 60 seconds pause all challenges for 5 minutes).
 - **主題 (Theme):** Switches the settings window between `green` (default) and `blue`.
+- **確定 / 離開 (bottom right):** **確定** closes the window once a password is set and nothing typed is left unsaved; otherwise a message box says what is missing (`請先設定密碼`, a new password typed but not set, or a whitelist edit not saved) and the window stays open. **離開**, like the title bar's close box, closes the window and saves nothing that was typed and not saved: with no password set, the host still does not listen, and the window asks for a password again the next time it opens. Closing the window ends its process; the one opened from Setup's last page then no longer holds the setup lock.
 
 Changes saved in the settings window are picked up automatically by a running host (via `RegNotifyChangeKeyValue` plus a 1-second poll). Changing the password or whitelist voids all active connections immediately; blacklisting an IP disconnects it immediately.
 
