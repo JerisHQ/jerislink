@@ -1206,7 +1206,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it); in round 10, a file with the same content put in place of the helper this Setup wrote left as it is; in round 11, the helper Setup wrote held open until its file id is read (it cannot be replaced before), a file at its path before Setup writes it not written over, the file id the full 128-bit one with the 64-bit volume serial number, as Windows gives them, and a helper with no reliable file id left; one setup at a time (exit 27 while another runs, nothing made, no message box with /SUPPRESSMSGBOXES))
+      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it); in round 10, a file with the same content put in place of the helper this Setup wrote left as it is; in round 11, the helper Setup wrote held open until its file id is read (it cannot be replaced before), a file at its path before Setup writes it not written over, the file id the full 128-bit one with the 64-bit volume serial number, as Windows gives them, and a helper with no reliable file id left; one setup at a time (exit 27 while another runs, nothing made, no message box with /SUPPRESSMSGBOXES); in round 12, one setup at a time through a lock file in Program Files only an administrator can make or open (a setup that was ended leaves it, the next one deletes it), so a user who is not an administrator, holding Global\JerisLinkHostSetup and the lock file open, does not keep Setup from installing or upgrading; the helper's SHA-256 (and, on a new install, its file id) checked right before the Apps entry runs it, else Setup rolled back, on a new install and an upgrade)
         shell: pwsh
         timeout-minutes: 35
         run: |
@@ -1232,6 +1232,9 @@ jobs:
           $beforeIdDir = Join-Path $env:RUNNER_TEMP 'jl-swap-before-id'
           $thereFirstDir = Join-Path $env:RUNNER_TEMP 'jl-helper-there-first'
           $noIdDir = Join-Path $env:RUNNER_TEMP 'jl-no-file-id'
+          $lateDir = Join-Path $env:RUNNER_TEMP 'jl-change-helper-late'
+          $skipCopyDir = Join-Path $env:RUNNER_TEMP 'jl-skip-helper-copy'
+          $throwDir = Join-Path $env:RUNNER_TEMP 'jl-write-helper-throws'
           $outside =Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
           $failed = New-Object System.Collections.Generic.List[string]
           $logs = New-Object System.Collections.Generic.List[string]
@@ -2356,18 +2359,61 @@ jobs:
               if ($left.Count) { Fail "T20b: left in $winTemp`: $($left -join ', ')" }
             } catch { Fail "T20b: $($_.Exception.Message)" } finally { Remove-Install 'T20b-cleanup' }
 
-            # T21 (round 11, item 1). One setup at a time: while another one runs (here this script
-            # holds the mutex Global\JerisLinkHostSetup, as a running setup does), the setup that is
-            # published stops before it makes its run folder: exit 27, the boot log says why, nothing
-            # is installed and no run folder made. (a) With /VERYSILENT /SUPPRESSMSGBOXES; (b) with only
-            # /SUPPRESSMSGBOXES (the wizard would show): no message box, so it does not wait for anyone.
-            # (c) With the mutex let go, the setup installs.
-            $mutex = $null
+            # T21 (round 11, item 1; round 12, item 1). One setup at a time, through a lock only an
+            # administrator can take. (a, b) While another setup runs (the setup that is published,
+            # started here with its wizard showing, so it waits there), the setup stops before it makes
+            # its run folder: exit 27, the boot log says why, nothing is installed and no run folder
+            # made; (a) with /VERYSILENT /SUPPRESSMSGBOXES, (b) with only /SUPPRESSMSGBOXES (the wizard
+            # would show): no message box, so it does not wait for anyone. That setup is then ended at
+            # once, the bootstrapper first (so it cannot clean up), as a crash or a power cut would.
+            # (c, d) A user who is not an administrator (a local account made here; its own logon
+            # token, in a process of its own) makes Global\JerisLinkHostSetup (the name the setup took
+            # in round 11) and cannot make the lock file, open it to read or open it to delete it; it
+            # holds the lock left by the setup that was ended open with what it may (its attributes,
+            # no sharing). With all that, the setup installs (c) and then upgrades (d): exit 0. The
+            # lock left by the setup that was ended is deleted (the boot log says so), and no lock
+            # file is left once a setup has ended.
+            $lockFile = Join-Path ([Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion').GetValue('ProgramFilesDir')) 'JerisLinkHostSetup.lock'
+            $squatUser = 'jlsquat'
+            $squatDir = 'C:\jl-squat'
+            $squatSid = $null
+            $squat = $null
+            $first = $null
+            $firstRun = $null
+            # A process and every process it started (and they started), the process itself first.
+            function Get-ProcTree([int]$root) {
+              $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+              $ids = New-Object System.Collections.Generic.List[int]
+              $ids.Add($root)
+              for ($i = 0; $i -lt $ids.Count; $i++) { foreach ($c in $all) { if ([int]$c.ParentProcessId -eq $ids[$i] -and -not $ids.Contains([int]$c.ProcessId)) { $ids.Add([int]$c.ProcessId) } } }
+              return ,$ids
+            }
+            function Stop-Tree([int]$root, [string]$tag) {
+              foreach ($id in (Get-ProcTree $root)) {
+                $q = Get-Process -Id $id -ErrorAction SilentlyContinue
+                if ($q) { Write-Host "$tag`: ending $($q.ProcessName) ($id)"; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+              }
+            }
+            function Read-Squat { $n = Join-Path $squatDir 'squat.txt'; if (Test-Path -LiteralPath $n) { @(Get-Content -LiteralPath $n) } else { @() } }
             try {
               Remove-Install 'T21-clean'
-              $created = $false
-              $mutex = [Threading.Mutex]::new($true, 'Global\JerisLinkHostSetup', [ref]$created)
-              if (-not $created) { throw 'Global\JerisLinkHostSetup is there already' }
+              if (Test-Path -LiteralPath $lockFile) { Fail "T21: $lockFile is there before any setup runs" }
+              Write-Host "T21: the lock: $lockFile"
+              $firstLog = New-LogPath 'jlboot-T21-first.log'
+              $firstBoot = New-LogPath 'jlboot-T21-first-boot.log'
+              $first = Start-Process -FilePath $setup -ArgumentList "/LOG=`"$firstLog`" /BOOTLOG=`"$firstBoot`"" -PassThru
+              $null = $first.Handle
+              $inner = $null
+              $deadline = (Get-Date).AddSeconds(120)
+              while (-not $inner -and (Get-Date) -lt $deadline) {
+                if ($first.HasExited) { throw "the first setup ended (exit $($first.ExitCode)) before its wizard showed" }
+                if (-not $firstRun) { $firstRun = Get-LogValue $firstBoot '^run folder: (\S+)' }
+                if ($firstRun) { $inner = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.tmp' -and $_.ExecutablePath -and (Test-Under $_.ExecutablePath ($firstRun + '\')) }) | Select-Object -First 1 }
+                if (-not $inner) { Start-Sleep -Milliseconds 500 }
+              }
+              if (-not $inner) { throw 'the first setup did not get to its wizard in 120 s' }
+              Write-Host "T21: the first setup runs: its wizard is $($inner.ExecutablePath) ($($inner.ProcessId)); the lock there: $(Test-Path -LiteralPath $lockFile)"
+              foreach ($line in @(Get-Content -LiteralPath $firstBoot)) { if ($line -like 'setup lock*') { Write-Host "T21: the first setup: $line" } }
               foreach ($case in @(@('T21a', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'), @('T21b', '/SUPPRESSMSGBOXES /NORESTART'))) {
                 $tag = $case[0]
                 $log = New-LogPath "jlboot-$tag.log"
@@ -2377,11 +2423,7 @@ jobs:
                 $null = $p.Handle
                 if (-not $p.WaitForExit(120000)) {
                   Fail "$tag`: the setup still runs after 120 s while another setup runs"
-                  try { $p.Kill() } catch { }
-                  foreach ($q in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and (Test-Under $_.ExecutablePath $winTemp) })) {
-                    Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue
-                    Write-Host "$tag`: stopped $($q.ExecutablePath)"
-                  }
+                  Stop-Tree $p.Id $tag
                   Start-Sleep -Seconds 2
                 }
                 else {
@@ -2400,17 +2442,317 @@ jobs:
                   Fail "$tag`: left in $winTemp`: $($left -join ', ')"
                   foreach ($k in $left) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue }
                 }
-                Remove-Install "$tag-cleanup"
               }
-              try { $mutex.ReleaseMutex() } catch { Write-Host "::warning::T21: $($_.Exception.Message)" }
-              $mutex.Dispose()
-              $mutex = $null
-              Install-Host 'T21c'
-              Write-Host 'T21c: with no other setup running, the setup installs'
-            } catch { Fail "T21: $($_.Exception.Message)" } finally {
-              if ($mutex) { try { $mutex.ReleaseMutex() } catch { }; $mutex.Dispose() }
-              Remove-Install 'T21-cleanup'
+              Stop-Tree $first.Id 'T21'
+              if (-not $first.WaitForExit(30000)) { throw 'the first setup still runs 30 s after it was ended' }
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Test-Path -LiteralPath $firstRun) -and (Get-Date) -lt $deadline) { Remove-Item -LiteralPath $firstRun -Recurse -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $firstRun) { Start-Sleep -Milliseconds 500 } }
+              if (Test-Path -LiteralPath $firstRun) { throw "$firstRun could not be deleted" }
+              $first = $null
+              $lockLeft = Test-Path -LiteralPath $lockFile
+              Write-Host "T21: the first setup ended; the lock it took left: $lockLeft"
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T21: an Apps entry is there after the first setup was ended' }
+
+              # A user who is not an administrator, in a process of its own (run as this one, it acts
+              # as that user, through that user's own logon token, for each thing it tries).
+              Remove-Item -LiteralPath $squatDir -Recurse -Force -ErrorAction SilentlyContinue
+              New-Item -ItemType Directory -Path $squatDir | Out-Null
+              $squatPw = 'Jl1!' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+              $o = net.exe user $squatUser $squatPw /add 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "net user /add: $o" }
+              $squatSid = (New-Object Security.Principal.NTAccount($squatUser)).Translate([Security.Principal.SecurityIdentifier]).Value
+              Write-Host "T21: made $squatUser ($squatSid): $((net.exe user $squatUser | Select-String 'Group Memberships') -join '; ')"
+              [IO.File]::WriteAllText((Join-Path $squatDir 'squat.cs'), @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          using System.Threading;
+          public static class JlSquat {
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool LogonUserW(string user, string domain, string password, int type, int provider, out IntPtr token);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool ImpersonateLoggedOnUser(IntPtr token);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool RevertToSelf();
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool CreateWellKnownSid(int type, IntPtr domain, byte[] sid, ref uint size);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool CheckTokenMembership(IntPtr token, byte[] sid, out bool member);
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool GetUserNameW(StringBuilder name, ref uint size);
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern IntPtr CreateMutexW(IntPtr sa, bool owner, string name);
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            static extern bool CloseHandle(IntPtr h);
+            [StructLayout(LayoutKind.Sequential)]
+            struct BY_HANDLE_FILE_INFORMATION { public uint Attributes, Created1, Created2, Accessed1, Accessed2, Written1, Written2, VolumeSerialNumber, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
+            [DllImport("kernel32.dll", SetLastError = true)]
+            static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
+            static readonly IntPtr Bad = new IntPtr(-1);
+            // Opened before acting as the user, so what is noted while acting as the user is
+            // written through a handle already open.
+            static StreamWriter notes;
+            static void Note(string m) { notes.WriteLine(m); notes.Flush(); }
+            static string Id(IntPtr h) {
+              BY_HANDLE_FILE_INFORMATION i;
+              return GetFileInformationByHandle(h, out i) ? i.VolumeSerialNumber + ":" + i.IndexHigh + ":" + i.IndexLow : "?";
             }
+            // Opens the lock as the user: OPEN_EXISTING, not through a link.
+            static IntPtr Open(string path, uint access, uint share, out int error) {
+              IntPtr h = CreateFileW(path, access, share, IntPtr.Zero, 3, 0x200000, IntPtr.Zero);
+              error = Marshal.GetLastWin32Error();
+              return h;
+            }
+            public static int Run() {
+              string user = Environment.GetEnvironmentVariable("JL_SQUAT_USER");
+              string password = Environment.GetEnvironmentVariable("JL_SQUAT_PW");
+              string lockPath = Environment.GetEnvironmentVariable("JL_SQUAT_LOCK");
+              string dir = Environment.GetEnvironmentVariable("JL_SQUAT_DIR");
+              notes = new StreamWriter(new FileStream(Path.Combine(dir, "squat.txt"), FileMode.Create, FileAccess.Write, FileShare.Read));
+              IntPtr token = IntPtr.Zero;
+              int type = 0;
+              foreach (int t in new int[] { 2, 4, 3 }) {
+                if (LogonUserW(user, ".", password, t, 0, out token)) { type = t; break; }
+                Note("logon type " + t + ": error " + Marshal.GetLastWin32Error());
+              }
+              if (type == 0) { Note("could not log on as " + user); notes.Dispose(); return 1; }
+              Note("logon type " + type);
+              IntPtr mutex = IntPtr.Zero;
+              IntPtr held = Bad;
+              if (!ImpersonateLoggedOnUser(token)) { Note("could not act as " + user + ": error " + Marshal.GetLastWin32Error()); notes.Dispose(); return 1; }
+              try {
+                StringBuilder name = new StringBuilder(256);
+                uint n = 256;
+                Note("as: " + (GetUserNameW(name, ref n) ? name.ToString() : "?"));
+                byte[] sid = new byte[68];
+                uint size = 68;
+                bool member = false;
+                if (CreateWellKnownSid(26, IntPtr.Zero, sid, ref size) && CheckTokenMembership(IntPtr.Zero, sid, out member)) Note("administrator: " + member);
+                else Note("administrator: unknown (error " + Marshal.GetLastWin32Error() + ")");
+                mutex = CreateMutexW(IntPtr.Zero, true, "Global\\JerisLinkHostSetup");
+                int e = Marshal.GetLastWin32Error();
+                if (mutex != IntPtr.Zero && e != 183) Note("made Global\\JerisLinkHostSetup");
+                else Note("did not make Global\\JerisLinkHostSetup (error " + e + ")");
+                IntPtr f = CreateFileW(lockPath, 0x80000000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
+                e = Marshal.GetLastWin32Error();
+                if (f != Bad) { Note("lock file made"); CloseHandle(f); } else Note("lock file not made (error " + e + ")");
+                // Another file in the lock's folder: the user may not make a file there at all.
+                string other = Path.Combine(Path.GetDirectoryName(lockPath), "JerisLinkHostSetup-ci-squat.lock");
+                f = CreateFileW(other, 0x80000000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
+                e = Marshal.GetLastWin32Error();
+                if (f != Bad) { Note("file made in the lock's folder: " + other); CloseHandle(f); } else Note("no file made in the lock's folder (error " + e + ")");
+              } finally { RevertToSelf(); }
+              File.WriteAllText(Path.Combine(dir, "ready.txt"), "ready");
+              string stop = Path.Combine(dir, "stop.txt");
+              bool tried = false;
+              string heldId = "";
+              int heldCount = 0;
+              DateTime end = DateTime.UtcNow.AddSeconds(1200);
+              while (!File.Exists(stop) && DateTime.UtcNow < end) {
+                // Each lock file there (the one left by a setup that was ended, then the one each
+                // setup takes), held open as soon as the user sees it.
+                if (File.Exists(lockPath) && ImpersonateLoggedOnUser(token)) {
+                  try {
+                    int e;
+                    if (!tried) {
+                      tried = true;
+                      IntPtr r = Open(lockPath, 0x80000000, 7, out e);
+                      if (r != Bad) { Note("lock file opened to read: yes"); CloseHandle(r); } else Note("lock file opened to read: no (error " + e + ")");
+                      IntPtr d = Open(lockPath, 0x10000, 7, out e);
+                      if (d != Bad) { Note("lock file opened to delete: yes"); CloseHandle(d); } else Note("lock file opened to delete: no (error " + e + ")");
+                    }
+                    IntPtr h = Open(lockPath, 0x80, 0, out e);
+                    if (h != Bad) {
+                      string id = Id(h);
+                      if (held == Bad || id != heldId) {
+                        if (held != Bad) CloseHandle(held);
+                        held = h;
+                        heldId = id;
+                        heldCount++;
+                        Note("lock file held open (its attributes, no sharing): " + heldCount + " (" + id + ")");
+                      }
+                      else CloseHandle(h);
+                    }
+                  } finally { RevertToSelf(); }
+                }
+                Thread.Sleep(20);
+              }
+              if (held != Bad) CloseHandle(held);
+              if (mutex != IntPtr.Zero) CloseHandle(mutex);
+              CloseHandle(token);
+              Note("ended");
+              notes.Dispose();
+              return 0;
+            }
+          }
+          '@)
+              $env:JL_SQUAT_USER = $squatUser
+              $env:JL_SQUAT_PW = $squatPw
+              $env:JL_SQUAT_LOCK = $lockFile
+              $env:JL_SQUAT_DIR = $squatDir
+              try {
+                $squat = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList "-NoProfile -NonInteractive -Command `"Add-Type -Path '$squatDir\squat.cs'; exit [JlSquat]::Run()`"" -PassThru -RedirectStandardError (Join-Path $squatDir 'squat-err.txt')
+                $null = $squat.Handle
+              } finally {
+                Remove-Item Env:JL_SQUAT_USER, Env:JL_SQUAT_PW, Env:JL_SQUAT_LOCK, Env:JL_SQUAT_DIR -ErrorAction SilentlyContinue
+              }
+              $deadline = (Get-Date).AddSeconds(120)
+              while (-not (Test-Path -LiteralPath (Join-Path $squatDir 'ready.txt')) -and -not $squat.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+              if (-not (Test-Path -LiteralPath (Join-Path $squatDir 'ready.txt'))) {
+                Read-Squat | ForEach-Object { Write-Host "T21: $squatUser`: $_" }
+                if (Test-Path -LiteralPath (Join-Path $squatDir 'squat-err.txt')) { Get-Content -LiteralPath (Join-Path $squatDir 'squat-err.txt') | ForEach-Object { Write-Host "  $_" } }
+                throw "the process acting as $squatUser did not get ready (ended: $($squat.HasExited))"
+              }
+              if ($lockLeft) {
+                $deadline = (Get-Date).AddSeconds(15)
+                while (-not ((Read-Squat) -like 'lock file held*') -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+              }
+              $notes = Read-Squat
+              $notes | ForEach-Object { Write-Host "T21: $squatUser`: $_" }
+              if ($notes -notcontains 'administrator: False') { throw "$squatUser is not shown to be a user who is not an administrator" }
+              if ($notes -notcontains 'made Global\JerisLinkHostSetup') { throw "$squatUser did not make Global\JerisLinkHostSetup, so this does not show a setup goes on when a user has taken that name" }
+              if ($notes -contains 'lock file made') { Fail "T21: $squatUser, who is not an administrator, made $lockFile" }
+              $made = @($notes | Where-Object { $_ -like "file made in the lock's folder*" })
+              if ($made.Count) { Fail "T21: $squatUser, who is not an administrator, made a file in the lock's folder" }
+
+              # (c) A new install, then (d) an upgrade, while that user holds what it took.
+              foreach ($tag in 'T21c', 'T21d') {
+                $dirsBefore = & $runDirs
+                $code = Invoke-Setup $setup $tag
+                if ($code -ne 0) { Fail "$tag`: exit $code, expected 0 (a user who is not an administrator took Global\JerisLinkHostSetup$(if ($lockLeft) { ' and holds the lock left by a setup that was ended open' }); no other setup runs)" }
+                if (-not (Test-Path -LiteralPath $uninstallKey) -or -not (Test-Path -LiteralPath $helper)) { Fail "$tag`: not installed (Apps entry there: $(Test-Path -LiteralPath $uninstallKey); helper there: $(Test-Path -LiteralPath $helper))" }
+                $bootLog = Join-Path $env:RUNNER_TEMP "jlboot-$tag-boot.log"
+                $lockLines = @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_ -like 'setup lock*' -or $_ -like 'error:*' })
+                $lockLines | ForEach-Object { Write-Host "$tag`: boot log: $_" }
+                if ($tag -eq 'T21c' -and $lockLeft -and -not ($lockLines -like '*left by a setup that did not end*')) { Fail "T21c: the boot log does not say the lock left by the setup that was ended was deleted" }
+                if (Test-Path -LiteralPath $lockFile) { Fail "$tag`: $lockFile is left after the setup ended" }
+                $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+                if ($left.Count) { Fail "$tag`: left in $winTemp`: $($left -join ', ')" }
+              }
+              [IO.File]::WriteAllText((Join-Path $squatDir 'stop.txt'), 'stop')
+              if (-not $squat.WaitForExit(30000)) { Write-Host "::warning::T21: the process acting as $squatUser still runs" }
+              $notes = Read-Squat
+              if ($notes -contains 'lock file opened to read: yes') { Fail "T21: $squatUser, who is not an administrator, opened $lockFile to read" }
+              if ($notes -contains 'lock file opened to delete: yes') { Fail "T21: $squatUser, who is not an administrator, opened $lockFile to delete it" }
+              foreach ($l in ($notes | Where-Object { $_ -like 'lock file opened*' -or $_ -like 'lock file held*' })) { Write-Host "T21: $squatUser`: $l" }
+              Write-Host "T21: lock files held open by $squatUser`: $(@($notes | Where-Object { $_ -like 'lock file held*' }).Count)"
+            } catch { Fail "T21: $($_.Exception.Message)" } finally {
+              if ($first -and -not $first.HasExited) { Stop-Tree $first.Id 'T21-cleanup'; $null = $first.WaitForExit(30000) }
+              if ($firstRun -and (Test-Path -LiteralPath $firstRun)) { Remove-Item -LiteralPath $firstRun -Recurse -Force -ErrorAction Continue }
+              if ($squat -and -not $squat.HasExited) {
+                [IO.File]::WriteAllText((Join-Path $squatDir 'stop.txt'), 'stop')
+                if (-not $squat.WaitForExit(10000)) { Stop-Process -Id $squat.Id -Force -ErrorAction SilentlyContinue }
+              }
+              $null = net.exe user $squatUser /delete 2>&1
+              if ($squatSid) { Get-CimInstance Win32_UserProfile -Filter "SID='$squatSid'" -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction SilentlyContinue }
+              Remove-Item -LiteralPath $squatDir -Recurse -Force -ErrorAction SilentlyContinue
+              $other = Join-Path (Split-Path -Parent $lockFile) 'JerisLinkHostSetup-ci-squat.lock'
+              if (Test-Path -LiteralPath $other) { Remove-Item -LiteralPath $other -Force -ErrorAction Continue }
+              Remove-Install 'T21-cleanup'
+              if (Test-Path -LiteralPath $lockFile) { Write-Host "::warning::T21: $lockFile left; deleted"; Remove-Item -LiteralPath $lockFile -Force -ErrorAction Continue }
+            }
+
+            # T22 (round 12, item 2). Right before the Apps entry is made to run the helper, Setup
+            # checks the helper in the install folder is the one it was built with (its SHA-256, read
+            # through a handle no one else may write through while it is open; on a new install, also
+            # the file Setup wrote, by its file id). When it is not, or cannot be read, Setup stops
+            # through StopSetup and rolls back (exit 4), on a new install and on an upgrade.
+            $entryWhy = 'host-setup: the Apps entry does not uninstall through the helper: (.*)$'
+            $helperLeft = 'host-setup: (left ' + [regex]::Escape($helper) + ': .*)$'
+            # (a) A new install (built with /DCiChangeHelperLate): the helper Setup wrote is changed
+            # once Setup is done writing it and before the Apps entry is written. Setup stops (exit 4);
+            # no Apps entry or service is left; the changed file is left (Setup removes only the file
+            # it wrote, as it was), and the setup log says why.
+            try {
+              Remove-Install 'T22a-clean'
+              if (Test-Path -LiteralPath $lateDir) { Remove-Item -LiteralPath $lateDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $lateDir -BaseName 'JerisLinkHost-change-helper-late-setup' -IsccArgs '/DCiChangeHelperLate=1'
+              $lateSetup = Join-Path $lateDir 'JerisLinkHost-change-helper-late-setup.exe'
+              if (-not (Test-Path -LiteralPath $lateSetup)) { throw "no $lateSetup" }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $lateSetup 'T22a'
+              if ($code -ne 4) { Fail "T22a: exit $code, expected 4 (the helper was changed before the Apps entry was written)" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T22a.log'
+              $ci = Get-LogValue $log '(CI build \(CiChangeHelperLate\): changed .*)$'
+              if ($ci) { Write-Host "T22a: $ci" } else { Fail 'T22a: the helper was not changed (CiChangeHelperLate)' }
+              $why = Get-LogValue $log $entryWhy
+              if ($why -like '*is not the helper this setup was built with*') { Write-Host "T22a: $why" } else { Fail "T22a: the setup log does not say the helper is not the one this setup was built with: $why" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail "T22a: an Apps entry is there ($((Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString')))" }
+              if (Get-Svc) { Fail 'T22a: a JerisLinkHost service is there' }
+              if (Test-Path -LiteralPath $helper) {
+                $l = Get-LogValue $log $helperLeft
+                if ($l) { Write-Host "T22a: $l" } else { Fail "T22a: $helper is there and the setup log does not say why it was left" }
+              }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T22a: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T22a: $($_.Exception.Message)" } finally { Remove-Install 'T22a-cleanup' }
+
+            # (b) An upgrade (built with /DCiSkipHelperCopy) where the helper is not written over, as
+            # when its copy is skipped, and the helper there is not the one this setup was built with
+            # (changed here first). Setup stops (exit 4) and rolls back: the install there was before
+            # is as it was (Apps entry, service running, files, Start menu shortcut), the setup log
+            # says why, no run folder is left.
+            try {
+              if (Test-Path -LiteralPath $skipCopyDir) { Remove-Item -LiteralPath $skipCopyDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $skipCopyDir -BaseName 'JerisLinkHost-skip-helper-copy-setup' -IsccArgs '/DCiSkipHelperCopy=1'
+              $skipCopySetup = Join-Path $skipCopyDir 'JerisLinkHost-skip-helper-copy-setup.exe'
+              if (-not (Test-Path -LiteralPath $skipCopySetup)) { throw "no $skipCopySetup" }
+              Remove-Install 'T22b-clean'
+              Install-Host 'T22b-install'
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              [IO.File]::AppendAllText($helper, 'T22b: not the helper this setup was built with')
+              $before = Get-InstallState
+              if ($before.Entry -eq '(no Apps entry)' -or $before.Service -notlike 'Running,*' -or $before.Shortcut -eq '(no shortcut)') { throw 'the install to upgrade is not complete' }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $skipCopySetup 'T22b'
+              if ($code -ne 4) { Fail "T22b: exit $code, expected 4 (the helper there is not the one this setup was built with)" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T22b.log'
+              $ci = Get-LogValue $log '(CI build \(CiSkipHelperCopy\): .*)$'
+              if ($ci) { Write-Host "T22b: $ci" } else { Fail 'T22b: the helper was written over (CiSkipHelperCopy)' }
+              $why = Get-LogValue $log $entryWhy
+              if ($why -like '*is not the helper this setup was built with*') { Write-Host "T22b: $why" } else { Fail "T22b: the setup log does not say the helper is not the one this setup was built with: $why" }
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              $after = Get-InstallState
+              foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') {
+                if ($after.$n -cne $before.$n) { Fail "T22b: after the upgrade rolled back, the $n is not as it was: $($after.$n)" } else { Write-Host "T22b: $n as it was" }
+              }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T22b: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T22b: $($_.Exception.Message)" } finally { Remove-Install 'T22b-cleanup' }
+
+            # (c) A new install (built with /DCiWriteHelperThrows) where WriteHelper ends with an
+            # exception once it has written the helper, before it says it is done (Inno Setup logs it
+            # and goes on). Setup stops (exit 4); the helper it wrote is removed; no Apps entry,
+            # service or run folder is left.
+            try {
+              Remove-Install 'T22c-clean'
+              if (Test-Path -LiteralPath $throwDir) { Remove-Item -LiteralPath $throwDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $throwDir -BaseName 'JerisLinkHost-write-helper-throws-setup' -IsccArgs '/DCiWriteHelperThrows=1'
+              $throwSetup = Join-Path $throwDir 'JerisLinkHost-write-helper-throws-setup.exe'
+              if (-not (Test-Path -LiteralPath $throwSetup)) { throw "no $throwSetup" }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $throwSetup 'T22c'
+              if ($code -ne 4) { Fail "T22c: exit $code, expected 4 (WriteHelper did not finish)" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T22c.log'
+              $ci = Get-LogValue $log '(CI build \(CiWriteHelperThrows\): .*)$'
+              if ($ci) { Write-Host "T22c: $ci" } else { Fail 'T22c: WriteHelper did not end with an exception (CiWriteHelperThrows)' }
+              $why = Get-LogValue $log $entryWhy
+              if ($why -like '*did not finish writing*') { Write-Host "T22c: $why" } else { Fail "T22c: the setup log does not say Setup did not finish writing the helper: $why" }
+              if (Test-Path -LiteralPath $helper) { Fail "T22c: $helper, which Setup wrote, was left" }
+              else {
+                $removed = Get-LogValue $log ('host-setup: (removed ' + [regex]::Escape($helper) + ')$')
+                if ($removed) { Write-Host "T22c: $removed" } else { Fail "T22c: the setup log does not say Setup removed $helper" }
+              }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail "T22c: an Apps entry is there ($((Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString')))" }
+              if (Get-Svc) { Fail 'T22c: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T22c: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T22c: $($_.Exception.Message)" } finally { Remove-Install 'T22c-cleanup' }
 
             # T8 (round 6, item 1). With a file named unins000.* in the install folder already, Inno
             # Setup names its uninstaller unins001.exe: the Apps entry runs the helper with

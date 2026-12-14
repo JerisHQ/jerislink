@@ -110,7 +110,14 @@ Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-o
 ; a new file (never one that is there already), held open with no one else
 ; let write, rename or delete it until its file id and SHA-256 are read
 ; through that same handle, so what is recorded is the file Setup wrote.
+#ifdef CiSkipHelperCopy
+; CI only (windows-host.yml, T22b): over an install, the helper is not
+; written (its source is never there), as when the copy is skipped: what is
+; in the install folder then is the helper there was before.
+Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: external skipifsourcedoesntexist ignoreversion uninsneveruninstall; Check: HelperWasThereBefore
+#else
 Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; Check: HelperWasThereBefore
+#endif
 #ifdef CiHelperThereFirst
 ; CI only (windows-host.yml, T19b): a file this Setup did not write is put
 ; at the helper's path just before Setup writes the helper there.
@@ -137,6 +144,12 @@ Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: ex
 Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion
 #endif
 #endif
+#endif
+#ifdef CiChangeHelperLate
+; CI only (windows-host.yml, T22a): on a new install, the helper Setup wrote
+; is changed once WriteHelper is done with it, before Setup writes the Apps
+; entry (CiChangeHelperLate).
+Source: "..\USAGE.md"; DestDir: "{tmp}"; DestName: "ci-change-helper-late.txt"; Flags: ignoreversion deleteafterinstall; BeforeInstall: CiChangeHelperLate
 #endif
 
 [Icons]
@@ -392,6 +405,21 @@ begin
 end;
 #endif
 
+#ifdef CiChangeHelperLate
+// CI only (windows-host.yml, T22a): the helper this Setup wrote on a new
+// install, changed after WriteHelper has checked it and let it go, before
+// Setup writes the Apps entry.
+procedure CiChangeHelperLate;
+var
+  Helper: String;
+begin
+  Helper := ExpandConstant('{app}\{#UninstallHelperName}');
+  if not HelperWasThere then
+    if SaveStringToFile(Helper, 'CI: changed after Setup wrote it', True) then
+      Log('host-setup: CI build (CiChangeHelperLate): changed ' + Helper + ' after Setup wrote it, before the Apps entry is written');
+end;
+#endif
+
 #ifdef CiHelperThereFirst
 // CI only (windows-host.yml, T19b): on a new install, a file this Setup did
 // not write put at the helper's path once -Prepare has passed, just before
@@ -421,6 +449,10 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
+#ifdef CiSkipHelperCopy
+  if HelperWasThere then
+    Log('host-setup: CI build (CiSkipHelperCopy): ' + ExpandConstant('{app}\{#UninstallHelperName}') + ' is not written over: the helper there before is left');
+#endif
 #ifdef CiForeignHelper
   // CI only (windows-host.yml, T17): a file at the helper's path that this
   // Setup does not write, put there once Setup has looked (when the install
@@ -699,6 +731,14 @@ begin
     end;
     if Why = '' then
     begin
+#ifdef CiWriteHelperThrows
+      // CI only (windows-host.yml, T22c): WriteHelper stops here with an
+      // exception, once it has written and read back the helper and before it
+      // logs it, as any error it does not handle would; Inno Setup logs it
+      // and goes on.
+      Log('host-setup: CI build (CiWriteHelperThrows): an exception in WriteHelper');
+      RaiseException('CI: an exception in WriteHelper');
+#endif
       if HelperIdOk then
         Log('host-setup: wrote ' + Path + ' (SHA-256 ' + HelperSha + ', ' + FileIdText(HelperId) + ')')
       else
