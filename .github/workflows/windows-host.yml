@@ -3534,7 +3534,7 @@ jobs:
             Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
           }
           exit 0
-      - name: Lock screen input through the service (#107 hand test of 2026-12-14; the session stays locked from the step before; tools/host-service-dev.ps1 installs the service the way the installer runs it, LocalSystem with --service, its agent as SYSTEM in the console session; with a CI-only password and ListenMode loopback, JerisLinkHostViewerProbe runs the viewer's own AUTH and VIDEO_CONFIG; the host logs the caps it got (viewer_caps=0x3d) with capture_time=on frame_shown=on, the gate waits for a frame shown (input=await_frame), FRAME_SHOWN for the first frame sent proves the visit and Shift goes onto the Winlogon desktop; then as a viewer from before H7b (caps 0x0d, no FRAME_SHOWN) frame_shown=off, the gate keeps H7a's rule (input=user_only), the host says that viewer's input stays off on the lock, sign-in and UAC screens, and nothing goes onto Winlogon; #107 review, round 15, item 2: those checks have to fail for a viewer whose key never reached the gate, old-ignored, semantic 0, which the host drops before the gate)
+      - name: Lock screen input through the service (#107 hand test of 2026-12-14; the session stays locked from the step before; tools/host-service-dev.ps1 installs the service the way the installer runs it, LocalSystem with --service, its agent as SYSTEM in the console session; with a CI-only password and ListenMode loopback, JerisLinkHostViewerProbe runs the viewer's own AUTH and VIDEO_CONFIG; the host logs the caps it got (viewer_caps=0x3d) with capture_time=on frame_shown=on, the gate waits for a frame shown (input=await_frame), FRAME_SHOWN for the first frame sent proves the visit and Shift goes onto the Winlogon desktop; then as a viewer from before H7b (caps 0x0d, no FRAME_SHOWN) frame_shown=off, the gate keeps H7a's rule (input=user_only), the host says that viewer's input stays off on the lock, sign-in and UAC screens, and nothing goes onto Winlogon; #107 review, round 15, item 2: from the host's stats line before each probe's keys to the one after, the viewer's key raises gate_sent and not gate_refused, the old viewer's raise gate_refused and not gate_sent, and the old-viewer checks fail for a viewer whose key never reached the gate, old-ignored, semantic 0, which the host drops before the gate)
         shell: pwsh
         timeout-minutes: 8
         run: |
@@ -3562,8 +3562,25 @@ jobs:
             $lines = @(Read-Log $hostLog | Select-Object -Skip $from)
             $vc = First $lines ' video\.config peer=127\.0\.0\.1 '
             Write-Host "host ($mode): $vc"
-            return [pscustomobject]@{ Lines = $lines; Config = "$vc"; Out = $out }
+            $r = [pscustomobject]@{ Lines = $lines; Config = "$vc"; Out = $out }
+            Write-Host "counts ($mode), the host's stats from before its keys to after them: $((Stat-Keys | ForEach-Object { '{0} {1:+0;-0;+0}' -f $_, (Moved $r $_) }) -join ', ')"
+            return $r
           }
+          # A count from the probe's "probe: stats before:" or "probe: stats after:" line (the host's stats line
+          # from before its keys, or after them); none when the line or the count is missing.
+          function Stat($r, $which, $key) {
+            $l = @($r.Out | Where-Object { $_ -like "probe: stats ${which}: *" }) | Select-Object -First 1
+            if ($l -and $l -match " $key=(\d+)") { return [int64]$Matches[1] }
+            return $null
+          }
+          # How far a count moved over the keys; none when either line lacks it.
+          function Moved($r, $key) {
+            $b = Stat $r 'before' $key
+            $a = Stat $r 'after' $key
+            if ($null -eq $b -or $null -eq $a) { return $null }
+            return $a - $b
+          }
+          function Stat-Keys { 'gate_sent', 'gate_refused', 'input_keys', 'input_keys_fail', 'input_ignored' }
           # The checks for a viewer from before H7b, each with whether it passed for the run $r.
           function Old-Checks($r) {
             @(
@@ -3572,6 +3589,11 @@ jobs:
               [pscustomobject]@{ What = 'nothing went onto Winlogon and no visit was proven'; Ok = -not (First $r.Lines 'desktop\.input (sent=|proof=shown)') }
               [pscustomobject]@{ What = 'video.config names the caps the viewer sent and its session (viewer_caps=0x0d gen=N)'; Ok = [bool]($r.Config -match ' viewer_caps=0x0d gen=\d+$') }
               [pscustomobject]@{ What = 'the host says that viewer''s input stays off on the lock, sign-in and UAC screens (desktop.gate viewer_no_frame_shown)'; Ok = [bool](First $r.Lines 'desktop\.gate viewer_no_frame_shown gen=\d+ peer=127\.0\.0\.1 viewer_caps=0x0d: this viewer does not send FRAME_SHOWN') }
+              # #107 review, round 15, item 2: its own keys got to the gate and the gate refused them.
+              [pscustomobject]@{ What = 'its keys got to the gate and were refused there (gate_refused went up from the stats line before its keys to the one after)'; Ok = ((Moved $r 'gate_refused') -gt 0) }
+              [pscustomobject]@{ What = 'none of its keys went through the gate (gate_sent did not move)'; Ok = ((Moved $r 'gate_sent') -eq 0) }
+              [pscustomobject]@{ What = 'the host counts its keys as failed, none as sent (input_keys_fail went up, input_keys did not)'; Ok = ((Moved $r 'input_keys_fail') -gt 0 -and (Moved $r 'input_keys') -eq 0) }
+              [pscustomobject]@{ What = 'its connection was the only one, before and after its keys (control_conns=1 in both stats lines)'; Ok = ((Stat $r 'before' 'control_conns') -eq 1 -and (Stat $r 'after' 'control_conns') -eq 1) }
             )
           }
           if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) { throw 'a JerisLinkHost service is left from an earlier step' }
@@ -3604,6 +3626,10 @@ jobs:
             Check (First $v.Lines 'desktop\.input sent=key desktop=Winlogon ') 'viewer: Shift went onto the Winlogon desktop (sent=key desktop=Winlogon)'
             Check (-not (First $v.Lines 'desktop\.gate viewer_no_frame_shown ')) 'viewer: no viewer_no_frame_shown line for a viewer that sends FRAME_SHOWN'
             Check ($v.Config -match ' viewer_caps=0x3d gen=\d+$') 'viewer: video.config names the caps the viewer sent and its session (viewer_caps=0x3d gen=N)'
+            Check ((Moved $v 'gate_sent') -gt 0) 'viewer: its key went through the gate (gate_sent went up from the stats line before its key to the one after)'
+            Check ((Moved $v 'gate_refused') -eq 0) 'viewer: the gate refused none of its keys (gate_refused did not move)'
+            Check ((Moved $v 'input_keys') -gt 0 -and (Moved $v 'input_keys_fail') -eq 0) 'viewer: the host counts its key as sent, none as failed (input_keys went up, input_keys_fail did not)'
+            Check ((Stat $v 'before' 'control_conns') -eq 1 -and (Stat $v 'after' 'control_conns') -eq 1) 'viewer: its connection was the only one, before and after its key (control_conns=1 in both stats lines)'
             # 2. A viewer from before H7b: H7a's rule, nothing onto the lock screen, and the host says why.
             $o = Run-Probe 'old'
             foreach ($c in Old-Checks $o) { Check $c.Ok "old: $($c.What)" }
