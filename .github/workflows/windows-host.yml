@@ -1740,19 +1740,21 @@ jobs:
 
             # T8b (round 6, item 1). A setup that cannot point the Apps entry at the helper (built with
             # /DCiBreakUninstallEntry, which skips writing it) stops and rolls back: exit 4, no Apps
-            # entry, no service, no install folder.
+            # entry, no service, no install folder, and no run folder of its own left (the uninstalls
+            # above leave theirs, marked for deletion at restart, as T4 checks).
             try {
               Remove-Install 'T8b-clean'
               if (Test-Path -LiteralPath $breakDir) { Remove-Item -LiteralPath $breakDir -Recurse -Force }
               & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $breakDir -BaseName 'JerisLinkHost-break-entry-setup' -IsccArgs '/DCiBreakUninstallEntry=1'
               $breakSetup = Join-Path $breakDir 'JerisLinkHost-break-entry-setup.exe'
               if (-not (Test-Path -LiteralPath $breakSetup)) { throw "no $breakSetup" }
+              $bootBefore = @(Get-BootDirs)
               $code = Invoke-Setup $breakSetup 'T8b'
               if ($code -ne 4) { Fail "T8b: exit $code, expected 4" }
               if (Test-Path -LiteralPath $uninstallKey) { Fail "T8b: an Apps entry is there ($((Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString')))" }
               if (Get-Svc) { Fail 'T8b: a JerisLinkHost service is there' }
               if (Test-Path -LiteralPath $dir) { Fail "T8b: $dir is there: $(@(Get-ChildItem -LiteralPath $dir -Force -Recurse | ForEach-Object { $_.FullName }) -join ', ')" }
-              $left = Get-BootDirs
+              $left = @(Get-BootDirs | Where-Object { $bootBefore -notcontains $_ })
               if ($left.Count) { Fail "T8b: run folder left: $($left -join ', ')" }
             } catch { Fail "T8b: $($_.Exception.Message)" } finally { Remove-Install 'T8b-cleanup' }
 
