@@ -1206,7 +1206,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup))
+      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it))
         shell: pwsh
         timeout-minutes: 35
         run: |
@@ -1226,7 +1226,9 @@ jobs:
           $hookCopy = Join-Path $dir 'JerisLinkHostUninstall-hook.exe'
           $breakDir = Join-Path $env:RUNNER_TEMP 'jl-break-entry'
           $failDir = Join-Path $env:RUNNER_TEMP 'jl-fail-after-helper'
-          $outside = Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
+          $spoilDir = Join-Path $env:RUNNER_TEMP 'jl-spoil-run'
+          $foreignDir = Join-Path $env:RUNNER_TEMP 'jl-foreign-helper'
+          $outside =Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
           $failed = New-Object System.Collections.Generic.List[string]
           $logs = New-Object System.Collections.Generic.List[string]
           function Fail([string]$m) { Write-Host "::error::$m"; $failed.Add($m) }
@@ -1926,37 +1928,64 @@ jobs:
               }
             } catch { Fail "T11: $($_.Exception.Message)" } finally { Remove-Install 'T11-cleanup' }
 
-            # T13 (round 8, item 1). An upgrade that rolls back does not put back an earlier file that
-            # someone other than SYSTEM, Administrators and TrustedInstaller could change before Setup
-            # ran: here host-setup.ps1 (Uninstall runs it as an administrator), with Users given Modify
-            # on it and a line added. -Prepare looks at the files before it changes any owner or ACL,
-            # records nothing to put back, and the rolled-back Setup says the install there was before
-            # was not put back: exit 4, the file in the folder is not the changed one, no Apps entry put
-            # back, no run folder left.
+            # T13 (round 8, item 1; round 9, item 1). An upgrade over an install with a file someone
+            # other than SYSTEM, Administrators and TrustedInstaller could change (here host-setup.ps1,
+            # which Uninstall runs as an administrator, with Users given Modify on it and a line added)
+            # stops at -Prepare before anything is changed: exit 7, the file named in the refusal, and
+            # that file (contents and ACL), the service (running, the same process), every value of
+            # the Apps entry, the other files and the Start menu shortcut as they were; no run folder
+            # left. The helper the Apps entry runs then still refuses that host-setup.ps1 (exit 25,
+            # as T9), so it is not run as an administrator.
+            $script13 = $null
             try {
               if (-not $breakSetup -or -not (Test-Path -LiteralPath $breakSetup)) { throw 'no setup built with /DCiBreakUninstallEntry (T8b)' }
               Remove-Install 'T13-clean'
               Install-Host 'T13-install'
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
               $script13 = Join-Path $dir 'host-setup.ps1'
               $o = icacls.exe $script13 /grant '*S-1-5-32-545:(M)' 2>&1
               if ($LASTEXITCODE -ne 0) { throw "icacls /grant: $o" }
               $marker = '# T13: a line someone who is not an administrator could add'
               [IO.File]::AppendAllText($script13, "`r`n$marker`r`n")
-              Write-Host "T13: $script13 before the upgrade: $(Get-AceText (Get-Acl -LiteralPath $script13))"
+              $aclBefore = Get-AceText (Get-Acl -LiteralPath $script13)
+              Write-Host "T13: $script13 before the upgrade: $aclBefore"
+              $before = Get-InstallState
+              $pidBefore = (Get-Svc).ProcessId
+              if ($before.Entry -eq '(no Apps entry)' -or $before.Service -notlike 'Running,*') { throw 'the install to upgrade is not complete' }
               $dirsBefore = & $runDirs
               $code = Invoke-Setup $breakSetup 'T13'
-              if ($code -ne 4) { Fail "T13: exit $code, expected 4" }
+              if ($code -ne 7) { Fail "T13: exit $code, expected 7 (stopped at -Prepare)" }
               $log = Join-Path $env:RUNNER_TEMP 'jlboot-T13.log'
-              if (-not (Test-Path -LiteralPath $script13)) { Write-Host "T13: no $script13 after the rollback" }
-              elseif ((Get-Content -LiteralPath $script13 -Raw).Contains($marker)) { Fail "T13: the host-setup.ps1 Users could change before Setup was put back ($(Get-AceText (Get-Acl -LiteralPath $script13)))" }
-              else { Write-Host "T13: $script13 is not the changed one ($(Get-AceText (Get-Acl -LiteralPath $script13)))" }
-              $why = Get-LogValue $log 'host-setup: (nothing recorded to put back: .*)$'
-              if (-not $why -or -not $why.Contains($script13)) { Fail "T13: -Prepare did not say $script13 is not recorded to put back ($why)" } else { Write-Host "T13: $why" }
-              if (-not (Get-LogValue $log 'host-setup: (the install there was before Setup was not put back.*)$')) { Fail 'T13: Setup did not say the install there was before was not put back' }
-              if (Test-Path -LiteralPath $uninstallKey) { Fail "T13: an Apps entry is there ($((Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString')))" }
+              $why = Get-LogValue $log 'host-setup: error: (.*)$'
+              if (-not $why -or -not $why.StartsWith("$script13 is not safe to go on with: S-1-5-32-545 may change it")) { Fail "T13: -Prepare did not refuse $script13 ($why)" } else { Write-Host "T13: $why" }
+              $aclAfter = Get-AceText (Get-Acl -LiteralPath $script13)
+              if ($aclAfter -cne $aclBefore) { Fail "T13: the ACL of $script13 is not as it was: $aclAfter" } else { Write-Host "T13: the ACL of $script13 as it was" }
+              if (-not (Get-Content -LiteralPath $script13 -Raw).Contains($marker)) { Fail "T13: $script13 was changed" }
+              $after = Get-InstallState
+              foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') {
+                if ($after.$n -cne $before.$n) { Fail "T13: the $n is not as it was: $($after.$n)" } else { Write-Host "T13: $n as it was" }
+              }
+              $s = Get-Svc
+              if (-not $s -or $s.ProcessId -ne $pidBefore) { Fail "T13: the service was stopped (process $pidBefore before, $(if ($s) { $s.ProcessId } else { 'no service' }) now)" } else { Write-Host 'T13: the service not stopped (the same process)' }
               $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
               if ($left.Count) { Fail "T13: left in $winTemp`: $($left -join ', ')" }
-            } catch { Fail "T13: $($_.Exception.Message)" } finally { Remove-Install 'T13-cleanup' }
+              if (Test-Path -LiteralPath $uninstallKey) {
+                $q = Get-QuietUninstall
+                $unLog = New-LogPath 'jlboot-t13-uninstall.log'
+                $bootLog = New-LogPath 'jlboot-t13-boot.log'
+                $p = Start-Process -FilePath $q.Exe -ArgumentList "$($q.Tail) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$unLog`" /BOOTLOG=`"$bootLog`"" -PassThru
+                $null = $p.Handle
+                if (-not $p.WaitForExit(300000)) { throw "$($q.Exe) still runs after 300 s" }
+                if ($p.ExitCode -ne 25) { Fail "T13: the helper: exit $($p.ExitCode), expected 25" }
+                $hw = Get-LogValue $bootLog '^error: (.*host-setup\.ps1.*)$'
+                if ($hw) { Write-Host "T13: the helper: $hw" } else { Fail "T13: the helper gave no error naming host-setup.ps1 in $bootLog" }
+                if (Test-Path -LiteralPath $unLog) { Fail "T13: the helper ran the uninstaller (it wrote $unLog)" }
+              }
+            } catch { Fail "T13: $($_.Exception.Message)" } finally {
+              if ($script13 -and (Test-Path -LiteralPath $script13)) { $null = icacls.exe $script13 /remove:g '*S-1-5-32-545' 2>&1 }
+              Remove-Install 'T13-cleanup'
+            }
 
             # T14 (round 8, item 2). When what -Prepare recorded cannot all be put back (here the
             # service, set to Disabled while it runs, cannot be started again), the run folder with the
@@ -2059,6 +2088,99 @@ jobs:
               $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
               if ($left.Count) { Fail "T15: over an install, left in $winTemp`: $($left -join ', ')" }
             } catch { Fail "T15: $($_.Exception.Message)" } finally { Remove-Install 'T15-cleanup' }
+
+            # T16 (round 9, item 2). When the run folder's script no longer hashes to what this setup
+            # was built with (built with /DCiSpoilRunDir: changed once -Prepare has run) and Setup then
+            # does not finish (/DCiBreakUninstallEntry, as T8b): the run folder with what -Prepare
+            # recorded is still kept as it was made, but the setup log gives no command that runs that
+            # script; it says not to run it and to run this setup again, which then installs.
+            $spoiled = @()
+            try {
+              Remove-Install 'T16-clean'
+              if (Test-Path -LiteralPath $spoilDir) { Remove-Item -LiteralPath $spoilDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $spoilDir -BaseName 'JerisLinkHost-spoil-run-setup' -IsccArgs '/DCiBreakUninstallEntry=1', '/DCiSpoilRunDir=1'
+              $spoilSetup = Join-Path $spoilDir 'JerisLinkHost-spoil-run-setup.exe'
+              if (-not (Test-Path -LiteralPath $spoilSetup)) { throw "no $spoilSetup" }
+              Install-Host 'T16-install'
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $spoilSetup 'T16'
+              if ($code -ne 4) { Fail "T16: exit $code, expected 4" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T16.log'
+              if (-not (Get-LogValue $log '(CI build \(CiSpoilRunDir\): changed .*)$')) { Fail 'T16: the run folder script was not changed (CiSpoilRunDir)' }
+              $spoiled = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ -and (Split-Path -Leaf $_) -like 'JerisLinkHostRun-*' })
+              if ($spoiled.Count -ne 1) { Fail "T16: the run folder with what -Prepare recorded was not kept ($($spoiled.Count) run folders left: $($spoiled -join ', '))" }
+              else {
+                $run = $spoiled[0]
+                $runAcl = Get-AceText (Get-Acl -LiteralPath $run)
+                if ($runAcl -cne $keptAcl) { Fail "T16: the kept run folder $run is $runAcl; wanted $keptAcl" }
+                if (-not (Test-Path -LiteralPath (Join-Path $run 'old\old-install.xml') -PathType Leaf)) { Fail "T16: no old\old-install.xml in $run" }
+                if (-not (Get-LogValue $log ('host-setup: (kept ' + [regex]::Escape($run) + '\b.*)$'))) { Fail "T16: the setup log does not say $run was kept" }
+                $why = Get-LogValue $log ('host-setup: (' + [regex]::Escape("$run\host-setup.ps1") + ' is not the one this setup was built with.*)$')
+                if ($why) { Write-Host "T16: $why" } else { Fail "T16: the setup log does not say $run\host-setup.ps1 is not the one this setup was built with" }
+                $retry = Get-LogValue $log 'host-setup: (to put it back once the cause is fixed, run as an administrator: .*)$'
+                if ($retry) { Fail "T16: the setup log tells to run the script that failed the check: $retry" }
+                $restore = Get-LogValue $log '(powershell\.exe .* -Restore .*)$'
+                if ($restore) { Fail "T16: the setup log has a command that runs -Restore: $restore" }
+                $dont = Get-LogValue $log ('host-setup: (do not run ' + [regex]::Escape("$run\host-setup.ps1") + '\b.*)$')
+                if ($dont) { Write-Host "T16: $dont" } else { Fail "T16: the setup log does not say not to run $run\host-setup.ps1" }
+              }
+              Install-Host 'T16-again'
+              Write-Host 'T16: this setup, run again, installs'
+            } catch { Fail "T16: $($_.Exception.Message)" } finally {
+              foreach ($k in $spoiled) { if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue } }
+              Remove-Install 'T16-cleanup'
+            }
+
+            # T17 (round 9, item 3). A setup that does not finish removes only the helper it wrote
+            # itself (built with /DCiFailAfterHelper and /DCiForeignHelper). (a) In a folder -Prepare
+            # refuses (Users may change it), with a file at the helper's path that Setup did not write:
+            # exit 7, and that file is left as it is. (b) On a new install, with the helper Setup wrote
+            # changed before Setup stops (exit 5): what is at the helper's path is not what Setup wrote,
+            # so it is left too. Either way the setup log says why, and no Apps entry, service or run
+            # folder is left.
+            try {
+              Remove-Install 'T17-clean'
+              if (Test-Path -LiteralPath $foreignDir) { Remove-Item -LiteralPath $foreignDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $foreignDir -BaseName 'JerisLinkHost-foreign-helper-setup' -IsccArgs '/DCiFailAfterHelper=1', '/DCiForeignHelper=1'
+              $foreignSetup = Join-Path $foreignDir 'JerisLinkHost-foreign-helper-setup.exe'
+              if (-not (Test-Path -LiteralPath $foreignSetup)) { throw "no $foreignSetup" }
+              $helperLeft = 'host-setup: (left ' + [regex]::Escape($helper) + ': .*)$'
+
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+              $o = icacls.exe $dir /grant '*S-1-5-32-545:(OI)(CI)(M)' 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "icacls /grant: $o" }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $foreignSetup 'T17a'
+              if ($code -ne 7) { Fail "T17a: exit $code, expected 7" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T17a.log'
+              $why = Get-LogValue $log ('host-setup: error: (refused to install into ' + [regex]::Escape($dir) + '\b.*)$')
+              if ($why) { Write-Host "T17a: $why" } else { Fail "T17a: -Prepare did not refuse $dir" }
+              if (-not (Get-LogValue $log '(CI build \(CiForeignHelper\): put a file .*)$')) { Fail 'T17a: no file was put at the helper path (CiForeignHelper)' }
+              if (-not (Test-Path -LiteralPath $helper)) { Fail "T17a: $helper, which Setup did not write, was deleted" }
+              elseif ([IO.File]::ReadAllText($helper) -cne 'CI: a file this Setup did not write') { Fail "T17a: $helper was changed" }
+              else { Write-Host "T17a: $helper left as it was" }
+              $why = Get-LogValue $log $helperLeft
+              if ($why) { Write-Host "T17a: $why" } else { Fail "T17a: the setup log does not say $helper was left" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T17a: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T17a: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T17a: left in $winTemp`: $($left -join ', ')" }
+              Remove-Install 'T17a-cleanup'
+
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $foreignSetup 'T17b'
+              if ($code -ne 5) { Fail "T17b: exit $code, expected 5" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T17b.log'
+              if (-not (Get-LogValue $log '(CI build \(CiForeignHelper\): changed .*)$')) { Fail 'T17b: the helper Setup wrote was not changed (CiForeignHelper)' }
+              if (-not (Test-Path -LiteralPath $helper)) { Fail "T17b: $helper, changed after Setup wrote it, was deleted" }
+              else { Write-Host "T17b: $helper left" }
+              $why = Get-LogValue $log $helperLeft
+              if ($why) { Write-Host "T17b: $why" } else { Fail "T17b: the setup log does not say $helper was left" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T17b: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T17b: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T17b: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T17: $($_.Exception.Message)" } finally { Remove-Install 'T17-cleanup' }
 
             # T8 (round 6, item 1). With a file named unins000.* in the install folder already, Inno
             # Setup names its uninstaller unins001.exe: the Apps entry runs the helper with

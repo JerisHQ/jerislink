@@ -107,7 +107,13 @@ Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperN
 ; /SUPPRESSMSGBOXES the error's Abort, which is also how Cancel ends Setup
 ; (6.7.1: Setup.Install.HelperFunc.pas, ProcessEvents and
 ; AbortRetryIgnoreTaskDialogMsgBox): exit code 5, rolled back.
+#ifdef CiForeignHelper
+; CI only (T17): with /DCiForeignHelper too, the helper Setup wrote is
+; changed just before (CiChangeHelper).
+Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion; BeforeInstall: CiChangeHelper
+#else
 Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion
+#endif
 #endif
 
 [Icons]
@@ -307,9 +313,30 @@ end;
 // run folder, once its files are checked. Round 7, item 1: what is there
 // is recorded first (BackupArgs), for DeinitializeSetup to put back when
 // Setup does not finish.
+#ifdef CiForeignHelper
+// CI only (windows-host.yml, T17): the helper this Setup wrote, changed
+// before the file after it fails (CiFailAfterHelper), so what is at its
+// path is no longer what Setup wrote there.
+procedure CiChangeHelper;
+begin
+  if SaveStringToFile(ExpandConstant('{app}\{#UninstallHelperName}'), 'CI: changed after Setup wrote it', True) then
+    Log('host-setup: CI build (CiForeignHelper): changed ' + ExpandConstant('{app}\{#UninstallHelperName}') + ' after Setup wrote it');
+end;
+#endif
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
+#ifdef CiForeignHelper
+  // CI only (windows-host.yml, T17): a file at the helper's path that this
+  // Setup does not write, put there once Setup has looked (when the install
+  // folder is there and the helper is not), as someone who may write in a
+  // folder -Prepare then refuses could.
+  if not HelperWasThere then
+    if DirExists(ExpandConstant('{app}')) then
+      if SaveStringToFile(ExpandConstant('{app}\{#UninstallHelperName}'), 'CI: a file this Setup did not write', False) then
+        Log('host-setup: CI build (CiForeignHelper): put a file this Setup did not write at ' + ExpandConstant('{app}\{#UninstallHelperName}'));
+#endif
   ExtractTemporaryFile('{#MyAppExeName}');
   ExtractTemporaryFile('host-setup.ps1');
   if RunDir = '' then
@@ -432,6 +459,14 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Args, Why: String;
 begin
+#ifdef CiSpoilRunDir
+  // CI only (windows-host.yml, T16): once -Prepare has run, the script in
+  // the run folder is changed, so it no longer hashes to what this setup was
+  // built with when Setup then does not finish.
+  if (CurStep = ssInstall) and (RunDir <> '') then
+    if SaveStringToFile(RunDir + '\host-setup.ps1', #13#10 + '# CI: changed after -Prepare' + #13#10, True) then
+      Log('host-setup: CI build (CiSpoilRunDir): changed ' + RunDir + '\host-setup.ps1 after -Prepare');
+#endif
   if CurStep <> ssPostInstall then
     Exit;
   // Round 7, item 1: Setup finished (ssPostInstall comes only then), so
