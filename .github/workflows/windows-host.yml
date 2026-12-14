@@ -3253,18 +3253,31 @@ jobs:
             return $null
           }
           function Box-Text($b) { [JlWin]::Kids($b) | Where-Object { [JlWin]::GetDlgCtrlID($_) -eq 0xFFFF } | ForEach-Object { [JlWin]::Text($_) } | Select-Object -First 1 }
+          # A box up now (no waiting), or none.
+          function Box-Now($s) { [JlWin]::Top([uint32]$s.Proc.Id) | Where-Object { [JlWin]::Cls($_) -eq '#32770' -and [JlWin]::Text($_) -eq $title } | Select-Object -First 1 }
+          # Closes a message box as its own button does: BN_CLICKED with that button's id (an MB_OK box need not
+          # give its one button IDOK), so nothing assumes the id.
+          function Close-Box($b) {
+            $btn = @([JlWin]::Kids($b) | Where-Object { [JlWin]::Cls($_) -eq 'Button' })
+            Write-Host "message box buttons: $(($btn | ForEach-Object { '{0}={1}' -f [JlWin]::Text($_), [JlWin]::GetDlgCtrlID($_) }) -join ', ')"
+            if ($btn.Count -eq 1) { $null = [JlWin]::Click($b, $btn[0]) }
+          }
           # Clicks 確定 and wants a message box that starts with $start; closes it; the window stays.
           function Ok-Refused($s, $start, $what) {
             $ok = Button $s '確定'
             if (-not $ok) { Check $false "$what (no 確定 button)"; return }
+            $stale = Box-Now $s
+            if ($stale) { Check $false "$what (a message box from before is still up: [$(Box-Text $stale)])"; return }
             $null = [JlWin]::Click($s.Win, $ok)
             $b = Box $s
             $text = if ($b) { Box-Text $b } else { $null }
             Write-Host "message box: [$text]"
             Check ($b -and $text -and $text.StartsWith($start)) "$what`: a message box that starts with $start"
-            if ($b) { $null = [JlWin]::PostMessageW($b, 0x0111, [IntPtr]1, [IntPtr]::Zero) }  # IDOK
-            Start-Sleep -Seconds 1
-            Check ((-not $s.Proc.HasExited) -and [JlWin]::IsWindow($s.Win) -and -not (Box $s)) "$what`: the box closed and the window stayed open"
+            if ($b) { Close-Box $b }
+            $deadline = (Get-Date).AddSeconds(5)
+            while ((Box-Now $s) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+            Start-Sleep -Milliseconds 500
+            Check ((-not $s.Proc.HasExited) -and [JlWin]::IsWindow($s.Win) -and -not (Box-Now $s)) "$what`: the box closed and the window stayed open"
           }
           function Click-Ends($s, $text, $what) {
             $btn = Button $s $text
