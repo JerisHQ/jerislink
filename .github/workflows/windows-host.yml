@@ -1206,7 +1206,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused)
+      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction)
         shell: pwsh
         timeout-minutes: 35
         run: |
@@ -1225,6 +1225,7 @@ jobs:
           $hookBuild = Join-Path $env:RUNNER_TEMP 'jl-boot-hook'
           $hookCopy = Join-Path $dir 'JerisLinkHostUninstall-hook.exe'
           $breakDir = Join-Path $env:RUNNER_TEMP 'jl-break-entry'
+          $outside = Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
           $failed = New-Object System.Collections.Generic.List[string]
           $logs = New-Object System.Collections.Generic.List[string]
           function Fail([string]$m) { Write-Host "::error::$m"; $failed.Add($m) }
@@ -1438,6 +1439,49 @@ jobs:
               }
             } catch { Fail "T6: $($_.Exception.Message)" }
 
+            # T6b (round 7, item 3). build-setup.ps1 deletes nothing through a link: with build,
+            # build\setup or the work folder build\setup\<BaseName> a junction to a folder outside the
+            # sandbox, it stops ('is a link') before it deletes or makes anything, and every file in
+            # that folder is still there.
+            try {
+              $bn = 'JerisLinkHost-t6b'
+              foreach ($case in 'build\setup', 'build', 'work') {
+                foreach ($d in $sandbox, $outside) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+                New-Item -ItemType Directory -Force -Path (Join-Path $sandbox 'installer'), $outside | Out-Null
+                Copy-Item -LiteralPath (Join-Path $PWD.Path 'installer\build-setup.ps1') -Destination (Join-Path $sandbox 'installer')
+                if ($case -eq 'build') {
+                  $link = Join-Path $sandbox 'build'
+                  $keep = @('sentinel.txt', 'Release\JerisLinkHost.exe', "setup\$bn\keep.txt")
+                } else {
+                  New-Item -ItemType Directory -Force -Path (Join-Path $sandbox 'build\Release') | Out-Null
+                  [IO.File]::WriteAllText((Join-Path $sandbox 'build\Release\JerisLinkHost.exe'), 'stand-in')
+                  if ($case -eq 'build\setup') {
+                    $link = Join-Path $sandbox 'build\setup'
+                    $keep = @('sentinel.txt', "$bn\keep.txt")
+                  } else {
+                    New-Item -ItemType Directory -Force -Path (Join-Path $sandbox 'build\setup') | Out-Null
+                    $link = Join-Path $sandbox "build\setup\$bn"
+                    $keep = @('sentinel.txt', 'helper\keep.txt')
+                  }
+                }
+                $keep = @($keep | ForEach-Object { Join-Path $outside $_ })
+                foreach ($k in $keep) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $k) | Out-Null; [IO.File]::WriteAllText($k, 'keep') }
+                New-Item -ItemType Junction -Path $link -Target $outside | Out-Null
+                try {
+                  $msg = $null
+                  try { & (Join-Path $sandbox 'installer\build-setup.ps1') -Version 9.8.7 -OutDir (Join-Path $sandbox 'out') -BaseName $bn } catch { $msg = $_.Exception.Message }
+                  Write-Host "T6b: $case a junction to $outside`: $(if ($msg) { "stopped: $msg" } else { 'not stopped' })"
+                  if (-not $msg -or $msg -notmatch 'is a link') { Fail "T6b: build-setup.ps1 did not refuse $case as a junction ($msg)" }
+                  foreach ($k in $keep) { if (-not (Test-Path -LiteralPath $k)) { Fail "T6b: build-setup.ps1 with $case a junction deleted $k" } }
+                  $made = @(Get-ChildItem -LiteralPath $outside -Force -Recurse | Where-Object { -not $_.PSIsContainer -and $keep -notcontains $_.FullName } | ForEach-Object { $_.FullName })
+                  if ($made.Count) { Fail "T6b: build-setup.ps1 with $case a junction wrote $($made -join ', ')" }
+                } finally {
+                  $i = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+                  if ($i -and $i.LinkType) { [IO.Directory]::Delete($link, $false) }
+                }
+              }
+            } catch { Fail "T6b: $($_.Exception.Message)" }
+
             # T2. A bootstrapper built to expect another SHA-256 (all zeros) refuses the setup it
             # carries: exit 23, nothing run, nothing installed, no run folder left.
             try {
@@ -1526,6 +1570,55 @@ jobs:
               $left = Get-BootDirs
               if ($left.Count) { Fail "T7: run folder left: $($left -join ', ')" }
             } catch { Fail "T7: $($_.Exception.Message)" }
+
+            # T12 (round 7, item 2). A run folder that cannot be opened again to be deleted once the
+            # hold on it is closed (another handle has it open without sharing delete) cannot be checked
+            # to be the same folder (volume and file id), so it is left as it is: logged, not marked for
+            # deletion at the next restart by its path, not removed. The CI-only hook exe (T7) hands
+            # the run folder over; it is opened here then, before the exe holds it.
+            try {
+              if (-not $hookSetup -or -not (Test-Path -LiteralPath $hookSetup)) { throw 'no CI-only hook build (T7)' }
+              if (-not ('JlTest.Dir' -as [type])) {
+                Add-Type -Namespace JlTest -Name Dir -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);'
+              }
+              foreach ($f in $handoff, "$handoff.go", "$handoff.tmp") { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+              $bootLog = New-LogPath 'jlboot-t12-boot.log'
+              $env:JL_BOOT_TEST_HANDOFF = $handoff
+              try { $p = Start-Process -FilePath $hookSetup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /BOOTLOG=`"$bootLog`"" -PassThru } finally { Remove-Item -LiteralPath Env:JL_BOOT_TEST_HANDOFF }
+              $null = $p.Handle
+              $run = $null
+              $h = $null
+              try {
+                try {
+                  $deadline = (Get-Date).AddSeconds(60)
+                  while (-not (Test-Path -LiteralPath $handoff) -and -not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+                  if (-not (Test-Path -LiteralPath $handoff)) { throw "no run folder handed over (exited: $($p.HasExited))" }
+                  $run = [IO.File]::ReadAllText($handoff, [Text.Encoding]::Unicode)
+                  if (-not (Test-Under $run $bootPrefix)) { throw "run folder '$run' is not in $winTemp" }
+                  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, shared for reading and writing but not
+                  # deleting, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+                  $h = [JlTest.Dir]::CreateFileW($run, 0x81, 3, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
+                  if ($h.IsInvalid) { throw "$run could not be opened (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+                  Write-Host "T12: $run held open without delete sharing"
+                } finally { [IO.File]::WriteAllText("$handoff.go", 'go') }
+                if (-not $p.WaitForExit(120000)) { throw 'still runs after 120 s' }
+                Write-Host "T12: exit $($p.ExitCode)"
+                if ($p.ExitCode -ne 24) { Fail "T12: exit $($p.ExitCode), expected 24 (what it carries is not a setup)" }
+                if (-not (Get-LogValue $bootLog '^(test hook: go)$')) { Fail "T12: no 'test hook: go' in $bootLog" }
+                $line = Get-LogValue $bootLog '^(run folder .+ could not be opened to be deleted.*)$'
+                Write-Host "T12: boot log: $line"
+                if (-not $line) { Fail "T12: no 'could not be opened to be deleted' in $bootLog" }
+                elseif ($line -notmatch 'left as it is') { Fail "T12: a run folder that could not be opened again was not left as it is: $line" }
+                $marked = Get-LogValue $bootLog '^(marked for deletion at restart: .+)$'
+                if ($marked) { Fail "T12: $marked" }
+                if ((Get-RestartDeletes).Contains($run)) { Fail "T12: $run is marked for deletion at the next restart by its path" }
+                if (Get-LogValue $bootLog '^(removed run folder .+)$') { Fail 'T12: the run folder was removed while another handle had it open' }
+                if (-not (Test-Path -LiteralPath $run)) { Fail "T12: $run is gone" }
+              } finally {
+                if ($h) { $h.Dispose() }
+                if ($run -and (Test-Path -LiteralPath $run)) { Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction Continue }
+              }
+            } catch { Fail "T12: $($_.Exception.Message)" }
 
             # T5. Both exes: only KERNEL32 and ADVAPI32 imported, DLLs of their imports from System32
             # (/DEPENDENTLOADFLAG 0x800), an administrator manifest; DLLs put next to them (names a
@@ -1758,6 +1851,67 @@ jobs:
               if ($left.Count) { Fail "T8b: run folder left: $($left -join ', ')" }
             } catch { Fail "T8b: $($_.Exception.Message)" } finally { Remove-Install 'T8b-cleanup' }
 
+            # T11 (round 7, item 1). An upgrade that stops and rolls back (the setup built with
+            # /DCiBreakUninstallEntry, T8b, run over an install) leaves the install there was before as
+            # it was: every value of the Apps entry, the service running again with the same start
+            # type and command, the same files (USAGE.md changed first, to tell the old files from
+            # Setup's), the Start menu shortcut; no run folder left; and uninstalling through the entry
+            # works.
+            try {
+              if (-not $breakSetup -or -not (Test-Path -LiteralPath $breakSetup)) { throw 'no setup built with /DCiBreakUninstallEntry (T8b)' }
+              Remove-Install 'T11-clean'
+              Install-Host 'T11-install'
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              [IO.File]::AppendAllText((Join-Path $dir 'USAGE.md'), "`nT11: the file there was before the upgrade`n")
+              $lnk = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'JerisLink Host Settings.lnk'
+              $t11Files = @('JerisLinkHost.exe', 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt', 'JerisLinkHostUninstall.exe', 'unins000.exe', 'unins000.dat')
+              function Get-T11State {
+                $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1')
+                $entry = '(no Apps entry)'
+                if ($k) {
+                  try {
+                    $names = @($k.GetValueNames())
+                    [Array]::Sort($names, [StringComparer]::OrdinalIgnoreCase)
+                    $entry = @(foreach ($n in $names) { "$n [$($k.GetValueKind($n))] = $(@($k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')) -join '|')" }) -join '; '
+                  } finally { $k.Close() }
+                }
+                $s = Get-Svc
+                $svc = if ($s) { "$($s.State), $($s.StartMode), $($s.PathName)" } else { '(no service)' }
+                $files = @(foreach ($f in $t11Files) { $p = Join-Path $dir $f; if (Test-Path -LiteralPath $p) { "$f $((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)" } else { "$f (missing)" } }) -join '; '
+                $sc = if (Test-Path -LiteralPath $lnk) { (Get-FileHash -LiteralPath $lnk -Algorithm SHA256).Hash } else { '(no shortcut)' }
+                return [pscustomobject]@{ Entry = $entry; Service = $svc; Files = $files; Shortcut = $sc }
+              }
+              $before = Get-T11State
+              foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') { Write-Host "T11: before: $n`: $($before.$n)" }
+              if ($before.Entry -eq '(no Apps entry)' -or $before.Service -notlike 'Running,*' -or $before.Shortcut -eq '(no shortcut)') { throw 'the install to upgrade is not complete' }
+              $runDirs = { @(Get-ChildItem -LiteralPath $winTemp -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'JerisLinkHostBoot-*' -or $_.Name -like 'JerisLinkHostRun-*' } | ForEach-Object { $_.FullName }) }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $breakSetup 'T11'
+              if ($code -ne 4) { Fail "T11: exit $code, expected 4" }
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              $after = Get-T11State
+              foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') {
+                if ($after.$n -cne $before.$n) { Fail "T11: after the upgrade rolled back, the $n is not as it was: $($after.$n)" } else { Write-Host "T11: $n as it was" }
+              }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T11: left in $winTemp`: $($left -join ', ')" }
+              if (Test-Path -LiteralPath $uninstallKey) {
+                $q = Get-QuietUninstall
+                $p = Start-Process -FilePath $q.Exe -ArgumentList "$($q.Tail) /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$(New-LogPath 'jlboot-t11-uninstall.log')`"" -PassThru
+                $null = $p.Handle
+                if (-not $p.WaitForExit(300000)) { throw "$($q.Exe) still runs after 300 s" }
+                Write-Host "T11: uninstall through the entry put back: exit $($p.ExitCode)"
+                if ($p.ExitCode -ne 0) { Fail "T11: uninstall through the entry put back: exit $($p.ExitCode), expected 0" }
+                $deadline = (Get-Date).AddSeconds(120)
+                while (((Test-Path -LiteralPath $uninstallKey) -or (Get-UninsTmp).Count) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+                if (Test-Path -LiteralPath $uninstallKey) { Fail 'T11: the Apps entry is still there after uninstalling' }
+                if (Get-Svc) { Fail 'T11: the service is still there after uninstalling' }
+                if (Test-Path -LiteralPath $lnk) { Fail 'T11: the Start menu shortcut is still there after uninstalling' }
+              }
+            } catch { Fail "T11: $($_.Exception.Message)" } finally { Remove-Install 'T11-cleanup' }
+
             # T8 (round 6, item 1). With a file named unins000.* in the install folder already, Inno
             # Setup names its uninstaller unins001.exe: the Apps entry runs the helper with
             # /UNINSTALLER=unins001.exe, and uninstalling through it removes what Setup put there.
@@ -1810,7 +1964,7 @@ jobs:
                 if ((Get-Item -LiteralPath $d -Force).LinkType) { [IO.Directory]::Delete($d, $false) } else { Remove-Item -LiteralPath $d -Recurse -Force }
               } catch { Write-Host "::warning::cleanup: $d`: $($_.Exception.Message)" }
             }
-            foreach ($d in $open, $planted, $sentinel, $sandbox, $breakDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Continue } }
+            foreach ($d in $open, $planted, $sentinel, $sandbox, $outside, $breakDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Continue } }
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
           }
           if ($failed.Count) { throw "$($failed.Count) bootstrapper checks failed" }
