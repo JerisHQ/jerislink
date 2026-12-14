@@ -2666,6 +2666,338 @@ jobs:
               if (Test-Path -LiteralPath $lockFile) { Write-Host "::warning::T21: $lockFile left; deleted"; Remove-Item -LiteralPath $lockFile -Force -ErrorAction Continue }
             }
 
+            # T21e (round 13, item 1). The lock is held for as long as any process of a setup runs, not
+            # only its bootstrapper. The setup that is published is started with its wizard showing (so
+            # it waits there); then only its bootstrapper is ended, as a crash would end it. While its
+            # Inno Setup loader and wizard still run (and could still change the install), a second
+            # setup stops: exit 27, the boot log says why, nothing installed, no run folder made. Once
+            # the rest of the first setup is ended, a third setup installs (exit 0) and deletes the lock
+            # that was left (the boot log says so); no lock file is left once it has ended.
+            $e1 = $null
+            $e1Run = $null
+            $e1Loader = $null
+            try {
+              Remove-Install 'T21e-clean'
+              if (Test-Path -LiteralPath $lockFile) { Fail "T21e: $lockFile is there before any setup runs"; Remove-Item -LiteralPath $lockFile -Force }
+              $e1Log = New-LogPath 'jlboot-T21e-first.log'
+              $e1Boot = New-LogPath 'jlboot-T21e-first-boot.log'
+              $e1 = Start-Process -FilePath $setup -ArgumentList "/LOG=`"$e1Log`" /BOOTLOG=`"$e1Boot`"" -PassThru
+              $null = $e1.Handle
+              $e1Wiz = $null
+              $deadline = (Get-Date).AddSeconds(120)
+              while (-not $e1Wiz -and (Get-Date) -lt $deadline) {
+                if ($e1.HasExited) { throw "the first setup ended (exit $($e1.ExitCode)) before its wizard showed" }
+                if (-not $e1Run) { $e1Run = Get-LogValue $e1Boot '^run folder: (\S+)' }
+                if ($e1Run) { $e1Wiz = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.tmp' -and $_.ExecutablePath -and (Test-Under $_.ExecutablePath ($e1Run + '\')) }) | Select-Object -First 1 }
+                if (-not $e1Wiz) { Start-Sleep -Milliseconds 500 }
+              }
+              if (-not $e1Wiz) { throw 'the first setup did not get to its wizard in 120 s' }
+              $e1Loader = @(Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$e1Wiz.ParentProcessId)" -ErrorAction SilentlyContinue) | Select-Object -First 1
+              if (-not $e1Loader -or [int]$e1Loader.ParentProcessId -ne $e1.Id) { throw "the wizard's parent ($($e1Wiz.ParentProcessId)) is not a process the first bootstrapper ($($e1.Id)) started" }
+              Write-Host "T21e: the first setup: bootstrapper $($e1.Id), loader $($e1Loader.Name) ($($e1Loader.ProcessId)), wizard $($e1Wiz.Name) ($($e1Wiz.ProcessId))"
+              # A moment for the bootstrapper to hand the lock on to the wizard (its boot log says when).
+              $deadline = (Get-Date).AddSeconds(15)
+              while ((Get-Date) -lt $deadline -and -not (@(Get-Content -LiteralPath $e1Boot -ErrorAction SilentlyContinue) -like "setup lock: held by process $($e1Wiz.ProcessId) *")) { Start-Sleep -Milliseconds 250 }
+              foreach ($line in @(Get-Content -LiteralPath $e1Boot)) { if ($line -like 'setup lock*') { Write-Host "T21e: the first setup: $line" } }
+              Write-Host "T21e: ending only the first bootstrapper ($($e1.Id))"
+              Stop-Process -Id $e1.Id -Force
+              if (-not $e1.WaitForExit(30000)) { throw 'the first bootstrapper still runs 30 s after it was ended' }
+              foreach ($q in $e1Loader, $e1Wiz) { if (-not (Get-Process -Id $q.ProcessId -ErrorAction SilentlyContinue)) { throw "$($q.Name) ($($q.ProcessId)) of the first setup ended with its bootstrapper, so this does not show what it should" } }
+              Write-Host "T21e: the first bootstrapper ended; its loader and wizard still run; the lock there: $(Test-Path -LiteralPath $lockFile)"
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $setup 'T21e'
+              $wizRuns = [bool](Get-Process -Id $e1Wiz.ProcessId -ErrorAction SilentlyContinue)
+              Write-Host "T21e: the first wizard still runs: $wizRuns"
+              if (-not $wizRuns) { throw 'the first wizard ended before the second setup did, so this does not show what it should' }
+              if ($code -ne 27) { Fail "T21e: exit $code, expected 27 (the first setup's loader and wizard still run, and could still change the install, though its bootstrapper was ended)" }
+              $bootLog = Join-Path $env:RUNNER_TEMP 'jlboot-T21e-boot.log'
+              @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_ -like 'setup lock*' }) | ForEach-Object { Write-Host "T21e: boot log: $_" }
+              $why = Get-LogValue $bootLog '^error: (.*)$'
+              if ($why -like '*nother JerisLink Host Setup*') { Write-Host "T21e: $why" } else { Fail "T21e: the boot log does not say another setup runs: $why" }
+              $run = Get-LogValue $bootLog '^run folder: (\S+)'
+              if ($run) { Fail "T21e: a run folder was made: $run" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T21e: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T21e: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) {
+                Fail "T21e: left in $winTemp`: $($left -join ', ')"
+                foreach ($k in $left) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue }
+              }
+              Stop-Tree ([int]$e1Loader.ProcessId) 'T21e'
+              foreach ($q in $e1Loader, $e1Wiz) { $null = Wait-Process -Id $q.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
+              foreach ($q in $e1Loader, $e1Wiz) { if (Get-Process -Id $q.ProcessId -ErrorAction SilentlyContinue) { throw "$($q.Name) ($($q.ProcessId)) still runs 30 s after it was ended" } }
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Test-Path -LiteralPath $e1Run) -and (Get-Date) -lt $deadline) { Remove-Item -LiteralPath $e1Run -Recurse -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $e1Run) { Start-Sleep -Milliseconds 500 } }
+              $lockLeft = Test-Path -LiteralPath $lockFile
+              Write-Host "T21e: the rest of the first setup ended; the lock it took left: $lockLeft"
+              Remove-Install 'T21e-between'
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $setup 'T21e-after'
+              if ($code -ne 0) { Fail "T21e-after: exit $code, expected 0 (no other setup runs now)" }
+              $lockLines = @(Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'jlboot-T21e-after-boot.log') -ErrorAction SilentlyContinue | Where-Object { $_ -like 'setup lock*' -or $_ -like 'error:*' })
+              $lockLines | ForEach-Object { Write-Host "T21e-after: boot log: $_" }
+              if ($lockLeft -and -not ($lockLines -like '*left by a setup that did not end*')) { Fail 'T21e-after: the boot log does not say the lock left by the setup that was ended was deleted' }
+              if (Test-Path -LiteralPath $lockFile) { Fail "T21e-after: $lockFile is left after the setup ended" }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T21e-after: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T21e: $($_.Exception.Message)" } finally {
+              if ($e1 -and -not $e1.HasExited) { Stop-Process -Id $e1.Id -Force -ErrorAction SilentlyContinue }
+              if ($e1Loader) { Stop-Tree ([int]$e1Loader.ProcessId) 'T21e-cleanup' }
+              if ($e1Run) {
+                foreach ($q in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and (Test-Under $_.ExecutablePath ($e1Run + '\')) })) { Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue }
+                Start-Sleep -Seconds 2
+                if (Test-Path -LiteralPath $e1Run) { Remove-Item -LiteralPath $e1Run -Recurse -Force -ErrorAction Continue }
+              }
+              Remove-Install 'T21e-cleanup'
+              if (Test-Path -LiteralPath $lockFile) { Write-Host "::warning::T21e: $lockFile left; deleted"; Remove-Item -LiteralPath $lockFile -Force -ErrorAction Continue }
+            }
+
+            # T21f, T21g (round 13, item 2). (f) The lock's folder (Program Files, from HKLM) is used only
+            # once it is shown to be one only SYSTEM, Administrators and TrustedInstaller may change.
+            # ProgramFilesDir is set, for this one setup, to a folder Users may write in, where a user
+            # who is not an administrator (a local account made here; its own logon token) has made a
+            # file named as the lock and holds it open with no sharing: the setup stops with exit 28
+            # (not 27: the folder is what is wrong), the boot log names the folder, the user's file is
+            # left, nothing is installed and no run folder made. (g) What is at the lock's path in
+            # Program Files is deleted as a lock left by a setup that did not end only when it is one: a
+            # plain file with one name, owner Administrators, only SYSTEM and Administrators full
+            # control (as a setup makes it). Made there by an administrator: (g1) a file Users may
+            # change, (g2) a folder, (g3) a second name (hard link) of a file with the lock's owner and
+            # permissions, (g4) a file with the lock's permissions that the user owns (made by the
+            # user, moved there): exit 28, the boot log says it is not a lock a setup made, it is left
+            # as it was, nothing is installed.
+            $holdUser = 'jlhold'
+            $holdDir = 'C:\jl-hold'
+            $holdRun = Join-Path $env:RUNNER_TEMP 'jl-hold-run'
+            $pfOpen = 'C:\jl-pf-open'
+            $g3Dir = 'C:\jl-g3'
+            $holdSid = $null
+            $hold = $null
+            $pfReg = $null
+            $pfWas = $null
+            $pfKind = $null
+            function Set-ExactSd([string]$p, [string]$sddl) {
+              $a = New-Object Security.AccessControl.FileSecurity
+              $a.SetSecurityDescriptorSddlForm($sddl)
+              Set-Acl -LiteralPath $p -AclObject $a
+            }
+            function Get-ItemText([string]$p) {
+              $i = Get-Item -LiteralPath $p -Force
+              $kind = if ($i.PSIsContainer) { 'folder' } else { "file, $($i.Length) bytes, names $(@(fsutil.exe hardlink list $p).Count)" }
+              return "$kind, $(Get-AceText (Get-Acl -LiteralPath $p))"
+            }
+            function Read-Hold { $n = Join-Path $holdRun 'hold.txt'; if (Test-Path -LiteralPath $n) { @(Get-Content -LiteralPath $n) } else { @() } }
+            $lockDir = Split-Path -Parent $lockFile
+            foreach ($d in "$env:SystemDrive\", $lockDir) { Write-Host "T21f: $d`: $(Get-AceText (Get-Acl -LiteralPath $d))" }
+            try {
+              Remove-Install 'T21f-clean'
+              foreach ($d in $holdDir, $holdRun, $pfOpen, $g3Dir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }; New-Item -ItemType Directory -Path $d | Out-Null }
+              foreach ($d in $holdDir, $pfOpen) {
+                $a = Get-Acl -LiteralPath $d
+                $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545'), 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+                Set-Acl -LiteralPath $d -AclObject $a
+              }
+              Write-Host "T21f: $pfOpen`: $(Get-AceText (Get-Acl -LiteralPath $pfOpen))"
+              $holdPw = 'Jl1!' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+              $o = net.exe user $holdUser $holdPw /add 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "net user /add: $o" }
+              $holdSid = (New-Object Security.Principal.NTAccount($holdUser)).Translate([Security.Principal.SecurityIdentifier]).Value
+              Write-Host "T21f: made $holdUser ($holdSid): $((net.exe user $holdUser | Select-String 'Group Memberships') -join '; ')"
+              $pfLock = Join-Path $pfOpen 'JerisLinkHostSetup.lock'
+              $owned = Join-Path $holdDir 'own.lock'
+              [IO.File]::WriteAllText((Join-Path $holdRun 'hold.cs'), @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+          public static class JlHold {
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool LogonUserW(string user, string domain, string password, int type, int provider, out IntPtr token);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool ImpersonateLoggedOnUser(IntPtr token);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool RevertToSelf();
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, IntPtr size);
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool SetFileSecurityW(string path, uint info, IntPtr sd);
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            static extern bool CloseHandle(IntPtr h);
+            [DllImport("kernel32.dll")]
+            static extern IntPtr LocalFree(IntPtr p);
+            static readonly IntPtr Bad = new IntPtr(-1);
+            static StreamWriter notes;
+            static void Note(string m) { notes.WriteLine(m); notes.Flush(); }
+            public static int Run() {
+              string user = Environment.GetEnvironmentVariable("JL_HOLD_USER");
+              string password = Environment.GetEnvironmentVariable("JL_HOLD_PW");
+              string lockPath = Environment.GetEnvironmentVariable("JL_HOLD_LOCK");
+              string owned = Environment.GetEnvironmentVariable("JL_HOLD_OWNED");
+              string dir = Environment.GetEnvironmentVariable("JL_HOLD_DIR");
+              notes = new StreamWriter(new FileStream(Path.Combine(dir, "hold.txt"), FileMode.Create, FileAccess.Write, FileShare.Read));
+              IntPtr token = IntPtr.Zero;
+              int type = 0;
+              foreach (int t in new int[] { 2, 4, 3 }) {
+                if (LogonUserW(user, ".", password, t, 0, out token)) { type = t; break; }
+                Note("logon type " + t + ": error " + Marshal.GetLastWin32Error());
+              }
+              if (type == 0) { Note("could not log on as " + user); notes.Dispose(); return 1; }
+              Note("logon type " + type);
+              IntPtr held = Bad;
+              if (!ImpersonateLoggedOnUser(token)) { Note("could not act as " + user + ": error " + Marshal.GetLastWin32Error()); notes.Dispose(); return 1; }
+              try {
+                // The lock's name in the folder Users may write in: made, and held open with no sharing.
+                held = CreateFileW(lockPath, 0x80000000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
+                int e = Marshal.GetLastWin32Error();
+                if (held != Bad) Note("lock name made and held (no sharing)"); else Note("lock name not made (error " + e + ")");
+                // A file of the user's own with the permissions a setup gives its lock (SYSTEM and
+                // Administrators full control, nothing else, nothing inherited).
+                IntPtr f = CreateFileW(owned, 0x80000000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
+                e = Marshal.GetLastWin32Error();
+                if (f == Bad) Note("own file not made (error " + e + ")");
+                else {
+                  CloseHandle(f);
+                  IntPtr sd;
+                  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;FA;;;SY)(A;;FA;;;BA)", 1, out sd, IntPtr.Zero)) Note("own file permissions not made (error " + Marshal.GetLastWin32Error() + ")");
+                  else {
+                    // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+                    if (SetFileSecurityW(owned, 0x80000004, sd)) Note("own file made"); else Note("own file permissions not set (error " + Marshal.GetLastWin32Error() + ")");
+                    LocalFree(sd);
+                  }
+                }
+              } finally { RevertToSelf(); }
+              File.WriteAllText(Path.Combine(dir, "ready.txt"), "ready");
+              string stop = Path.Combine(dir, "stop.txt");
+              DateTime end = DateTime.UtcNow.AddSeconds(1200);
+              while (!File.Exists(stop) && DateTime.UtcNow < end) Thread.Sleep(100);
+              if (held != Bad) CloseHandle(held);
+              CloseHandle(token);
+              Note("ended");
+              notes.Dispose();
+              return 0;
+            }
+          }
+          '@)
+              $env:JL_HOLD_USER = $holdUser
+              $env:JL_HOLD_PW = $holdPw
+              $env:JL_HOLD_LOCK = $pfLock
+              $env:JL_HOLD_OWNED = $owned
+              $env:JL_HOLD_DIR = $holdRun
+              try {
+                $hold = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList "-NoProfile -NonInteractive -Command `"Add-Type -Path '$holdRun\hold.cs'; exit [JlHold]::Run()`"" -PassThru -RedirectStandardError (Join-Path $holdRun 'hold-err.txt')
+                $null = $hold.Handle
+              } finally {
+                Remove-Item Env:JL_HOLD_USER, Env:JL_HOLD_PW, Env:JL_HOLD_LOCK, Env:JL_HOLD_OWNED, Env:JL_HOLD_DIR -ErrorAction SilentlyContinue
+              }
+              $deadline = (Get-Date).AddSeconds(120)
+              while (-not (Test-Path -LiteralPath (Join-Path $holdRun 'ready.txt')) -and -not $hold.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+              $holdNotes = Read-Hold
+              $holdNotes | ForEach-Object { Write-Host "T21f: $holdUser`: $_" }
+              if (-not (Test-Path -LiteralPath (Join-Path $holdRun 'ready.txt'))) {
+                if (Test-Path -LiteralPath (Join-Path $holdRun 'hold-err.txt')) { Get-Content -LiteralPath (Join-Path $holdRun 'hold-err.txt') | ForEach-Object { Write-Host "  $_" } }
+                throw "the process acting as $holdUser did not get ready (ended: $($hold.HasExited))"
+              }
+              if ($holdNotes -notcontains 'lock name made and held (no sharing)') { throw "$holdUser did not make and hold $pfLock, so this does not show what it should" }
+
+              # (f)
+              $dirsBefore = & $runDirs
+              $pfReg = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion', $true)
+              $pfWas = $pfReg.GetValue('ProgramFilesDir', $null, 'DoNotExpandEnvironmentNames')
+              $pfKind = $pfReg.GetValueKind('ProgramFilesDir')
+              Write-Host "T21f: ProgramFilesDir is $pfWas ($pfKind); for this setup: $pfOpen"
+              $pfReg.SetValue('ProgramFilesDir', $pfOpen, [Microsoft.Win32.RegistryValueKind]::String)
+              try { $code = Invoke-Setup $setup 'T21f' } finally {
+                $pfReg.SetValue('ProgramFilesDir', $pfWas, $pfKind)
+                Write-Host "T21f: ProgramFilesDir back to $($pfReg.GetValue('ProgramFilesDir', $null, 'DoNotExpandEnvironmentNames'))"
+                $pfWas = $null
+              }
+              if ($code -ne 28) { Fail "T21f: exit $code, expected 28 (the lock's folder, $pfOpen, is one a user who is not an administrator may write in)" }
+              $bootLog = Join-Path $env:RUNNER_TEMP 'jlboot-T21f-boot.log'
+              @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_ -like 'setup lock*' }) | ForEach-Object { Write-Host "T21f: boot log: $_" }
+              $why = Get-LogValue $bootLog '^error: (.*)$'
+              if ($why -like "*$pfOpen*" -and $why -like '*folder*') { Write-Host "T21f: $why" } else { Fail "T21f: the boot log does not say the lock's folder $pfOpen is what is wrong: $why" }
+              if (-not (Test-Path -LiteralPath $pfLock)) { Fail "T21f: $pfLock, which $holdUser made, is gone" }
+              $run = Get-LogValue $bootLog '^run folder: (\S+)'
+              if ($run) { Fail "T21f: a run folder was made: $run" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T21f: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T21f: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) {
+                Fail "T21f: left in $winTemp`: $($left -join ', ')"
+                foreach ($k in $left) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue }
+              }
+
+              # (g)
+              foreach ($case in 'T21g1', 'T21g2', 'T21g3', 'T21g4') {
+                try {
+                  Remove-Install "$case-clean"
+                  if (Test-Path -LiteralPath $lockFile) { Fail "$case`: $lockFile is there before it is made"; Remove-Item -LiteralPath $lockFile -Recurse -Force }
+                  $what = $null
+                  switch ($case) {
+                    'T21g1' {
+                      $null = New-Item -ItemType File -Path $lockFile
+                      Set-ExactSd $lockFile 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)'
+                      $what = 'a file Users may change'
+                    }
+                    'T21g2' {
+                      $null = New-Item -ItemType Directory -Path $lockFile
+                      $what = 'a folder'
+                    }
+                    'T21g3' {
+                      $target = Join-Path $g3Dir 'target.lock'
+                      $null = New-Item -ItemType File -Path $target
+                      Set-ExactSd $target 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+                      $null = New-Item -ItemType HardLink -Path $lockFile -Target $target
+                      $what = "a second name of $target, which has the lock's owner and permissions"
+                    }
+                    'T21g4' {
+                      if ((Read-Hold) -notcontains 'own file made') { throw "$holdUser did not make $owned" }
+                      Move-Item -LiteralPath $owned -Destination $lockFile
+                      $what = "a file $holdUser owns, with the lock's permissions"
+                    }
+                  }
+                  $before = Get-ItemText $lockFile
+                  Write-Host "$case`: at $lockFile, $what`: $before"
+                  $dirsBefore = & $runDirs
+                  $code = Invoke-Setup $setup $case
+                  if ($code -ne 28) { Fail "$case`: exit $code, expected 28 ($what is at the lock's path)" }
+                  $bootLog = Join-Path $env:RUNNER_TEMP "jlboot-$case-boot.log"
+                  @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_ -like 'setup lock*' }) | ForEach-Object { Write-Host "$case`: boot log: $_" }
+                  $why = Get-LogValue $bootLog '^error: (.*)$'
+                  if ($why -like '*not a lock*') { Write-Host "$case`: $why" } else { Fail "$case`: the boot log does not say what is at the lock's path is not a lock a setup made: $why" }
+                  if (-not (Test-Path -LiteralPath $lockFile)) { Fail "$case`: $what, at $lockFile, was deleted" }
+                  else {
+                    $after = Get-ItemText $lockFile
+                    if ($after -ne $before) { Fail "$case`: $lockFile is not as it was: $after" } else { Write-Host "$case`: left as it was" }
+                  }
+                  if (Test-Path -LiteralPath $uninstallKey) { Fail "$case`: an Apps entry is there" }
+                  if (Get-Svc) { Fail "$case`: a JerisLinkHost service is there" }
+                  $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+                  if ($left.Count) {
+                    Fail "$case`: left in $winTemp`: $($left -join ', ')"
+                    foreach ($k in $left) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue }
+                  }
+                } catch { Fail "$case`: $($_.Exception.Message)" } finally {
+                  if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile -Recurse -Force -ErrorAction Continue }
+                  Remove-Install "$case-cleanup"
+                }
+              }
+            } catch { Fail "T21f: $($_.Exception.Message)" } finally {
+              if ($pfReg -and $null -ne $pfWas) { $pfReg.SetValue('ProgramFilesDir', $pfWas, $pfKind) }
+              if ($pfReg) { $pfReg.Close() }
+              if ($hold -and -not $hold.HasExited) {
+                [IO.File]::WriteAllText((Join-Path $holdRun 'stop.txt'), 'stop')
+                if (-not $hold.WaitForExit(10000)) { Stop-Process -Id $hold.Id -Force -ErrorAction SilentlyContinue }
+              }
+              $null = net.exe user $holdUser /delete 2>&1
+              if ($holdSid) { Get-CimInstance Win32_UserProfile -Filter "SID='$holdSid'" -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction SilentlyContinue }
+              foreach ($d in $holdDir, $holdRun, $pfOpen, $g3Dir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Continue } }
+              if (Test-Path -LiteralPath $lockFile) { Write-Host "::warning::T21f: $lockFile left; deleted"; Remove-Item -LiteralPath $lockFile -Recurse -Force -ErrorAction Continue }
+              Remove-Install 'T21f-cleanup'
+            }
+
             # T22 (round 12, item 2). Right before the Apps entry is made to run the helper, Setup
             # checks the helper in the install folder is the one it was built with (its SHA-256, read
             # through a handle no one else may write through while it is open; on a new install, also
