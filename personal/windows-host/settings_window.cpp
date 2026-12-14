@@ -197,9 +197,14 @@ private:
             const RECT* r = reinterpret_cast<const RECT*>(lp);
             SetWindowPos(hwnd_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            applyDpi();
+            fit(false);
             return 0;
         }
+        // The work area or the screen changed: fit it again (#107 review, round 15, item 4).
+        case WM_DISPLAYCHANGE: fit(false); return 0;
+        case WM_SETTINGCHANGE:
+            if (wp == SPI_SETWORKAREA) fit(false);
+            break;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(); return 0;
         case WM_CTLCOLORSTATIC: return colorStatic(reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp));
@@ -268,18 +273,7 @@ private:
         const auto s = cfg::readSettings(loc_);
         themeName_ = s.theme == "blue" ? "blue" : "green";
         ui::setAccent(themeName_ == "blue" ? ui::Accent::Blue : ui::Accent::Green);
-        applyDpi();
-        RECT wr{};
-        GetWindowRect(hwnd_, &wr);
-        HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-            const int w = wr.right - wr.left, hgt = wr.bottom - wr.top;
-            const int x = mi.rcWork.left + std::max(0L, (mi.rcWork.right - mi.rcWork.left - w) / 2);
-            const int y = mi.rcWork.top + std::max(0L, (mi.rcWork.bottom - mi.rcWork.top - hgt) / 2);
-            SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        fit(true);
         reload();
         // With no password the status line asks for one, each time the window
         // opens (離開 saves nothing, so the next open asks again).
@@ -291,15 +285,51 @@ private:
         SetFocus(item(kPw1));
     }
 
-    void applyDpi() {
-        theme_.build(hwnd_, 12);
+    // Sizes the window for its monitor's work area and keeps it there (#107
+    // review, round 15, item 4): laid out at the monitor's DPI when it fits,
+    // else at the largest DPI at which it does (st::layoutDpi), so 確定 and
+    // 離開 stay on screen. `centre`: centred in the work area, else moved only
+    // as far as it takes to be inside it.
+    void fit(bool centre) {
+        const UINT got = GetDpiForWindow(hwnd_);
+        const UINT monitorDpi = got ? got : 96;
+        const DWORD style = DWORD(GetWindowLongPtrW(hwnd_, GWL_STYLE));
+        const DWORD exStyle = DWORD(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE));
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const bool work = GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi) != 0;
+        UINT layout = monitorDpi;
+        if (work) {
+            RECT frame{0, 0, 0, 0};
+            AdjustWindowRectExForDpi(&frame, style, FALSE, exStyle, monitorDpi);
+            const int availW = int(mi.rcWork.right - mi.rcWork.left) - int(frame.right - frame.left);
+            const int availH = int(mi.rcWork.bottom - mi.rcWork.top) - int(frame.bottom - frame.top);
+            layout = st::layoutDpi(monitorDpi, availW, availH, kClientW, kClientH);
+        }
+        applyDpi(layout, monitorDpi);
+        if (!work) return;
+        RECT wr{};
+        GetWindowRect(hwnd_, &wr);
+        const RECT& a = mi.rcWork;
+        const int w = int(wr.right - wr.left), h = int(wr.bottom - wr.top);
+        int x = centre ? int(a.left) + (int(a.right - a.left) - w) / 2 : int(wr.left);
+        int y = centre ? int(a.top) + (int(a.bottom - a.top) - h) / 2 : int(wr.top);
+        x = std::max(int(a.left), std::min(x, int(a.right) - w));
+        y = std::max(int(a.top), std::min(y, int(a.bottom) - h));
+        SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    // Fonts, window size and every control at `layout` dpi; the frame at the
+    // monitor's.
+    void applyDpi(UINT layout, UINT monitorDpi) {
+        theme_.build(hwnd_, 12, layout);
         if (mono_) DeleteObject(mono_);
         mono_ = CreateFontW(-MulDiv(9, int(theme_.dpi), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
                             L"Consolas");
         RECT want{0, 0, px(kClientW), px(kClientH)};
         AdjustWindowRectExForDpi(&want, DWORD(GetWindowLongPtrW(hwnd_, GWL_STYLE)), FALSE,
-                                 DWORD(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)), theme_.dpi);
+                                 DWORD(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)), monitorDpi);
         SetWindowPos(hwnd_, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
                      SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
         for (const Slot& s : kSlots) {
@@ -376,12 +406,16 @@ private:
         setText(kStatus, s);
         InvalidateRect(item(kStatus), nullptr, TRUE);
     }
-    void show(const st::Outcome& o) {
-        reload();
+    // An action's outcome: the window reloaded, then the outcome on the status
+    // line. The whitelist box keeps a draft (an edit not saved) unless the
+    // action saved it (`refillWhite`): #107 review, round 15, item 3.
+    void show(const st::Outcome& o, bool refillWhite = false) {
+        reload(refillWhite);
         show(o.ok ? 1 : 2, o.text);
     }
 
-    void reload() {
+    // `refillWhite`: the stored whitelist goes into its box even over a draft.
+    void reload(bool refillWhite = false) {
         const cfg::Settings s = cfg::readSettings(loc_);
         const cfg::SecretRead sec = cfg::readSecret(loc_);
         const bool hasPassword = sec.secret != nullptr;
@@ -412,8 +446,15 @@ private:
         if (s.whitelistProblem.empty()) {
             std::string wl;
             for (const auto& ip : s.whitelist) wl += ip + "\r\n";
-            setText(kWhite, wl);
-            whiteShown_ = textOf(item(kWhite));
+            const bool draft = textOf(item(kWhite)) != whiteShown_;
+            if (refillWhite || !draft) {
+                setText(kWhite, wl);
+                whiteShown_ = textOf(item(kWhite));
+            } else {
+                // A draft stays until 儲存白名單 saves it or 離開 drops it; 確定
+                // still finds it, against what is stored now.
+                whiteShown_ = W(wl);
+            }
         }
 
         blockIps_.clear();
@@ -525,7 +566,12 @@ private:
             show(o);
             break;
         }
-        case kWhiteSave: show(cfg::saveWhitelist(loc_, cfg::narrow(textOf(item(kWhite))))); break;
+        case kWhiteSave: {
+            // Saved: the box shows the list as stored. Refused: the draft stays to be fixed.
+            const auto o = cfg::saveWhitelist(loc_, cfg::narrow(textOf(item(kWhite))));
+            show(o, o.ok);
+            break;
+        }
         case kUnblock: {
             const LRESULT i = SendMessageW(item(kBlackList), LB_GETCURSEL, 0, 0);
             if (i == LB_ERR || size_t(i) >= blockIps_.size()) {
@@ -576,7 +622,7 @@ private:
     std::string themeName_ = "green";
     jlh::autostart::State autostart_ = jlh::autostart::State::unknown;
     std::vector<std::string> blockIps_;
-    std::wstring whiteShown_;  // the whitelist box as reload() last filled it
+    std::wstring whiteShown_;  // the whitelist as stored when reload() last read it, as the box shows it
     int statusKind_ = 0;
     bool bannerError_ = false;
     bool rulesOk_ = false;

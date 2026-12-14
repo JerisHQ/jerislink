@@ -152,9 +152,10 @@ struct DialogTheme {
     HFONT smallText = nullptr;    // hints, footer note
     HFONT hero = nullptr;     // launch screen headline
 
-    void build(HWND dlg, int titlePt) {
+    // `atDpi`: lay out at this DPI instead of the window's (0: the window's).
+    void build(HWND dlg, int titlePt, UINT atDpi = 0) {
         release();
-        dpi = windowDpi(dlg);
+        dpi = atDpi ? atDpi : windowDpi(dlg);
         body = CreateSolidBrush(color::kBody);
         footer = CreateSolidBrush(color::kCaption);
         field = CreateSolidBrush(color::kField);

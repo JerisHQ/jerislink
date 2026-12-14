@@ -17,6 +17,7 @@
 
 #include "host_auth_conn.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdlib>
@@ -256,6 +257,20 @@ inline std::string closeCheckText(CloseCheck c) {
     case CloseCheck::close: break;
     }
     return {};
+}
+
+// The DPI the window lays itself out at (#107 review, round 15, item 4: on a
+// small work area 確定 and 離開 fell below the screen). `logW` x `logH` is the
+// client area at 96 dpi and `availW` x `availH` what the monitor's work area
+// leaves for it once the frame is taken off: the monitor's DPI when the
+// layout fits there, else the largest DPI at which it does, but not under
+// kMinLayoutDpi.
+constexpr unsigned kMinLayoutDpi = 48;
+inline unsigned layoutDpi(unsigned monitorDpi, int availW, int availH, int logW, int logH) {
+    unsigned dpi = monitorDpi ? monitorDpi : 96;
+    if (logW > 0) dpi = std::min(dpi, unsigned(int64_t(std::max(availW, 0)) * 96 / logW));
+    if (logH > 0) dpi = std::min(dpi, unsigned(int64_t(std::max(availH, 0)) * 96 / logH));
+    return std::max(dpi, kMinLayoutDpi);
 }
 
 inline std::string trimmed(const std::string& s) {

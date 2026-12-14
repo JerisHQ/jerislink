@@ -2458,6 +2458,21 @@ static void testSettingsTexts() {
     CHECK(firstLine(st::closeCheckText(CC::unsavedWhitelist)) == "白名單有更改仲未儲存。");
     CHECK(st::closeCheckText(CC::unsavedWhitelist).find("「離開」") != std::string::npos);
     CHECK(st::kAskPassword == "請先設定密碼：輸入新密碼兩次，再按「設定／更改密碼」。");
+
+    // The window's layout DPI (#107 review, round 15, item 4): the monitor's
+    // when 800 x 680 fits, else scaled down to fit, never under 48.
+    CHECK(st::layoutDpi(96, 1018, 680, 800, 680) == 96);   // fits exactly
+    CHECK(st::layoutDpi(96, 1018, 551, 800, 680) == 77);   // a 1024 x 580 work area
+    CHECK(st::layoutDpi(120, 1016, 683, 800, 680) == 96);  // 1024 x 768 at 125 %: 120 would not fit
+    CHECK(st::layoutDpi(144, 4000, 3000, 800, 680) == 144);
+    CHECK(st::layoutDpi(96, 634, 411, 800, 680) == 58);    // a 640 x 440 work area
+    CHECK(st::layoutDpi(96, 100, 100, 800, 680) == st::kMinLayoutDpi);
+    CHECK(st::layoutDpi(96, -5, 500, 800, 680) == st::kMinLayoutDpi);
+    CHECK(st::layoutDpi(0, 2000, 2000, 800, 680) == 96);   // no DPI known: 96
+    for (int h = 300; h <= 1200; h += 7) {                  // what it gives fits
+        const unsigned d = st::layoutDpi(96, 1018, h, 800, 680);
+        CHECK(d == st::kMinLayoutDpi || (680 * int(d) + 48) / 96 <= h);  // as MulDiv rounds
+    }
 }
 
 static void testResolveListen() {
