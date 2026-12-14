@@ -40,7 +40,15 @@
 //   27 (setup) another JerisLink Host Setup is running on this computer
 //      (review of #107, round 11, item 1: one at a time, in any session), or
 //      the lock that lets one run at a time could not be taken (round 12,
-//      item 1: a file in Program Files, which only administrators may make)
+//      item 1: a file in Program Files, which only administrators may make;
+//      round 13, item 1: held until every process the setup started has
+//      ended, not only this one)
+//   28 (setup, round 13, item 2) the lock's folder (Program Files, from
+//      HKLM) is not a plain folder on a fixed local drive that only SYSTEM,
+//      Administrators and TrustedInstaller may change, or what is at the
+//      lock's path is not a lock a setup made (a plain file with one name,
+//      owner Administrators, only SYSTEM and Administrators full control);
+//      it is left as it is
 //
 // /BOOTLOG=<file> writes what it did to a new file (UTF-8).
 
@@ -71,6 +79,7 @@ constexpr int kExitArgs = 25;
 constexpr int kExitDllSearch = 26;
 #ifdef JL_BOOT_SETUP
 constexpr int kExitBusy = 27;
+constexpr int kExitLockPlace = 28;
 // Review of #107, round 12, item 1: the lock that lets one setup run at a
 // time (round 11, item 1) is this file in Program Files, not a named object:
 // a user who is not an administrator may make a Global\ mutex of any name
@@ -407,6 +416,36 @@ struct Security {
     }
 };
 
+// Owner Administrators; a protected DACL of exactly two entries, SYSTEM and
+// Administrators full control, each with these inheritance flags; nothing
+// else. What this exe gives the run folder (kRunFolderSddl) and the setup
+// lock (kSetupLockSddl).
+bool OnlySystemAndAdmins(const Security& sec, BYTE aceFlags) {
+    Sid system = WellKnown(WinLocalSystemSid);
+    Sid admins = WellKnown(WinBuiltinAdministratorsSid);
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!system.Get() || !admins.Get() || !GetSecurityDescriptorControl(sec.sd, &control, &revision)) return false;
+    bool good = sec.owner && EqualSid(sec.owner, admins.Get()) && (control & SE_DACL_PROTECTED) && sec.dacl &&
+                sec.dacl->AceCount == 2;
+    bool seenSystem = false, seenAdmins = false;
+    for (DWORD i = 0; good && i < sec.dacl->AceCount; ++i) {
+        ACE_HEADER* ace = nullptr;
+        if (!GetAce(sec.dacl, i, reinterpret_cast<void**>(&ace)) || ace->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            ace->AceFlags != aceFlags) {
+            good = false;
+            break;
+        }
+        auto* allowed = reinterpret_cast<ACCESS_ALLOWED_ACE*>(ace);
+        PSID sid = &allowed->SidStart;
+        if (allowed->Mask != FILE_ALL_ACCESS) good = false;
+        else if (EqualSid(sid, system.Get()) && !seenSystem) seenSystem = true;
+        else if (EqualSid(sid, admins.Get()) && !seenAdmins) seenAdmins = true;
+        else good = false;
+    }
+    return good && seenSystem && seenAdmins;
+}
+
 bool IsAdministrator() {
     Sid admins = WellKnown(WinBuiltinAdministratorsSid);
     BOOL member = FALSE;
@@ -474,32 +513,7 @@ bool CheckRunFolder(RunFolder& rf, std::wstring& sddl, std::wstring& why) {
     Security sec;
     if (!sec.Read(rf.h.h, why)) return false;
     sddl = sec.Sddl();
-    Sid system = WellKnown(WinLocalSystemSid);
-    Sid admins = WellKnown(WinBuiltinAdministratorsSid);
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    if (!system.Get() || !admins.Get() || !GetSecurityDescriptorControl(sec.sd, &control, &revision)) {
-        why = L"its permissions could not be read";
-        return false;
-    }
-    bool good = sec.owner && EqualSid(sec.owner, admins.Get()) && (control & SE_DACL_PROTECTED) && sec.dacl &&
-                sec.dacl->AceCount == 2;
-    bool seenSystem = false, seenAdmins = false;
-    for (DWORD i = 0; good && i < sec.dacl->AceCount; ++i) {
-        ACE_HEADER* ace = nullptr;
-        if (!GetAce(sec.dacl, i, reinterpret_cast<void**>(&ace)) || ace->AceType != ACCESS_ALLOWED_ACE_TYPE ||
-            ace->AceFlags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) {
-            good = false;
-            break;
-        }
-        auto* allowed = reinterpret_cast<ACCESS_ALLOWED_ACE*>(ace);
-        PSID sid = &allowed->SidStart;
-        if (allowed->Mask != FILE_ALL_ACCESS) good = false;
-        else if (EqualSid(sid, system.Get()) && !seenSystem) seenSystem = true;
-        else if (EqualSid(sid, admins.Get()) && !seenAdmins) seenAdmins = true;
-        else good = false;
-    }
-    if (!good || !seenSystem || !seenAdmins) {
+    if (!OnlySystemAndAdmins(sec, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) {
         why = L"it is not locked down (" + sddl + L")";
         return false;
     }
@@ -785,7 +799,10 @@ std::vector<wchar_t> ChildEnvironment(const std::wstring& temp) {
     return block;
 }
 
-bool Start(const std::wstring& exe, const std::wstring& tail, const RunFolder& rf, PROCESS_INFORMATION& pi, std::wstring& why) {
+// suspended: its first thread does not run, and pi.hThread is left open, for
+// the caller to resume and close.
+bool Start(const std::wstring& exe, const std::wstring& tail, const RunFolder& rf, PROCESS_INFORMATION& pi, std::wstring& why,
+           bool suspended = false) {
     std::wstring cmd = L"\"" + exe + L"\"";
     if (!tail.empty()) cmd += L" " + tail;
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
@@ -793,12 +810,12 @@ bool Start(const std::wstring& exe, const std::wstring& tail, const RunFolder& r
     std::vector<wchar_t> env = ChildEnvironment(rf.path);
     STARTUPINFOW si{};
     si.cb = sizeof si;
-    if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT, env.data(),
-                        rf.path.c_str(), &si, &pi)) {
+    if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_UNICODE_ENVIRONMENT | (suspended ? CREATE_SUSPENDED : 0), env.data(), rf.path.c_str(), &si, &pi)) {
         why = exe + L" could not be started (" + LastError() + L")";
         return false;
     }
-    CloseHandle(pi.hThread);
+    if (!suspended) CloseHandle(pi.hThread);
     return true;
 }
 
@@ -810,24 +827,101 @@ DWORD WaitFor(HANDLE process) {
     return code;
 }
 
+// Whether only SYSTEM, Administrators and TrustedInstaller may change what
+// h is open on: its owner is one of them, and no one else has an access
+// entry that lets them write, delete, change its permissions or owner, or
+// (a folder) make, rename or delete what is in it. Used by the uninstall
+// helper (round 6, item 2) and for the setup lock's folder (round 13, item 2).
+bool OnlyAdminsMayChange(HANDLE h, const std::wstring& what, std::wstring& why) {
+    Security sec;
+    if (!sec.Read(h, why)) {
+        why = what + L": " + why;
+        return false;
+    }
+    Sid system = WellKnown(WinLocalSystemSid);
+    Sid admins = WellKnown(WinBuiltinAdministratorsSid);
+    Sid ownerRights = WellKnown(WinCreatorOwnerRightsSid);
+    Sid trusted = FromString(kTrustedInstaller);
+    if (!system.Get() || !admins.Get() || !ownerRights.Get() || !trusted.Get()) {
+        why = L"the accounts to check " + what + L" against could not be made";
+        return false;
+    }
+    auto isAdminAccount = [&](PSID s) { return EqualSid(s, system.Get()) || EqualSid(s, admins.Get()) || EqualSid(s, trusted.Get()); };
+    if (!sec.owner || !isAdminAccount(sec.owner)) {
+        why = what + L" is owned by " + SidText(sec.owner);
+        return false;
+    }
+    if (!sec.dacl) {
+        why = what + L" has no DACL (anyone may change it)";
+        return false;
+    }
+    // As host-setup.ps1 (Get-UntrustedChange) has it, and deleting what is
+    // in a folder.
+    const DWORD writeMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | DELETE |
+                            WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    for (DWORD i = 0; i < sec.dacl->AceCount; ++i) {
+        ACE_HEADER* ace = nullptr;
+        if (!GetAce(sec.dacl, i, reinterpret_cast<void**>(&ace))) {
+            why = what + L": its DACL could not be read";
+            return false;
+        }
+        if (ace->AceType == ACCESS_DENIED_ACE_TYPE || (ace->AceFlags & INHERIT_ONLY_ACE)) continue;
+        if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            why = what + L" has an access entry of type " + std::to_wstring(ace->AceType) + L" (" + sec.Sddl() + L")";
+            return false;
+        }
+        auto* allowed = reinterpret_cast<ACCESS_ALLOWED_ACE*>(ace);
+        PSID sid = &allowed->SidStart;
+        // OWNER RIGHTS is the owner, checked above.
+        if ((allowed->Mask & writeMask) && !isAdminAccount(sid) && !EqualSid(sid, ownerRights.Get())) {
+            why = what + L" may be changed by " + SidText(sid) + L" (" + sec.Sddl() + L")";
+            return false;
+        }
+    }
+    return true;
+}
+
 #ifdef JL_BOOT_SETUP
 // ---------------------------------------------------------------------------
-// One setup at a time (review of #107, round 11, item 1; round 12, item 1).
+// One setup at a time (review of #107, round 11, item 1; round 12, item 1;
+// round 13, items 1 and 2).
 //
 // The lock is <Program Files>\JerisLinkHostSetup.lock (the 64-bit Program
 // Files folder, from HKLM, never from the environment), made new by this
 // setup (CREATE_NEW: never one that is there) with SYSTEM and Administrators
 // only, and held open with no sharing from before the run folder is made
-// until Setup has ended; then deleted through that handle. Users have no
-// right to make files in Program Files, so they cannot make it first, and no
-// right to open it to read or delete, so they cannot hold it in a way that
-// keeps a setup out. A handle that reads only its attributes takes no part
-// in sharing; POSIX delete takes the name away even while one is open.
+// until Setup has ended. Users have no right to make files in Program
+// Files, so they cannot make it first, and no right to open it to read or
+// delete, so they cannot hold it in a way that keeps a setup out. A handle
+// that reads only its attributes takes no part in sharing; POSIX delete
+// takes the name away even while one is open.
+//
+// Round 13, item 2: that folder is used only once it is open and checked
+// (LockFolder): a plain folder (not a link) on a fixed local drive, where
+// Windows has it (so no link above it either), owned by SYSTEM,
+// Administrators or TrustedInstaller, and no one else may change it or what
+// is in it (make, rename or delete). It is held open with no
+// FILE_SHARE_DELETE while the lock is held, so it cannot be renamed or put
+// somewhere else, and the lock is checked to be in it. Else exit 28.
+//
+// Round 13, item 1: the lock is held by the whole setup, not only by this
+// exe. Inno Setup's loader and every process it and they start run in a job
+// object (nothing in it may break away), and each is given its own handle
+// to the lock (FILE_READ_ATTRIBUTES only; the same open file, so it keeps
+// the no-sharing open as it is): the loader before it runs, the rest as the
+// job says they start. So if this exe ends while the setup goes on, the
+// lock stays held until the last of them ends. When the loader ends, the
+// lock is deleted through this exe's handle only if nothing in the job
+// still runs (a program the last page started, say); else it is left to
+// them, and the next setup deletes it.
 //
 // One that is there is either held by a setup that runs (it cannot be
 // opened with no sharing: exit 27), or was left by a setup that did not end
-// (the process was ended, Windows stopped): opened with no sharing, checked
-// to be a plain file, deleted through that handle, and made new again.
+// (the process was ended, Windows stopped) or by what it started: opened
+// with no sharing and deleted through that handle, then made new again,
+// only if it is what a setup makes (a plain file with one name, where it
+// should be, owner Administrators, only SYSTEM and Administrators full
+// control); anything else is left as it is: exit 28.
 
 // FILE_DISPOSITION_INFO_EX (FileDispositionInfoEx, Windows 10 1709 and
 // later), defined here so this builds with any SDK.
@@ -851,7 +945,7 @@ bool DeleteByHandle(HANDLE h, std::wstring& why) {
     return false;
 }
 
-bool SetupLockPath(std::wstring& path, std::wstring& why) {
+bool ProgramFilesFolder(std::wstring& dir, std::wstring& why) {
     HKEY key = nullptr;
     LSTATUS e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
     if (e != ERROR_SUCCESS) {
@@ -866,26 +960,107 @@ bool SetupLockPath(std::wstring& path, std::wstring& why) {
         why = L"the Program Files folder could not be read from the registry (" + ErrorText(static_cast<DWORD>(e)) + L")";
         return false;
     }
-    std::wstring dir(buf.data());
+    dir.assign(buf.data());
     while (!dir.empty() && dir.back() == L'\\') dir.pop_back();
     if (dir.size() < 3 || dir[1] != L':' || dir[2] != L'\\') {
         why = L"the Program Files folder in the registry is not a folder on a drive: " + dir;
         return false;
     }
-    path = dir + L"\\" + kSetupLockName;
     return true;
 }
 
-// 0 with the lock held in lock; else the exit code (Fail has been called).
-int TakeSetupLock(Handle& lock) {
-    const std::wstring busy = L"Another JerisLink Host Setup is running on this computer. Wait for it to end, then run this setup again.";
-    std::wstring path, why;
-    if (!SetupLockPath(path, why))
-        return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + why + L".");
+struct LockFolder {
+    std::wstring path;
+    Handle h;
+};
+
+// Round 13, item 2. path is set only once the folder is open and checked.
+bool OpenLockFolder(LockFolder& lf, std::wstring& why) {
+    std::wstring dir;
+    if (!ProgramFilesFolder(dir, why)) return false;
+    const wchar_t root[] = {dir[0], L':', L'\\', L'\0'};
+    if (GetDriveTypeW(root) != DRIVE_FIXED) {
+        why = dir + L" is not on a fixed local drive";
+        return false;
+    }
+    // Listing access so the handle takes part in sharing; no
+    // FILE_SHARE_DELETE, so no one may rename or delete the folder while it
+    // is held.
+    lf.h.Reset(CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!lf.h.Ok()) {
+        why = dir + L" could not be opened (" + LastError() + L")";
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(lf.h.h, &fi)) {
+        why = dir + L" could not be read (" + LastError() + L")";
+        return false;
+    }
+    if (!(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        why = dir + L" is not a plain folder (it is a link, or not a folder)";
+        return false;
+    }
+    std::wstring final;
+    if (!FinalPath(lf.h.h, final) || !SameText(final, dir)) {
+        why = L"Windows has the folder " + dir + L" at " + final;
+        return false;
+    }
+    if (!OnlyAdminsMayChange(lf.h.h, dir, why)) return false;
+    lf.path = dir;
+    return true;
+}
+
+// A lock left by a setup that did not end, or by what it started: what
+// TakeSetupLock makes, and nothing else.
+bool IsLeftLock(HANDLE h, const std::wstring& path, std::wstring& why) {
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(h, &fi)) {
+        why = L"it could not be read: " + LastError();
+        return false;
+    }
+    if (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        why = L"it is a folder";
+        return false;
+    }
+    if (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        why = L"it is a link";
+        return false;
+    }
+    if (fi.nNumberOfLinks != 1) {
+        why = L"it is a file with " + std::to_wstring(fi.nNumberOfLinks) + L" names";
+        return false;
+    }
+    std::wstring final;
+    if (!FinalPath(h, final) || !SameText(final, path)) {
+        why = L"Windows has it at " + final;
+        return false;
+    }
+    Security sec;
+    if (!sec.Read(h, why)) return false;
+    if (!OnlySystemAndAdmins(sec, 0)) {
+        why = L"its owner and permissions are not a lock's: " + sec.Sddl();
+        return false;
+    }
+    return true;
+}
+
+// 0 with the lock held in lock (in lf); else the exit code (Fail has been
+// called).
+int TakeSetupLock(LockFolder& lf, Handle& lock) {
+    const std::wstring busy =
+        L"Another JerisLink Host Setup, or a program it started, is running on this computer. Wait for it to end (close the "
+        L"JerisLink Host settings window if one is open), then run this setup again.";
+    const std::wstring cannot = L"The lock that lets one JerisLink Host Setup run at a time could not be taken: ";
+    std::wstring why;
+    if (!OpenLockFolder(lf, why))
+        return Fail(kExitLockPlace, L"The folder for the lock that lets one JerisLink Host Setup run at a time is not one only "
+                                    L"administrators may change: " + why + L". Nothing was changed.");
+    const std::wstring path = lf.path + L"\\" + kSetupLockName;
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kSetupLockSddl, SDDL_REVISION_1, &sd, nullptr))
-        return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: its permissions could not be made (" +
-                                   LastError() + L").");
+        return Fail(kExitBusy, cannot + L"its permissions could not be made (" + LastError() + L").");
     SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
     DWORD last = 0;
     for (int i = 0; i < kSetupLockTries; ++i) {
@@ -895,6 +1070,13 @@ int TakeSetupLock(Handle& lock) {
         lock.Reset(made);
         if (lock.Ok()) {
             LocalFree(sd);
+            std::wstring final;
+            if (!FinalPath(lock.h, final) || !SameText(final, path)) {
+                std::wstring gone;
+                if (!DeleteByHandle(lock.h, gone)) final += L"; it could not be deleted (" + gone + L")";
+                lock.Close();
+                return Fail(kExitLockPlace, cannot + L"Windows made it at " + final + L", not at " + path + L".");
+            }
             Log(L"setup lock: " + path);
             return 0;
         }
@@ -905,8 +1087,10 @@ int TakeSetupLock(Handle& lock) {
             Sleep(100);
             continue;
         }
-        Handle old(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        // Backup semantics so a folder opens too (and is then refused below);
+        // no privilege is turned on, so it lets nothing else through.
+        Handle old(CreateFileW(path.c_str(), DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
         DWORD e = GetLastError();
         if (!old.Ok()) {
             if (e == ERROR_SHARING_VIOLATION) {
@@ -919,29 +1103,178 @@ int TakeSetupLock(Handle& lock) {
             Sleep(100);
             continue;
         }
-        BY_HANDLE_FILE_INFORMATION fi{};
-        if (!GetFileInformationByHandle(old.h, &fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        if (!IsLeftLock(old.h, path, why)) {
             LocalFree(sd);
-            return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + path +
-                                       L" is there and is not a plain file; it is left as it is.");
+            return Fail(kExitLockPlace,
+                        cannot + path + L" is there and is not a lock a JerisLink Host Setup made (" + why + L"); it is left as it is.");
         }
         if (!DeleteByHandle(old.h, why)) {
             LocalFree(sd);
-            return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + path +
-                                       L", left by a setup that did not end, could not be deleted (" + why + L").");
+            return Fail(kExitBusy, cannot + path + L", left by a setup that did not end, could not be deleted (" + why + L").");
         }
         old.Close();
-        Log(L"setup lock: deleted " + path + L", left by a setup that did not end");
+        Log(L"setup lock: deleted " + path + L", left by a setup that did not end (or by a program it started)");
     }
     LocalFree(sd);
-    return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + path + L" (" +
-                               ErrorText(last) + L"). If no other JerisLink Host Setup runs, run this setup again.");
+    return Fail(kExitBusy, cannot + path + L" (" + ErrorText(last) + L"). If no other JerisLink Host Setup runs, run this setup again.");
 }
 
-void ReleaseSetupLock(Handle& lock) {
+// The job the setup runs in (round 13, item 1), and the processes in it
+// that have been given a handle to the lock (process id and creation time,
+// so a process id used again is not taken for one already given it).
+struct SetupJob {
+    Handle job;
+    Handle port;
+    struct Given {
+        DWORD pid;
+        FILETIME created;
+    };
+    std::vector<Given> given;
+    std::vector<DWORD> refused;
+};
+
+bool MakeSetupJob(SetupJob& sj, std::wstring& why) {
+    // No limits: nothing may break away (no JOB_OBJECT_LIMIT_BREAKAWAY_OK),
+    // and closing it ends nothing (no JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+    sj.job.Reset(CreateJobObjectW(nullptr, nullptr));
+    if (!sj.job.Ok()) {
+        why = L"no job object could be made (" + LastError() + L")";
+        return false;
+    }
+    sj.port.Reset(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
+    if (!sj.port.Ok()) {
+        why = L"no completion port could be made (" + LastError() + L")";
+        return false;
+    }
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT acp{};
+    acp.CompletionKey = sj.job.h;
+    acp.CompletionPort = sj.port.h;
+    if (!SetInformationJobObject(sj.job.h, JobObjectAssociateCompletionPortInformation, &acp, sizeof acp)) {
+        why = L"the job object's completion port could not be set (" + LastError() + L")";
+        return false;
+    }
+    return true;
+}
+
+std::wstring ProcessImage(HANDLE p) {
+    std::vector<wchar_t> buf(32768);
+    DWORD n = static_cast<DWORD>(buf.size());
+    if (!QueryFullProcessImageNameW(p, 0, buf.data(), &n)) return L"?";
+    return std::wstring(buf.data(), n);
+}
+
+// Gives the process (in the job, open with PROCESS_DUP_HANDLE) its own
+// handle to the lock, unless it has one.
+bool GiveLock(SetupJob& sj, HANDLE lock, HANDLE p, DWORD pid, std::wstring& why) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(p, &created, &exited, &kernel, &user)) {
+        why = L"its start time could not be read (" + LastError() + L")";
+        return false;
+    }
+    for (const auto& g : sj.given)
+        if (g.pid == pid && CompareFileTime(&g.created, &created) == 0) return true;
+    HANDLE theirs = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), lock, p, &theirs, FILE_READ_ATTRIBUTES, FALSE, 0)) {
+        why = L"the lock could not be handed to it (" + LastError() + L")";
+        return false;
+    }
+    sj.given.push_back({pid, created});
+    Log(L"setup lock: held by process " + std::to_wstring(pid) + L" " + ProcessImage(p));
+    return true;
+}
+
+// Gives each process in the job that has none its own handle to the lock.
+void GiveLockToJob(SetupJob& sj, HANDLE lock) {
+    std::vector<ULONG_PTR> buf(64);
+    JOBOBJECT_BASIC_PROCESS_ID_LIST* list = nullptr;
+    for (;;) {
+        list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buf.data());
+        if (QueryInformationJobObject(sj.job.h, JobObjectBasicProcessIdList, list, static_cast<DWORD>(buf.size() * sizeof(ULONG_PTR)),
+                                      nullptr))
+            break;
+        if (GetLastError() != ERROR_MORE_DATA || buf.size() >= 65536) {
+            Log(L"setup lock: the processes in the setup's job could not be listed (" + LastError() + L")");
+            return;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+        DWORD pid = static_cast<DWORD>(list->ProcessIdList[i]);
+        std::wstring why;
+        Handle p(OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        if (!p.Ok()) {
+            why = L"it could not be opened (" + LastError() + L")";
+        } else {
+            BOOL in = FALSE;
+            // The process id may have ended and been used again since the list
+            // was read: only a process that is in the job is given the lock.
+            if (!IsProcessInJob(p.h, sj.job.h, &in) || !in) continue;
+            if (GiveLock(sj, lock, p.h, pid, why)) continue;
+        }
+        if (std::find(sj.refused.begin(), sj.refused.end(), pid) == sj.refused.end()) {
+            sj.refused.push_back(pid);
+            Log(L"setup lock: process " + std::to_wstring(pid) + L" in the setup's job: " + why);
+        }
+    }
+}
+
+// Starts Inno Setup's loader in the job, with its own handle to the lock
+// before it runs.
+bool StartSetup(const std::wstring& exe, const std::wstring& tail, const RunFolder& rf, SetupJob& sj, HANDLE lock,
+                PROCESS_INFORMATION& pi, std::wstring& why) {
+    if (!MakeSetupJob(sj, why)) return false;
+    if (!Start(exe, tail, rf, pi, why, true)) return false;
+    bool ok = AssignProcessToJobObject(sj.job.h, pi.hProcess) != FALSE;
+    if (!ok) why = exe + L" could not be put in a job object (" + LastError() + L")";
+    if (ok && !GiveLock(sj, lock, pi.hProcess, pi.dwProcessId, why)) {
+        why = exe + L": " + why;
+        ok = false;
+    }
+    if (ok && ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        why = exe + L" could not be started (" + LastError() + L")";
+        ok = false;
+    }
+    if (!ok) {
+        TerminateProcess(pi.hProcess, static_cast<UINT>(kExitStart));
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(pi.hThread);
+    return ok;
+}
+
+// Waits for the loader to end, giving each process that starts in the job
+// its own handle to the lock as it starts (the job says when). Returns the
+// loader's exit code; othersRun says whether anything in the job still runs
+// once it has ended.
+DWORD WaitForSetup(SetupJob& sj, HANDLE lock, HANDLE process, bool& othersRun) {
+    for (;;) {
+        GiveLockToJob(sj, lock);
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) break;
+        DWORD message = 0;
+        ULONG_PTR key = 0;
+        LPOVERLAPPED overlapped = nullptr;
+        GetQueuedCompletionStatus(sj.port.h, &message, &key, &overlapped, 100);
+    }
+    // What it started as it ended; then a moment for the job to count it
+    // out.
+    othersRun = true;
+    for (int i = 0; i < 20 && othersRun; ++i) {
+        GiveLockToJob(sj, lock);
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct{};
+        othersRun = !QueryInformationJobObject(sj.job.h, JobObjectBasicAccountingInformation, &acct, sizeof acct, nullptr) ||
+                    acct.ActiveProcesses != 0;
+        if (othersRun) Sleep(50);
+    }
+    return WaitFor(process);
+}
+
+void ReleaseSetupLock(Handle& lock, bool othersRun) {
     std::wstring path, why;
     FinalPath(lock.h, path);
-    if (DeleteByHandle(lock.h, why))
+    if (othersRun)
+        Log(L"setup lock: " + path + L" left to what the setup started that still runs; the next setup deletes it once that has ended");
+    else if (DeleteByHandle(lock.h, why))
         Log(L"setup lock: deleted " + path);
     else
         Log(L"setup lock: " + path + L" could not be deleted (" + why + L"); the next setup deletes it");
@@ -951,9 +1284,12 @@ void ReleaseSetupLock(Handle& lock) {
 // ---------------------------------------------------------------------------
 // Setup: the Inno Setup setup this exe carries, written to the run folder,
 // read back through a handle that lets no one write, rename or delete it
-// (kept open while it runs) and checked against the SHA-256 built in.
+// (kept open while it runs) and checked against the SHA-256 built in. It
+// runs in a job, each process in which holds the lock (round 13, item 1);
+// othersRun says whether any still runs once it has ended.
 
-int RunSetup(const CommandLine& cl) {
+int RunSetup(const CommandLine& cl, HANDLE lock, bool& othersRun) {
+    othersRun = false;
     RunFolder rf;
     std::wstring why;
     if (!MakeRunFolder(rf, why)) return Fail(kExitRunFolder, L"No locked-down folder to run Setup from: " + why);
@@ -1022,13 +1358,14 @@ int RunSetup(const CommandLine& cl) {
     }
     Log(L"payload sha256 ok " + got);
     PROCESS_INFORMATION pi{};
-    if (!Start(inner, cl.tail, rf, pi, why)) {
+    SetupJob sj;
+    if (!StartSetup(inner, cl.tail, rf, sj, lock, pi, why)) {
         check.Close();
         int code = Fail(kExitStart, why);
         RemoveRunFolder(rf);
         return code;
     }
-    DWORD code = WaitFor(pi.hProcess);
+    DWORD code = WaitForSetup(sj, lock, pi.hProcess, othersRun);
     Log(L"setup exit code " + std::to_wstring(code));
     check.Close();
     RemoveRunFolder(rf);
@@ -1051,55 +1388,6 @@ bool IsUninstallerName(const std::wstring& name) {
     if (name.size() != 12 || !StartsWithText(name, L"unins") || !SameText(name.substr(8), L".exe")) return false;
     for (size_t i = 5; i < 8; ++i)
         if (name[i] < L'0' || name[i] > L'9') return false;
-    return true;
-}
-
-bool OnlyAdminsMayChange(HANDLE h, const std::wstring& what, std::wstring& why) {
-    Security sec;
-    if (!sec.Read(h, why)) {
-        why = what + L": " + why;
-        return false;
-    }
-    Sid system = WellKnown(WinLocalSystemSid);
-    Sid admins = WellKnown(WinBuiltinAdministratorsSid);
-    Sid ownerRights = WellKnown(WinCreatorOwnerRightsSid);
-    Sid trusted = FromString(kTrustedInstaller);
-    if (!system.Get() || !admins.Get() || !ownerRights.Get() || !trusted.Get()) {
-        why = L"the accounts to check " + what + L" against could not be made";
-        return false;
-    }
-    auto isAdminAccount = [&](PSID s) { return EqualSid(s, system.Get()) || EqualSid(s, admins.Get()) || EqualSid(s, trusted.Get()); };
-    if (!sec.owner || !isAdminAccount(sec.owner)) {
-        why = what + L" is owned by " + SidText(sec.owner);
-        return false;
-    }
-    if (!sec.dacl) {
-        why = what + L" has no DACL (anyone may change it)";
-        return false;
-    }
-    // As host-setup.ps1 (Get-UntrustedChange) has it, and deleting what is
-    // in a folder.
-    const DWORD writeMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | DELETE |
-                            WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
-    for (DWORD i = 0; i < sec.dacl->AceCount; ++i) {
-        ACE_HEADER* ace = nullptr;
-        if (!GetAce(sec.dacl, i, reinterpret_cast<void**>(&ace))) {
-            why = what + L": its DACL could not be read";
-            return false;
-        }
-        if (ace->AceType == ACCESS_DENIED_ACE_TYPE || (ace->AceFlags & INHERIT_ONLY_ACE)) continue;
-        if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE) {
-            why = what + L" has an access entry of type " + std::to_wstring(ace->AceType) + L" (" + sec.Sddl() + L")";
-            return false;
-        }
-        auto* allowed = reinterpret_cast<ACCESS_ALLOWED_ACE*>(ace);
-        PSID sid = &allowed->SidStart;
-        // OWNER RIGHTS is the owner, checked above.
-        if ((allowed->Mask & writeMask) && !isAdminAccount(sid) && !EqualSid(sid, ownerRights.Get())) {
-            why = what + L" may be changed by " + SidText(sid) + L" (" + sec.Sddl() + L")";
-            return false;
-        }
-    }
     return true;
 }
 
@@ -1202,14 +1490,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring why;
     if (!g_bcrypt.Load(why)) return Fail(kExitRunFolder, why);
 #ifdef JL_BOOT_SETUP
-    // Review of #107, round 11, item 1; round 12, item 1: one setup at a
-    // time (TakeSetupLock). A second one stops here: nothing made, no Inno
-    // Setup run (and no message box when quiet: /SILENT, /VERYSILENT,
-    // /SUPPRESSMSGBOXES).
+    // Review of #107, round 11, item 1; round 12, item 1; round 13: one
+    // setup at a time (TakeSetupLock). A second one stops here: nothing
+    // made, no Inno Setup run (and no message box when quiet: /SILENT,
+    // /VERYSILENT, /SUPPRESSMSGBOXES). The lock's folder is held as long as
+    // the lock.
+    LockFolder lf;
     Handle lock;
-    if (int busy = TakeSetupLock(lock)) return busy;
-    int code = RunSetup(cl);
-    ReleaseSetupLock(lock);
+    if (int busy = TakeSetupLock(lf, lock)) return busy;
+    bool othersRun = false;
+    int code = RunSetup(cl, lock.h, othersRun);
+    ReleaseSetupLock(lock, othersRun);
     return code;
 #else
     return RunUninstall(cl);
