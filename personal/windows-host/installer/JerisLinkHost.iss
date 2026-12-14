@@ -17,8 +17,10 @@
 ; published: that runs it from a folder in {win}\Temp only SYSTEM and
 ; Administrators may open, with TMP and TEMP on that folder, so Inno Setup's
 ; loader never runs setup.tmp from (and Setup never makes {tmp} in) the
-; user's own temporary folder. The Apps entry runs the helper, which runs
-; unins000.exe the same way (see PointUninstallEntryAtHelper).
+; user's own temporary folder. The Apps entry runs the helper with
+; /UNINSTALLER=<the uninstaller this Setup made>, which runs that the same
+; way; Setup stops, and rolls back, when the entry cannot be made so (see
+; RegisterPreviousData).
 ;
 ; The version comes from the VERSION file at the repository root.
 ; build-setup.ps1 -Version x.y.z overrides it (ISCC /DMyAppVersion=x.y.z).
@@ -111,9 +113,18 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--connection-settings"; Descript
 Type: files; Name: "{app}\service.log"
 Type: files; Name: "{app}\host.log"
 
+[UninstallRun]
+; Review of #107 (round 6, item 1): never run. Setup goes through this right
+; after it writes the Apps entry (6.7.1: Setup.Install.pas, PerformInstall:
+; RegisterUninstallInfo, then RecordUninstallRunEntries) and records it only
+; when the entry does not run the helper (see RegisterPreviousData); its file
+; name is then asked for, and StopSetup stops Setup there: everything is
+; rolled back (exit code 4) before the service is set up.
+Filename: "{code:StopSetup}"; Check: UninstallEntryNotBound; RunOnceId: "JLStopSetup"; Flags: runhidden
+
 [Code]
 var
-  ServiceSetupFailed, UninstallEntryFailed: Boolean;
+  ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
   RunDir: String;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
@@ -277,6 +288,7 @@ end;
 // run folder, once its files are checked.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
   ExtractTemporaryFile('{#MyAppExeName}');
   ExtractTemporaryFile('host-setup.ps1');
   if RunDir = '' then
@@ -287,34 +299,105 @@ begin
     Result := RunHostSetup(RunDir + '\host-setup.ps1', '-Prepare ' + RunDirArgs);
 end;
 
+// uninsNNN.exe (the names Inno Setup gives its uninstaller: unins000.exe to
+// unins999.exe).
+function IsUninstallerName(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := (Length(Name) = 12) and (CompareText(Copy(Name, 1, 5), 'unins') = 0) and (CompareText(Copy(Name, 9, 4), '.exe') = 0);
+  if Result then
+    for I := 6 to 8 do
+      if (Name[I] < '0') or (Name[I] > '9') then
+        Result := False;
+end;
+
 // Review of #107 (round 5, item 3): Inno Setup's uninstaller copies itself to
 // _unins.tmp in a folder it makes in TEMP and runs that copy (6.7.1:
 // Setup.Uninstall.pas, RunFirstPhase, CreateTempDir and CopyFile), so run
-// from the Apps entry it would run from the user's own temporary folder.
-// Setup has written the entry by now (Setup.Install.pas writes
-// UninstallString and QuietUninstallString before ssPostInstall); both are
-// pointed at the helper, which runs unins000.exe next to it with TMP and
-// TEMP on a folder in {win}\Temp only SYSTEM and Administrators may open.
-// '' when that worked, else why not.
-function PointUninstallEntryAtHelper: String;
+// from the Apps entry it would run from the user's own temporary folder. The
+// entry runs the helper instead, which runs the uninstaller next to it with
+// TMP and TEMP on a folder in {win}\Temp only SYSTEM and Administrators may
+// open.
+// Round 6, item 1: the helper is told which uninstaller, the one this Setup
+// made ({uninstallexe}: unins000.exe, or another number when a file named
+// unins000.* is in {app} already; Setup.Install.pas,
+// GenerateUninstallInfoFilename): UninstallString is
+// "<app>\JerisLinkHostUninstall.exe" /UNINSTALLER=uninsNNN.exe (and
+// QuietUninstallString the same with /SILENT). Setup calls this right after
+// it writes the entry (RegisterUninstallInfo); both strings are written and
+// read back. When that fails, UninstallEntryNotBound is True and StopSetup
+// stops Setup (see [UninstallRun]) before the service is set up, so there is
+// never an entry that runs the uninstaller itself.
+procedure RegisterPreviousData(PreviousDataKey: Integer);
 var
-  Key, Helper: String;
+  Key, App, Helper, Unins, Want, Got, Why: String;
 begin
-  Result := '';
+  UninstallEntryBound := False;
   Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1';
-  Helper := ExpandConstant('{app}\{#UninstallHelperName}');
-  if CompareText(ExtractFileName(ExpandConstant('{uninstallexe}')), 'unins000.exe') <> 0 then
-    Result := 'the uninstaller is ' + ExpandConstant('{uninstallexe}') + ', not unins000.exe (the one ' + Helper + ' runs).'
+  App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Helper := App + '\{#UninstallHelperName}';
+  Unins := ExpandConstant('{uninstallexe}');
+  Want := '"' + Helper + '" /UNINSTALLER=' + ExtractFileName(Unins);
+  Why := '';
+  if CompareText(RemoveBackslashUnlessRoot(ExtractFileDir(Unins)), App) <> 0 then
+    Why := 'the uninstaller is ' + Unins + ', not in ' + App
+  else if not IsUninstallerName(ExtractFileName(Unins)) then
+    Why := 'the uninstaller is ' + Unins + ', not uninsNNN.exe'
+  else if not FileExists(Unins) then
+    Why := Unins + ' is not there'
   else if not FileExists(Helper) then
-    Result := Helper + ' is not there.'
-  else if not RegWriteStringValue(HKLM, Key, 'UninstallString', '"' + Helper + '"') then
-    Result := 'UninstallString in HKLM\' + Key + ' could not be written.'
-  else if not RegWriteStringValue(HKLM, Key, 'QuietUninstallString', '"' + Helper + '" /SILENT') then
-    Result := 'QuietUninstallString in HKLM\' + Key + ' could not be written.';
-  if Result = '' then
-    Log('host-setup: the Apps entry uninstalls through ' + Helper)
+    Why := Helper + ' is not there'
   else
-    Log('host-setup: ' + Result);
+  begin
+#ifdef CiBreakUninstallEntry
+    Log('host-setup: CI build (CiBreakUninstallEntry): the Apps entry is not pointed at the helper');
+#else
+    if not RegWriteStringValue(HKLM, Key, 'UninstallString', Want) then
+      Why := 'UninstallString in HKLM\' + Key + ' could not be written'
+    else if not RegWriteStringValue(HKLM, Key, 'QuietUninstallString', Want + ' /SILENT') then
+      Why := 'QuietUninstallString in HKLM\' + Key + ' could not be written';
+#endif
+    if Why = '' then
+    begin
+      Got := '';
+      if not RegQueryStringValue(HKLM, Key, 'UninstallString', Got) then
+        Got := '';
+      if CompareStr(Got, Want) <> 0 then
+        Why := 'UninstallString in HKLM\' + Key + ' is [' + Got + '], not [' + Want + ']'
+      else
+      begin
+        Got := '';
+        if not RegQueryStringValue(HKLM, Key, 'QuietUninstallString', Got) then
+          Got := '';
+        if CompareStr(Got, Want + ' /SILENT') <> 0 then
+          Why := 'QuietUninstallString in HKLM\' + Key + ' is [' + Got + '], not [' + Want + ' /SILENT]';
+      end;
+    end;
+  end;
+  UninstallEntryBound := Why = '';
+  if UninstallEntryBound then
+    Log('host-setup: the Apps entry uninstalls through ' + Want)
+  else
+    Log('host-setup: the Apps entry does not uninstall through the helper: ' + Why);
+end;
+
+function UninstallEntryNotBound: Boolean;
+begin
+  Result := not UninstallEntryBound;
+end;
+
+// Asked for only when the Apps entry does not run the helper: stops Setup,
+// which rolls back what it did (files, the uninstaller and the entry) with
+// exit code 4. DeinitializeSetup deletes the helper (not in the uninstall
+// log) when this Setup put it there.
+function StopSetup(Param: String): String;
+begin
+  UninstallEntryFailed := True;
+  Log('host-setup: stopping Setup: the Apps entry would not uninstall through {#UninstallHelperName}');
+  RaiseException('The Apps entry for JerisLink Host could not be set to uninstall through {#UninstallHelperName} (see the setup log). ' +
+    'Setup was stopped and what it did was undone; the service was not set up. Run this setup again.');
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -323,12 +406,15 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  Why := PointUninstallEntryAtHelper;
-  if Why <> '' then
+  // Round 6, item 1: StopSetup has stopped Setup before this when the Apps
+  // entry does not run the helper; the service is never set up without it.
+  if not UninstallEntryBound then
   begin
-    UninstallEntryFailed := True;
-    SuppressibleMsgBox('The Apps entry for JerisLink Host was not set to uninstall through ' + '{#UninstallHelperName}' + ':' + #13#10#13#10 +
-      Why + #13#10 + 'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+    ServiceSetupFailed := True;
+    Log('host-setup: the Apps entry does not uninstall through {#UninstallHelperName}: the service is not set up');
+    SuppressibleMsgBox('The JerisLink Host service was not set up: the Apps entry does not uninstall through {#UninstallHelperName}.' + #13#10 +
+      'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+    Exit;
   end;
   Args := '-Install ' + RunDirArgs;
   if WizardIsTaskSelected('sas') then
@@ -347,22 +433,38 @@ begin
   end;
 end;
 
-// Setup ran to the end but the Apps entry does not uninstall through the
-// helper: 11; else the service is not set up: 10 (Inno Setup itself uses 1
-// to 8).
+// Setup ran to the end but the service is not set up: 10 (Inno Setup itself
+// uses 1 to 8). Round 6, item 1: an Apps entry that would not run the helper
+// is no longer an exit code of its own (it was 11, with the service set up):
+// StopSetup stops Setup, which then ends with 4.
 function GetCustomSetupExitCode: Integer;
 begin
-  if UninstallEntryFailed then
-    Result := 11
-  else if ServiceSetupFailed then
+  if ServiceSetupFailed then
     Result := 10
   else
     Result := 0;
 end;
 
-// The run folder goes when Setup ends, whatever happened.
+// The run folder goes when Setup ends, whatever happened. When StopSetup
+// stopped Setup, the helper this Setup put in the install folder (kept out
+// of the uninstall log, so not rolled back) goes too, and the folder with it
+// when nothing else is left in it.
 procedure DeinitializeSetup;
+var
+  App: String;
 begin
+  if UninstallEntryFailed and not HelperWasThere then
+  begin
+    App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    if DeleteFile(App + '\{#UninstallHelperName}') then
+      Log('host-setup: removed ' + App + '\{#UninstallHelperName}')
+    else if FileExists(App + '\{#UninstallHelperName}') then
+      Log('host-setup: could not remove ' + App + '\{#UninstallHelperName}');
+    if RemoveDir(App) then
+      Log('host-setup: removed ' + App)
+    else if DirExists(App) then
+      Log('host-setup: ' + App + ' is not empty; left there');
+  end;
   if RunDir <> '' then
     if DelTree(RunDir, True, True, True) then
       Log('host-setup: removed ' + RunDir)
@@ -387,9 +489,55 @@ end;
 function GetFileAttributesW(lpFileName: String): Integer;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
+// Round 6, item 1: UninstallString is "<app>\JerisLinkHostUninstall.exe"
+// /UNINSTALLER=uninsNNN.exe (the helper and the uninstaller it runs, next to
+// it), or, as Setup writes it before RegisterPreviousData (and as older
+// builds left it), "<app>\uninsNNN.exe". Exe is the program it runs (quotes
+// taken off); UninsName the uninstaller in that folder ('' when none can be
+// told).
+procedure ParseUninstallString(const S: String; var Exe, UninsName: String);
+var
+  Rest: String;
+  I: Integer;
+begin
+  Exe := Trim(S);
+  Rest := '';
+  if Copy(Exe, 1, 1) = '"' then
+  begin
+    Rest := Copy(Exe, 2, Length(Exe));
+    I := Pos('"', Rest);
+    if I > 0 then
+    begin
+      Exe := Copy(Rest, 1, I - 1);
+      Rest := Trim(Copy(Rest, I + 1, Length(Rest)));
+    end
+    else
+    begin
+      Exe := Rest;
+      Rest := '';
+    end;
+  end;
+  UninsName := '';
+  if CompareText(ExtractFileName(Exe), '{#UninstallHelperName}') = 0 then
+  begin
+    I := Pos('/UNINSTALLER=', Uppercase(Rest));
+    if I > 0 then
+    begin
+      UninsName := Copy(Rest, I + 13, Length(Rest));
+      I := Pos(' ', UninsName);
+      if I > 0 then
+        UninsName := Copy(UninsName, 1, I - 1);
+    end
+    else
+      UninsName := 'unins000.exe';
+  end
+  else
+    UninsName := ExtractFileName(Exe);
+end;
+
 function InitializeUninstall: Boolean;
 var
-  Key, This, Owner, Unins, Why: String;
+  Key, This, Owner, Entry, Unins, UninsName, Why: String;
   Attr, Err: Integer;
 begin
   Result := True;
@@ -397,9 +545,13 @@ begin
   if not RegKeyExists(HKLM, Key) then
     Exit;
   This := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Entry := '';
   Unins := '';
-  if RegQueryStringValue(HKLM, Key, 'UninstallString', Unins) then
-    Unins := RemoveQuotes(Unins);
+  UninsName := '';
+  if RegQueryStringValue(HKLM, Key, 'UninstallString', Entry) then
+    ParseUninstallString(Entry, Unins, UninsName)
+  else
+    Entry := '';
   Owner := '';
   if not RegQueryStringValue(HKLM, Key, 'Inno Setup: App Path', Owner) then
     Owner := '';
@@ -433,11 +585,12 @@ begin
     Why := 'the Apps entry for JerisLink Host names ' + Owner + ', which is not a folder, so whether the entry and the Start menu' +
       ' shortcut are this install''s cannot be told; this uninstaller (in ' + This + ') would delete them. Run the JerisLink' +
       ' Host setup again (it writes the entry again), then uninstall.'
-  // Round 5, item 3: the entry runs the helper, which runs unins000.exe in
-  // its folder; that install can be uninstalled only with both there.
-  else if (Unins <> '') and FileExists(Unins) and FileExists(AddBackslash(Owner) + 'unins000.exe') then
+  // Round 5, item 3; round 6, item 1: the entry runs the helper, which runs
+  // the uninstaller it names (/UNINSTALLER=) in its folder; that install can
+  // be uninstalled only with both there.
+  else if (Unins <> '') and FileExists(Unins) and (UninsName <> '') and FileExists(AddBackslash(Owner) + UninsName) then
     Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
-      ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
+      ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Entry + '),' +
       ' then run this one again to remove ' + This + '.'
   else
   begin
@@ -445,8 +598,10 @@ begin
       Unins := 'the Apps entry names none'
     else if not FileExists(Unins) then
       Unins := Unins + ' is not there'
+    else if UninsName = '' then
+      Unins := 'the Apps entry names no uninstaller'
     else
-      Unins := AddBackslash(Owner) + 'unins000.exe is not there';
+      Unins := AddBackslash(Owner) + UninsName + ' is not there';
     Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
       ' this uninstaller (in ' + This + ') would delete them. That install''s uninstaller is missing (' + Unins + '):' +
       ' run the JerisLink Host setup again into ' + Owner + ' (it puts it back), uninstall that install, then run this one' +
@@ -469,28 +624,54 @@ end;
 // uninstall entry stay, so it can be run again once the cause is fixed (or
 // after this setup is run again). Its exit code is then not 0.
 // Review of #107 (round 5, item 3): after the files, the helper (not in the
-// uninstall log). Run from the Apps entry, it waits for unins000.exe, which
-// ends once Uninstall has deleted the files and is told to (6.7.1:
+// uninstall log). Run from the Apps entry, it waits for the uninstaller,
+// which ends once Uninstall has deleted the files and is told to (6.7.1:
 // Setup.Uninstall.pas, DeleteUninstallDataFiles, before usPostUninstall), so
 // it ends within moments; it is deleted then, and the install folder with
-// it. If it cannot be deleted in 20 seconds, both are deleted when Windows
-// restarts.
+// it.
+// Round 6, item 4: if it cannot be deleted in 20 seconds, it is renamed to
+// JerisLinkHostUninstall-<time>-<n>.old (a running exe can be renamed) and
+// only that name is deleted when Windows restarts, with the install folder
+// if it is empty then. The helper's own name is never marked, so a helper a
+// later Setup puts there before the restart stays. One that cannot be
+// renamed is left (and logged), not marked. .old files left by an earlier
+// uninstall are deleted first.
 procedure RemoveUninstallHelper;
 var
-  App, Helper: String;
+  App, Helper, Old: String;
+  Found: TFindRec;
 begin
   App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   Helper := App + '\{#UninstallHelperName}';
+  if FindFirst(App + '\JerisLinkHostUninstall-*.old', Found) then
+  begin
+    try
+      repeat
+        if (Found.Attributes and $10) = 0 then
+          if DeleteFile(App + '\' + Found.Name) then
+            Log('host-setup: removed ' + App + '\' + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  end;
   DelayDeleteFile(Helper, 80);
   if FileExists(Helper) then
   begin
-    Log('host-setup: ' + Helper + ' could not be deleted; it and ' + App + ' are deleted when Windows restarts');
-    try
-      RestartReplace(Helper, '');
-      RestartReplace(App, '');
-    except
-      Log('host-setup: ' + GetExceptionMessage);
-    end;
+    Old := App + '\JerisLinkHostUninstall-' + GetDateTimeString('yyyymmddhhnnss', '-', ':') + '-' + IntToStr(Random(1000000)) + '.old';
+    if RenameFile(Helper, Old) then
+    begin
+      Log('host-setup: ' + Helper + ' could not be deleted; renamed it to ' + Old + ', which (and ' + App +
+        ', if empty then) is deleted when Windows restarts');
+      try
+        RestartReplace(Old, '');
+        RestartReplace(App, '');
+      except
+        Log('host-setup: ' + GetExceptionMessage);
+      end;
+    end
+    else
+      Log('host-setup: ' + Helper + ' could not be deleted or renamed; left there (not marked to be deleted when Windows restarts)');
   end
   else if RemoveDir(App) then
     Log('host-setup: removed ' + App)

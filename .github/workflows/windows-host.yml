@@ -469,14 +469,16 @@ jobs:
             return $p.ExitCode
           }
           # Review of #107 (round 5, item 3): as the Apps entry does it, through the uninstall helper
-          # (-Direct: unins000.exe itself, for the cleanup when the helper is not there).
+          # (-Direct: unins000.exe itself, for the cleanup when the helper is not there). Round 6,
+          # item 1: the helper is told which uninstaller to run, as the entry does.
           function Invoke-Uninstall($tag, $at, [switch]$Direct) {
             if (-not $at) { $at = $dir }
             $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$tag.log"
             $logs.Add($log)
             $unins = Join-Path $at $(if ($Direct) { 'unins000.exe' } else { 'JerisLinkHostUninstall.exe' })
             if (-not (Test-Path -LiteralPath $unins)) { throw "no $unins" }
-            $p = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $which = if ($Direct) { '' } else { '/UNINSTALLER=unins000.exe ' }
+            $p = Start-Process -FilePath $unins -ArgumentList "$which/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
             $null = $p.Handle
             $p.WaitForExit()
             # The uninstaller goes on from a copy of itself: done when its key and the folder are gone.
@@ -567,7 +569,8 @@ jobs:
             if ($u.DisplayName -ne 'JerisLink Host' -or $u.DisplayVersion -ne $version) { throw "uninstall entry: $($u.DisplayName) $($u.DisplayVersion)" }
             # Review of #107 (round 5, item 3): the Apps entry runs the uninstall helper.
             $helperExe = Join-Path $dir 'JerisLinkHostUninstall.exe'
-            if ($u.UninstallString -cne "`"$helperExe`"" -or $u.QuietUninstallString -cne "`"$helperExe`" /SILENT") { throw "uninstall entry: [$($u.UninstallString)] [$($u.QuietUninstallString)], want the helper $helperExe" }
+            $wantUs = "`"$helperExe`" /UNINSTALLER=unins000.exe"
+            if ($u.UninstallString -cne $wantUs -or $u.QuietUninstallString -cne "$wantUs /SILENT") { throw "uninstall entry: [$($u.UninstallString)] [$($u.QuietUninstallString)], want [$wantUs] (and /SILENT)" }
             $state = & $exe --autostart status
             $want = if ($startMode -eq 'Auto') { 'autostart on' } else { 'autostart off' }
             if ($LASTEXITCODE -ne 0 -or $state -ne $want) { throw "--autostart status: $state (exit $LASTEXITCODE), want $want" }
@@ -1111,7 +1114,7 @@ jobs:
             $log = Join-Path $env:RUNNER_TEMP 'jlh-uninstall-stuck.log'
             $logs.Add($log)
             $bootBefore = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Temp') -Directory -Filter 'JerisLinkHostBoot-*' -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-            $p = Start-Process -FilePath (Join-Path $dir 'JerisLinkHostUninstall.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $p = Start-Process -FilePath (Join-Path $dir 'JerisLinkHostUninstall.exe') -ArgumentList "/UNINSTALLER=unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
             $null = $p.Handle
             if (-not $p.WaitForExit(300000)) { throw 'the failing uninstall still running after 300 s' }
             # Stopped, it does not go on from a copy of itself: wait for that copy's log to end.

@@ -2,7 +2,7 @@
 #   1. the uninstall helper JerisLinkHostUninstall.exe (bootstrap\, CMake and
 #      Visual Studio);
 #   2. the Inno Setup setup (JerisLinkHost.iss, Inno Setup 6.7.1), which
-#      installs the helper next to unins000.exe;
+#      installs the helper next to its uninstaller (uninsNNN.exe);
 #   3. the bootstrapper JerisLinkHostSetup.exe (bootstrap\), which carries that
 #      setup and its SHA-256, copied to <OutDir>\<BaseName>.exe.
 # Needs ..\build\Release\JerisLinkHost.exe (built first), CMake, Visual Studio
@@ -38,7 +38,12 @@ if (-not $versionGiven) { $Version = (Get-Content -LiteralPath (Join-Path $hostD
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "the version must be MAJOR.MINOR.PATCH, got '$Version'" }
 if (-not $OutDir) { $OutDir = Join-Path $installer 'dist' }
 if (-not $BaseName) { $BaseName = "JerisLinkHost-$Version-windows-x64-setup" }
-if ($BaseName -notmatch '^[A-Za-z0-9._-]+$') { throw "-BaseName '$BaseName': letters, digits, '.', '_' and '-' only" }
+# Review of #107 (round 6, item 5): the work folder build\setup\<BaseName> is
+# deleted and made again, so '.' and '..' (and names Windows trims to them,
+# ending in '.') are refused.
+if ($BaseName -eq '.' -or $BaseName -eq '..') { throw "-BaseName '$BaseName': not '.' or '..'" }
+if ($BaseName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "-BaseName '$BaseName': a letter or digit first, then letters, digits, '.', '_' and '-' only" }
+if ($BaseName.EndsWith('.')) { throw "-BaseName '$BaseName': must not end in '.'" }
 if ($PayloadSha256 -and $PayloadSha256 -cnotmatch '^[0-9a-f]{64}$') { throw "-PayloadSha256 must be 64 lowercase hex digits, got '$PayloadSha256'" }
 foreach ($a in $IsccArgs) { if ($a -match '^[/-][OoFf]') { throw "-IsccArgs '$a': the output folder and name are this script's" } }
 $hostExe = Join-Path $hostDir 'build\Release\JerisLinkHost.exe'
@@ -55,7 +60,12 @@ function Invoke-Tool([string]$What, [string]$Exe, [string[]]$Arguments) {
 }
 
 # Fresh folders every time: nothing cached from another version or payload.
-$work = Join-Path $hostDir "build\setup\$BaseName"
+# Round 6, item 5: only a folder right inside build\setup is ever deleted.
+$setupRoot = [IO.Path]::GetFullPath((Join-Path $hostDir 'build\setup'))
+$work = [IO.Path]::GetFullPath((Join-Path $setupRoot $BaseName))
+if (-not [string]::Equals([IO.Path]::GetDirectoryName($work), $setupRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "-BaseName '$BaseName': the work folder $work is not right inside $setupRoot"
+}
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 $helperBuild = Join-Path $work 'helper'
 $innoOut = Join-Path $work 'inno'

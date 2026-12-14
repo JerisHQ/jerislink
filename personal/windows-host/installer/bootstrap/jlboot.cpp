@@ -13,14 +13,18 @@
 // - JerisLinkHostSetup (JL_BOOT_SETUP): the setup that is published. It
 //   carries the Inno Setup setup (RCDATA 101) and the SHA-256 it was built
 //   with.
-// - JerisLinkHostUninstall: installed next to unins000.exe; the Apps entry
-//   runs it.
+// - JerisLinkHostUninstall: installed next to Inno's uninstaller; the Apps
+//   entry runs it with /UNINSTALLER=<that uninstaller's name> (uninsNNN.exe,
+//   round 6, item 1).
 // Each makes a folder in Windows' own Temp folder that only SYSTEM and
 // Administrators may open (owner Administrators, protected DACL, read back
-// through a handle that is kept open), and runs the Inno Setup setup (written
-// there and checked against its SHA-256) or unins000.exe with TMP and TEMP on
-// that folder and that folder as the current one, so Inno makes its own
-// folders in there. DLLs come from System32 only.
+// through a handle that is kept open, so it cannot be renamed or deleted),
+// and runs the Inno Setup setup (written there and checked against its
+// SHA-256) or the uninstaller with TMP and TEMP on that folder and that
+// folder as the current one, so Inno makes its own folders in there. DLLs
+// come from System32 only. Round 6, item 3: only that folder, made by this
+// run and checked, is ever cleaned up; one that fails the check is left as
+// it is.
 //
 // Exit codes: the setup's or the uninstaller's own, else
 //   21 not run as an administrator
@@ -28,9 +32,10 @@
 //   23 the setup could not be written there, or its SHA-256 is not the one
 //      this exe was built with
 //   24 the setup or the uninstaller could not be started
-//   25 bad command line; or (uninstall) no unins000.exe next to this exe, or
-//      its folder or files may be changed by someone other than SYSTEM,
-//      Administrators and TrustedInstaller
+//   25 bad command line; or (uninstall) no /UNINSTALLER=uninsNNN.exe, no such
+//      uninstaller next to this exe, or its folder, the uninstaller, its .dat
+//      or host-setup.ps1 (round 6, item 2) may be changed by someone other
+//      than SYSTEM, Administrators and TrustedInstaller
 //   26 the DLL search could not be limited to System32
 //
 // /BOOTLOG=<file> writes what it did to a new file (UTF-8).
@@ -126,7 +131,7 @@ bool StartsWithText(const std::wstring& s, const std::wstring& prefix) {
 // Command line, split the way Inno Setup splits it (Shared.CommonFunc.pas,
 // GetParamStr): an argument runs to the first character <= ' ' outside
 // quotes, and a quote toggles quoting and is dropped. Everything but
-// /BOOTLOG= goes to Inno as it came.
+// /BOOTLOG= (and, uninstalling, /UNINSTALLER=) goes to Inno as it came.
 
 struct Arg {
     std::wstring raw;
@@ -149,8 +154,10 @@ const wchar_t* NextArg(const wchar_t* p, Arg& a) {
 }
 
 struct CommandLine {
-    std::wstring tail;     // for Inno, /BOOTLOG= taken out
-    std::wstring bootLog;  // empty: no log
+    std::wstring tail;         // for Inno, /BOOTLOG= (and /UNINSTALLER=) taken out
+    std::wstring bootLog;      // empty: no log
+    std::wstring uninstaller;  // uninstall: /UNINSTALLER=<name>
+    int uninstallerCount = 0;
     bool quiet = false;
     bool bad = false;
 };
@@ -167,6 +174,15 @@ CommandLine ParseCommandLine(const wchar_t* line) {
             if (c.bootLog.empty()) c.bad = true;
             continue;
         }
+#ifndef JL_BOOT_SETUP
+        // Round 6, item 1: which uninstaller in this exe's folder to run, as
+        // Setup wrote it into the Apps entry; never passed on to Inno.
+        if (StartsWithText(a.value, L"/UNINSTALLER=")) {
+            c.uninstaller = a.value.substr(13);
+            ++c.uninstallerCount;
+            continue;
+        }
+#endif
         if (SameText(a.value, L"/SILENT") || SameText(a.value, L"/VERYSILENT") || SameText(a.value, L"/SUPPRESSMSGBOXES"))
             c.quiet = true;
         if (!c.tail.empty()) c.tail += L' ';
@@ -386,10 +402,18 @@ bool IsAdministrator() {
 // The run folder: %windir%\Temp\JerisLinkHostBoot-<128 random bits>. Users
 // may make entries in Windows\Temp but may not delete or rename another's;
 // a name that is there already is never used.
+// Review of #107 (round 6, item 3): path is set only once the folder this
+// run made is open and checked; h then holds it (listing access, no
+// FILE_SHARE_DELETE, so no one can rename or delete it, or put anything else
+// at its path, while it is held), and the volume and file id say which
+// folder it is. Anything else is never cleaned up.
 
 struct RunFolder {
     std::wstring path;
-    Handle h;  // kept open, without FILE_SHARE_DELETE, until it is removed
+    Handle h;
+    DWORD volume = 0;
+    DWORD idHigh = 0;
+    DWORD idLow = 0;
 };
 
 bool CheckRunFolder(RunFolder& rf, std::wstring& sddl, std::wstring& why) {
@@ -488,7 +512,7 @@ bool MakeRunFolder(RunFolder& rf, std::wstring& why) {
     if (!RandomHex(16, id, why)) return false;
     std::wstring windows(win, n);
     while (!windows.empty() && windows.back() == L'\\') windows.pop_back();
-    rf.path = windows + L"\\Temp\\JerisLinkHostBoot-" + id;
+    std::wstring path = windows + L"\\Temp\\JerisLinkHostBoot-" + id;
 
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kRunFolderSddl, SDDL_REVISION_1, &sd, nullptr)) {
@@ -496,30 +520,45 @@ bool MakeRunFolder(RunFolder& rf, std::wstring& why) {
         return false;
     }
     SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
-    BOOL made = CreateDirectoryW(rf.path.c_str(), &sa);
+    BOOL made = CreateDirectoryW(path.c_str(), &sa);
     DWORD e = GetLastError();
     LocalFree(sd);
     if (!made) {
-        why = rf.path + L" could not be made (" + ErrorText(e) + L")";
-        rf.path.clear();
+        why = path + L" could not be made (" + ErrorText(e) + L")";
         return false;
     }
 #ifdef JL_BOOT_TEST_HOOKS
-    TestHandoff(rf.path);
+    TestHandoff(path);
 #endif
-    rf.h.Reset(CreateFileW(rf.path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (!rf.h.Ok()) {
-        why = rf.path + L" could not be opened (" + LastError() + L")";
-        return false;
-    }
+    // Round 6, item 3: FILE_LIST_DIRECTORY without FILE_SHARE_DELETE holds
+    // the folder (no one may open it to delete or rename it), and no DELETE
+    // access here, so Inno can still make it its current folder. What is at
+    // the path is opened itself, never followed, and checked; when that
+    // fails, nothing is cleaned up (what is there may not be what this run
+    // made).
+    rf.path = path;
+    rf.h.Reset(CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     std::wstring sddl;
-    if (!CheckRunFolder(rf, sddl, why)) {
-        why = rf.path + L": " + why;
-        return false;
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!rf.h.Ok()) {
+        why = path + L" could not be opened (" + LastError() + L")";
+    } else if (!CheckRunFolder(rf, sddl, why)) {
+        why = path + L": " + why;
+    } else if (!GetFileInformationByHandle(rf.h.h, &fi)) {
+        why = path + L": its file id could not be read (" + LastError() + L")";
+    } else {
+        rf.volume = fi.dwVolumeSerialNumber;
+        rf.idHigh = fi.nFileIndexHigh;
+        rf.idLow = fi.nFileIndexLow;
+        Log(L"run folder: " + path + L" " + sddl);
+        return true;
     }
-    Log(L"run folder: " + rf.path + L" " + sddl);
-    return true;
+    why += L"; left as it is";
+    rf.h.Close();
+    rf.path.clear();
+    return false;
 }
 
 void MarkAtRestart(const std::wstring& path) {
@@ -529,11 +568,14 @@ void MarkAtRestart(const std::wstring& path) {
         Log(L"could not delete or mark for deletion at restart: " + path + L" (" + LastError() + L")");
 }
 
-// Deletes a folder and what is in it. A link (reparse point) is deleted
-// itself, never followed. What cannot be deleted now is deleted when
-// Windows restarts (what is in a folder before the folder). Returns whether
-// all of it is gone now.
-bool RemoveTree(const std::wstring& dir) {
+bool RemoveTree(const std::wstring& dir);
+
+// Deletes what is in a folder (a plain folder: the run folder, checked and
+// held, or a folder in it). A link (reparse point) is deleted itself, never
+// followed. What cannot be deleted now is deleted when Windows restarts
+// (what is in a folder before the folder). Returns whether all of it is gone
+// now.
+bool RemoveChildren(const std::wstring& dir) {
     bool all = true;
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
@@ -556,6 +598,13 @@ bool RemoveTree(const std::wstring& dir) {
         } while (FindNextFileW(find, &fd));
         FindClose(find);
     }
+    return all;
+}
+
+// A folder in the run folder (found as a folder, not a link) and what is in
+// it.
+bool RemoveTree(const std::wstring& dir) {
+    bool all = RemoveChildren(dir);
     if (!RemoveDirectoryW(dir.c_str())) {
         MarkAtRestart(dir);
         all = false;
@@ -583,10 +632,75 @@ void MarkTreeAtRestart(const std::wstring& dir) {
     MarkAtRestart(dir);
 }
 
-void RemoveRunFolder(RunFolder& rf) {
-    if (rf.path.empty()) return;
+// Round 6, item 3: the run folder is checked again through the handle that
+// has held it since it was made and checked (still this run's folder, still
+// locked down, still at its path) before anything in it is touched; when
+// that fails, it is left as it is.
+bool RecheckRunFolder(RunFolder& rf) {
+    if (rf.path.empty() || !rf.h.Ok()) return false;
+    std::wstring sddl, why;
+    if (CheckRunFolder(rf, sddl, why)) return true;
+    Log(L"run folder " + rf.path + L" left as it is: " + why);
     rf.h.Close();
-    if (RemoveTree(rf.path)) Log(L"removed run folder " + rf.path);
+    rf.path.clear();
+    return false;
+}
+
+// Deletes what is in the run folder while it is held, then the folder: opened
+// again to be deleted (the hold let no one delete it, so it can be opened for
+// that only once the hold is closed), and deleted only if it is the same
+// folder (volume and file id), still a plain folder.
+void RemoveRunFolder(RunFolder& rf) {
+    if (!RecheckRunFolder(rf)) return;
+    std::wstring path = rf.path;
+    if (!RemoveChildren(path)) {
+        MarkAtRestart(path);
+        rf.h.Close();
+        rf.path.clear();
+        return;
+    }
+    rf.h.Close();
+    rf.path.clear();
+    Handle del(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!del.Ok()) {
+        // In use (a process still has it as its current folder, say): it was
+        // held until a moment ago, so it is still this run's folder (no one
+        // else may delete or rename it); Windows deletes it when it restarts
+        // if it is empty then (a link is deleted itself).
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return;
+        Log(L"run folder " + path + L" could not be opened to be deleted (" + ErrorText(e) + L")");
+        MarkAtRestart(path);
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(del.h, &fi)) {
+        Log(L"run folder " + path + L" could not be read (" + LastError() + L"); left as it is");
+        return;
+    }
+    if (fi.dwVolumeSerialNumber != rf.volume || fi.nFileIndexHigh != rf.idHigh || fi.nFileIndexLow != rf.idLow ||
+        !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        Log(L"run folder " + path + L" is not the folder this run made any more; left as it is");
+        return;
+    }
+    FILE_DISPOSITION_INFO gone{TRUE};
+    if (!SetFileInformationByHandle(del.h, FileDispositionInfo, &gone, sizeof gone)) {
+        Log(L"run folder " + path + L" could not be deleted now (" + LastError() + L")");
+        MarkAtRestart(path);
+        return;
+    }
+    del.Close();
+    Log(L"removed run folder " + path);
+}
+
+// What is in the run folder and the folder, deleted when Windows restarts,
+// once it is checked again (Inno's uninstaller still runs from it).
+void MarkRunFolderAtRestart(RunFolder& rf) {
+    if (!RecheckRunFolder(rf)) return;
+    MarkTreeAtRestart(rf.path);
+    rf.h.Close();
+    rf.path.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -661,11 +775,7 @@ DWORD WaitFor(HANDLE process) {
 int RunSetup(const CommandLine& cl) {
     RunFolder rf;
     std::wstring why;
-    if (!MakeRunFolder(rf, why)) {
-        int code = Fail(kExitRunFolder, L"No locked-down folder to run Setup from: " + why);
-        if (!rf.path.empty()) RemoveRunFolder(rf);
-        return code;
-    }
+    if (!MakeRunFolder(rf, why)) return Fail(kExitRunFolder, L"No locked-down folder to run Setup from: " + why);
     HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(kPayloadId), RT_RCDATA);
     HGLOBAL loaded = res ? LoadResource(nullptr, res) : nullptr;
     const void* data = loaded ? LockResource(loaded) : nullptr;
@@ -745,13 +855,23 @@ int RunSetup(const CommandLine& cl) {
 }
 #else
 // ---------------------------------------------------------------------------
-// Uninstall: unins000.exe next to this exe, once that folder, unins000.exe
-// and unins000.dat are checked: plain (no link, no hard link), owned by
-// SYSTEM, Administrators or TrustedInstaller, and no one else may change
-// them. Inno's first phase copies itself into the run folder and ends once
-// its copy (the second phase) has removed the files; the second phase goes
-// on from there, so what is in the run folder then is deleted when Windows
-// restarts.
+// Uninstall: the uninstaller /UNINSTALLER= names (uninsNNN.exe, as Setup
+// wrote it into the Apps entry; round 6, item 1) next to this exe, once that
+// folder, the uninstaller, its .dat and host-setup.ps1 (which the uninstaller
+// runs as an administrator; round 6, item 2) are checked: plain (no link, no
+// hard link), owned by SYSTEM, Administrators or TrustedInstaller, and no
+// one else may change them. Inno's first phase copies itself into the run
+// folder and ends once its copy (the second phase) has removed the files;
+// the second phase goes on from there, so what is in the run folder then is
+// deleted when Windows restarts.
+
+// uninsNNN.exe (Inno Setup: unins000.exe to unins999.exe).
+bool IsUninstallerName(const std::wstring& name) {
+    if (name.size() != 12 || !StartsWithText(name, L"unins") || !SameText(name.substr(8), L".exe")) return false;
+    for (size_t i = 5; i < 8; ++i)
+        if (name[i] < L'0' || name[i] > L'9') return false;
+    return true;
+}
 
 bool OnlyAdminsMayChange(HANDLE h, const std::wstring& what, std::wstring& why) {
     Security sec;
@@ -802,8 +922,8 @@ bool OnlyAdminsMayChange(HANDLE h, const std::wstring& what, std::wstring& why) 
     return true;
 }
 
-bool OpenPlainFile(const std::wstring& path, DWORD access, Handle& h, std::wstring& why) {
-    h.Reset(CreateFileW(path.c_str(), access | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+bool OpenPlainFile(const std::wstring& path, DWORD access, Handle& h, std::wstring& why, DWORD share = FILE_SHARE_READ) {
+    h.Reset(CreateFileW(path.c_str(), access | READ_CONTROL | FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING,
                         FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!h.Ok()) {
         why = path + L" could not be opened (" + LastError() + L")";
@@ -821,6 +941,9 @@ bool OpenPlainFile(const std::wstring& path, DWORD access, Handle& h, std::wstri
 
 int RunUninstall(const CommandLine& cl) {
     std::wstring why;
+    if (cl.uninstallerCount != 1 || !IsUninstallerName(cl.uninstaller))
+        return Fail(kExitArgs, L"Name the uninstaller to run once, as /UNINSTALLER=uninsNNN.exe (the Apps entry for JerisLink Host does)" +
+                                   std::wstring(cl.uninstallerCount ? L"; got '" + cl.uninstaller + L"'" : L"") + L".");
     std::vector<wchar_t> self(32768);
     DWORD n = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
     if (n == 0 || n >= self.size()) return Fail(kExitArgs, L"This exe's own path could not be read (" + LastError() + L").");
@@ -835,24 +958,30 @@ int RunUninstall(const CommandLine& cl) {
     if (!folder.Ok() || !GetFileInformationByHandle(folder.h, &fi) || !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
         (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !FinalPath(folder.h, app))
         return Fail(kExitArgs, folderName + L" (this exe's folder) is not a plain folder.");
-    std::wstring unins = app + L"\\unins000.exe";
+    std::wstring unins = app + L"\\" + cl.uninstaller;
     if (GetFileAttributesW(unins.c_str()) == INVALID_FILE_ATTRIBUTES) {
         DWORD e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
-            return Fail(kExitArgs, L"There is no unins000.exe next to this exe (in " + app + L"). JerisLink Host is not installed there.");
+            return Fail(kExitArgs, L"There is no " + cl.uninstaller + L" next to this exe (in " + app + L"). JerisLink Host is not installed there.");
     }
     if (!OnlyAdminsMayChange(folder.h, app, why)) return Fail(kExitArgs, L"Not uninstalling: " + why + L".");
-    Handle uninsHandle, dat;
+    Handle uninsHandle, dat, script;
     if (!OpenPlainFile(unins, GENERIC_READ, uninsHandle, why)) return Fail(kExitArgs, L"Not uninstalling: " + why + L".");
-    if (!OpenPlainFile(app + L"\\unins000.dat", 0, dat, why)) return Fail(kExitArgs, L"Not uninstalling: " + why + L".");
+    if (!OpenPlainFile(app + L"\\" + cl.uninstaller.substr(0, 8) + L".dat", 0, dat, why))
+        return Fail(kExitArgs, L"Not uninstalling: " + why + L".");
     dat.Close();  // the uninstaller opens it for itself alone
+    // Round 6, item 2: the script the uninstaller runs as an administrator
+    // (JerisLinkHost.iss, CurUninstallStepChanged), checked as the
+    // uninstaller is and held until the uninstaller has ended: no
+    // FILE_SHARE_WRITE, so it cannot be opened for writing while held (or
+    // checked while a handle that may write it is open); FILE_SHARE_DELETE,
+    // so the uninstaller can delete it once it has run it (only SYSTEM and
+    // Administrators may, as checked).
+    if (!OpenPlainFile(app + L"\\host-setup.ps1", GENERIC_READ, script, why, FILE_SHARE_READ | FILE_SHARE_DELETE))
+        return Fail(kExitArgs, L"Not uninstalling: " + why + L".");
 
     RunFolder rf;
-    if (!MakeRunFolder(rf, why)) {
-        int code = Fail(kExitRunFolder, L"No locked-down folder to run the uninstaller from: " + why);
-        if (!rf.path.empty()) RemoveRunFolder(rf);
-        return code;
-    }
+    if (!MakeRunFolder(rf, why)) return Fail(kExitRunFolder, L"No locked-down folder to run the uninstaller from: " + why);
     PROCESS_INFORMATION pi{};
     if (!Start(unins, cl.tail, rf, pi, why)) {
         int code = Fail(kExitStart, why);
@@ -860,15 +989,14 @@ int RunUninstall(const CommandLine& cl) {
         return code;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
-    uninsHandle.Close();  // the second phase deletes unins000.exe once the first has ended
+    uninsHandle.Close();  // the second phase deletes the uninstaller once the first has ended
+    script.Close();
     DWORD code = WaitFor(pi.hProcess);
     Log(L"uninstaller exit code " + std::to_wstring(code));
-    if (code != 0) {
+    if (code != 0)
         RemoveRunFolder(rf);
-    } else {
-        rf.h.Close();
-        MarkTreeAtRestart(rf.path);
-    }
+    else
+        MarkRunFolderAtRestart(rf);
     return static_cast<int>(code);
 }
 #endif
