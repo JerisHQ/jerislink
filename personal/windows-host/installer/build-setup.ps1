@@ -61,12 +61,33 @@ function Invoke-Tool([string]$What, [string]$Exe, [string[]]$Arguments) {
 
 # Fresh folders every time: nothing cached from another version or payload.
 # Round 6, item 5: only a folder right inside build\setup is ever deleted.
-$setupRoot = [IO.Path]::GetFullPath((Join-Path $hostDir 'build\setup'))
+# Review of #107 (round 7, item 3): and only through real folders. build,
+# build\setup and the work folder are each refused when they are a link
+# (junction or symbolic link): the path would compare equal but lead outside
+# the repository. Inside the work folder, a link is deleted itself, never
+# followed (Remove-Tree).
+$buildRoot = [IO.Path]::GetFullPath((Join-Path $hostDir 'build'))
+$setupRoot = [IO.Path]::GetFullPath((Join-Path $buildRoot 'setup'))
 $work = [IO.Path]::GetFullPath((Join-Path $setupRoot $BaseName))
 if (-not [string]::Equals([IO.Path]::GetDirectoryName($work), $setupRoot, [StringComparison]::OrdinalIgnoreCase)) {
     throw "-BaseName '$BaseName': the work folder $work is not right inside $setupRoot"
 }
-if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+foreach ($p in $buildRoot, $setupRoot, $work) {
+    $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "$p is a link (junction or symbolic link), not a folder: nothing deleted or made"
+    }
+    if ($item -and -not $item.PSIsContainer) { throw "$p is a file, not a folder: nothing deleted or made" }
+}
+function Remove-Tree([string]$Dir) {
+    foreach ($e in @((New-Object IO.DirectoryInfo $Dir).GetFileSystemInfos())) {
+        if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { $e.Delete(); continue }
+        if ($e.Attributes -band [IO.FileAttributes]::ReadOnly) { $e.Attributes = $e.Attributes -band -bnot [IO.FileAttributes]::ReadOnly }
+        if ($e.Attributes -band [IO.FileAttributes]::Directory) { Remove-Tree $e.FullName }
+        $e.Delete()
+    }
+}
+if (Test-Path -LiteralPath $work) { Remove-Tree $work; [IO.Directory]::Delete($work) }
 $helperBuild = Join-Path $work 'helper'
 $innoOut = Join-Path $work 'inno'
 $setupBuild = Join-Path $work 'setup'
