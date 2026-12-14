@@ -1206,7 +1206,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction)
+      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup))
         shell: pwsh
         timeout-minutes: 35
         run: |
@@ -1225,6 +1225,7 @@ jobs:
           $hookBuild = Join-Path $env:RUNNER_TEMP 'jl-boot-hook'
           $hookCopy = Join-Path $dir 'JerisLinkHostUninstall-hook.exe'
           $breakDir = Join-Path $env:RUNNER_TEMP 'jl-break-entry'
+          $failDir = Join-Path $env:RUNNER_TEMP 'jl-fail-after-helper'
           $outside = Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
           $failed = New-Object System.Collections.Generic.List[string]
           $logs = New-Object System.Collections.Generic.List[string]
@@ -1860,6 +1861,29 @@ jobs:
               if ($left.Count) { Fail "T8b: run folder left: $($left -join ', ')" }
             } catch { Fail "T8b: $($_.Exception.Message)" } finally { Remove-Install 'T8b-cleanup' }
 
+            # What T11, T13 and T15 compare: every value of the Apps entry, the service, the files Setup
+            # keeps in the install folder (SHA-256) and the Start menu shortcut; and the run folders in
+            # Windows' Temp folder.
+            $lnk = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'JerisLink Host Settings.lnk'
+            $installFiles = @('JerisLinkHost.exe', 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt', 'JerisLinkHostUninstall.exe', 'unins000.exe', 'unins000.dat')
+            function Get-InstallState {
+              $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1')
+              $entry = '(no Apps entry)'
+              if ($k) {
+                try {
+                  $names = @($k.GetValueNames())
+                  [Array]::Sort($names, [StringComparer]::OrdinalIgnoreCase)
+                  $entry = @(foreach ($n in $names) { "$n [$($k.GetValueKind($n))] = $(@($k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')) -join '|')" }) -join '; '
+                } finally { $k.Close() }
+              }
+              $s = Get-Svc
+              $svc = if ($s) { "$($s.State), $($s.StartMode), $($s.PathName)" } else { '(no service)' }
+              $files = @(foreach ($f in $installFiles) { $p = Join-Path $dir $f; if (Test-Path -LiteralPath $p) { "$f $((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)" } else { "$f (missing)" } }) -join '; '
+              $sc = if (Test-Path -LiteralPath $lnk) { (Get-FileHash -LiteralPath $lnk -Algorithm SHA256).Hash } else { '(no shortcut)' }
+              return [pscustomobject]@{ Entry = $entry; Service = $svc; Files = $files; Shortcut = $sc }
+            }
+            $runDirs = { @(Get-ChildItem -LiteralPath $winTemp -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'JerisLinkHostBoot-*' -or $_.Name -like 'JerisLinkHostRun-*' } | ForEach-Object { $_.FullName }) }
+
             # T11 (round 7, item 1). An upgrade that stops and rolls back (the setup built with
             # /DCiBreakUninstallEntry, T8b, run over an install) leaves the install there was before as
             # it was: every value of the Apps entry, the service running again with the same start
@@ -1873,34 +1897,15 @@ jobs:
               $deadline = (Get-Date).AddSeconds(30)
               while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
               [IO.File]::AppendAllText((Join-Path $dir 'USAGE.md'), "`nT11: the file there was before the upgrade`n")
-              $lnk = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'JerisLink Host Settings.lnk'
-              $t11Files = @('JerisLinkHost.exe', 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt', 'JerisLinkHostUninstall.exe', 'unins000.exe', 'unins000.dat')
-              function Get-T11State {
-                $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1')
-                $entry = '(no Apps entry)'
-                if ($k) {
-                  try {
-                    $names = @($k.GetValueNames())
-                    [Array]::Sort($names, [StringComparer]::OrdinalIgnoreCase)
-                    $entry = @(foreach ($n in $names) { "$n [$($k.GetValueKind($n))] = $(@($k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')) -join '|')" }) -join '; '
-                  } finally { $k.Close() }
-                }
-                $s = Get-Svc
-                $svc = if ($s) { "$($s.State), $($s.StartMode), $($s.PathName)" } else { '(no service)' }
-                $files = @(foreach ($f in $t11Files) { $p = Join-Path $dir $f; if (Test-Path -LiteralPath $p) { "$f $((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)" } else { "$f (missing)" } }) -join '; '
-                $sc = if (Test-Path -LiteralPath $lnk) { (Get-FileHash -LiteralPath $lnk -Algorithm SHA256).Hash } else { '(no shortcut)' }
-                return [pscustomobject]@{ Entry = $entry; Service = $svc; Files = $files; Shortcut = $sc }
-              }
-              $before = Get-T11State
+              $before = Get-InstallState
               foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') { Write-Host "T11: before: $n`: $($before.$n)" }
               if ($before.Entry -eq '(no Apps entry)' -or $before.Service -notlike 'Running,*' -or $before.Shortcut -eq '(no shortcut)') { throw 'the install to upgrade is not complete' }
-              $runDirs = { @(Get-ChildItem -LiteralPath $winTemp -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'JerisLinkHostBoot-*' -or $_.Name -like 'JerisLinkHostRun-*' } | ForEach-Object { $_.FullName }) }
               $dirsBefore = & $runDirs
               $code = Invoke-Setup $breakSetup 'T11'
               if ($code -ne 4) { Fail "T11: exit $code, expected 4" }
               $deadline = (Get-Date).AddSeconds(30)
               while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-              $after = Get-T11State
+              $after = Get-InstallState
               foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') {
                 if ($after.$n -cne $before.$n) { Fail "T11: after the upgrade rolled back, the $n is not as it was: $($after.$n)" } else { Write-Host "T11: $n as it was" }
               }
@@ -1920,6 +1925,140 @@ jobs:
                 if (Test-Path -LiteralPath $lnk) { Fail 'T11: the Start menu shortcut is still there after uninstalling' }
               }
             } catch { Fail "T11: $($_.Exception.Message)" } finally { Remove-Install 'T11-cleanup' }
+
+            # T13 (round 8, item 1). An upgrade that rolls back does not put back an earlier file that
+            # someone other than SYSTEM, Administrators and TrustedInstaller could change before Setup
+            # ran: here host-setup.ps1 (Uninstall runs it as an administrator), with Users given Modify
+            # on it and a line added. -Prepare looks at the files before it changes any owner or ACL,
+            # records nothing to put back, and the rolled-back Setup says the install there was before
+            # was not put back: exit 4, the file in the folder is not the changed one, no Apps entry put
+            # back, no run folder left.
+            try {
+              if (-not $breakSetup -or -not (Test-Path -LiteralPath $breakSetup)) { throw 'no setup built with /DCiBreakUninstallEntry (T8b)' }
+              Remove-Install 'T13-clean'
+              Install-Host 'T13-install'
+              $script13 = Join-Path $dir 'host-setup.ps1'
+              $o = icacls.exe $script13 /grant '*S-1-5-32-545:(M)' 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "icacls /grant: $o" }
+              $marker = '# T13: a line someone who is not an administrator could add'
+              [IO.File]::AppendAllText($script13, "`r`n$marker`r`n")
+              Write-Host "T13: $script13 before the upgrade: $(Get-AceText (Get-Acl -LiteralPath $script13))"
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $breakSetup 'T13'
+              if ($code -ne 4) { Fail "T13: exit $code, expected 4" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T13.log'
+              if (-not (Test-Path -LiteralPath $script13)) { Write-Host "T13: no $script13 after the rollback" }
+              elseif ((Get-Content -LiteralPath $script13 -Raw).Contains($marker)) { Fail "T13: the host-setup.ps1 Users could change before Setup was put back ($(Get-AceText (Get-Acl -LiteralPath $script13)))" }
+              else { Write-Host "T13: $script13 is not the changed one ($(Get-AceText (Get-Acl -LiteralPath $script13)))" }
+              $why = Get-LogValue $log 'host-setup: (nothing recorded to put back: .*)$'
+              if (-not $why -or -not $why.Contains($script13)) { Fail "T13: -Prepare did not say $script13 is not recorded to put back ($why)" } else { Write-Host "T13: $why" }
+              if (-not (Get-LogValue $log 'host-setup: (the install there was before Setup was not put back.*)$')) { Fail 'T13: Setup did not say the install there was before was not put back' }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail "T13: an Apps entry is there ($((Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString')))" }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T13: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T13: $($_.Exception.Message)" } finally { Remove-Install 'T13-cleanup' }
+
+            # T14 (round 8, item 2). When what -Prepare recorded cannot all be put back (here the
+            # service, set to Disabled while it runs, cannot be started again), the run folder with the
+            # record is kept as it was made (only SYSTEM and Administrators), and the setup log names it
+            # and the command that puts it back. With the cause fixed (the service set to start
+            # automatically again), that command, run as it is logged, puts the install back: exit 0,
+            # the Apps entry, the files, the shortcut and the service running as before.
+            $keptAcl = 'owner S-1-5-32-544, protected True: S-1-3-4 Allow 0x1200a9 3 0 explicit; S-1-5-18 Allow 0x1f01ff 3 0 explicit; S-1-5-32-544 Allow 0x1f01ff 3 0 explicit'
+            $kept = @()
+            try {
+              if (-not $breakSetup -or -not (Test-Path -LiteralPath $breakSetup)) { throw 'no setup built with /DCiBreakUninstallEntry (T8b)' }
+              Remove-Install 'T14-clean'
+              Install-Host 'T14-install'
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              $before = Get-InstallState
+              if ($before.Entry -eq '(no Apps entry)' -or $before.Service -notlike 'Running,*') { throw 'the install to upgrade is not complete' }
+              $o = sc.exe config JerisLinkHost start= disabled 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "sc config start= disabled: $o" }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $breakSetup 'T14'
+              if ($code -ne 4) { Fail "T14: exit $code, expected 4" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T14.log'
+              $kept = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ -and (Split-Path -Leaf $_) -like 'JerisLinkHostRun-*' })
+              if ($kept.Count -ne 1) { Fail "T14: the run folder with what -Prepare recorded was not kept ($($kept.Count) run folders left: $($kept -join ', '))" }
+              else {
+                $run = $kept[0]
+                $runAcl = Get-AceText (Get-Acl -LiteralPath $run)
+                if ($runAcl -cne $keptAcl) { Fail "T14: the kept run folder $run is $runAcl; wanted $keptAcl" }
+                if (-not (Test-Path -LiteralPath (Join-Path $run 'old\old-install.xml') -PathType Leaf)) { Fail "T14: no old\old-install.xml in $run" }
+                if (-not (Get-LogValue $log ('host-setup: (kept ' + [regex]::Escape($run) + '\b.*)$'))) { Fail "T14: the setup log does not say $run was kept" }
+                $retry = Get-LogValue $log 'host-setup: to put it back once the cause is fixed, run as an administrator: (.+)$'
+                Write-Host "T14: logged: $retry"
+                if (-not $retry -or $retry -notmatch '^(\S+\\powershell\.exe) (.+)$' -or $Matches[1] -ne (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') -or -not $Matches[2].Contains("$run\host-setup.ps1") -or -not $Matches[2].Contains(' -Restore ')) {
+                  Fail "T14: the setup log has no command that puts it back from $run ($retry)"
+                } else {
+                  $retryExe = $Matches[1]
+                  $retryArgs = $Matches[2]
+                  $o = sc.exe config JerisLinkHost start= auto 2>&1
+                  if ($LASTEXITCODE -ne 0) { throw "sc config start= auto: $o" }
+                  $out = Join-Path $env:RUNNER_TEMP 'jl-t14-retry.txt'
+                  $p = Start-Process -FilePath $retryExe -ArgumentList $retryArgs -NoNewWindow -PassThru -RedirectStandardOutput $out
+                  $null = $p.Handle
+                  if (-not $p.WaitForExit(300000)) { throw 'the logged command still runs after 300 s' }
+                  Get-Content -LiteralPath $out | ForEach-Object { Write-Host "  $_" }
+                  if ($p.ExitCode -ne 0) { Fail "T14: the logged command: exit $($p.ExitCode), expected 0" }
+                  $deadline = (Get-Date).AddSeconds(30)
+                  while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+                  $after = Get-InstallState
+                  foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') {
+                    if ($after.$n -cne $before.$n) { Fail "T14: once put back with the logged command, the $n is not as it was: $($after.$n)" } else { Write-Host "T14: $n as it was" }
+                  }
+                }
+              }
+            } catch { Fail "T14: $($_.Exception.Message)" } finally {
+              if ((Get-Svc).StartMode -eq 'Disabled') { $null = sc.exe config JerisLinkHost start= auto 2>&1 }
+              foreach ($k in $kept) { if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue } }
+              Remove-Install 'T14-cleanup'
+            }
+
+            # T15 (round 8, item 3). A setup that stops after it has written the uninstall helper
+            # (built with /DCiFailAfterHelper: a file after the helper whose source is never there;
+            # with /SUPPRESSMSGBOXES that error's Abort, which is how Cancel ends Setup too: exit 5,
+            # rolled back) does not leave the helper: on a new install the helper and the install
+            # folder are gone, with no Apps entry, service or run folder; over an install, the install
+            # there was before is put back as it was (the helper too).
+            try {
+              Remove-Install 'T15-clean'
+              if (Test-Path -LiteralPath $failDir) { Remove-Item -LiteralPath $failDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $failDir -BaseName 'JerisLinkHost-fail-after-helper-setup' -IsccArgs '/DCiFailAfterHelper=1'
+              $failSetup = Join-Path $failDir 'JerisLinkHost-fail-after-helper-setup.exe'
+              if (-not (Test-Path -LiteralPath $failSetup)) { throw "no $failSetup" }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $failSetup 'T15'
+              if ($code -ne 5) { Fail "T15: exit $code, expected 5" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T15.log'
+              if (-not (Get-LogValue $log '(Rolling back changes\.)')) { Fail 'T15: Setup did not roll back' }
+              if (Test-Path -LiteralPath $helper) { Fail "T15: $helper was left" }
+              if (Test-Path -LiteralPath $dir) { Fail "T15: $dir is there: $(@(Get-ChildItem -LiteralPath $dir -Force -Recurse | ForEach-Object { $_.FullName }) -join ', ')" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T15: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T15: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T15: left in $winTemp`: $($left -join ', ')" }
+
+              Remove-Install 'T15-clean2'
+              Install-Host 'T15-install'
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              $before = Get-InstallState
+              if ($before.Entry -eq '(no Apps entry)' -or $before.Service -notlike 'Running,*' -or $before.Shortcut -eq '(no shortcut)') { throw 'the install to upgrade is not complete' }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $failSetup 'T15-upgrade'
+              if ($code -ne 5) { Fail "T15: over an install: exit $code, expected 5" }
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Svc).State -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+              $after = Get-InstallState
+              foreach ($n in 'Entry', 'Service', 'Files', 'Shortcut') {
+                if ($after.$n -cne $before.$n) { Fail "T15: over an install, the $n is not as it was: $($after.$n)" } else { Write-Host "T15: over an install, $n as it was" }
+              }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T15: over an install, left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T15: $($_.Exception.Message)" } finally { Remove-Install 'T15-cleanup' }
 
             # T8 (round 6, item 1). With a file named unins000.* in the install folder already, Inno
             # Setup names its uninstaller unins001.exe: the Apps entry runs the helper with
@@ -1973,7 +2112,7 @@ jobs:
                 if ((Get-Item -LiteralPath $d -Force).LinkType) { [IO.Directory]::Delete($d, $false) } else { Remove-Item -LiteralPath $d -Recurse -Force }
               } catch { Write-Host "::warning::cleanup: $d`: $($_.Exception.Message)" }
             }
-            foreach ($d in $open, $planted, $sentinel, $sandbox, $outside, $breakDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Continue } }
+            foreach ($d in $open, $planted, $sentinel, $sandbox, $outside, $breakDir, $failDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Continue } }
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
           }
           if ($failed.Count) { throw "$($failed.Count) bootstrapper checks failed" }

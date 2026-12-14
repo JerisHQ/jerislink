@@ -99,6 +99,14 @@ Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-o
 ; Not in the uninstall log: it is still running while Uninstall deletes the
 ; files; CurUninstallStepChanged deletes it once it has ended.
 Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall
+#ifdef CiFailAfterHelper
+; CI only (windows-host.yml, T15): a file after the helper whose source is
+; never there, so Setup stops once it has written the helper. With
+; /SUPPRESSMSGBOXES the error's Abort, which is also how Cancel ends Setup
+; (6.7.1: Setup.Install.HelperFunc.pas, ProcessEvents and
+; AbortRetryIgnoreTaskDialogMsgBox): exit code 5, rolled back.
+Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion
+#endif
 
 [Icons]
 ; The connection settings (password, whitelist, blacklist, autostart); one UAC prompt.
