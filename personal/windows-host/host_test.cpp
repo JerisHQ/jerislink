@@ -436,6 +436,12 @@ static void testFrameShownProtocol() {
     const uint8_t refused[6] = {1, 3, 0x21, 0, 0, 0};
     CHECK(!jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).frameShown);
     CHECK(!jlh::decideVideoConfig(shows, 5, 25, 1920, 1080).frameShown);  // malformed
+    // #107 hand test: the caps byte as sent, for the video.config log (a
+    // refused one too, so the log tells an old viewer apart), 0 when the
+    // shape is wrong.
+    CHECK(d0.viewerCaps == 0x1D && d1.viewerCaps == 0x3D);
+    CHECK(jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).viewerCaps == 0x21);
+    CHECK(jlh::decideVideoConfig(shows, 5, 25, 1920, 1080).viewerCaps == 0);
 
     for (const uint64_t fid : {uint64_t(1), uint64_t(2), uint64_t(0x0102030405060708), ~uint64_t(0)}) {
         const auto p = jl::hostinfo::frameShownPayload(fid);

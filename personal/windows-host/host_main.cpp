@@ -1513,19 +1513,36 @@ void serveControl(State& st, SOCKET c, std::string peer, uint32_t peerAddr) {
             // H7b r1 (review of #106, item 2): whether this viewer sends
             // FRAME_SHOWN (caps 0x20, read only when HOST_INFO said 0x40).
             bool captureTime = false, frameShown = false;
+            std::optional<uint64_t> configGen;
             if (d.accepted) {
-                if (const auto gen = st.broker->announcedGeneration(owner)) {
-                    st.captureTimeOptIn.note(*gen, d.captureTime);
+                if ((configGen = st.broker->announcedGeneration(owner))) {
+                    st.captureTimeOptIn.note(*configGen, d.captureTime);
                     captureTime = d.captureTime;
                     frameShown = d.frameShown && (hostCaps() & jlh::kHostCapFrameShown) != 0;
-                    if (isControl) jlh::desktopgate::viewerShowsFrames(*gen, owner, frameShown);
+                    if (isControl) jlh::desktopgate::viewerShowsFrames(*configGen, owner, frameShown);
                 }
             }
+            // #107 hand test (2026-12-14): the caps byte as the viewer sent it,
+            // and the session it applied to ("none" when this connection no
+            // longer announces one, "-" when refused), so a log says which
+            // viewer was on the other end.
+            const std::string configGenText =
+                !d.accepted ? std::string("-") : configGen ? std::to_string(*configGen) : std::string("none");
             logf("video.config peer=%s status=%u codec=h264 bitrate_mbps=%d flags=0x%02x size=%dx%d host_info=%s "
-                 "capture_time=%s frame_shown=%s",
+                 "capture_time=%s frame_shown=%s viewer_caps=0x%02x gen=%s",
                  peer.c_str(), unsigned(d.ack[1]), d.bitrateMbps, unsigned(d.ack[3]), st.streamW.load(),
                  st.streamH.load(), d.hostInfo ? "sent" : "not_asked", captureTime ? "on" : "off",
-                 frameShown ? "on" : "off");
+                 frameShown ? "on" : "off", unsigned(d.viewerCaps), configGenText.c_str());
+            // The follow-mode gate keeps a viewer's input off the lock, sign-in
+            // and UAC screens until it proves it showed a frame of them
+            // (FRAME_SHOWN, H7b). A viewer from before H7b cannot, so say so
+            // here, once per VIDEO_CONFIG, rather than leave only
+            // gate_refused counts behind.
+            if (configGen && !d.frameShown && (hostCaps() & jlh::kHostCapFrameShown) != 0)
+                logf("desktop.gate viewer_no_frame_shown gen=%llu peer=%s viewer_caps=0x%02x: this viewer does not "
+                     "send FRAME_SHOWN (caps 0x20), so its input stays off on the lock, sign-in and UAC screens; a "
+                     "viewer from H7b on can",
+                     (unsigned long long)*configGen, peer.c_str(), unsigned(d.viewerCaps));
             if (d.hostInfo && !hostInfoLogged) {
                 hostInfoLogged = true;
                 logf("host.info peer=%s platform=windows caps=0x%02x monitors=%d version=%s", peer.c_str(),
