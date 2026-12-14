@@ -99,8 +99,9 @@ $FirewallRules = @(
 )
 
 # What Setup puts in the folder ([Files] in JerisLinkHost.iss), besides
-# its own unins###.exe / .dat / .msg.
-$ManagedFiles = @($ExeName, 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt')
+# its own unins###.exe / .dat / .msg. Review of #107 (round 5, item 3): and
+# the uninstall helper the Apps entry runs.
+$ManagedFiles = @($ExeName, 'host-setup.ps1', 'USAGE.md', 'COPYING-opus.txt', 'JerisLinkHostUninstall.exe')
 
 # Review of #107 (items 2 and 4): a file opened by its name without
 # following a link at that name, and looked at through that handle: a

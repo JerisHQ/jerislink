@@ -107,18 +107,16 @@ jobs:
         run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
       - name: Install Inno Setup 6.7.1
         run: choco install innosetup --version 6.7.1 -y --no-progress
-      - name: Compile host installer (unsigned)
-        run: |
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
-          & $iscc "/DMyAppVersion=$env:VERSION" installer\JerisLinkHost.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+      # The published setup is the native bootstrapper carrying the Inno Setup setup and the
+      # uninstall helper (review of #107, round 5, item 3); build-setup.ps1 throws when a step fails.
+      - name: Build host setup (bootstrapper, Inno Setup setup, uninstall helper; unsigned)
+        run: ./installer/build-setup.ps1 -Version $env:VERSION
       - name: Collect the host installer and check its file metadata
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'dist'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $setup = "installer\dist\JerisLinkHost-$env:VERSION-windows-x64-setup.exe"
-          # Inno Setup pads its version strings with spaces, so compare trimmed values.
+          # Trimmed, as Inno Setup pads its version strings (the bootstrapper does not).
           $vi = (Get-Item $setup).VersionInfo
           $name = "$($vi.ProductName)".Trim()
           $ver = "$($vi.ProductVersion)".Trim()

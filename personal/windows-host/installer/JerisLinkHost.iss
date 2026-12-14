@@ -10,8 +10,22 @@
 ; Uninstall removes all of that and, unless told to keep them, the host's
 ; settings and password.
 ;
+; Review of #107 (round 5, item 3): this is not the setup that is
+; published. installer\build-setup.ps1 compiles it, with the uninstall
+; helper JerisLinkHostUninstall.exe (bootstrap\), and builds it, with its
+; SHA-256, into JerisLinkHostSetup.exe (bootstrap\), the setup that is
+; published: that runs it from a folder in {win}\Temp only SYSTEM and
+; Administrators may open, with TMP and TEMP on that folder, so Inno Setup's
+; loader never runs setup.tmp from (and Setup never makes {tmp} in) the
+; user's own temporary folder. The Apps entry runs the helper, which runs
+; unins000.exe the same way (see PointUninstallEntryAtHelper).
+;
 ; The version comes from the VERSION file at the repository root.
-; CI may override it with: ISCC /DMyAppVersion=x.y.z JerisLinkHost.iss
+; build-setup.ps1 -Version x.y.z overrides it (ISCC /DMyAppVersion=x.y.z).
+#ifndef UninstallHelperExe
+  #error Compile this setup with installer\build-setup.ps1: it builds the uninstall helper and passes /DUninstallHelperExe=<its path>.
+#endif
+#define UninstallHelperName "JerisLinkHostUninstall.exe"
 #ifndef MyAppVersion
   #define VersionFile FileOpen(AddBackslash(SourcePath) + "..\..\..\VERSION")
   #define MyAppVersion Trim(FileRead(VersionFile))
@@ -79,6 +93,10 @@ Source: "..\build\Release\JerisLinkHost.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "host-setup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\USAGE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-opus.txt"; Flags: ignoreversion
+; Review of #107 (round 5, item 3): the uninstall helper the Apps entry runs.
+; Not in the uninstall log: it is still running while Uninstall deletes the
+; files; CurUninstallStepChanged deletes it once it has ended.
+Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall
 
 [Icons]
 ; The connection settings (password, whitelist, blacklist, autostart); one UAC prompt.
@@ -95,7 +113,7 @@ Type: files; Name: "{app}\host.log"
 
 [Code]
 var
-  ServiceSetupFailed: Boolean;
+  ServiceSetupFailed, UninstallEntryFailed: Boolean;
   RunDir: String;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
@@ -269,12 +287,49 @@ begin
     Result := RunHostSetup(RunDir + '\host-setup.ps1', '-Prepare ' + RunDirArgs);
 end;
 
+// Review of #107 (round 5, item 3): Inno Setup's uninstaller copies itself to
+// _unins.tmp in a folder it makes in TEMP and runs that copy (6.7.1:
+// Setup.Uninstall.pas, RunFirstPhase, CreateTempDir and CopyFile), so run
+// from the Apps entry it would run from the user's own temporary folder.
+// Setup has written the entry by now (Setup.Install.pas writes
+// UninstallString and QuietUninstallString before ssPostInstall); both are
+// pointed at the helper, which runs unins000.exe next to it with TMP and
+// TEMP on a folder in {win}\Temp only SYSTEM and Administrators may open.
+// '' when that worked, else why not.
+function PointUninstallEntryAtHelper: String;
+var
+  Key, Helper: String;
+begin
+  Result := '';
+  Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1';
+  Helper := ExpandConstant('{app}\{#UninstallHelperName}');
+  if CompareText(ExtractFileName(ExpandConstant('{uninstallexe}')), 'unins000.exe') <> 0 then
+    Result := 'the uninstaller is ' + ExpandConstant('{uninstallexe}') + ', not unins000.exe (the one ' + Helper + ' runs).'
+  else if not FileExists(Helper) then
+    Result := Helper + ' is not there.'
+  else if not RegWriteStringValue(HKLM, Key, 'UninstallString', '"' + Helper + '"') then
+    Result := 'UninstallString in HKLM\' + Key + ' could not be written.'
+  else if not RegWriteStringValue(HKLM, Key, 'QuietUninstallString', '"' + Helper + '" /SILENT') then
+    Result := 'QuietUninstallString in HKLM\' + Key + ' could not be written.';
+  if Result = '' then
+    Log('host-setup: the Apps entry uninstalls through ' + Helper)
+  else
+    Log('host-setup: ' + Result);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Args, Why: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  Why := PointUninstallEntryAtHelper;
+  if Why <> '' then
+  begin
+    UninstallEntryFailed := True;
+    SuppressibleMsgBox('The Apps entry for JerisLink Host was not set to uninstall through ' + '{#UninstallHelperName}' + ':' +
+      #13#10#13#10 + Why + #13#10 + 'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+  end;
   Args := '-Install ' + RunDirArgs;
   if WizardIsTaskSelected('sas') then
     Args := Args + ' -SasPolicy';
@@ -292,11 +347,14 @@ begin
   end;
 end;
 
-// Setup ran to the end but the service is not set up: 10 (Inno Setup itself
-// uses 1 to 8).
+// Setup ran to the end but the Apps entry does not uninstall through the
+// helper: 11; else the service is not set up: 10 (Inno Setup itself uses 1
+// to 8).
 function GetCustomSetupExitCode: Integer;
 begin
-  if ServiceSetupFailed then
+  if UninstallEntryFailed then
+    Result := 11
+  else if ServiceSetupFailed then
     Result := 10
   else
     Result := 0;
@@ -375,7 +433,9 @@ begin
     Why := 'the Apps entry for JerisLink Host names ' + Owner + ', which is not a folder, so whether the entry and the Start menu' +
       ' shortcut are this install''s cannot be told; this uninstaller (in ' + This + ') would delete them. Run the JerisLink' +
       ' Host setup again (it writes the entry again), then uninstall.'
-  else if (Unins <> '') and FileExists(Unins) then
+  // Round 5, item 3: the entry runs the helper, which runs unins000.exe in
+  // its folder; that install can be uninstalled only with both there.
+  else if (Unins <> '') and FileExists(Unins) and FileExists(AddBackslash(Owner) + 'unins000.exe') then
     Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
       ' this uninstaller (in ' + This + ') would delete them. Uninstall that install first (Apps, or ' + Unins + '),' +
       ' then run this one again to remove ' + This + '.'
@@ -383,8 +443,10 @@ begin
   begin
     if Unins = '' then
       Unins := 'the Apps entry names none'
+    else if not FileExists(Unins) then
+      Unins := Unins + ' is not there'
     else
-      Unins := Unins + ' is not there';
+      Unins := AddBackslash(Owner) + 'unins000.exe is not there';
     Why := 'JerisLink Host is installed in ' + Owner + ' now, and the Apps entry and the Start menu shortcut are that install''s;' +
       ' this uninstaller (in ' + This + ') would delete them. That install''s uninstaller is missing (' + Unins + '):' +
       ' run the JerisLink Host setup again into ' + Owner + ' (it puts it back), uninstall that install, then run this one' +
@@ -406,10 +468,42 @@ end;
 // stops here, before it deletes any file: the files, host-setup.ps1 and the
 // uninstall entry stay, so it can be run again once the cause is fixed (or
 // after this setup is run again). Its exit code is then not 0.
+// Review of #107 (round 5, item 3): after the files, the helper (not in the
+// uninstall log). Run from the Apps entry, it waits for unins000.exe, which
+// ends once Uninstall has deleted the files and is told to (6.7.1:
+// Setup.Uninstall.pas, DeleteUninstallDataFiles, before usPostUninstall), so
+// it ends within moments; it is deleted then, and the install folder with
+// it. If it cannot be deleted in 20 seconds, both are deleted when Windows
+// restarts.
+procedure RemoveUninstallHelper;
+var
+  App, Helper: String;
+begin
+  App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Helper := App + '\{#UninstallHelperName}';
+  DelayDeleteFile(Helper, 80);
+  if FileExists(Helper) then
+  begin
+    Log('host-setup: ' + Helper + ' could not be deleted; it and ' + App + ' are deleted when Windows restarts');
+    try
+      RestartReplace(Helper, '');
+      RestartReplace(App, '');
+    except
+      Log('host-setup: ' + GetExceptionMessage);
+    end;
+  end
+  else if RemoveDir(App) then
+    Log('host-setup: removed ' + App)
+  else if DirExists(App) then
+    Log('host-setup: ' + App + ' is not empty; left there');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Args, Why: String;
 begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveUninstallHelper;
   if CurUninstallStep <> usUninstall then
     Exit;
   Args := '-Uninstall ' + FolderArgs;

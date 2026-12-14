@@ -386,36 +386,35 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Installer (H8; installer/JerisLinkHost.iss with Inno Setup 6.7.1, unsigned; the policy "Disable or enable software Secure Attention Sequence" read from this Windows's own ADMX, 1 = services; a folder another group may change, or that passes a write right on (CREATOR GROUP too), refused before anything is written (exit 7), the folder and each file with exactly their DACL, -Prepare and -Install run from a locked-down run folder checked against the SHA-256 the setup was built with (a wrong one refused, exit 7); from zero, a silent install sets up the LocalSystem service (automatic, restart on failure), the two tailnet-only firewall rules for this exe, the event source, SoftwareSASGeneration with what it was before, a locked-down folder the service's own check accepts, the Start menu shortcut and --autostart; with a CI-only password the installed service's agent listens; an upgrade keeps autostart off and the password and puts the policy back when its task is off; uninstall leaves no service, rule, event source, policy, settings, password, folder, shortcut or Send to entry, and nothing listens; a policy value there before is put back, one changed by hand since is kept; also a link or hard link among Setup's files or its uninstall log refused by the full setup at -Prepare (exit 7) and the file outside untouched, a policy changed between install and upgrade put back, Send to entries behind a link kept, a second install in another folder whose Apps entry, Start menu shortcut and service the first folder's uninstaller leaves (it stops before it begins, also when that entry names no folder or one it cannot read, and goes on only when Windows says that folder is not there), an uninstall that cannot stop the service or delete a Send to shortcut of this exe stops before deleting anything and can be run again)
+      - name: Installer (H8; installer/JerisLinkHost.iss with Inno Setup 6.7.1, unsigned, built by installer/build-setup.ps1 into the bootstrapper that is published, the Apps entry uninstalling through the uninstall helper; the policy "Disable or enable software Secure Attention Sequence" read from this Windows's own ADMX, 1 = services; a folder another group may change, or that passes a write right on (CREATOR GROUP too), refused before anything is written (exit 7), the folder and each file with exactly their DACL, -Prepare and -Install run from a locked-down run folder checked against the SHA-256 the setup was built with (a wrong one refused, exit 7); from zero, a silent install sets up the LocalSystem service (automatic, restart on failure), the two tailnet-only firewall rules for this exe, the event source, SoftwareSASGeneration with what it was before, a locked-down folder the service's own check accepts, the Start menu shortcut and --autostart; with a CI-only password the installed service's agent listens; an upgrade keeps autostart off and the password and puts the policy back when its task is off; uninstall leaves no service, rule, event source, policy, settings, password, folder, shortcut or Send to entry, and nothing listens; a policy value there before is put back, one changed by hand since is kept; also a link or hard link among Setup's files or its uninstall log refused by the full setup at -Prepare (exit 7) and the file outside untouched, a policy changed between install and upgrade put back, Send to entries behind a link kept, a second install in another folder whose Apps entry, Start menu shortcut and service the first folder's uninstaller leaves (it stops before it begins, also when that entry names no folder or one it cannot read, and goes on only when Windows says that folder is not there), an uninstall that cannot stop the service or delete a Send to shortcut of this exe stops before deleting anything and can be run again)
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           $ErrorActionPreference = 'Stop'
           choco install innosetup --version 6.7.1 -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw "choco install innosetup exit $LASTEXITCODE" }
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
-          # No /DMyAppVersion here: the version from the VERSION file, as a local build gets it.
+          # Review of #107 (round 5, item 3): the setup as the release workflow builds it, with
+          # installer\build-setup.ps1 (the uninstall helper, the Inno Setup setup that carries it, the
+          # bootstrapper that carries that). It throws when a step fails.
+          $buildSetup = Join-Path $PWD.Path 'installer\build-setup.ps1'
+          # No -Version here: the version from the VERSION file, as a local build gets it.
           $version = (Get-Content -LiteralPath ..\..\VERSION -TotalCount 1).Trim()
-          & $iscc installer\JerisLinkHost.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC exit $LASTEXITCODE" }
+          & $buildSetup
           $setup = (Resolve-Path "installer\dist\JerisLinkHost-$version-windows-x64-setup.exe").Path
           $vi = (Get-Item -LiteralPath $setup).VersionInfo
           Write-Host "$setup ProductName=$("$($vi.ProductName)".Trim()) ProductVersion=$("$($vi.ProductVersion)".Trim())"
           if ("$($vi.ProductName)".Trim() -ne 'JerisLink' -or "$($vi.ProductVersion)".Trim() -ne $version) { throw 'setup version info' }
-          # The release workflow passes the version with /DMyAppVersion: that path too (then the extra setup goes).
-          & $iscc '/DMyAppVersion=9.8.7' installer\JerisLinkHost.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC /DMyAppVersion exit $LASTEXITCODE" }
+          # The release workflow passes the version with -Version: that path too (then the extra setup goes).
+          & $buildSetup -Version 9.8.7
           $other = "installer\dist\JerisLinkHost-9.8.7-windows-x64-setup.exe"
           $ovi = (Get-Item -LiteralPath $other).VersionInfo
           if ("$($ovi.ProductName)".Trim() -ne 'JerisLink' -or "$($ovi.ProductVersion)".Trim() -ne '9.8.7') { throw "$other version info: $($ovi.ProductName) $($ovi.ProductVersion)" }
           Remove-Item -LiteralPath $other
-          Write-Host "/DMyAppVersion=9.8.7 gives $other (ProductVersion 9.8.7)"
+          Write-Host "-Version 9.8.7 gives $other (ProductVersion 9.8.7)"
           # Review of #107 (round 2, item 3): a setup built to expect another host-setup.ps1 (its
           # SHA-256 all zeros), to check that a copy in the run folder that is not what the setup
           # was built with stops it.
-          & $iscc "/DHostSetupSha256=$('0' * 64)" "/O$env:RUNNER_TEMP" '/FJerisLinkHost-wrong-hash-setup' installer\JerisLinkHost.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC /DHostSetupSha256 exit $LASTEXITCODE" }
+          & $buildSetup -IsccArgs "/DHostSetupSha256=$('0' * 64)" -OutDir $env:RUNNER_TEMP -BaseName 'JerisLinkHost-wrong-hash-setup'
           $wrongHashSetup = Join-Path $env:RUNNER_TEMP 'JerisLinkHost-wrong-hash-setup.exe'
 
           # 1. The policy's values, from this Windows's own ADMX and its en-US text.
@@ -469,11 +468,13 @@ jobs:
             Show-Lines $log
             return $p.ExitCode
           }
-          function Invoke-Uninstall($tag, $at) {
+          # Review of #107 (round 5, item 3): as the Apps entry does it, through the uninstall helper
+          # (-Direct: unins000.exe itself, for the cleanup when the helper is not there).
+          function Invoke-Uninstall($tag, $at, [switch]$Direct) {
             if (-not $at) { $at = $dir }
             $log = Join-Path $env:RUNNER_TEMP "jlh-uninstall-$tag.log"
             $logs.Add($log)
-            $unins = Join-Path $at 'unins000.exe'
+            $unins = Join-Path $at $(if ($Direct) { 'unins000.exe' } else { 'JerisLinkHostUninstall.exe' })
             if (-not (Test-Path -LiteralPath $unins)) { throw "no $unins" }
             $p = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
             $null = $p.Handle
@@ -481,7 +482,7 @@ jobs:
             # The uninstaller goes on from a copy of itself: done when its key and the folder are gone.
             $deadline = (Get-Date).AddSeconds(120)
             while (((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $at)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-            Write-Host "uninstall $tag`: unins000.exe exit $($p.ExitCode)"
+            Write-Host "uninstall $tag`: $(Split-Path -Leaf $unins) exit $($p.ExitCode)"
             Show-Lines $log
             if (Test-Path -LiteralPath $uninstallKey) { throw "uninstall $tag`: its key is still there after 120 s" }
             if (Test-Path -LiteralPath $at) { Get-ChildItem -LiteralPath $at -Force | ForEach-Object { Write-Host "  left: $($_.Name)" }; throw "uninstall $tag`: $at is still there" }
@@ -554,7 +555,7 @@ jobs:
             $got = Get-AceText $acl
             $want = Get-WantText '3 0 explicit' 'True'
             if ($got -cne $want) { throw "folder ACL: $got; want exactly $want" }
-            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'USAGE.md'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat')) {
+            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'USAGE.md'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), (Join-Path $dir 'JerisLinkHostUninstall.exe')) {
               $got = Get-AceText (Get-Acl -LiteralPath $f)
               $want = Get-WantText '0 0 inherited' 'False'
               if ($got -cne $want) { throw "$f ACL: $got; want exactly $want" }
@@ -564,6 +565,9 @@ jobs:
             if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe -or $lnk.Arguments -ne '--connection-settings') { throw "Start menu shortcut: [$($lnk.TargetPath)] [$($lnk.Arguments)]" }
             $u = Get-ItemProperty -LiteralPath $uninstallKey
             if ($u.DisplayName -ne 'JerisLink Host' -or $u.DisplayVersion -ne $version) { throw "uninstall entry: $($u.DisplayName) $($u.DisplayVersion)" }
+            # Review of #107 (round 5, item 3): the Apps entry runs the uninstall helper.
+            $helperExe = Join-Path $dir 'JerisLinkHostUninstall.exe'
+            if ($u.UninstallString -cne "`"$helperExe`"" -or $u.QuietUninstallString -cne "`"$helperExe`" /SILENT") { throw "uninstall entry: [$($u.UninstallString)] [$($u.QuietUninstallString)], want the helper $helperExe" }
             $state = & $exe --autostart status
             $want = if ($startMode -eq 'Auto') { 'autostart on' } else { 'autostart off' }
             if ($LASTEXITCODE -ne 0 -or $state -ne $want) { throw "--autostart status: $state (exit $LASTEXITCODE), want $want" }
@@ -934,7 +938,7 @@ jobs:
             if (-not $u -or $u.'Inno Setup: App Path' -ne $otherDir -or $u.UninstallString -ne $entryB.UninstallString) { throw "the first folder's uninstaller changed or removed the other install's Apps entry" }
             $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
             if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe) { throw "the first folder's uninstaller removed or changed the Start menu shortcut: [$($lnk.TargetPath)]" }
-            foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat')) { if (-not (Test-Path -LiteralPath $f)) { throw "the first folder's uninstaller removed $f" } }
+            foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat'), (Join-Path $dirA 'JerisLinkHostUninstall.exe')) { if (-not (Test-Path -LiteralPath $f)) { throw "the first folder's uninstaller removed $f" } }
             $s = Get-Svc
             if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId -or $s.PathName -cne $svcB.PathName) { throw "the first folder's uninstaller changed the other install's service" }
             foreach ($r in $rules) {
@@ -972,12 +976,16 @@ jobs:
                 Show-Lines $log
                 if ($p.ExitCode -eq 0) { throw "uninstall $c`: the first folder's uninstaller ended with exit code 0" }
                 if (-not (Select-String -LiteralPath $log -SimpleMatch "host-setup: JerisLink Host is installed in $otherDir now")) { throw "uninstall $c`: no line in the uninstall log on the install in the other folder" }
+                # Round 5, item 3: the entry runs the helper, which runs unins000.exe in its folder; with
+                # that gone (the helper still there) the line says so.
+                $missing = if ($c -eq 'first-folder-uninstaller-gone') { "($unsB is not there)" } else { '(the Apps entry names none)' }
+                if (-not (Select-String -LiteralPath $log -SimpleMatch "That install's uninstaller is missing $missing")) { throw "uninstall $c`: no line in the uninstall log saying the other install's uninstaller is missing $missing" }
                 if (-not (Select-String -LiteralPath $log -SimpleMatch 'InitializeUninstall returned False')) { throw "uninstall $c`: the first folder's uninstaller did not stop before Uninstall began" }
                 $u = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
                 if (-not $u -or $u.'Inno Setup: App Path' -ne $otherDir) { throw "uninstall $c`: the first folder's uninstaller changed or removed the other install's Apps entry" }
                 $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
                 if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe) { throw "uninstall $c`: the first folder's uninstaller removed or changed the Start menu shortcut: [$($lnk.TargetPath)]" }
-                foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat')) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall $c`: the first folder's uninstaller removed $f" } }
+                foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat'), (Join-Path $dirA 'JerisLinkHostUninstall.exe')) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall $c`: the first folder's uninstaller removed $f" } }
                 $s = Get-Svc
                 if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId) { throw "uninstall $c`: the first folder's uninstaller changed the other install's service" }
               }
@@ -1042,7 +1050,7 @@ jobs:
                   if (-not (Test-Path -LiteralPath $uninstallKey)) { throw "uninstall $c`: the first folder's uninstaller removed the Apps entry" }
                   $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($startLnk)
                   if (-not (Test-Path -LiteralPath $startLnk) -or $lnk.TargetPath -ne $exe) { throw "uninstall $c`: the first folder's uninstaller removed or changed the Start menu shortcut: [$($lnk.TargetPath)]" }
-                  foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat')) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall $c`: the first folder's uninstaller removed $f" } }
+                  foreach ($f in $exeA, (Join-Path $dirA 'host-setup.ps1'), (Join-Path $dirA 'unins000.exe'), (Join-Path $dirA 'unins000.dat'), (Join-Path $dirA 'JerisLinkHostUninstall.exe')) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall $c`: the first folder's uninstaller removed $f" } }
                   $s = Get-Svc
                   if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svcB.ProcessId) { throw "uninstall $c`: the first folder's uninstaller changed the other install's service" }
                 } finally {
@@ -1090,6 +1098,8 @@ jobs:
             # stops before it deletes anything: exit code not 0, the service still running, the files,
             # host-setup.ps1 and the uninstall entry still there, the firewall rules, policy and
             # settings unchanged. With the cause gone, uninstalling again removes everything.
+            # Round 5, item 3: through the uninstall helper, as the Apps entry runs it: its exit code
+            # is the uninstaller's, and its run folder goes.
             if ((Invoke-Setup 'stuck' '') -ne 0) { throw 'install for a failing uninstall' }
             $svc = Test-Installed 'Auto' 1
             $sdOriginal = (@(sc.exe sdshow JerisLinkHost) | Where-Object { $_ -match '\S' }) -join ''
@@ -1100,19 +1110,22 @@ jobs:
             Write-Host "service security descriptor $sdOriginal -> $sdStuck"
             $log = Join-Path $env:RUNNER_TEMP 'jlh-uninstall-stuck.log'
             $logs.Add($log)
-            $p = Start-Process -FilePath (Join-Path $dir 'unins000.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
+            $bootBefore = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Temp') -Directory -Filter 'JerisLinkHostBoot-*' -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            $p = Start-Process -FilePath (Join-Path $dir 'JerisLinkHostUninstall.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru
             $null = $p.Handle
             if (-not $p.WaitForExit(300000)) { throw 'the failing uninstall still running after 300 s' }
             # Stopped, it does not go on from a copy of itself: wait for that copy's log to end.
             $deadline = (Get-Date).AddSeconds(60)
             while (-not (Select-String -LiteralPath $log -SimpleMatch 'raised an exception (fatal)' -Quiet -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
             Start-Sleep -Seconds 2
-            Write-Host "uninstall stuck: unins000.exe exit $($p.ExitCode)"
+            Write-Host "uninstall stuck: JerisLinkHostUninstall.exe exit $($p.ExitCode)"
             Show-Lines $log
             if ($p.ExitCode -eq 0) { throw 'a failing uninstall ended with exit code 0' }
             if (-not (Select-String -LiteralPath $log -SimpleMatch 'Uninstall stopped before deleting any file: ')) { throw 'no stop line in the uninstall log' }
             if (-not (Select-String -LiteralPath $log -SimpleMatch 'host-setup: error: ')) { throw 'no host-setup error in the uninstall log' }
-            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), $startLnk) { if (-not (Test-Path -LiteralPath $f)) { throw "the failing uninstall removed $f" } }
+            $bootLeft = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Temp') -Directory -Filter 'JerisLinkHostBoot-*' -Force -ErrorAction SilentlyContinue | Where-Object { $bootBefore -notcontains $_.FullName })
+            if ($bootLeft.Count) { throw "the failing uninstall left its run folder: $($bootLeft.FullName -join ', ')" }
+            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), (Join-Path $dir 'JerisLinkHostUninstall.exe'), $startLnk) { if (-not (Test-Path -LiteralPath $f)) { throw "the failing uninstall removed $f" } }
             if (-not (Test-Path -LiteralPath $uninstallKey)) { throw 'the failing uninstall removed its entry' }
             $s = Get-Svc
             if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc.ProcessId) { throw 'the service changed' }
@@ -1155,7 +1168,7 @@ jobs:
             if ($p.ExitCode -eq 0) { throw 'an uninstall that could not delete a Send to shortcut of this install ended with exit code 0' }
             if (-not (Select-String -LiteralPath $log -SimpleMatch 'Uninstall stopped before deleting any file: ')) { throw 'no stop line in the uninstall log' }
             if (-not (Select-String -LiteralPath $log -SimpleMatch "host-setup: error: could not remove the Send to shortcut to $exe`: $stuckLnk (")) { throw "no error naming $stuckLnk in the uninstall log" }
-            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), $startLnk, $stuckLnk) { if (-not (Test-Path -LiteralPath $f)) { throw "the stopped uninstall removed $f" } }
+            foreach ($f in $exe, (Join-Path $dir 'host-setup.ps1'), (Join-Path $dir 'unins000.exe'), (Join-Path $dir 'unins000.dat'), (Join-Path $dir 'JerisLinkHostUninstall.exe'), $startLnk, $stuckLnk) { if (-not (Test-Path -LiteralPath $f)) { throw "the stopped uninstall removed $f" } }
             if (-not (Test-Path -LiteralPath $uninstallKey)) { throw 'the stopped uninstall removed its entry' }
             $s = Get-Svc
             if (-not $s -or $s.State -ne 'Running' -or $s.ProcessId -ne $svc.ProcessId) { throw 'the stopped uninstall changed the service' }
@@ -1173,7 +1186,14 @@ jobs:
           } finally {
             if ($sdOriginal) { $null = sc.exe sdset JerisLinkHost $sdOriginal }
             foreach ($n in 'ci-hardlink.txt', 'ci-symlink.txt') { Remove-Item -LiteralPath (Join-Path $dir $n) -Force -ErrorAction SilentlyContinue }
-            foreach ($d in $dirA, $otherDir, "$creatorGroup\JerisLink Host") { if (Test-Path -LiteralPath (Join-Path $d 'unins000.exe')) { try { Invoke-Uninstall "cleanup-$(Split-Path -Leaf $d)" $d } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } } }
+            foreach ($d in $dirA, $otherDir, "$creatorGroup\JerisLink Host") { if (Test-Path -LiteralPath (Join-Path $d 'unins000.exe')) { try { Invoke-Uninstall "cleanup-$(Split-Path -Leaf $d)" $d -Direct:(-not (Test-Path -LiteralPath (Join-Path $d 'JerisLinkHostUninstall.exe'))) } catch { Write-Host "::warning::cleanup: $($_.Exception.Message)" } } }
+            # Review of #107 (round 5, item 3): what the uninstalls through the helper left in their run
+            # folders (Windows deletes it at the next restart), once their uninstallers have ended.
+            $deadline = (Get-Date).AddSeconds(60)
+            while (@(Get-CimInstance Win32_Process -Filter "Name='_unins.tmp'").Count -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            foreach ($b in @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Temp') -Directory -Filter 'JerisLinkHostBoot-*' -Force -ErrorAction SilentlyContinue)) {
+              try { Remove-Item -LiteralPath $b.FullName -Recurse -Force } catch { Write-Host "::warning::cleanup: $($b.FullName): $($_.Exception.Message)" }
+            }
             if (-not $passed) { foreach ($l in $logs) { if (Test-Path -LiteralPath $l) { Write-Host "--- $l"; Get-Content -LiteralPath $l | ForEach-Object { Write-Host $_ } } } }
             & $authTest --ci-host-password clear
             Set-Sas $sasOriginal
