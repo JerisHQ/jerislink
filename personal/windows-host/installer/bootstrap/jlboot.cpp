@@ -442,6 +442,41 @@ bool CheckRunFolder(RunFolder& rf, std::wstring& sddl, std::wstring& why) {
     return true;
 }
 
+#ifdef JL_BOOT_TEST_HOOKS
+// CI only (cmake -DJL_BOOT_TEST_HOOKS=ON; build-setup.ps1 never sets it, so
+// no exe that ships has this): with JL_BOOT_TEST_HANDOFF=<file> set, once
+// the run folder is made its path goes to <file> (UTF-16LE), and this waits
+// up to 60 s for <file>.go, so a test can change what is at that path before
+// it is opened and checked.
+void TestHandoff(const std::wstring& path) {
+    wchar_t file[1024];
+    DWORD n = GetEnvironmentVariableW(L"JL_BOOT_TEST_HANDOFF", file, 1024);
+    if (n == 0 || n >= 1024) return;
+    std::wstring f(file, n), tmp = f + L".tmp", go = f + L".go";
+    {
+        Handle out(CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        DWORD written = 0;
+        if (!out.Ok() || !WriteFile(out.h, path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), &written, nullptr)) {
+            Log(L"test hook: " + tmp + L" could not be written (" + LastError() + L")");
+            return;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        Log(L"test hook: " + f + L" could not be made (" + LastError() + L")");
+        return;
+    }
+    Log(L"test hook: handed over " + path);
+    for (int i = 0; i < 600; ++i) {
+        if (GetFileAttributesW(go.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            Log(L"test hook: go");
+            return;
+        }
+        Sleep(100);
+    }
+    Log(L"test hook: no go after 60 s");
+}
+#endif
+
 bool MakeRunFolder(RunFolder& rf, std::wstring& why) {
     wchar_t win[MAX_PATH + 1];
     UINT n = GetSystemWindowsDirectoryW(win, MAX_PATH + 1);
@@ -469,6 +504,9 @@ bool MakeRunFolder(RunFolder& rf, std::wstring& why) {
         rf.path.clear();
         return false;
     }
+#ifdef JL_BOOT_TEST_HOOKS
+    TestHandoff(rf.path);
+#endif
     rf.h.Reset(CreateFileW(rf.path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!rf.h.Ok()) {

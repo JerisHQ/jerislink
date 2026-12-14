@@ -44,6 +44,11 @@ else()
     set(JL_ICON_LINE "")
 endif()
 
+# CI only: the run-folder hook in jlboot.cpp (TestHandoff), which hands the
+# folder's path to a test before it is opened. Off unless asked for;
+# build-setup.ps1 never turns it on.
+option(JL_BOOT_TEST_HOOKS "CI only: build the run-folder test hook" OFF)
+
 function(jl_boot target mode description)
     set(JL_DESCRIPTION "${description}")
     set(JL_ORIGINAL "${target}.exe")
@@ -58,6 +63,9 @@ function(jl_boot target mode description)
         WINVER=0x0A00 JL_BOOT_${mode}=1)
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/sdl;/guard:cf>")
     target_link_options(${target} PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800 /GUARD:CF)
+    if(JL_BOOT_TEST_HOOKS)
+        target_compile_definitions(${target} PRIVATE JL_BOOT_TEST_HOOKS=1)
+    endif()
 endfunction()
 
 jl_boot(JerisLinkHostUninstall UNINSTALL "JerisLink Host Uninstall")
