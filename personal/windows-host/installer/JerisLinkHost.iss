@@ -118,9 +118,6 @@ Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "{#UninstallHelperN
 #else
 Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion deleteafterinstall; Check: HelperNotThereBefore; AfterInstall: WriteHelper
 #endif
-; Never installed: its Check stops Setup when WriteHelper could not make the
-; helper (an exception in AfterInstall does not; see HelperMadeOrStop).
-Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "JerisLinkHostHelperCheck.bin"; Flags: ignoreversion deleteafterinstall; Check: HelperMadeOrStop
 #ifdef CiFailAfterHelper
 ; CI only (windows-host.yml, T15): a file after the helper whose source is
 ; never there, so Setup stops once it has written the helper. With
@@ -161,8 +158,13 @@ Type: files; Name: "{app}\host.log"
 ; RegisterUninstallInfo, then RecordUninstallRunEntries) and records it only
 ; when the entry does not run the helper (see RegisterPreviousData); its file
 ; name is then asked for, and StopSetup stops Setup there: everything is
-; rolled back (exit code 4) before the service is set up.
-Filename: "{code:StopSetup}"; Check: UninstallEntryNotBound; RunOnceId: "JLStopSetup"; Flags: runhidden
+; rolled back (exit code 4) before the service is set up. Round 11, item 1:
+; so it does when WriteHelper could not make the helper. This is where Setup
+; can be stopped from [Code] at all while it installs: an exception raised in
+; AfterInstall or in a Check function is handed to Application.HandleException
+; and Setup goes on (6.7.1: Setup.MainFunc.pas, NotifyInstallEntry and
+; ShouldProcessEntry); one raised while a constant is expanded here is not.
+Filename: "{code:StopSetup}"; Check: SetupMustStop; RunOnceId: "JLStopSetup"; Flags: runhidden
 
 [Code]
 type
@@ -416,24 +418,6 @@ begin
   Result := not HelperWasThere;
 end;
 
-// Round 11, item 1: an exception raised in AfterInstall does not stop Setup
-// (6.7.1: Setup.MainFunc.pas, NotifyInstallEntry hands it to
-// Application.HandleException and Setup goes on); one raised in a Check
-// function does (EvalCheck raises it on out of CopyFiles, and PerformInstall
-// rolls back: exit code 4). So WriteHelper only records why it could not make
-// the helper, and the [Files] entry right after it asks this, which stops
-// Setup there. Never true: that entry is never installed. Setup may ask it
-// earlier too (nothing recorded then).
-function HelperMadeOrStop: Boolean;
-begin
-  if HelperWriteWhy <> '' then
-  begin
-    Log('host-setup: stopping Setup: ' + HelperWriteWhy);
-    RaiseException(HelperWriteWhy + '. Setup was stopped and what it did was undone; run this setup again.');
-  end;
-  Result := False;
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
@@ -660,7 +644,8 @@ end;
 // so that is the file Setup wrote and no other (round 9, item 3; round 10).
 // A copy that fails, or a helper that does not hash to the one this setup
 // was built with, is deleted through that handle, and Setup stops (exit
-// code 4: HelperMadeOrStop, as it does for a file already there). With no
+// code 4, as it does for a file already there): this only records why
+// (HelperWriteWhy), and StopSetup stops Setup (see [UninstallRun]). With no
 // reliable file id, Setup goes on, and leaves the helper if it does not
 // finish.
 procedure WriteHelper;
@@ -813,7 +798,7 @@ end;
 // "<app>\JerisLinkHostUninstall.exe" /UNINSTALLER=uninsNNN.exe (and
 // QuietUninstallString the same with /SILENT). Setup calls this right after
 // it writes the entry (RegisterUninstallInfo); both strings are written and
-// read back. When that fails, UninstallEntryNotBound is True and StopSetup
+// read back. When that fails, SetupMustStop is True and StopSetup
 // stops Setup (see [UninstallRun]) before the service is set up, so there is
 // never an entry that runs the uninstaller itself.
 procedure RegisterPreviousData(PreviousDataKey: Integer);
@@ -833,6 +818,8 @@ begin
     Why := 'the uninstaller is ' + Unins + ', not uninsNNN.exe'
   else if not FileExists(Unins) then
     Why := Unins + ' is not there'
+  else if HelperWriteWhy <> '' then
+    Why := HelperWriteWhy
   else if not FileExists(Helper) then
     Why := Helper + ' is not there'
   else
@@ -869,9 +856,10 @@ begin
     Log('host-setup: the Apps entry does not uninstall through the helper: ' + Why);
 end;
 
-function UninstallEntryNotBound: Boolean;
+// Round 11, item 1: True too when WriteHelper could not make the helper.
+function SetupMustStop: Boolean;
 begin
-  Result := not UninstallEntryBound;
+  Result := (not UninstallEntryBound) or (HelperWriteWhy <> '');
 end;
 
 // Asked for only when the Apps entry does not run the helper: stops Setup,
@@ -880,8 +868,17 @@ end;
 // log) when this Setup put it there. Round 7, item 1: on an upgrade, it
 // puts back the install there was before (see DeinitializeSetup).
 // Round 8, item 3: so it does for every other way Setup does not finish.
+// Round 11, item 1: and when WriteHelper could not make the helper: a file
+// there already is left; a copy that failed or a helper that does not hash
+// to this setup's is deleted through the handle that made it (WriteHelper).
 function StopSetup(Param: String): String;
 begin
+  if HelperWriteWhy <> '' then
+  begin
+    Log('host-setup: stopping Setup: ' + HelperWriteWhy);
+    RaiseException(HelperWriteWhy + ' (see the setup log). Setup was stopped and what it did was undone (an install there was before is put back as it was); ' +
+      'the new service was not set up. Run this setup again.');
+  end;
   UninstallEntryFailed := True;
   Log('host-setup: stopping Setup: the Apps entry would not uninstall through {#UninstallHelperName}');
   RaiseException('The Apps entry for JerisLink Host could not be set to uninstall through {#UninstallHelperName} (see the setup log). ' +
@@ -909,7 +906,7 @@ begin
   InstallDone := True;
   // Round 6, item 1: StopSetup has stopped Setup before this when the Apps
   // entry does not run the helper; the service is never set up without it.
-  if not UninstallEntryBound then
+  if (not UninstallEntryBound) or (HelperWriteWhy <> '') then
   begin
     ServiceSetupFailed := True;
     Log('host-setup: the Apps entry does not uninstall through {#UninstallHelperName}: the service is not set up');
