@@ -650,6 +650,9 @@ bool RecheckRunFolder(RunFolder& rf) {
 // again to be deleted (the hold let no one delete it, so it can be opened for
 // that only once the hold is closed), and deleted only if it is the same
 // folder (volume and file id), still a plain folder.
+// Review of #107 (round 7, item 2): when it cannot be opened again, its file
+// id cannot be checked, so it is left as it is (logged), never deleted or
+// marked for deletion by its path.
 void RemoveRunFolder(RunFolder& rf) {
     if (!RecheckRunFolder(rf)) return;
     std::wstring path = rf.path;
@@ -664,14 +667,14 @@ void RemoveRunFolder(RunFolder& rf) {
     Handle del(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!del.Ok()) {
-        // In use (a process still has it as its current folder, say): it was
-        // held until a moment ago, so it is still this run's folder (no one
-        // else may delete or rename it); Windows deletes it when it restarts
-        // if it is empty then (a link is deleted itself).
+        // In use (a process still has it open, say): without a handle, what
+        // is at this path now cannot be checked against the folder this run
+        // made, so nothing is done by path. The folder is empty, and only
+        // SYSTEM and Administrators may open it (CheckRunFolder).
         DWORD e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return;
-        Log(L"run folder " + path + L" could not be opened to be deleted (" + ErrorText(e) + L")");
-        MarkAtRestart(path);
+        Log(L"run folder " + path + L" could not be opened to be deleted (" + ErrorText(e) +
+            L"); its file id cannot be checked, so it is left as it is");
         return;
     }
     BY_HANDLE_FILE_INFORMATION fi{};
