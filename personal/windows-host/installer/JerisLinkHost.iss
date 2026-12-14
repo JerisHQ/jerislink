@@ -100,7 +100,9 @@ Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-o
 ; files; CurUninstallStepChanged deletes it once it has ended. So Setup's
 ; rollback does not delete it either: round 8, item 3, DeinitializeSetup
 ; does, whenever Setup wrote it and did not finish. Round 9, item 3: only
-; what HelperWritten read back once Setup wrote it (see DeinitializeSetup).
+; what HelperWritten read back once Setup wrote it (see DeinitializeSetup);
+; round 10: that same file (its volume and file id), not another file with
+; the same content.
 Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; AfterInstall: HelperWritten
 #ifdef CiFailAfterHelper
 ; CI only (windows-host.yml, T15): a file after the helper whose source is
@@ -146,10 +148,22 @@ Type: files; Name: "{app}\host.log"
 Filename: "{code:StopSetup}"; Check: UninstallEntryNotBound; RunOnceId: "JLStopSetup"; Flags: runhidden
 
 [Code]
+type
+  // BY_HANDLE_FILE_INFORMATION (GetFileInformationByHandle): 13 DWORDs.
+  TFileIdentity = record
+    Attributes: Cardinal;
+    CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh: Cardinal;
+    Volume: Cardinal;
+    SizeHigh, SizeLow: Cardinal;
+    Links: Cardinal;
+    IndexHigh, IndexLow: Cardinal;
+  end;
+
 var
   ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
   PrepareRan, PrepareOk, InstallDone, HelperWrote: Boolean;
   RunDir, HelperSha: String;
+  HelperVolume, HelperIndexHigh, HelperIndexLow: Cardinal;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
 // prints goes to Setup's (or Uninstall's) log. '' when it worked, else
@@ -383,21 +397,148 @@ end;
 function GetFileAttributesW(lpFileName: String): Integer;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
+// Review of #107 (round 10): a file is known by its volume serial number and
+// file index (as jlboot.cpp knows its run folder), read through a handle that
+// is then what reads its SHA-256 and, in DeinitializeSetup, deletes it.
+const
+  JL_FILE_READ_DATA = $1;
+  JL_FILE_READ_ATTRIBUTES = $80;
+  JL_FILE_DELETE = $10000;
+  JL_FILE_SHARE_READ = 1;
+  JL_OPEN_EXISTING = 3;
+  JL_FILE_FLAG_OPEN_REPARSE_POINT = $200000;
+  JL_FILE_DISPOSITION_INFO = 4;
+  JL_FILE_DISPOSITION_INFO_EX = 21;
+  // FILE_DISPOSITION_FLAG_DELETE or FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: the
+  // name goes at once, as DeleteFileW does, even while another program (a
+  // scanner) still has the file open.
+  JL_DISPOSITION_DELETE_POSIX = 3;
+
+function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: Cardinal; lpSecurityAttributes: Integer;
+  dwCreationDisposition, dwFlagsAndAttributes: Cardinal; hTemplateFile: Integer): Integer;
+  external 'CreateFileW@kernel32.dll stdcall';
+function GetFileInformationByHandle(hFile: Integer; var Info: TFileIdentity): Integer;
+  external 'GetFileInformationByHandle@kernel32.dll stdcall';
+function SetFileInformationByHandle(hFile, FileInformationClass: Integer; var Info: Cardinal; dwBufferSize: Cardinal): Integer;
+  external 'SetFileInformationByHandle@kernel32.dll stdcall';
+function CloseHandle(hObject: Integer): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+// A file opened by its path with share read only (no one may write, rename or
+// delete it while the handle is open), not through a link at that path.
+function OpenFileOnly(const Path: String; Access: Cardinal): Integer;
+begin
+  Result := CreateFileW(Path, Access, JL_FILE_SHARE_READ, 0, JL_OPEN_EXISTING, JL_FILE_FLAG_OPEN_REPARSE_POINT, 0);
+end;
+
+function ShaOfHandle(H: Integer): String;
+var
+  S: THandleStream;
+begin
+  S := THandleStream.Create(H);
+  try
+    Result := GetSHA256OfStream(S);
+  finally
+    S.Free;
+  end;
+end;
+
+function IdentityText(Volume, IndexHigh, IndexLow: Cardinal): String;
+begin
+  Result := 'volume ' + IntToStr(Volume) + ', file id ' + IntToStr(IndexHigh) + ':' + IntToStr(IndexLow);
+end;
+
 // Review of #107 (round 9, item 3): the helper this Setup wrote, read back
 // right after (AfterInstall; the install folder is locked down by then:
 // -Prepare passed), so DeinitializeSetup removes that file and no other.
+// Round 10: its volume and file id too, through the handle its SHA-256 is
+// read through: another file with the same content is not that file.
 procedure HelperWritten;
 var
   Path: String;
+  H: Integer;
+  Id: TFileIdentity;
 begin
   Path := ExpandConstant('{app}\{#UninstallHelperName}');
   HelperWrote := True;
+  HelperSha := '';
+  H := OpenFileOnly(Path, JL_FILE_READ_DATA or JL_FILE_READ_ATTRIBUTES);
+  if H = -1 then
+  begin
+    Log('host-setup: ' + Path + ' could not be opened once written: ' + SysErrorMessage(DLLGetLastError));
+    Exit;
+  end;
   try
-    HelperSha := GetSHA256OfFile(Path);
-    Log('host-setup: wrote ' + Path + ' (SHA-256 ' + HelperSha + ')');
-  except
-    HelperSha := '';
-    Log('host-setup: ' + Path + ' could not be read once written: ' + GetExceptionMessage);
+    try
+      if GetFileInformationByHandle(H, Id) = 0 then
+        Log('host-setup: the file id of ' + Path + ' could not be read once written: ' + SysErrorMessage(DLLGetLastError))
+      else
+      begin
+        HelperVolume := Id.Volume;
+        HelperIndexHigh := Id.IndexHigh;
+        HelperIndexLow := Id.IndexLow;
+        HelperSha := ShaOfHandle(H);
+        Log('host-setup: wrote ' + Path + ' (SHA-256 ' + HelperSha + ', ' + IdentityText(Id.Volume, Id.IndexHigh, Id.IndexLow) + ')');
+      end;
+    except
+      HelperSha := '';
+      Log('host-setup: ' + Path + ' could not be read once written: ' + GetExceptionMessage);
+    end;
+  finally
+    CloseHandle(H);
+  end;
+end;
+
+// Review of #107 (round 10): deletes the helper at Path only when it is the
+// file HelperWritten read (its volume and file id) with the SHA-256 it read
+// then, both checked through one handle that no one else may write, rename
+// or delete through while it is open, and deleted through that handle (so not
+// by its path, where another file could be by then). Returns '' once it is
+// deleted, else why it is left.
+function DeleteHelperWritten(const Path: String): String;
+var
+  H: Integer;
+  Id: TFileIdentity;
+  Got: String;
+  Gone: Cardinal;
+begin
+  H := OpenFileOnly(Path, JL_FILE_READ_DATA or JL_FILE_READ_ATTRIBUTES or JL_FILE_DELETE);
+  if H = -1 then
+  begin
+    Result := 'it could not be opened to be checked: ' + SysErrorMessage(DLLGetLastError);
+    Exit;
+  end;
+  try
+    try
+      if GetFileInformationByHandle(H, Id) = 0 then
+        Result := 'its file id could not be read: ' + SysErrorMessage(DLLGetLastError)
+      else if (Id.Attributes and $410) <> 0 then
+        Result := 'it is not a plain file (attributes ' + IntToStr(Id.Attributes) + ')'
+      else if (Id.Volume <> HelperVolume) or (Id.IndexHigh <> HelperIndexHigh) or (Id.IndexLow <> HelperIndexLow) then
+        Result := 'it is not the file this Setup wrote (' + IdentityText(Id.Volume, Id.IndexHigh, Id.IndexLow) + ', not ' +
+          IdentityText(HelperVolume, HelperIndexHigh, HelperIndexLow) + ')'
+      else
+      begin
+        Got := ShaOfHandle(H);
+        if CompareText(Got, HelperSha) <> 0 then
+          Result := 'it is not the helper this Setup wrote (SHA-256 ' + Got + ', not ' + HelperSha + ')'
+        else
+        begin
+          Result := '';
+          Gone := JL_DISPOSITION_DELETE_POSIX;
+          if SetFileInformationByHandle(H, JL_FILE_DISPOSITION_INFO_EX, Gone, 4) = 0 then
+          begin
+            Gone := 1;
+            if SetFileInformationByHandle(H, JL_FILE_DISPOSITION_INFO, Gone, 1) = 0 then
+              Result := 'it could not be deleted: ' + SysErrorMessage(DLLGetLastError);
+          end;
+        end;
+      end;
+    except
+      Result := 'it could not be read: ' + GetExceptionMessage;
+    end;
+  finally
+    CloseHandle(H);
   end;
 end;
 
@@ -588,10 +729,13 @@ end;
 // with it when nothing else is left in it. Round 9, item 3: only when
 // -Prepare passed (the folder is locked down) and Setup wrote the helper,
 // and only a plain file there with the SHA-256 HelperWritten read back;
-// anything else at that path is left, and the log says why.
+// anything else at that path is left, and the log says why. Round 10: only
+// the same file too (its volume and file id), checked and deleted through
+// one handle (DeleteHelperWritten): another file with the same content put
+// there, as a second Setup writing the same helper could, is left.
 procedure DeinitializeSetup;
 var
-  App, Helper, Why, Retry, Got: String;
+  App, Helper, Why, Retry: String;
   Attr: Integer;
   KeepRunDir: Boolean;
 begin
@@ -650,27 +794,17 @@ begin
       else if (Attr and $410) <> 0 then
         Why := 'it is not a plain file (attributes ' + IntToStr(Attr) + ')'
       else
-      begin
-        try
-          Got := GetSHA256OfFile(Helper);
-          if CompareText(Got, HelperSha) <> 0 then
-            Why := 'it is not the helper this Setup wrote (SHA-256 ' + Got + ', not ' + HelperSha + ')';
-        except
-          Why := 'it could not be read: ' + GetExceptionMessage;
-        end;
-      end;
+        Why := DeleteHelperWritten(Helper);
       if Why <> '' then
         Log('host-setup: left ' + Helper + ': ' + Why)
-      else if DeleteFile(Helper) then
+      else
       begin
         Log('host-setup: removed ' + Helper);
         if RemoveDir(App) then
           Log('host-setup: removed ' + App)
         else if DirExists(App) then
           Log('host-setup: ' + App + ' is not empty; left there');
-      end
-      else
-        Log('host-setup: could not remove ' + Helper);
+      end;
     end;
   end;
   if KeepRunDir then
