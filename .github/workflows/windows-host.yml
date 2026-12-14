@@ -1417,7 +1417,9 @@ jobs:
               Copy-Item -LiteralPath $probeDll -Destination (Join-Path $planted 'jl-probe-control.dll')
               $h = [Runtime.InteropServices.NativeLibrary]::Load((Join-Path $planted 'jl-probe-control.dll'))
               [Runtime.InteropServices.NativeLibrary]::Free($h)
-              if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw) -notmatch 'jl-probe-control\.dll') { throw "the probe DLL wrote nothing when loaded ($marker)" }
+              # The probe writes UTF-16LE with no byte order mark.
+              function Read-Marker { if (Test-Path -LiteralPath $marker) { [IO.File]::ReadAllText($marker, [Text.Encoding]::Unicode) } else { '' } }
+              if ((Read-Marker) -notmatch 'jl-probe-control\.dll') { throw "the probe DLL loaded by its path did not write its path to $marker ([$(Read-Marker)])" }
               Write-Host "probe DLL loaded by its path writes $marker (control)"
               Remove-Item -LiteralPath $marker -Force
               Copy-Item -LiteralPath $wrongBoot -Destination $planted
@@ -1433,7 +1435,7 @@ jobs:
               if (-not $p.WaitForExit(120000)) { throw 'the planted uninstall helper still runs after 120 s' }
               Write-Host "uninstall helper next to planted DLLs: exit $($p.ExitCode) (25: no unins000.exe next to it)"
               if ($p.ExitCode -ne 25) { Fail "T5: the uninstall helper next to planted DLLs: exit $($p.ExitCode), expected 25" }
-              if (Test-Path -LiteralPath $marker) { Fail "T5: a planted DLL was loaded: $((Get-Content -LiteralPath $marker) -join ', ')" }
+              if (Test-Path -LiteralPath $marker) { Fail "T5: a planted DLL was loaded: $(Read-Marker)" }
               $left = Get-BootDirs
               if ($left.Count) { Fail "T5: run folder left: $($left -join ', ')" }
             } catch { Fail "T5: $($_.Exception.Message)" }
@@ -1465,10 +1467,22 @@ jobs:
               if (-not $tmpDir -or -not (Test-Under ($tmpDir -replace '^protected temporary directory: ', '') $bootPrefix)) { Fail "T4: Uninstall's temporary folder: '$tmpDir' (in $unLog), not a protected one in a run folder" }
               if (-not (Test-Under (Get-LogValue $unBootLog '^run folder: (\S+)') $bootPrefix)) { Fail "T4: no run folder in $unBootLog" }
               Test-RunFolders $r4 'T4'
-              # What is left of a run folder has to be in PendingFileRenameOperations (to be deleted).
-              $ops = @((Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue).PendingFileRenameOperations)
+              # What is left of a run folder has to be marked for deletion at the next restart: a pair
+              # (source, empty target) in PendingFileRenameOperations, or in PendingFileRenameOperations2
+              # once the first is full (Inno Setup's MakePendingFileRenameOperationsChecksum reads both).
+              $sm = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+              $ops = @()
+              try {
+                foreach ($v in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+                  $part = @($sm.GetValue($v, @(), 'DoNotExpandEnvironmentNames'))
+                  Write-Host "$v`: $($part.Count) entries"
+                  $ops += $part
+                }
+              } finally { $sm.Close() }
               $toDelete = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
               for ($i = 0; $i + 1 -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -eq '') { $null = $toDelete.Add(($ops[$i] -replace '^\\\?\?\\', '')) } }
+              $ours = @(for ($i = 0; $i -lt $ops.Count; $i++) { if ($ops[$i] -like '*JerisLinkHostBoot-*') { "[$i] $($ops[$i])" } })
+              Write-Host "entries naming a run folder: $($ours.Count)"
               foreach ($d in Get-BootDirs) {
                 foreach ($x in @($d) + @(Get-ChildItem -LiteralPath $d -Force -Recurse | ForEach-Object { $_.FullName })) {
                   if ($toDelete.Contains($x)) { Write-Host "  to be deleted at restart: $x" } else { Fail "T4: $x is left and not marked for deletion at restart" }
