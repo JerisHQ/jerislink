@@ -327,8 +327,8 @@ begin
   if Why <> '' then
   begin
     UninstallEntryFailed := True;
-    SuppressibleMsgBox('The Apps entry for JerisLink Host was not set to uninstall through ' + '{#UninstallHelperName}' + ':' +
-      #13#10#13#10 + Why + #13#10 + 'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+    SuppressibleMsgBox('The Apps entry for JerisLink Host was not set to uninstall through ' + '{#UninstallHelperName}' + ':' + #13#10#13#10 +
+      Why + #13#10 + 'Run this setup again.', mbCriticalError, MB_OK, IDOK);
   end;
   Args := '-Install ' + RunDirArgs;
   if WizardIsTaskSelected('sas') then
