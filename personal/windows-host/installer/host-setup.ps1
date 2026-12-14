@@ -16,14 +16,20 @@
   checked again. Then a running JerisLinkHost service is stopped, so its
   exe can be replaced. A refusal stops Setup with nothing installed.
   With -Backup <folder> (Setup's locked-down run folder), what is there
-  before Setup changes it is recorded there first, once: the files Setup
-  keeps in the folder, the Start menu shortcut, the Apps entry and the
-  service's state.
+  before Setup changes it is recorded there first, once, before any owner
+  or ACL is changed: the files Setup keeps in the folder (each with its
+  SHA-256), the Start menu shortcut, the Apps entry and the service's
+  state. When someone other than SYSTEM, Administrators and TrustedInstaller
+  owns or may change one of those files (they are run as an administrator
+  by Uninstall or by the service), nothing is recorded to put back
+  (not-trusted.txt there says why) and Setup goes on.
 
   -Restore -Backup <folder> (Setup did not finish and rolled back what it
-  did): what -Prepare recorded there is put back: those files, the
-  shortcut, every value of the Apps entry, and the service started again
-  when it was running.
+  did): what -Prepare recorded there is put back: those files (each copy
+  checked against its SHA-256 first), the shortcut, every value of the
+  Apps entry, and the service started again when it was running. Refused
+  when -Prepare recorded nothing to put back (not-trusted.txt). Setup keeps
+  the folder when this fails, and logs the command that runs it again.
 
   -Install (after Setup copied the files; Setup runs it from its own
   temporary folder, not from the install folder):
@@ -566,21 +572,30 @@ $TrustedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831
 $ChangeRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
 $AllowAceTypes = @('AccessAllowed', 'AccessAllowedCompound', 'AccessAllowedObject', 'AccessAllowedCallback', 'AccessAllowedCallbackObject')
 function Get-UntrustedChange([string]$Path) {
+    $f = Open-ToCheck $Path
+    if ($f -is [string]) { return $f }
+    if ($null -eq $f) { return 'it is gone' }
+    try { return Get-UntrustedHandle $f } finally { $f.Dispose() }
+}
+
+# The file at $Path opened with OpenToCheck; $null when nothing is there; why
+# not (a string) when another program has it open to write to it or delete it.
+function Open-ToCheck([string]$Path) {
     try {
-        $f = [JerisLinkSetup.PlainFile]::OpenToCheck($Path)
+        return [JerisLinkSetup.PlainFile]::OpenToCheck($Path)
     } catch {
         $e = $_.Exception
         while ($e -and $e -isnot [ComponentModel.Win32Exception]) { $e = $e.InnerException }
         if ($e -and $e.NativeErrorCode -eq 32) { return 'it is open in another program that may write to it or delete it' }
         throw
     }
-    if ($null -eq $f) { return 'it is gone' }
-    try {
-        if ($null -ne $f.Problem) { return $f.Problem }
-        $sd = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList $f.Security(), 0
-    } finally {
-        $f.Dispose()
-    }
+}
+
+# Review of #107 (round 8, item 1): the same, for a file already open with
+# OpenToCheck, so what is then read through that handle is what was checked.
+function Get-UntrustedHandle([JerisLinkSetup.PlainFile]$f) {
+    if ($null -ne $f.Problem) { return $f.Problem }
+    $sd = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList $f.Security(), 0
     if ($null -eq $sd.Owner) { return 'it has no owner' }
     if ($TrustedSids -notcontains $sd.Owner.Value) { return "owned by $($sd.Owner.Value)" }
     if ($null -eq $sd.DiscretionaryAcl) { return 'it has no DACL (anyone may change it)' }
@@ -815,6 +830,8 @@ function Remove-KeyIfEmpty([string]$Key) {
 # Setup changes anything, what was there (Save-OldInstall), and -Restore
 # puts it back (Invoke-Restore). Both go through Setup's locked-down run
 # folder (-Backup), which only SYSTEM and Administrators may change.
+# Round 8, item 1: what -Prepare records is only what nobody but SYSTEM,
+# Administrators and TrustedInstaller could change before Setup.
 function Get-Sha256([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     try {
@@ -882,39 +899,103 @@ function Write-UninstallEntry($Entry) {
 }
 
 # What was there before Setup, recorded in $To: copies of the files Setup
-# keeps in the folder (each checked a plain file by Set-ManagedFileAcl) and
-# of the Start menu shortcut, and in old-install.xml the folder, which files,
-# every value of the Apps entry and the service's state. Recorded once: run
-# again (Setup's Back, then Install), what was recorded first stays.
+# keeps in the folder and of the Start menu shortcut, and in old-install.xml
+# the folder, which files, the SHA-256 of each copy, every value of the Apps
+# entry and the service's state. Recorded once: run again (Setup's Back,
+# then Install), what was recorded first stays.
+# Review of #107 (round 8, item 1): run before -Prepare changes any owner or
+# ACL. Each file is opened so nobody else may write to it or delete it while
+# it is open, looked at (Get-UntrustedHandle: a plain file, owned by SYSTEM,
+# Administrators or TrustedInstaller, nobody else may change it) and read
+# through that one handle. When any of them fails, nothing is recorded to put
+# back: not-trusted.txt says why, -Restore refuses, and Setup, when it does
+# not finish, puts nothing back and says so. Uninstall runs host-setup.ps1
+# and the uninstaller as an administrator, and a copy put back gets the
+# folder's ACL: what someone else could change before Setup would come back
+# trusted.
+$MaxCopy = 512MB
 function Save-OldInstall([string]$Dir, [string]$To, $Service) {
     $state = Join-Path $To 'old-install.xml'
-    if (Test-Path -LiteralPath $state) {
-        Say "kept what was recorded before Setup in $state"
+    $refused = Join-Path $To 'not-trusted.txt'
+    if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $refused)) {
+        Say "kept what was recorded before Setup in $To"
         return
     }
-    $names = [string[]]@(@($ManagedFiles) + @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.' }) |
-        Where-Object { $null -eq [JerisLinkSetup.PlainFile]::Check((Join-Path $Dir $_)) })
-    $shortcutProblem = [JerisLinkSetup.PlainFile]::Check($ShortcutPath)
-    $shortcut = $null -eq $shortcutProblem
-    if ($shortcutProblem) { Say "not recorded: $ShortcutPath is not a plain file ($shortcutProblem)" }
+    Import-Native
+    $paths = @()
+    if (Test-Path -LiteralPath $Dir -PathType Container) {
+        $paths = @(@($ManagedFiles) + @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.' }) |
+            ForEach-Object { Join-Path $Dir $_ })
+    }
+    $copies = [ordered]@{}
+    $untrusted = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($paths) + @($ShortcutPath)) {
+        $f = Open-ToCheck $p
+        if ($null -eq $f) { continue }
+        $why = $null
+        if ($f -is [string]) {
+            $why = $f
+        } else {
+            try {
+                # The Start menu shortcut is not run as an administrator by
+                # Uninstall or the service: only checked a plain file.
+                if ($p -eq $ShortcutPath) { $why = $f.Problem } else { $why = Get-UntrustedHandle $f }
+                if ($null -eq $why) { $copies[$p] = $f.Read($MaxCopy) }
+            } finally {
+                $f.Dispose()
+            }
+        }
+        if ($null -eq $why) { continue }
+        if ($p -eq $ShortcutPath) { Say "not recorded: $p ($why); it is not put back"; continue }
+        $untrusted.Add("$p`: $why")
+    }
     $entry = Read-UninstallEntry
-    if (-not $names.Count -and -not $shortcut -and $null -eq $entry -and -not $Service) {
+    if (-not $copies.Count -and -not $untrusted.Count -and $null -eq $entry -and -not $Service) {
         Say 'nothing installed before Setup: nothing recorded to put back'
         return
     }
     if (Test-Path -LiteralPath $To) { Remove-Item -LiteralPath $To -Recurse -Force }
+    New-Item -ItemType Directory -Path $To -Force | Out-Null
+    if ($untrusted.Count) {
+        [IO.File]::WriteAllLines($refused, [string[]]$untrusted)
+        Say ('nothing recorded to put back: someone other than SYSTEM, Administrators and TrustedInstaller could change what was there' +
+            ' before Setup, so it is not put back if Setup does not finish (run Setup again then): ' + ($untrusted -join '; '))
+        return
+    }
     $files = Join-Path $To 'files'
     New-Item -ItemType Directory -Path $files -Force | Out-Null
-    foreach ($n in $names) { [IO.File]::Copy((Join-Path $Dir $n), (Join-Path $files $n)) }
-    if ($shortcut) { [IO.File]::Copy($ShortcutPath, (Join-Path $To 'shortcut.lnk')) }
+    $names = New-Object System.Collections.Generic.List[string]
+    $hashes = @{}
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($p in $copies.Keys) {
+            $bytes = [byte[]]$copies[$p]
+            if ($p -eq $ShortcutPath) { $key = 'shortcut.lnk'; $copy = Join-Path $To $key } else { $key = Split-Path -Leaf $p; $copy = Join-Path $files $key; $names.Add($key) }
+            [IO.File]::WriteAllBytes($copy, $bytes)
+            $hashes[$key] = [BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', ''
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    $shortcut = $hashes.ContainsKey('shortcut.lnk')
     $svc = $null
     if ($Service) { $svc = [pscustomobject]@{ State = [string]$Service.State; StartMode = [string]$Service.StartMode; PathName = [string]$Service.PathName } }
-    $record = [pscustomobject]@{ Folder = $Dir; Files = $names; Shortcut = $shortcut; Entry = $entry; Service = $svc }
+    $record = [pscustomobject]@{ Folder = $Dir; Files = [string[]]$names; Hashes = $hashes; Shortcut = $shortcut; Entry = $entry; Service = $svc }
     $record | Export-Clixml -LiteralPath "$state.tmp" -Depth 10
     [IO.File]::Move("$state.tmp", $state)
     Say ("recorded what was there before Setup, to put back if Setup does not finish: {0} files in {1}{2}{3}{4} ({5})" -f $names.Count, $Dir,
         $(if ($shortcut) { ', the Start menu shortcut' } else { '' }), $(if ($null -ne $entry) { ', the Apps entry' } else { '' }),
         $(if ($svc) { ", the $Name service ($($svc.State))" } else { '' }), $state)
+}
+
+# Review of #107 (round 8, item 1): a copy is put back only when it still
+# has the SHA-256 Save-OldInstall recorded for what it read.
+function Assert-Recorded($Rec, [string]$Key, [string]$Copy) {
+    $want = $null
+    if ($Rec.Hashes) { $want = $Rec.Hashes[$Key] }
+    if (-not $want) { throw "no SHA-256 recorded for $Key" }
+    $got = Get-Sha256 $Copy
+    if ($got -cne $want) { throw "the copy $Copy is not what was recorded (SHA-256 $got, recorded $want)" }
 }
 
 # What Save-OldInstall recorded, put back: each file and the shortcut that
@@ -924,6 +1005,11 @@ function Save-OldInstall([string]$Dir, [string]$To, $Service) {
 # was running. Everything is tried; what failed is an error at the end.
 function Invoke-Restore([string]$Dir) {
     $state = Join-Path $Backup 'old-install.xml'
+    $refused = Join-Path $Backup 'not-trusted.txt'
+    if (Test-Path -LiteralPath $refused) {
+        throw ("nothing was recorded to put back: someone other than SYSTEM, Administrators and TrustedInstaller could change what was there before Setup (" +
+            (@(Get-Content -LiteralPath $refused) -join '; ') + '); run Setup again')
+    }
     if (-not (Test-Path -LiteralPath $state -PathType Leaf)) {
         Say 'nothing was recorded before Setup: nothing to put back'
         return
@@ -950,6 +1036,7 @@ function Invoke-Restore([string]$Dir) {
                     $dst = Join-Path $Dir $n
                     $problem = [JerisLinkSetup.PlainFile]::Check($src)
                     if ($null -ne $problem) { throw "the copy $src is not a plain file ($(if ($problem) { $problem } else { 'it is gone' }))" }
+                    Assert-Recorded $rec $n $src
                     $problem = [JerisLinkSetup.PlainFile]::Check($dst)
                     if ($null -eq $problem -and (Get-Sha256 $src) -ceq (Get-Sha256 $dst)) { continue }
                     if ($problem) { throw "$dst is not a plain file: $problem" }
@@ -969,6 +1056,7 @@ function Invoke-Restore([string]$Dir) {
             $src = Join-Path $Backup 'shortcut.lnk'
             $problem = [JerisLinkSetup.PlainFile]::Check($src)
             if ($null -ne $problem) { throw "the copy $src is not a plain file ($(if ($problem) { $problem } else { 'it is gone' }))" }
+            Assert-Recorded $rec 'shortcut.lnk' $src
             $problem = [JerisLinkSetup.PlainFile]::Check($ShortcutPath)
             if (-not ($null -eq $problem -and (Get-Sha256 $src) -ceq (Get-Sha256 $ShortcutPath))) {
                 if ($problem) { throw "$ShortcutPath is not a plain file: $problem" }
@@ -1011,6 +1099,12 @@ function Invoke-Restore([string]$Dir) {
 
 function Invoke-Prepare([string]$Dir) {
     Say (Test-ServiceFolder $Dir)
+    $svc = Get-HostService
+    # Review of #107 (round 7, item 1): what is there is recorded before
+    # Setup changes it. Round 8, item 1: and before this changes any owner
+    # or ACL (Lock-InstallFolder, Set-ManagedFileAcl), so a file someone
+    # else could change is still seen as such, and not recorded.
+    if ($Backup) { Save-OldInstall $Dir $Backup $svc }
     # Review of #107 (item 1; round 2, item 1): Setup copies the files into
     # the folder and runs this script as an administrator, so the folder
     # gets exactly its owner and DACL (checked by reading it back, and again
@@ -1029,9 +1123,6 @@ function Invoke-Prepare([string]$Dir) {
     # someone else owns or may change is refused before that.
     Set-ManagedFileAcl $Dir -CheckReused
     Say "checked the files Setup keeps in $Dir"
-    $svc = Get-HostService
-    # Review of #107 (round 7, item 1): recorded before Setup changes it.
-    if ($Backup) { Save-OldInstall $Dir $Backup $svc }
     if ($svc) {
         Say "$Name service there: $($svc.State), $($svc.StartMode), $($svc.PathName)"
         Stop-HostService
