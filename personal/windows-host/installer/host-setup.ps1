@@ -21,15 +21,18 @@
   SHA-256), the Start menu shortcut, the Apps entry and the service's
   state. When someone other than SYSTEM, Administrators and TrustedInstaller
   owns or may change one of those files (they are run as an administrator
-  by Uninstall or by the service), nothing is recorded to put back
-  (not-trusted.txt there says why) and Setup goes on.
+  by Uninstall or by the service), Setup stops before anything is changed
+  or recorded (exit code 7): the file, its owner and ACL, the service and
+  the Apps entry stay as they were.
 
   -Restore -Backup <folder> (Setup did not finish and rolled back what it
   did): what -Prepare recorded there is put back: those files (each copy
   checked against its SHA-256 first), the shortcut, every value of the
-  Apps entry, and the service started again when it was running. Refused
-  when -Prepare recorded nothing to put back (not-trusted.txt). Setup keeps
-  the folder when this fails, and logs the command that runs it again.
+  Apps entry, and the service started again when it was running. Setup
+  keeps the folder when this fails, and logs the command that runs it
+  again; it runs this only once the run folder's copy of this script and
+  JerisLinkHost.exe hash to what Setup was built with, and when they do
+  not, it keeps the folder too but says not to run them.
 
   -Install (after Setup copied the files; Setup runs it from its own
   temporary folder, not from the install folder):
@@ -610,6 +613,46 @@ function Get-UntrustedHandle([JerisLinkSetup.PlainFile]$f) {
     return $null
 }
 
+# Why Setup does not go on over $Path, a file an earlier install left in
+# $Dir that someone other than SYSTEM, Administrators and TrustedInstaller
+# owns or may change ($Why), and what to do instead.
+function Get-NotSafeText([string]$Dir, [string]$Path, [string]$Why) {
+    if ((Split-Path -Leaf $Path) -match '^unins\d{3}\.') {
+        return ("$Path is not safe to go on with: $Why. Setup appends to that install's uninstall log, and Uninstall" +
+            " runs what it lists as an administrator; nothing was changed. Delete the unins###.* files in $Dir" +
+            ' (do not run that uninstaller), then run Setup again: it writes a new uninstall log.')
+    }
+    return ("$Path is not safe to go on with: $Why. Uninstall and the $Name service run the files of that install as an" +
+        ' administrator, and Setup would make it look like one of its own; nothing was changed. Do not uninstall that install:' +
+        " stop and delete the $Name service (sc.exe stop $Name, then sc.exe delete $Name), delete $Dir, then run Setup again.")
+}
+
+# Review of #107 (round 9, item 1): before -Prepare changes anything (an
+# owner or ACL, the service, what Setup records), each file an earlier
+# install left in $Dir that Setup keeps there (Uninstall and the service run
+# them as an administrator) is opened so nobody else may write to it or
+# delete it while it is open, and looked at: a plain file, owned by SYSTEM,
+# Administrators or TrustedInstaller, nobody else may change it. When one is
+# not, Setup stops here: once -Prepare had set its owner and ACL, or put it
+# back from a copy, what someone else wrote in it could no longer be told.
+function Assert-OldFilesTrusted([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+    Import-Native
+    foreach ($n in @($ManagedFiles) + @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.' })) {
+        $path = Join-Path $Dir $n
+        $f = Open-ToCheck $path
+        if ($null -eq $f) { continue }
+        if ($f -is [string]) { throw (Get-NotSafeText $Dir $path $f) }
+        try {
+            if ($null -ne $f.Problem) { throw "$path is not a plain file: $($f.Problem)" }
+            $why = Get-UntrustedHandle $f
+        } finally {
+            $f.Dispose()
+        }
+        if ($null -ne $why) { throw (Get-NotSafeText $Dir $path $why) }
+    }
+}
+
 # Review of #107 (item 2): the files Setup put in the folder, and only
 # those: owned by Administrators, their ACL only what they inherit from the
 # folder. Each has to be a plain file with one name (no link, no hard link
@@ -641,11 +684,7 @@ function Set-ManagedFileAcl([string]$Dir, [switch]$CheckReused) {
         }
         if ($CheckReused -and $n -match '^unins\d{3}\.') {
             $why = Get-UntrustedChange $path
-            if ($null -ne $why) {
-                throw ("$path is not safe to go on with: $why. Setup appends to that install's uninstall log, and Uninstall" +
-                    " runs what it lists as an administrator; nothing was changed. Delete the unins###.* files in $Dir" +
-                    ' (do not run that uninstaller), then run Setup again: it writes a new uninstall log.')
-            }
+            if ($null -ne $why) { throw (Get-NotSafeText $Dir $path $why) }
         }
         $files.Add($path)
     }
@@ -907,17 +946,16 @@ function Write-UninstallEntry($Entry) {
 # ACL. Each file is opened so nobody else may write to it or delete it while
 # it is open, looked at (Get-UntrustedHandle: a plain file, owned by SYSTEM,
 # Administrators or TrustedInstaller, nobody else may change it) and read
-# through that one handle. When any of them fails, nothing is recorded to put
-# back: not-trusted.txt says why, -Restore refuses, and Setup, when it does
-# not finish, puts nothing back and says so. Uninstall runs host-setup.ps1
-# and the uninstaller as an administrator, and a copy put back gets the
-# folder's ACL: what someone else could change before Setup would come back
-# trusted.
+# through that one handle. Uninstall runs host-setup.ps1 and the uninstaller
+# as an administrator, and a copy put back gets the folder's ACL: what
+# someone else could change before Setup would come back trusted.
+# Round 9, item 1: Assert-OldFilesTrusted has stopped Setup before this
+# when any of them fails; one that fails here (changed since) stops it too,
+# before anything is recorded or changed.
 $MaxCopy = 512MB
 function Save-OldInstall([string]$Dir, [string]$To, $Service) {
     $state = Join-Path $To 'old-install.xml'
-    $refused = Join-Path $To 'not-trusted.txt'
-    if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $refused)) {
+    if (Test-Path -LiteralPath $state) {
         Say "kept what was recorded before Setup in $To"
         return
     }
@@ -928,7 +966,6 @@ function Save-OldInstall([string]$Dir, [string]$To, $Service) {
             ForEach-Object { Join-Path $Dir $_ })
     }
     $copies = [ordered]@{}
-    $untrusted = New-Object System.Collections.Generic.List[string]
     foreach ($p in @($paths) + @($ShortcutPath)) {
         $f = Open-ToCheck $p
         if ($null -eq $f) { continue }
@@ -939,7 +976,9 @@ function Save-OldInstall([string]$Dir, [string]$To, $Service) {
             try {
                 # The Start menu shortcut is not run as an administrator by
                 # Uninstall or the service: only checked a plain file.
-                if ($p -eq $ShortcutPath) { $why = $f.Problem } else { $why = Get-UntrustedHandle $f }
+                if ($p -eq $ShortcutPath) { $why = $f.Problem }
+                elseif ($null -ne $f.Problem) { throw "$p is not a plain file: $($f.Problem)" }
+                else { $why = Get-UntrustedHandle $f }
                 if ($null -eq $why) { $copies[$p] = $f.Read($MaxCopy) }
             } finally {
                 $f.Dispose()
@@ -947,21 +986,15 @@ function Save-OldInstall([string]$Dir, [string]$To, $Service) {
         }
         if ($null -eq $why) { continue }
         if ($p -eq $ShortcutPath) { Say "not recorded: $p ($why); it is not put back"; continue }
-        $untrusted.Add("$p`: $why")
+        throw (Get-NotSafeText $Dir $p $why)
     }
     $entry = Read-UninstallEntry
-    if (-not $copies.Count -and -not $untrusted.Count -and $null -eq $entry -and -not $Service) {
+    if (-not $copies.Count -and $null -eq $entry -and -not $Service) {
         Say 'nothing installed before Setup: nothing recorded to put back'
         return
     }
     if (Test-Path -LiteralPath $To) { Remove-Item -LiteralPath $To -Recurse -Force }
     New-Item -ItemType Directory -Path $To -Force | Out-Null
-    if ($untrusted.Count) {
-        [IO.File]::WriteAllLines($refused, [string[]]$untrusted)
-        Say ('nothing recorded to put back: someone other than SYSTEM, Administrators and TrustedInstaller could change what was there' +
-            ' before Setup, so it is not put back if Setup does not finish (run Setup again then): ' + ($untrusted -join '; '))
-        return
-    }
     $files = Join-Path $To 'files'
     New-Item -ItemType Directory -Path $files -Force | Out-Null
     $names = New-Object System.Collections.Generic.List[string]
@@ -1005,11 +1038,6 @@ function Assert-Recorded($Rec, [string]$Key, [string]$Copy) {
 # was running. Everything is tried; what failed is an error at the end.
 function Invoke-Restore([string]$Dir) {
     $state = Join-Path $Backup 'old-install.xml'
-    $refused = Join-Path $Backup 'not-trusted.txt'
-    if (Test-Path -LiteralPath $refused) {
-        throw ("nothing was recorded to put back: someone other than SYSTEM, Administrators and TrustedInstaller could change what was there before Setup (" +
-            (@(Get-Content -LiteralPath $refused) -join '; ') + '); run Setup again')
-    }
     if (-not (Test-Path -LiteralPath $state -PathType Leaf)) {
         Say 'nothing was recorded before Setup: nothing to put back'
         return
@@ -1100,6 +1128,10 @@ function Invoke-Restore([string]$Dir) {
 function Invoke-Prepare([string]$Dir) {
     Say (Test-ServiceFolder $Dir)
     $svc = Get-HostService
+    # Review of #107 (round 9, item 1): an earlier install's file someone
+    # else owns or may change stops Setup here, before anything is changed
+    # (an owner or ACL, the service; Setup has not written the Apps entry).
+    Assert-OldFilesTrusted $Dir
     # Review of #107 (round 7, item 1): what is there is recorded before
     # Setup changes it. Round 8, item 1: and before this changes any owner
     # or ACL (Lock-InstallFolder, Set-ManagedFileAcl), so a file someone
