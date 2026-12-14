@@ -1470,6 +1470,8 @@ jobs:
               # What is left of a run folder has to be marked for deletion at the next restart: a pair
               # (source, empty target) in PendingFileRenameOperations, or in PendingFileRenameOperations2
               # once the first is full (Inno Setup's MakePendingFileRenameOperationsChecksum reads both).
+              # An entry may start with '!' (replace existing) or '*1'/'*2' before '\??\' (Inno Setup's
+              # EnumFileReplaceOperationsFilenames skips them too); an empty target deletes the source.
               $sm = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
               $ops = @()
               try {
@@ -1480,9 +1482,11 @@ jobs:
                 }
               } finally { $sm.Close() }
               $toDelete = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-              for ($i = 0; $i + 1 -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -eq '') { $null = $toDelete.Add(($ops[$i] -replace '^\\\?\?\\', '')) } }
+              $prefix = '^(?:!|\*[12])?'
+              for ($i = 0; $i + 1 -lt $ops.Count; $i += 2) { if (($ops[$i + 1] -replace $prefix, '') -eq '') { $null = $toDelete.Add(($ops[$i] -replace ($prefix + '\\\?\?\\'), '')) } }
               $ours = @(for ($i = 0; $i -lt $ops.Count; $i++) { if ($ops[$i] -like '*JerisLinkHostBoot-*') { "[$i] $($ops[$i])" } })
               Write-Host "entries naming a run folder: $($ours.Count)"
+              $ours | Select-Object -First 2 | ForEach-Object { Write-Host "  e.g. $_" }
               foreach ($d in Get-BootDirs) {
                 foreach ($x in @($d) + @(Get-ChildItem -LiteralPath $d -Force -Recurse | ForEach-Object { $_.FullName })) {
                   if ($toDelete.Contains($x)) { Write-Host "  to be deleted at restart: $x" } else { Fail "T4: $x is left and not marked for deletion at restart" }
