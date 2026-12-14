@@ -3172,9 +3172,9 @@ jobs:
           }
           if ($failed.Count) { throw "$($failed.Count) bootstrapper checks failed" }
           exit 0
-      - name: Settings window 確定 and 離開 (#107 hand test of 2026-12-14; 確定 with no password says 請先設定密碼 and the window stays, with a password set it closes; unsaved edits keep it open; 離開 closes and saves nothing, and the next open asks for the password again; driven with window messages only)
+      - name: Settings window 確定 and 離開 (#107 hand test of 2026-12-14; 確定 with no password says 請先設定密碼 and the window stays, with a password set it closes; unsaved edits keep it open; 離開 closes and saves nothing, and the next open asks for the password again; #107 review, round 15: item 3, a whitelist draft stays through 設定／更改密碼 and 重新整理 until 儲存白名單 or 離開; item 4, on a small work area, as 1024 x 768 at 125 % and smaller, the window fits in it and 確定 and 離開 are on it and take a click; driven with window messages only)
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
@@ -3196,6 +3196,31 @@ jobs:
               [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
               [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
               [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+              [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+              [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+              [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+              [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+              [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+              [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+              [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
+              [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr m, ref MONITORINFO mi);
+              [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] public static extern bool SpiRect(uint a, uint b, ref RECT r, uint f);
+              [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+              // The work area of the window's monitor (MONITOR_DEFAULTTONEAREST).
+              public static RECT Work(IntPtr h) {
+                  var mi = new MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                  GetMonitorInfoW(MonitorFromWindow(h, 2), ref mi);
+                  return mi.rcWork;
+              }
+              // The window's client area on the screen.
+              public static RECT ClientScreen(IntPtr h) {
+                  RECT c; GetClientRect(h, out c);
+                  var p = new POINT(); ClientToScreen(h, ref p);
+                  var r = new RECT(); r.Left = p.X; r.Top = p.Y; r.Right = p.X + c.Right; r.Bottom = p.Y + c.Bottom;
+                  return r;
+              }
+              public static RECT Rect(IntPtr h) { RECT r; GetWindowRect(h, out r); return r; }
               public static string Cls(IntPtr h) { var s = new StringBuilder(256); GetClassNameW(h, s, 256); return s.ToString(); }
               public static string Text(IntPtr h) {
                   IntPtr n;
@@ -3279,6 +3304,24 @@ jobs:
             Start-Sleep -Milliseconds 500
             Check ((-not $s.Proc.HasExited) -and [JlWin]::IsWindow($s.Win) -and -not (Box-Now $s)) "$what`: the box closed and the window stayed open"
           }
+          function Alive($s) { (-not $s.Proc.HasExited) -and [JlWin]::IsWindow($s.Win) }
+          # Waits up to 15 s for a status (static) text that starts with $start; that text, or none.
+          function Wait-Status($s, $start) {
+            $deadline = (Get-Date).AddSeconds(15)
+            do {
+              $hit = Texts $s | Where-Object { $_ -and $_.StartsWith($start) } | Select-Object -First 1
+              if ($hit) { return $hit }
+              Start-Sleep -Milliseconds 200
+            } while ((Get-Date) -lt $deadline -and (Alive $s))
+            return $null
+          }
+          function Press($s, $text) {
+            $btn = Button $s $text
+            if (-not $btn) { Check $false "no $text button"; return }
+            $null = [JlWin]::Click($s.Win, $btn)
+          }
+          function Rect-Text($r) { "$($r.Left),$($r.Top)-$($r.Right),$($r.Bottom)" }
+          function Inside($a, $b) { $a.Left -ge $b.Left -and $a.Top -ge $b.Top -and $a.Right -le $b.Right -and $a.Bottom -le $b.Bottom }
           function Click-Ends($s, $text, $what) {
             $btn = Button $s $text
             if (-not $btn) { Check $false "$what (no $text button)"; return }
@@ -3323,6 +3366,57 @@ jobs:
               Check ((Texts $s) -contains '狀態：已設定密碼') '離開 saved nothing: the password is still set'
               Click-Ends $s '確定' '確定 with nothing left unsaved'
             }
+            # 3b. #107 review, round 15, item 3: a whitelist draft stays through 設定／更改密碼 and 重新整理, until
+            # 儲存白名單 saves it or 離開 drops it; 確定 refuses while it is there.
+            $s = Open-Settings
+            $edits = Kids $s 'Edit'
+            if ($edits.Count -ge 3) {
+              $saved = [JlWin]::Text($edits[2])
+              $draft = '100.64.0.9'
+              $null = [JlWin]::SetText($edits[2], $draft)
+              $pw = 'Ci-' + [guid]::NewGuid().ToString('N') + '!'
+              Write-Host "::add-mask::$pw"
+              $null = [JlWin]::SetText($edits[0], $pw)
+              $null = [JlWin]::SetText($edits[1], $pw)
+              $pw = $null
+              Press $s '設定／更改密碼'
+              $st = Wait-Status $s '已更改連線密碼'
+              Check $st "設定／更改密碼 with a whitelist draft: the password changed ([$st])"
+              $now = [JlWin]::Text($edits[2])
+              Check ($now -eq $draft) "設定／更改密碼 keeps the whitelist draft (box: [$now])"
+              Ok-Refused $s '白名單有更改仲未儲存' '確定 after 設定／更改密碼 with the whitelist draft not saved'
+              if (Alive $s) {
+                Press $s '重新整理'
+                Start-Sleep -Milliseconds 800
+                $now = [JlWin]::Text($edits[2])
+                Check ($now -eq $draft) "重新整理 keeps the whitelist draft (box: [$now])"
+                Ok-Refused $s '白名單有更改仲未儲存' '確定 after 重新整理 with the whitelist draft not saved'
+              }
+              if (Alive $s) { Click-Ends $s '離開' '離開 with the whitelist draft' }
+              $s = Open-Settings
+              $edits = Kids $s 'Edit'
+              $now = [JlWin]::Text($edits[2])
+              Check ($now -eq $saved) "離開 dropped the whitelist draft: the whitelist is as before ([$saved], box: [$now])"
+              # 儲存白名單 saves the draft, and then 確定 closes.
+              $null = [JlWin]::SetText($edits[2], $draft)
+              Press $s '儲存白名單'
+              $st = Wait-Status $s '白名單已儲存'
+              Check $st "儲存白名單 saves the draft ([$st])"
+              Click-Ends $s '確定' '確定 after 儲存白名單'
+              $s = Open-Settings
+              $edits = Kids $s 'Edit'
+              $now = [JlWin]::Text($edits[2])
+              Check ($now.Trim() -eq $draft) "the saved whitelist is the draft (box: [$now])"
+              # Set back.
+              $null = [JlWin]::SetText($edits[2], $saved)
+              Press $s '儲存白名單'
+              $st = Wait-Status $s $(if ($saved.Trim()) { '白名單已儲存' } else { '白名單已清空' })
+              Check $st "the whitelist set back ([$st])"
+              Click-Ends $s '確定' '確定 after the whitelist set back'
+            } else {
+              Check $false "3b: edit boxes: $($edits.Count)"
+              Click-Ends $s '離開' '3b: 離開'
+            }
             # 4. 離開 with no password: it stays unset, and the next open asks again.
             & $authTest --ci-host-password clear
             if ($LASTEXITCODE -ne 0) { throw "--ci-host-password clear exit $LASTEXITCODE" }
@@ -3335,6 +3429,51 @@ jobs:
             $null = [JlWin]::PostMessageW($s.Win, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
             $ended = $s.Proc.WaitForExit(10000)
             Check ($ended -and $s.Proc.ExitCode -eq 0) 'the close box closes the window and the process ends with 0'
+            # 6. #107 review, round 15, item 4: on a small work area (1024 x 580 is about what 1024 x 768 at 125 %
+            # leaves, and one smaller) the window fits in it, and 確定 and 離開 are on it and take a click.
+            $orig = New-Object JlWin+RECT
+            if (-not [JlWin]::SpiRect(0x30, 0, [ref]$orig, 0)) { throw 'SPI_GETWORKAREA failed' }  # SPI_GETWORKAREA
+            Write-Host "work area: $(Rect-Text $orig)"
+            try {
+              foreach ($size in @(@(1024, 580), @(640, 440))) {
+                $what = "work area $($size[0]) x $($size[1])"
+                $want = New-Object JlWin+RECT
+                $want.Left = $orig.Left; $want.Top = $orig.Top; $want.Right = $orig.Left + $size[0]; $want.Bottom = $orig.Top + $size[1]
+                if (-not [JlWin]::SpiRect(0x2F, 0, [ref]$want, 0)) { throw "SPI_SETWORKAREA $(Rect-Text $want) failed" }  # SPI_SETWORKAREA, not saved
+                $s = Open-Settings
+                $work = [JlWin]::Work($s.Win)
+                $wr = [JlWin]::Rect($s.Win)
+                $cr = [JlWin]::ClientScreen($s.Win)
+                Write-Host "$what`: monitor work area $(Rect-Text $work), window $(Rect-Text $wr), client $(Rect-Text $cr)"
+                Check (($work.Right - $work.Left) -eq $size[0] -and ($work.Bottom - $work.Top) -eq $size[1]) "$what`: the monitor's work area is the one set ($(Rect-Text $work))"
+                Check (Inside $wr $work) "$what`: the window is inside the work area"
+                foreach ($t in '確定', '離開') {
+                  $b = Button $s $t
+                  $br = [JlWin]::Rect($b)
+                  Write-Host "$what`: $t at $(Rect-Text $br)"
+                  Check ($b -and (Inside $br $work) -and (Inside $br $cr)) "$what`: $t is inside the work area and the window"
+                }
+                $out = @([JlWin]::Kids($s.Win) | Where-Object { -not (Inside ([JlWin]::Rect($_)) $cr) })
+                foreach ($k in $out) { Write-Host "$what`: outside the window: $([JlWin]::Cls($k)) [$([JlWin]::Text($k))] $(Rect-Text ([JlWin]::Rect($k)))" }
+                Check ($out.Count -eq 0) "$what`: every control is inside the window ($($out.Count) outside)"
+                $null = [JlWin]::SetWindowPos($s.Win, [IntPtr]::new(-1), 0, 0, 0, 0, 0x13)  # HWND_TOPMOST; SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
+                Start-Sleep -Milliseconds 300
+                foreach ($t in '確定', '離開') {
+                  $b = Button $s $t
+                  $br = [JlWin]::Rect($b)
+                  $pt = New-Object JlWin+POINT
+                  $pt.X = [int][math]::Floor(($br.Left + $br.Right) / 2); $pt.Y = [int][math]::Floor(($br.Top + $br.Bottom) / 2)
+                  $hit = [JlWin]::WindowFromPoint($pt)
+                  Check ($b -and $hit -eq $b) "$what`: the middle of $t ($($pt.X),$($pt.Y)), inside the work area, is $t (a click there gets it)"
+                }
+                Click-Ends $s '離開' "$what`: 離開"
+              }
+            } finally {
+              $null = [JlWin]::SpiRect(0x2F, 0, [ref]$orig, 0)
+              $back = New-Object JlWin+RECT
+              $null = [JlWin]::SpiRect(0x30, 0, [ref]$back, 0)
+              Write-Host "work area back: $(Rect-Text $back)"
+            }
           } finally {
             foreach ($p in $opened) { if (-not $p.HasExited) { Write-Host "killing settings pid $($p.Id), still open"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
             & $authTest --ci-host-password clear
