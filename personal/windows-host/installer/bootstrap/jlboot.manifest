@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- The host setup bootstrapper and the uninstall helper: run as an
      administrator (UAC prompt), Windows 10 and 11; no side-by-side DLL
-     (no <dependency>), so nothing is looked up next to the exe. -->
+     (no dependency element), so nothing is looked up next to the exe. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
