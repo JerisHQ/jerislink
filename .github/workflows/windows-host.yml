@@ -1206,7 +1206,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it))
+      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it); in round 10, a file with the same content put in place of the helper this Setup wrote left as it is)
         shell: pwsh
         timeout-minutes: 35
         run: |
@@ -1228,6 +1228,7 @@ jobs:
           $failDir = Join-Path $env:RUNNER_TEMP 'jl-fail-after-helper'
           $spoilDir = Join-Path $env:RUNNER_TEMP 'jl-spoil-run'
           $foreignDir = Join-Path $env:RUNNER_TEMP 'jl-foreign-helper'
+          $swapDir = Join-Path $env:RUNNER_TEMP 'jl-swap-helper'
           $outside =Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
           $failed = New-Object System.Collections.Generic.List[string]
           $logs = New-Object System.Collections.Generic.List[string]
@@ -2181,6 +2182,43 @@ jobs:
               $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
               if ($left.Count) { Fail "T17b: left in $winTemp`: $($left -join ', ')" }
             } catch { Fail "T17: $($_.Exception.Message)" } finally { Remove-Install 'T17-cleanup' }
+
+            # T18 (round 10). A setup that does not finish removes only the file it wrote at the
+            # helper's path, not another file with the same content there (built with
+            # /DCiFailAfterHelper and /DCiSwapHelper). On a new install, the helper Setup wrote is
+            # replaced before Setup stops (exit 5) by a copy of it put in its place, as a second Setup
+            # writing the same helper there could: the same SHA-256 as what Setup wrote, but another
+            # file. That file is left as it is, the setup log says why, and no Apps entry, service or
+            # run folder is left.
+            try {
+              Remove-Install 'T18-clean'
+              if (Test-Path -LiteralPath $swapDir) { Remove-Item -LiteralPath $swapDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $swapDir -BaseName 'JerisLinkHost-swap-helper-setup' -IsccArgs '/DCiFailAfterHelper=1', '/DCiSwapHelper=1'
+              $swapSetup = Join-Path $swapDir 'JerisLinkHost-swap-helper-setup.exe'
+              if (-not (Test-Path -LiteralPath $swapSetup)) { throw "no $swapSetup" }
+              $helperLeft = 'host-setup: (left ' + [regex]::Escape($helper) + ': .*)$'
+
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $swapSetup 'T18'
+              if ($code -ne 5) { Fail "T18: exit $code, expected 5" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T18.log'
+              $wrote = Get-LogValue $log ('host-setup: wrote ' + [regex]::Escape($helper) + ' \(SHA-256 ([0-9A-Fa-f]{64})')
+              if (-not $wrote) { Fail "T18: the setup log does not say what Setup wrote at $helper" }
+              $swap = Get-LogValue $log '(CI build \(CiSwapHelper\): .*)$'
+              if ($swap -notlike '*replaced*') { Fail "T18: the helper Setup wrote was not replaced (CiSwapHelper): $swap" }
+              if (-not (Test-Path -LiteralPath $helper)) { Fail "T18: $helper, a copy put in place of the one Setup wrote, was deleted" }
+              else {
+                $got = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash
+                if ($wrote -and $got -ne $wrote) { Fail "T18: $helper has SHA-256 $got, not $wrote (not the same content)" }
+                else { Write-Host "T18: $helper (SHA-256 $got, the same as what Setup wrote) left" }
+              }
+              $why = Get-LogValue $log $helperLeft
+              if ($why) { Write-Host "T18: $why" } else { Fail "T18: the setup log does not say $helper was left" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T18: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T18: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T18: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T18: $($_.Exception.Message)" } finally { Remove-Install 'T18-cleanup' }
 
             # T8 (round 6, item 1). With a file named unins000.* in the install folder already, Inno
             # Setup names its uninstaller unins001.exe: the Apps entry runs the helper with

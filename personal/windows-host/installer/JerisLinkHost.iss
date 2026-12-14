@@ -113,7 +113,13 @@ Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperN
 ; changed just before (CiChangeHelper).
 Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion; BeforeInstall: CiChangeHelper
 #else
+#ifdef CiSwapHelper
+; CI only (T18): with /DCiSwapHelper too, the helper Setup wrote is replaced
+; just before by another file with the same content (CiSwapHelper).
+Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion; BeforeInstall: CiSwapHelper
+#else
 Source: "{win}\Temp\JerisLinkHost-ci-not-there.bin"; DestDir: "{app}"; Flags: external ignoreversion
+#endif
 #endif
 #endif
 
@@ -322,6 +328,27 @@ procedure CiChangeHelper;
 begin
   if SaveStringToFile(ExpandConstant('{app}\{#UninstallHelperName}'), 'CI: changed after Setup wrote it', True) then
     Log('host-setup: CI build (CiForeignHelper): changed ' + ExpandConstant('{app}\{#UninstallHelperName}') + ' after Setup wrote it');
+end;
+#endif
+#ifdef CiSwapHelper
+// CI only (windows-host.yml, T18): the helper this Setup wrote, replaced
+// before the file after it fails (CiFailAfterHelper) by a copy of it put in
+// its place, as a second Setup writing the same helper there could: what is
+// at its path has the SHA-256 Setup read back, but it is another file.
+procedure CiSwapHelper;
+var
+  Helper, Twin: String;
+begin
+  Helper := ExpandConstant('{app}\{#UninstallHelperName}');
+  Twin := Helper + '.ci-twin';
+  if not CopyFile(Helper, Twin, True) then
+    Log('host-setup: CI build (CiSwapHelper): could not copy ' + Helper)
+  else if not DeleteFile(Helper) then
+    Log('host-setup: CI build (CiSwapHelper): could not delete ' + Helper)
+  else if not RenameFile(Twin, Helper) then
+    Log('host-setup: CI build (CiSwapHelper): could not rename ' + Twin + ' to ' + Helper)
+  else
+    Log('host-setup: CI build (CiSwapHelper): replaced ' + Helper + ' with a copy of it (the same content, another file)');
 end;
 #endif
 
