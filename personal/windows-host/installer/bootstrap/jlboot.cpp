@@ -1080,13 +1080,10 @@ int TakeSetupLock(LockFolder& lf, Handle& lock) {
             Log(L"setup lock: " + path);
             return 0;
         }
-        if (last != ERROR_FILE_EXISTS && last != ERROR_ALREADY_EXISTS) {
-            // ERROR_ACCESS_DENIED: one that is being deleted (delete pending)
-            // is still there for a moment.
-            if (last != ERROR_ACCESS_DENIED) break;
-            Sleep(100);
-            continue;
-        }
+        // ERROR_ACCESS_DENIED: a folder is there, or a file that is being
+        // deleted (delete pending, still there for a moment); opened below
+        // to tell which.
+        if (last != ERROR_FILE_EXISTS && last != ERROR_ALREADY_EXISTS && last != ERROR_ACCESS_DENIED) break;
         // Backup semantics so a folder opens too (and is then refused below);
         // no privilege is turned on, so it lets nothing else through.
         Handle old(CreateFileW(path.c_str(), DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
