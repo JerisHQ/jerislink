@@ -118,6 +118,9 @@ Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "{#UninstallHelperN
 #else
 Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion deleteafterinstall; Check: HelperNotThereBefore; AfterInstall: WriteHelper
 #endif
+; Never installed: its Check stops Setup when WriteHelper could not make the
+; helper (an exception in AfterInstall does not; see HelperMadeOrStop).
+Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "JerisLinkHostHelperCheck.bin"; Flags: ignoreversion deleteafterinstall; Check: HelperMadeOrStop
 #ifdef CiFailAfterHelper
 ; CI only (windows-host.yml, T15): a file after the helper whose source is
 ; never there, so Setup stops once it has written the helper. With
@@ -183,7 +186,7 @@ type
 var
   ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
   PrepareRan, PrepareOk, InstallDone, HelperWrote, HelperIdOk: Boolean;
-  RunDir, HelperSha, HelperIdWhy: String;
+  RunDir, HelperSha, HelperIdWhy, HelperWriteWhy: String;
   HelperId: TFileIdInfo;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
@@ -413,6 +416,24 @@ begin
   Result := not HelperWasThere;
 end;
 
+// Round 11, item 1: an exception raised in AfterInstall does not stop Setup
+// (6.7.1: Setup.MainFunc.pas, NotifyInstallEntry hands it to
+// Application.HandleException and Setup goes on); one raised in a Check
+// function does (EvalCheck raises it on out of CopyFiles, and PerformInstall
+// rolls back: exit code 4). So WriteHelper only records why it could not make
+// the helper, and the [Files] entry right after it asks this, which stops
+// Setup there. Never true: that entry is never installed. Setup may ask it
+// earlier too (nothing recorded then).
+function HelperMadeOrStop: Boolean;
+begin
+  if HelperWriteWhy <> '' then
+  begin
+    Log('host-setup: stopping Setup: ' + HelperWriteWhy);
+    RaiseException(HelperWriteWhy + '. Setup was stopped and what it did was undone; run this setup again.');
+  end;
+  Result := False;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
@@ -639,8 +660,9 @@ end;
 // so that is the file Setup wrote and no other (round 9, item 3; round 10).
 // A copy that fails, or a helper that does not hash to the one this setup
 // was built with, is deleted through that handle, and Setup stops (exit
-// code 4). With no reliable file id, Setup goes on, and leaves the helper if
-// it does not finish.
+// code 4: HelperMadeOrStop, as it does for a file already there). With no
+// reliable file id, Setup goes on, and leaves the helper if it does not
+// finish.
 procedure WriteHelper;
 var
   Path, Source, Why, Left: String;
@@ -653,14 +675,16 @@ begin
   HelperWrote := False;
   HelperIdOk := False;
   HelperIdWhy := '';
+  HelperWriteWhy := '';
   HelperSha := '';
   H := CreateFileW(Path, JL_FILE_READ_DATA or JL_FILE_WRITE_DATA or JL_FILE_READ_ATTRIBUTES or JL_FILE_DELETE, JL_FILE_SHARE_READ, 0,
     JL_CREATE_NEW, JL_FILE_ATTRIBUTE_NORMAL or JL_FILE_FLAG_OPEN_REPARSE_POINT, 0);
   if H = -1 then
   begin
     Err := DLLGetLastError;
-    Log('host-setup: ' + Path + ' could not be made: ' + SysErrorMessage(Err) + ' (error ' + IntToStr(Err) + ')');
-    RaiseException('Setup could not make ' + Path + ': ' + SysErrorMessage(Err));
+    Log('host-setup: left ' + Path + ': Setup could not make it as a new file: ' + SysErrorMessage(Err) + ' (error ' + IntToStr(Err) + ')');
+    HelperWriteWhy := 'Setup could not make ' + Path + ': ' + SysErrorMessage(Err);
+    Exit;
   end;
   HelperWrote := True;
   Why := '';
@@ -712,8 +736,7 @@ begin
   finally
     CloseHandle(H);
   end;
-  if Why <> '' then
-    RaiseException(Why);
+  HelperWriteWhy := Why;
 end;
 
 // Review of #107 (round 10): deletes the helper at Path only when it is the
