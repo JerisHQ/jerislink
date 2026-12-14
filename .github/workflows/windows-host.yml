@@ -1574,17 +1574,26 @@ jobs:
             # T12 (round 7, item 2). A run folder that cannot be opened again to be deleted once the
             # hold on it is closed (another handle has it open without sharing delete) cannot be checked
             # to be the same folder (volume and file id), so it is left as it is: logged, not marked for
-            # deletion at the next restart by its path, not removed. The CI-only hook exe (T7) hands
-            # the run folder over; it is opened here then, before the exe holds it.
+            # deletion at the next restart by its path, not removed. A CI-only hook exe (as in T7) hands
+            # the run folder over; it is opened here then, before the exe holds it. This one is built to
+            # expect another SHA-256, so it stops (exit 23) and cleans up without starting anything: the
+            # hook payload is not a program, and starting it never ends on the runner.
             try {
-              if (-not $hookSetup -or -not (Test-Path -LiteralPath $hookSetup)) { throw 'no CI-only hook build (T7)' }
+              if (-not $hookPayload -or -not (Test-Path -LiteralPath $hookPayload)) { throw 'no CI-only hook payload (T7)' }
+              $hookWrongBuild = Join-Path $env:RUNNER_TEMP 'jl-boot-hook-wrong'
+              $o = cmake -S (Join-Path $PWD.Path 'installer\bootstrap') -B $hookWrongBuild -A x64 -DJL_BOOT_TEST_HOOKS=ON "-DJL_PAYLOAD=$hookPayload" "-DJL_PAYLOAD_SHA256=$('0' * 64)" 2>&1
+              if ($LASTEXITCODE -ne 0) { $o | ForEach-Object { Write-Host $_ }; throw "hook build (another SHA-256): configure exit $LASTEXITCODE" }
+              $o = cmake --build $hookWrongBuild --config Release --target JerisLinkHostSetup 2>&1
+              if ($LASTEXITCODE -ne 0) { $o | ForEach-Object { Write-Host $_ }; throw "hook build (another SHA-256): exit $LASTEXITCODE" }
+              $hookWrongSetup = Join-Path $hookWrongBuild 'Release\JerisLinkHostSetup.exe'
+              if (-not (Test-HasBytes $hookWrongSetup $hookName)) { throw "$hookWrongSetup has no test hook in it" }
               if (-not ('JlTest.Dir' -as [type])) {
                 Add-Type -Namespace JlTest -Name Dir -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);'
               }
               foreach ($f in $handoff, "$handoff.go", "$handoff.tmp") { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
               $bootLog = New-LogPath 'jlboot-t12-boot.log'
               $env:JL_BOOT_TEST_HANDOFF = $handoff
-              try { $p = Start-Process -FilePath $hookSetup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /BOOTLOG=`"$bootLog`"" -PassThru } finally { Remove-Item -LiteralPath Env:JL_BOOT_TEST_HANDOFF }
+              try { $p = Start-Process -FilePath $hookWrongSetup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /BOOTLOG=`"$bootLog`"" -PassThru } finally { Remove-Item -LiteralPath Env:JL_BOOT_TEST_HANDOFF }
               $null = $p.Handle
               $run = $null
               $h = $null
@@ -1601,9 +1610,9 @@ jobs:
                   if ($h.IsInvalid) { throw "$run could not be opened (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
                   Write-Host "T12: $run held open without delete sharing"
                 } finally { [IO.File]::WriteAllText("$handoff.go", 'go') }
-                if (-not $p.WaitForExit(120000)) { throw 'still runs after 120 s' }
+                if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch { }; throw 'still runs after 120 s' }
                 Write-Host "T12: exit $($p.ExitCode)"
-                if ($p.ExitCode -ne 24) { Fail "T12: exit $($p.ExitCode), expected 24 (what it carries is not a setup)" }
+                if ($p.ExitCode -ne 23) { Fail "T12: exit $($p.ExitCode), expected 23 (built to expect another SHA-256)" }
                 if (-not (Get-LogValue $bootLog '^(test hook: go)$')) { Fail "T12: no 'test hook: go' in $bootLog" }
                 $line = Get-LogValue $bootLog '^(run folder .+ could not be opened to be deleted.*)$'
                 Write-Host "T12: boot log: $line"
