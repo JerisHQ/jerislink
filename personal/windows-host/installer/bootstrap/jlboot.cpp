@@ -37,6 +37,8 @@
 //      or host-setup.ps1 (round 6, item 2) may be changed by someone other
 //      than SYSTEM, Administrators and TrustedInstaller
 //   26 the DLL search could not be limited to System32
+//   27 (setup) another JerisLink Host Setup is running on this computer
+//      (review of #107, round 11, item 1: one at a time, in any session)
 //
 // /BOOTLOG=<file> writes what it did to a new file (UTF-8).
 
@@ -65,6 +67,14 @@ constexpr int kExitPayload = 23;
 constexpr int kExitStart = 24;
 constexpr int kExitArgs = 25;
 constexpr int kExitDllSearch = 26;
+#ifdef JL_BOOT_SETUP
+constexpr int kExitBusy = 27;
+// Review of #107, round 11, item 1: held from before the run folder is made
+// until Setup has ended, by one setup at a time on this computer (Global\:
+// every session). Only administrators and services may make an object there
+// (SeCreateGlobalPrivilege), so a user cannot take the name first.
+constexpr wchar_t kSetupMutex[] = L"Global\\JerisLinkHostSetup";
+#endif
 
 constexpr int kPayloadId = 101;
 
@@ -407,13 +417,38 @@ bool IsAdministrator() {
 // FILE_SHARE_DELETE, so no one can rename or delete it, or put anything else
 // at its path, while it is held), and the volume and file id say which
 // folder it is. Anything else is never cleaned up.
+// Round 11, item 2: the 64-bit volume serial number and the 128-bit file id
+// (FILE_ID_INFO), as Windows gives them; the 64-bit file index
+// GetFileInformationByHandle gives need not be unique on ReFS. All zeros is
+// no file id: then the folder is not used.
+
+bool ReadFileId(HANDLE h, FILE_ID_INFO& id, std::wstring& why) {
+    id = FILE_ID_INFO{};
+    if (!GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof id)) {
+        why = L"its file id could not be read (" + LastError() + L")";
+        return false;
+    }
+    bool none = true;
+    for (BYTE b : id.FileId.Identifier)
+        if (b != 0) none = false;
+    if (none || id.VolumeSerialNumber == 0) {
+        why = L"Windows gives no file id for it";
+        return false;
+    }
+    return true;
+}
+
+bool SameFileId(const FILE_ID_INFO& a, const FILE_ID_INFO& b) {
+    if (a.VolumeSerialNumber != b.VolumeSerialNumber) return false;
+    for (size_t i = 0; i < sizeof a.FileId.Identifier; ++i)
+        if (a.FileId.Identifier[i] != b.FileId.Identifier[i]) return false;
+    return true;
+}
 
 struct RunFolder {
     std::wstring path;
     Handle h;
-    DWORD volume = 0;
-    DWORD idHigh = 0;
-    DWORD idLow = 0;
+    FILE_ID_INFO id{};
 };
 
 bool CheckRunFolder(RunFolder& rf, std::wstring& sddl, std::wstring& why) {
@@ -541,17 +576,13 @@ bool MakeRunFolder(RunFolder& rf, std::wstring& why) {
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     std::wstring sddl;
-    BY_HANDLE_FILE_INFORMATION fi{};
     if (!rf.h.Ok()) {
         why = path + L" could not be opened (" + LastError() + L")";
     } else if (!CheckRunFolder(rf, sddl, why)) {
         why = path + L": " + why;
-    } else if (!GetFileInformationByHandle(rf.h.h, &fi)) {
-        why = path + L": its file id could not be read (" + LastError() + L")";
+    } else if (!ReadFileId(rf.h.h, rf.id, why)) {
+        why = path + L": " + why;
     } else {
-        rf.volume = fi.dwVolumeSerialNumber;
-        rf.idHigh = fi.nFileIndexHigh;
-        rf.idLow = fi.nFileIndexLow;
         Log(L"run folder: " + path + L" " + sddl);
         return true;
     }
@@ -682,8 +713,13 @@ void RemoveRunFolder(RunFolder& rf) {
         Log(L"run folder " + path + L" could not be read (" + LastError() + L"); left as it is");
         return;
     }
-    if (fi.dwVolumeSerialNumber != rf.volume || fi.nFileIndexHigh != rf.idHigh || fi.nFileIndexLow != rf.idLow ||
-        !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    FILE_ID_INFO id{};
+    std::wstring idWhy;
+    if (!ReadFileId(del.h, id, idWhy)) {
+        Log(L"run folder " + path + L": " + idWhy + L"; left as it is");
+        return;
+    }
+    if (!SameFileId(id, rf.id) || !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         Log(L"run folder " + path + L" is not the folder this run made any more; left as it is");
         return;
     }
@@ -1024,7 +1060,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring why;
     if (!g_bcrypt.Load(why)) return Fail(kExitRunFolder, why);
 #ifdef JL_BOOT_SETUP
-    return RunSetup(cl);
+    // Review of #107, round 11, item 1: one setup at a time. A second one
+    // stops here: nothing made, no Inno Setup run (and no message box when
+    // quiet: /SILENT, /VERYSILENT, /SUPPRESSMSGBOXES).
+    HANDLE lock = CreateMutexW(nullptr, TRUE, kSetupMutex);
+    DWORD lockError = GetLastError();
+    if (!lock)
+        return Fail(kExitBusy, L"Another JerisLink Host Setup may be running on this computer: the lock that lets one run at a time "
+                               L"could not be taken (" + ErrorText(lockError) + L"). Wait for it to end, then run this setup again.");
+    if (lockError == ERROR_ALREADY_EXISTS) {
+        CloseHandle(lock);
+        return Fail(kExitBusy, L"Another JerisLink Host Setup is running on this computer. Wait for it to end, then run this setup again.");
+    }
+    Log(L"setup lock: " + std::wstring(kSetupMutex));
+    int code = RunSetup(cl);
+    ReleaseMutex(lock);
+    CloseHandle(lock);
+    return code;
 #else
     return RunUninstall(cl);
 #endif
