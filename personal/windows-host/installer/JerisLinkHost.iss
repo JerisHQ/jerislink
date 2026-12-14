@@ -125,6 +125,7 @@ Filename: "{code:StopSetup}"; Check: UninstallEntryNotBound; RunOnceId: "JLStopS
 [Code]
 var
   ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
+  PrepareRan, InstallDone: Boolean;
   RunDir: String;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
@@ -277,6 +278,14 @@ begin
   Result := FolderArgs + ' -CheckExe ' + AddQuotes(RunDir + '\{#MyAppExeName}');
 end;
 
+// Review of #107 (round 7, item 1): where -Prepare records what was there
+// before Setup changes it (files, Start menu shortcut, Apps entry, service
+// state), in the locked-down run folder, for -Restore.
+function BackupArgs: String;
+begin
+  Result := ' -Backup ' + AddQuotes(RunDir + '\old');
+end;
+
 // Before any file is written: the install folder must be safe for a
 // LocalSystem service (checked by the new JerisLinkHost.exe itself); it is
 // then made, or given exactly its owner and DACL, so only SYSTEM and
@@ -285,7 +294,9 @@ end;
 // them; a running JerisLinkHost service is stopped so its exe can be
 // replaced. A refusal ends Setup here (exit code 7), with nothing
 // installed. Review of #107 (round 2, item 3): run from the locked-down
-// run folder, once its files are checked.
+// run folder, once its files are checked. Round 7, item 1: what is there
+// is recorded first (BackupArgs), for DeinitializeSetup to put back when
+// Setup does not finish.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
@@ -296,7 +307,10 @@ begin
   else
     Result := CheckRunDir;
   if Result = '' then
-    Result := RunHostSetup(RunDir + '\host-setup.ps1', '-Prepare ' + RunDirArgs);
+  begin
+    PrepareRan := True;
+    Result := RunHostSetup(RunDir + '\host-setup.ps1', '-Prepare ' + RunDirArgs + BackupArgs);
+  end;
 end;
 
 // uninsNNN.exe (the names Inno Setup gives its uninstaller: unins000.exe to
@@ -390,13 +404,15 @@ end;
 // Asked for only when the Apps entry does not run the helper: stops Setup,
 // which rolls back what it did (files, the uninstaller and the entry) with
 // exit code 4. DeinitializeSetup deletes the helper (not in the uninstall
-// log) when this Setup put it there.
+// log) when this Setup put it there. Round 7, item 1: on an upgrade, it
+// puts back the install there was before (see DeinitializeSetup).
 function StopSetup(Param: String): String;
 begin
   UninstallEntryFailed := True;
   Log('host-setup: stopping Setup: the Apps entry would not uninstall through {#UninstallHelperName}');
   RaiseException('The Apps entry for JerisLink Host could not be set to uninstall through {#UninstallHelperName} (see the setup log). ' +
-    'Setup was stopped and what it did was undone; the service was not set up. Run this setup again.');
+    'Setup was stopped and what it did was undone (an install there was before is put back as it was); the new service was not set up. ' +
+    'Run this setup again.');
   Result := '';
 end;
 
@@ -406,6 +422,9 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  // Round 7, item 1: Setup finished (ssPostInstall comes only then), so
+  // nothing is put back from here on.
+  InstallDone := True;
   // Round 6, item 1: StopSetup has stopped Setup before this when the Apps
   // entry does not run the helper; the service is never set up without it.
   if not UninstallEntryBound then
@@ -449,10 +468,31 @@ end;
 // stopped Setup, the helper this Setup put in the install folder (kept out
 // of the uninstall log, so not rolled back) goes too, and the folder with it
 // when nothing else is left in it.
+// Review of #107 (round 7, item 1): when -Prepare ran but Setup did not
+// finish (StopSetup, a failure, a cancel; Inno Setup has rolled back by
+// now), what -Prepare recorded is put back first (host-setup.ps1 -Restore,
+// from the run folder, checked again): the files with what they had before
+// (the rollback keeps those that were there with Setup's new contents), the
+// Start menu shortcut and every value of the Apps entry (the rollback
+// deletes both), and the service started again when it was running.
 procedure DeinitializeSetup;
 var
-  App: String;
+  App, Why: String;
 begin
+  if PrepareRan and not InstallDone and (RunDir <> '') and FileExists(RunDir + '\old\old-install.xml') then
+  begin
+    Why := CheckRunDir;
+    if Why = '' then
+      Why := RunHostSetup(RunDir + '\host-setup.ps1', '-Restore ' + RunDirArgs + BackupArgs);
+    if Why = '' then
+      Log('host-setup: put back the install there was before Setup')
+    else
+    begin
+      Log('host-setup: could not put back the install there was before Setup: ' + Why);
+      SuppressibleMsgBox('Setup did not finish, and the JerisLink Host install there was before could not all be put back:' + #13#10#13#10 +
+        Why + #13#10 + 'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+    end;
+  end;
   if UninstallEntryFailed and not HelperWasThere then
   begin
     App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));

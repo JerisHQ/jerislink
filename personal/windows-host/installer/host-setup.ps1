@@ -15,6 +15,15 @@
   Users read and run, nothing inherited), locked down when it is, and
   checked again. Then a running JerisLinkHost service is stopped, so its
   exe can be replaced. A refusal stops Setup with nothing installed.
+  With -Backup <folder> (Setup's locked-down run folder), what is there
+  before Setup changes it is recorded there first, once: the files Setup
+  keeps in the folder, the Start menu shortcut, the Apps entry and the
+  service's state.
+
+  -Restore -Backup <folder> (Setup did not finish and rolled back what it
+  did): what -Prepare recorded there is put back: those files, the
+  shortcut, every value of the Apps entry, and the service started again
+  when it was running.
 
   -Install (after Setup copied the files; Setup runs it from its own
   temporary folder, not from the install folder):
@@ -61,9 +70,13 @@ param(
     [Parameter(ParameterSetName = 'Prepare', Mandatory = $true)][switch]$Prepare,
     [Parameter(ParameterSetName = 'Install', Mandatory = $true)][switch]$Install,
     [Parameter(ParameterSetName = 'Uninstall', Mandatory = $true)][switch]$Uninstall,
+    [Parameter(ParameterSetName = 'Restore', Mandatory = $true)][switch]$Restore,
     [Parameter(Mandatory = $true)][string]$Folder,
     [Parameter(ParameterSetName = 'Prepare', Mandatory = $true)]
-    [Parameter(ParameterSetName = 'Install', Mandatory = $true)][string]$CheckExe,
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)]
+    [Parameter(ParameterSetName = 'Restore', Mandatory = $true)][string]$CheckExe,
+    [Parameter(ParameterSetName = 'Prepare')]
+    [Parameter(ParameterSetName = 'Restore', Mandatory = $true)][string]$Backup,
     [Parameter(ParameterSetName = 'Install')][switch]$SasPolicy,
     [Parameter(ParameterSetName = 'Install')][switch]$NoStart,
     [Parameter(ParameterSetName = 'Uninstall')][switch]$KeepSettings
@@ -89,6 +102,9 @@ $SetupKey = "$SettingsKey\Setup"
 # Setup's uninstall entry (JerisLinkHost.iss AppId): the folder it last
 # installed into.
 $UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1'
+$UninstallSubKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1'
+# [Icons] in JerisLinkHost.iss ({autoprograms}, installed for all users).
+$ShortcutPath = [IO.Path]::Combine([Environment]::GetFolderPath('CommonPrograms'), 'JerisLink Host Settings.lnk')
 $PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $SasValue = 'SoftwareSASGeneration'
 $SasServices = 1
@@ -791,6 +807,208 @@ function Remove-KeyIfEmpty([string]$Key) {
     return $false
 }
 
+# Review of #107 (round 7, item 1): when Setup does not finish (StopSetup,
+# a failure, a cancel), it rolls back what it did (Inno Setup 6.7.1:
+# Setup.Install.pas, PerformInstall): the files that were there stay with
+# Setup's new contents, the Apps entry and the Start menu shortcut are
+# deleted, and -Prepare has stopped the service. So -Prepare records, before
+# Setup changes anything, what was there (Save-OldInstall), and -Restore
+# puts it back (Invoke-Restore). Both go through Setup's locked-down run
+# folder (-Backup), which only SYSTEM and Administrators may change.
+function Get-Sha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '') } finally { $sha.Dispose() }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# Every value of Setup's Apps entry (64-bit view), as it is (REG_EXPAND_SZ
+# not expanded); $null when there is no entry.
+function Read-UninstallEntry {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $k = $base.OpenSubKey($UninstallSubKey)
+        if (-not $k) { return $null }
+        try {
+            $values = @(foreach ($n in $k.GetValueNames()) {
+                [pscustomobject]@{ Name = $n; Kind = [string]$k.GetValueKind($n)
+                    Value = $k.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+            })
+            return [pscustomobject]@{ Values = $values }
+        } finally {
+            $k.Close()
+        }
+    } finally {
+        $base.Close()
+    }
+}
+
+# An entry as text, to compare: every value (name, kind, data), sorted.
+function Get-EntryText($Entry) {
+    if ($null -eq $Entry) { return '(no entry)' }
+    $lines = [string[]]@(foreach ($v in @($Entry.Values)) { '{0} [{1}] = {2}' -f $v.Name, $v.Kind, (@($v.Value) -join '|') })
+    [Array]::Sort($lines, [StringComparer]::Ordinal)
+    return $lines -join '; '
+}
+
+function ConvertTo-RegData($Value, [string]$Kind) {
+    if ($Kind -eq 'String' -or $Kind -eq 'ExpandString') { return [string]$Value }
+    if ($Kind -eq 'DWord') { return [int]$Value }
+    if ($Kind -eq 'QWord') { return [long]$Value }
+    if ($Kind -eq 'MultiString') { return ,[string[]]@($Value) }
+    if ($Kind -eq 'Binary') { return ,[byte[]]@($Value) }
+    throw "a value of kind $Kind cannot be put back"
+}
+
+# The entry made again with exactly these values (and no other).
+function Write-UninstallEntry($Entry) {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $base.DeleteSubKeyTree($UninstallSubKey, $false)
+        $k = $base.CreateSubKey($UninstallSubKey)
+        try {
+            foreach ($v in @($Entry.Values)) {
+                $k.SetValue([string]$v.Name, (ConvertTo-RegData $v.Value ([string]$v.Kind)), [Microsoft.Win32.RegistryValueKind]([string]$v.Kind))
+            }
+        } finally {
+            $k.Close()
+        }
+    } finally {
+        $base.Close()
+    }
+}
+
+# What was there before Setup, recorded in $To: copies of the files Setup
+# keeps in the folder (each checked a plain file by Set-ManagedFileAcl) and
+# of the Start menu shortcut, and in old-install.xml the folder, which files,
+# every value of the Apps entry and the service's state. Recorded once: run
+# again (Setup's Back, then Install), what was recorded first stays.
+function Save-OldInstall([string]$Dir, [string]$To, $Service) {
+    $state = Join-Path $To 'old-install.xml'
+    if (Test-Path -LiteralPath $state) {
+        Say "kept what was recorded before Setup in $state"
+        return
+    }
+    $names = [string[]]@(@($ManagedFiles) + @(Get-ChildItem -LiteralPath $Dir -Force -Name | Where-Object { $_ -match '^unins\d{3}\.' }) |
+        Where-Object { $null -eq [JerisLinkSetup.PlainFile]::Check((Join-Path $Dir $_)) })
+    $shortcutProblem = [JerisLinkSetup.PlainFile]::Check($ShortcutPath)
+    $shortcut = $null -eq $shortcutProblem
+    if ($shortcutProblem) { Say "not recorded: $ShortcutPath is not a plain file ($shortcutProblem)" }
+    $entry = Read-UninstallEntry
+    if (-not $names.Count -and -not $shortcut -and $null -eq $entry -and -not $Service) {
+        Say 'nothing installed before Setup: nothing recorded to put back'
+        return
+    }
+    if (Test-Path -LiteralPath $To) { Remove-Item -LiteralPath $To -Recurse -Force }
+    $files = Join-Path $To 'files'
+    New-Item -ItemType Directory -Path $files -Force | Out-Null
+    foreach ($n in $names) { [IO.File]::Copy((Join-Path $Dir $n), (Join-Path $files $n)) }
+    if ($shortcut) { [IO.File]::Copy($ShortcutPath, (Join-Path $To 'shortcut.lnk')) }
+    $svc = $null
+    if ($Service) { $svc = [pscustomobject]@{ State = [string]$Service.State; StartMode = [string]$Service.StartMode; PathName = [string]$Service.PathName } }
+    $record = [pscustomobject]@{ Folder = $Dir; Files = $names; Shortcut = $shortcut; Entry = $entry; Service = $svc }
+    $record | Export-Clixml -LiteralPath "$state.tmp" -Depth 10
+    [IO.File]::Move("$state.tmp", $state)
+    Say ("recorded what was there before Setup, to put back if Setup does not finish: {0} files in {1}{2}{3}{4} ({5})" -f $names.Count, $Dir,
+        $(if ($shortcut) { ', the Start menu shortcut' } else { '' }), $(if ($null -ne $entry) { ', the Apps entry' } else { '' }),
+        $(if ($svc) { ", the $Name service ($($svc.State))" } else { '' }), $state)
+}
+
+# What Save-OldInstall recorded, put back: each file and the shortcut that
+# differ from what was recorded (refused when what is at their path is not a
+# plain file), the folder checked and locked down first; the Apps entry
+# made again with every value it had, read back; the service started when it
+# was running. Everything is tried; what failed is an error at the end.
+function Invoke-Restore([string]$Dir) {
+    $state = Join-Path $Backup 'old-install.xml'
+    if (-not (Test-Path -LiteralPath $state -PathType Leaf)) {
+        Say 'nothing was recorded before Setup: nothing to put back'
+        return
+    }
+    $rec = Import-Clixml -LiteralPath $state
+    if (-not [string]::Equals([string]$rec.Folder, $Dir, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$state is for $($rec.Folder), not $Dir"
+    }
+    Import-Native
+    $errors = New-Object System.Collections.Generic.List[string]
+    $names = @($rec.Files | Where-Object { $_ })
+    if ($names.Count) {
+        try {
+            if (-not (Test-Path -LiteralPath $Dir)) {
+                New-LockedFolder $Dir
+                Say "made $Dir again"
+            }
+            Lock-InstallFolder $Dir
+            Say "locked down $Dir; $(Test-ServiceFolder $Dir)"
+            foreach ($n in $names) {
+                try {
+                    if ([string]$n -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "'$n' is not a file name" }
+                    $src = Join-Path (Join-Path $Backup 'files') $n
+                    $dst = Join-Path $Dir $n
+                    $problem = [JerisLinkSetup.PlainFile]::Check($src)
+                    if ($null -ne $problem) { throw "the copy $src is not a plain file ($(if ($problem) { $problem } else { 'it is gone' }))" }
+                    $problem = [JerisLinkSetup.PlainFile]::Check($dst)
+                    if ($null -eq $problem -and (Get-Sha256 $src) -ceq (Get-Sha256 $dst)) { continue }
+                    if ($problem) { throw "$dst is not a plain file: $problem" }
+                    [IO.File]::Copy($src, $dst, $true)
+                    Say "put back $dst"
+                } catch {
+                    $errors.Add("$n`: $($_.Exception.Message)")
+                }
+            }
+            Set-ManagedFileAcl $Dir
+        } catch {
+            $errors.Add("the files in $Dir`: $($_.Exception.Message)")
+        }
+    }
+    if ($rec.Shortcut) {
+        try {
+            $src = Join-Path $Backup 'shortcut.lnk'
+            $problem = [JerisLinkSetup.PlainFile]::Check($src)
+            if ($null -ne $problem) { throw "the copy $src is not a plain file ($(if ($problem) { $problem } else { 'it is gone' }))" }
+            $problem = [JerisLinkSetup.PlainFile]::Check($ShortcutPath)
+            if (-not ($null -eq $problem -and (Get-Sha256 $src) -ceq (Get-Sha256 $ShortcutPath))) {
+                if ($problem) { throw "$ShortcutPath is not a plain file: $problem" }
+                [IO.File]::Copy($src, $ShortcutPath, $true)
+                Say "put back $ShortcutPath"
+            }
+        } catch {
+            $errors.Add("the Start menu shortcut: $($_.Exception.Message)")
+        }
+    }
+    if ($null -ne $rec.Entry) {
+        try {
+            $want = Get-EntryText $rec.Entry
+            if ((Get-EntryText (Read-UninstallEntry)) -cne $want) {
+                Write-UninstallEntry $rec.Entry
+                $got = Get-EntryText (Read-UninstallEntry)
+                if ($got -cne $want) { throw "it is [$got] once put back, not [$want]" }
+                Say "put back the Apps entry ($UninstallKey)"
+            }
+        } catch {
+            $errors.Add("the Apps entry: $($_.Exception.Message)")
+        }
+    }
+    if ($null -ne $rec.Service -and [string]$rec.Service.State -eq 'Running') {
+        try {
+            $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+            if (-not $svc) { throw 'it is not there any more' }
+            if ($svc.Status -ne 'Running') {
+                Start-Service -Name $Name
+                $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+                Say "started the $Name service again"
+            }
+        } catch {
+            $errors.Add("the $Name service: $($_.Exception.Message)")
+        }
+    }
+    if ($errors.Count) { throw ('not all of the install there was before Setup was put back: ' + ($errors -join '; ')) }
+    Say "put back the install there was before Setup ($Dir)"
+}
+
 function Invoke-Prepare([string]$Dir) {
     Say (Test-ServiceFolder $Dir)
     # Review of #107 (item 1; round 2, item 1): Setup copies the files into
@@ -812,6 +1030,8 @@ function Invoke-Prepare([string]$Dir) {
     Set-ManagedFileAcl $Dir -CheckReused
     Say "checked the files Setup keeps in $Dir"
     $svc = Get-HostService
+    # Review of #107 (round 7, item 1): recorded before Setup changes it.
+    if ($Backup) { Save-OldInstall $Dir $Backup $svc }
     if ($svc) {
         Say "$Name service there: $($svc.State), $($svc.StartMode), $($svc.PathName)"
         Stop-HostService
@@ -927,10 +1147,12 @@ try {
     Assert-Admin
     $dir = [IO.Path]::GetFullPath($Folder).TrimEnd('\')
     if ($CheckExe) { $CheckExe = (Resolve-Path -LiteralPath $CheckExe).Path }
+    if ($Backup) { $Backup = [IO.Path]::GetFullPath($Backup).TrimEnd('\') }
     switch ($PSCmdlet.ParameterSetName) {
         'Prepare' { Invoke-Prepare $dir }
         'Install' { Invoke-Install $dir }
         'Uninstall' { Invoke-Uninstall $dir }
+        'Restore' { Invoke-Restore $dir }
     }
     Say 'done'
     exit 0
