@@ -38,7 +38,9 @@
 //      than SYSTEM, Administrators and TrustedInstaller
 //   26 the DLL search could not be limited to System32
 //   27 (setup) another JerisLink Host Setup is running on this computer
-//      (review of #107, round 11, item 1: one at a time, in any session)
+//      (review of #107, round 11, item 1: one at a time, in any session), or
+//      the lock that lets one run at a time could not be taken (round 12,
+//      item 1: a file in Program Files, which only administrators may make)
 //
 // /BOOTLOG=<file> writes what it did to a new file (UTF-8).
 
@@ -69,11 +71,14 @@ constexpr int kExitArgs = 25;
 constexpr int kExitDllSearch = 26;
 #ifdef JL_BOOT_SETUP
 constexpr int kExitBusy = 27;
-// Review of #107, round 11, item 1: held from before the run folder is made
-// until Setup has ended, by one setup at a time on this computer (Global\:
-// every session). Only administrators and services may make an object there
-// (SeCreateGlobalPrivilege), so a user cannot take the name first.
-constexpr wchar_t kSetupMutex[] = L"Global\\JerisLinkHostSetup";
+// Review of #107, round 12, item 1: the lock that lets one setup run at a
+// time (round 11, item 1) is this file in Program Files, not a named object:
+// a user who is not an administrator may make a Global\ mutex of any name
+// first, but may not make a file in Program Files, open this one to read or
+// delete it (SYSTEM and Administrators only), or stop it being deleted.
+constexpr wchar_t kSetupLockName[] = L"JerisLinkHostSetup.lock";
+constexpr wchar_t kSetupLockSddl[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+constexpr int kSetupLockTries = 50;
 #endif
 
 constexpr int kPayloadId = 101;
@@ -807,6 +812,143 @@ DWORD WaitFor(HANDLE process) {
 
 #ifdef JL_BOOT_SETUP
 // ---------------------------------------------------------------------------
+// One setup at a time (review of #107, round 11, item 1; round 12, item 1).
+//
+// The lock is <Program Files>\JerisLinkHostSetup.lock (the 64-bit Program
+// Files folder, from HKLM, never from the environment), made new by this
+// setup (CREATE_NEW: never one that is there) with SYSTEM and Administrators
+// only, and held open with no sharing from before the run folder is made
+// until Setup has ended; then deleted through that handle. Users have no
+// right to make files in Program Files, so they cannot make it first, and no
+// right to open it to read or delete, so they cannot hold it in a way that
+// keeps a setup out. A handle that reads only its attributes takes no part
+// in sharing; POSIX delete takes the name away even while one is open.
+//
+// One that is there is either held by a setup that runs (it cannot be
+// opened with no sharing: exit 27), or was left by a setup that did not end
+// (the process was ended, Windows stopped): opened with no sharing, checked
+// to be a plain file, deleted through that handle, and made new again.
+
+// FILE_DISPOSITION_INFO_EX (FileDispositionInfoEx, Windows 10 1709 and
+// later), defined here so this builds with any SDK.
+struct DispositionEx {
+    DWORD flags;
+};
+constexpr DWORD kDispositionDelete = 0x1;
+constexpr DWORD kDispositionPosix = 0x2;
+constexpr FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+
+// Deletes the file the handle is open on: POSIX semantics first (the name
+// goes now, even if a handle that reads only its attributes is still open),
+// else the delete that takes effect when the last handle is closed.
+bool DeleteByHandle(HANDLE h, std::wstring& why) {
+    DispositionEx ex{kDispositionDelete | kDispositionPosix};
+    if (SetFileInformationByHandle(h, kFileDispositionInfoEx, &ex, sizeof ex)) return true;
+    DWORD posix = GetLastError();
+    FILE_DISPOSITION_INFO gone{TRUE};
+    if (SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof gone)) return true;
+    why = L"POSIX delete: " + ErrorText(posix) + L"; delete: " + LastError();
+    return false;
+}
+
+bool SetupLockPath(std::wstring& path, std::wstring& why) {
+    HKEY key = nullptr;
+    LSTATUS e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+    if (e != ERROR_SUCCESS) {
+        why = L"the Program Files folder could not be read from the registry (" + ErrorText(static_cast<DWORD>(e)) + L")";
+        return false;
+    }
+    std::vector<wchar_t> buf(MAX_PATH + 1);
+    DWORD bytes = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+    e = RegGetValueW(key, nullptr, L"ProgramFilesDir", RRF_RT_REG_SZ, nullptr, buf.data(), &bytes);
+    RegCloseKey(key);
+    if (e != ERROR_SUCCESS) {
+        why = L"the Program Files folder could not be read from the registry (" + ErrorText(static_cast<DWORD>(e)) + L")";
+        return false;
+    }
+    std::wstring dir(buf.data());
+    while (!dir.empty() && dir.back() == L'\\') dir.pop_back();
+    if (dir.size() < 3 || dir[1] != L':' || dir[2] != L'\\') {
+        why = L"the Program Files folder in the registry is not a folder on a drive: " + dir;
+        return false;
+    }
+    path = dir + L"\\" + kSetupLockName;
+    return true;
+}
+
+// 0 with the lock held in lock; else the exit code (Fail has been called).
+int TakeSetupLock(Handle& lock) {
+    const std::wstring busy = L"Another JerisLink Host Setup is running on this computer. Wait for it to end, then run this setup again.";
+    std::wstring path, why;
+    if (!SetupLockPath(path, why))
+        return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + why + L".");
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kSetupLockSddl, SDDL_REVISION_1, &sd, nullptr))
+        return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: its permissions could not be made (" +
+                                   LastError() + L").");
+    SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
+    DWORD last = 0;
+    for (int i = 0; i < kSetupLockTries; ++i) {
+        HANDLE made = CreateFileW(path.c_str(), GENERIC_READ | DELETE, 0, &sa, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        last = GetLastError();
+        lock.Reset(made);
+        if (lock.Ok()) {
+            LocalFree(sd);
+            Log(L"setup lock: " + path);
+            return 0;
+        }
+        if (last != ERROR_FILE_EXISTS && last != ERROR_ALREADY_EXISTS) {
+            // ERROR_ACCESS_DENIED: one that is being deleted (delete pending)
+            // is still there for a moment.
+            if (last != ERROR_ACCESS_DENIED) break;
+            Sleep(100);
+            continue;
+        }
+        Handle old(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        DWORD e = GetLastError();
+        if (!old.Ok()) {
+            if (e == ERROR_SHARING_VIOLATION) {
+                LocalFree(sd);
+                return Fail(kExitBusy, busy);
+            }
+            last = e;
+            if (e == ERROR_FILE_NOT_FOUND) continue;
+            if (e != ERROR_ACCESS_DENIED) break;
+            Sleep(100);
+            continue;
+        }
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (!GetFileInformationByHandle(old.h, &fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            LocalFree(sd);
+            return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + path +
+                                       L" is there and is not a plain file; it is left as it is.");
+        }
+        if (!DeleteByHandle(old.h, why)) {
+            LocalFree(sd);
+            return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + path +
+                                       L", left by a setup that did not end, could not be deleted (" + why + L").");
+        }
+        old.Close();
+        Log(L"setup lock: deleted " + path + L", left by a setup that did not end");
+    }
+    LocalFree(sd);
+    return Fail(kExitBusy, L"The lock that lets one JerisLink Host Setup run at a time could not be taken: " + path + L" (" +
+                               ErrorText(last) + L"). If no other JerisLink Host Setup runs, run this setup again.");
+}
+
+void ReleaseSetupLock(Handle& lock) {
+    std::wstring path, why;
+    FinalPath(lock.h, path);
+    if (DeleteByHandle(lock.h, why))
+        Log(L"setup lock: deleted " + path);
+    else
+        Log(L"setup lock: " + path + L" could not be deleted (" + why + L"); the next setup deletes it");
+    lock.Close();
+}
+
+// ---------------------------------------------------------------------------
 // Setup: the Inno Setup setup this exe carries, written to the run folder,
 // read back through a handle that lets no one write, rename or delete it
 // (kept open while it runs) and checked against the SHA-256 built in.
@@ -1060,22 +1202,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring why;
     if (!g_bcrypt.Load(why)) return Fail(kExitRunFolder, why);
 #ifdef JL_BOOT_SETUP
-    // Review of #107, round 11, item 1: one setup at a time. A second one
-    // stops here: nothing made, no Inno Setup run (and no message box when
-    // quiet: /SILENT, /VERYSILENT, /SUPPRESSMSGBOXES).
-    HANDLE lock = CreateMutexW(nullptr, TRUE, kSetupMutex);
-    DWORD lockError = GetLastError();
-    if (!lock)
-        return Fail(kExitBusy, L"Another JerisLink Host Setup may be running on this computer: the lock that lets one run at a time "
-                               L"could not be taken (" + ErrorText(lockError) + L"). Wait for it to end, then run this setup again.");
-    if (lockError == ERROR_ALREADY_EXISTS) {
-        CloseHandle(lock);
-        return Fail(kExitBusy, L"Another JerisLink Host Setup is running on this computer. Wait for it to end, then run this setup again.");
-    }
-    Log(L"setup lock: " + std::wstring(kSetupMutex));
+    // Review of #107, round 11, item 1; round 12, item 1: one setup at a
+    // time (TakeSetupLock). A second one stops here: nothing made, no Inno
+    // Setup run (and no message box when quiet: /SILENT, /VERYSILENT,
+    // /SUPPRESSMSGBOXES).
+    Handle lock;
+    if (int busy = TakeSetupLock(lock)) return busy;
     int code = RunSetup(cl);
-    ReleaseMutex(lock);
-    CloseHandle(lock);
+    ReleaseSetupLock(lock);
     return code;
 #else
     return RunUninstall(cl);

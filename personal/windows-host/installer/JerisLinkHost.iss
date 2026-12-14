@@ -172,7 +172,11 @@ Type: files; Name: "{app}\host.log"
 ; when the entry does not run the helper (see RegisterPreviousData); its file
 ; name is then asked for, and StopSetup stops Setup there: everything is
 ; rolled back (exit code 4) before the service is set up. Round 11, item 1:
-; so it does when WriteHelper could not make the helper. This is where Setup
+; so it does when WriteHelper could not make the helper. Round 12, item 2:
+; and when the helper in the install folder, right before the entry is
+; pointed at it, is not the one this setup carries (its SHA-256; on a new
+; install, the file WriteHelper made too), on a new install and an upgrade
+; alike. This is where Setup
 ; can be stopped from [Code] at all while it installs: an exception raised in
 ; AfterInstall or in a Check function is handed to Application.HandleException
 ; and Setup goes on (6.7.1: Setup.MainFunc.pas, NotifyInstallEntry and
@@ -201,7 +205,7 @@ type
 var
   ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
   PrepareRan, PrepareOk, InstallDone, HelperWrote, HelperIdOk: Boolean;
-  RunDir, HelperSha, HelperIdWhy, HelperWriteWhy: String;
+  RunDir, HelperSha, HelperIdWhy, HelperWriteWhy, EntryWhy: String;
   HelperId: TFileIdInfo;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
@@ -679,7 +683,9 @@ end;
 // code 4, as it does for a file already there): this only records why
 // (HelperWriteWhy), and StopSetup stops Setup (see [UninstallRun]). With no
 // reliable file id, Setup goes on, and leaves the helper if it does not
-// finish.
+// finish. Round 12, item 2: HelperWriteWhy says Setup did not finish writing
+// the helper until WriteHelper has, so an exception WriteHelper does not
+// handle (Inno Setup logs it and goes on) still stops Setup.
 procedure WriteHelper;
 var
   Path, Source, Why, Left: String;
@@ -692,7 +698,7 @@ begin
   HelperWrote := False;
   HelperIdOk := False;
   HelperIdWhy := '';
-  HelperWriteWhy := '';
+  HelperWriteWhy := 'Setup did not finish writing ' + Path;
   HelperSha := '';
   H := CreateFileW(Path, JL_FILE_READ_DATA or JL_FILE_WRITE_DATA or JL_FILE_READ_ATTRIBUTES or JL_FILE_DELETE, JL_FILE_SHARE_READ, 0,
     JL_CREATE_NEW, JL_FILE_ATTRIBUTE_NORMAL or JL_FILE_FLAG_OPEN_REPARSE_POINT, 0);
@@ -811,6 +817,53 @@ begin
   end;
 end;
 
+// Review of #107 (round 12, item 2): '' when the helper at Path, open as H
+// (share read only: no one may write, rename or delete it while the Apps
+// entry is pointed at it), is the one this setup carries: a plain file whose
+// SHA-256, read through H, is the one this setup was built with. On a new
+// install, also only once WriteHelper made it and finished (HelperWrote, the
+// SHA-256 it read back), and, with a reliable file id, the same file (its
+// volume and 128-bit file id). Else why not: then the entry is not pointed
+// at it and Setup is stopped and rolled back (StopSetup). On an upgrade
+// Inno Setup writes it by its path (a copy can be skipped), so what is
+// there is checked by its content.
+function CheckHelperToBind(const Path: String; H: Integer): String;
+var
+  Info: TFileIdentity;
+  Id: TFileIdInfo;
+  Got, Why: String;
+begin
+  Result := '';
+  try
+    if (not HelperWasThere) and (not HelperWrote) then
+      Result := 'Setup did not write ' + Path
+    else if (not HelperWasThere) and (CompareText(HelperSha, '{#UninstallHelperSha256}') <> 0) then
+      Result := 'Setup did not finish writing ' + Path
+    else if GetFileInformationByHandle(H, Info) = 0 then
+      Result := Path + ' could not be read: ' + SysErrorMessage(DLLGetLastError)
+    else if (Info.Attributes and $410) <> 0 then
+      Result := Path + ' is not a plain file (attributes ' + IntToStr(Info.Attributes) + ')'
+    else
+    begin
+      if (not HelperWasThere) and HelperIdOk then
+      begin
+        if not ReadFileId(H, Id, Why) then
+          Result := Path + ': no reliable file id to tell it by: ' + Why
+        else if not SameFileId(Id, HelperId) then
+          Result := Path + ' is not the file this Setup wrote (' + FileIdText(Id) + ', not ' + FileIdText(HelperId) + ')';
+      end;
+      if Result = '' then
+      begin
+        Got := ShaOfHandle(H);
+        if CompareText(Got, '{#UninstallHelperSha256}') <> 0 then
+          Result := Path + ' is not the helper this setup was built with (SHA-256 ' + Got + ', not {#UninstallHelperSha256})';
+      end;
+    end;
+  except
+    Result := Path + ' could not be read: ' + GetExceptionMessage;
+  end;
+end;
+
 // uninsNNN.exe (the names Inno Setup gives its uninstaller: unins000.exe to
 // unins999.exe).
 function IsUninstallerName(const Name: String): Boolean;
@@ -822,6 +875,40 @@ begin
     for I := 6 to 8 do
       if (Name[I] < '0') or (Name[I] > '9') then
         Result := False;
+end;
+
+// Points the Apps entry at the helper (both strings) and reads them back:
+// '' when they are what they should be, else why not.
+function WriteUninstallEntry(const Key, Want: String): String;
+var
+  Got, Why: String;
+begin
+  Why := '';
+#ifdef CiBreakUninstallEntry
+  Log('host-setup: CI build (CiBreakUninstallEntry): the Apps entry is not pointed at the helper');
+#else
+  if not RegWriteStringValue(HKLM, Key, 'UninstallString', Want) then
+    Why := 'UninstallString in HKLM\' + Key + ' could not be written'
+  else if not RegWriteStringValue(HKLM, Key, 'QuietUninstallString', Want + ' /SILENT') then
+    Why := 'QuietUninstallString in HKLM\' + Key + ' could not be written';
+#endif
+  if Why = '' then
+  begin
+    Got := '';
+    if not RegQueryStringValue(HKLM, Key, 'UninstallString', Got) then
+      Got := '';
+    if CompareStr(Got, Want) <> 0 then
+      Why := 'UninstallString in HKLM\' + Key + ' is [' + Got + '], not [' + Want + ']'
+    else
+    begin
+      Got := '';
+      if not RegQueryStringValue(HKLM, Key, 'QuietUninstallString', Got) then
+        Got := '';
+      if CompareStr(Got, Want + ' /SILENT') <> 0 then
+        Why := 'QuietUninstallString in HKLM\' + Key + ' is [' + Got + '], not [' + Want + ' /SILENT]';
+    end;
+  end;
+  Result := Why;
 end;
 
 // Review of #107 (round 5, item 3): Inno Setup's uninstaller copies itself to
@@ -841,11 +928,16 @@ end;
 // read back. When that fails, SetupMustStop is True and StopSetup
 // stops Setup (see [UninstallRun]) before the service is set up, so there is
 // never an entry that runs the uninstaller itself.
+// Round 12, item 2: not by whether a helper is there, but by what it is: it
+// is opened (share read only, held until both strings are read back) and
+// checked (CheckHelperToBind), on a new install and an upgrade.
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 var
-  Key, App, Helper, Unins, Want, Got, Why: String;
+  Key, App, Helper, Unins, Want, Why: String;
+  H: Integer;
 begin
   UninstallEntryBound := False;
+  EntryWhy := '';
   Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}_is1';
   App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   Helper := App + '\{#UninstallHelperName}';
@@ -860,36 +952,24 @@ begin
     Why := Unins + ' is not there'
   else if HelperWriteWhy <> '' then
     Why := HelperWriteWhy
-  else if not FileExists(Helper) then
-    Why := Helper + ' is not there'
   else
   begin
-#ifdef CiBreakUninstallEntry
-    Log('host-setup: CI build (CiBreakUninstallEntry): the Apps entry is not pointed at the helper');
-#else
-    if not RegWriteStringValue(HKLM, Key, 'UninstallString', Want) then
-      Why := 'UninstallString in HKLM\' + Key + ' could not be written'
-    else if not RegWriteStringValue(HKLM, Key, 'QuietUninstallString', Want + ' /SILENT') then
-      Why := 'QuietUninstallString in HKLM\' + Key + ' could not be written';
-#endif
-    if Why = '' then
+    H := OpenFileOnly(Helper, JL_FILE_READ_DATA or JL_FILE_READ_ATTRIBUTES);
+    if H = -1 then
+      Why := Helper + ' could not be opened to be checked: ' + SysErrorMessage(DLLGetLastError)
+    else
     begin
-      Got := '';
-      if not RegQueryStringValue(HKLM, Key, 'UninstallString', Got) then
-        Got := '';
-      if CompareStr(Got, Want) <> 0 then
-        Why := 'UninstallString in HKLM\' + Key + ' is [' + Got + '], not [' + Want + ']'
-      else
-      begin
-        Got := '';
-        if not RegQueryStringValue(HKLM, Key, 'QuietUninstallString', Got) then
-          Got := '';
-        if CompareStr(Got, Want + ' /SILENT') <> 0 then
-          Why := 'QuietUninstallString in HKLM\' + Key + ' is [' + Got + '], not [' + Want + ' /SILENT]';
+      try
+        Why := CheckHelperToBind(Helper, H);
+        if Why = '' then
+          Why := WriteUninstallEntry(Key, Want);
+      finally
+        CloseHandle(H);
       end;
     end;
   end;
   UninstallEntryBound := Why = '';
+  EntryWhy := Why;
   if UninstallEntryBound then
     Log('host-setup: the Apps entry uninstalls through ' + Want)
   else
@@ -911,6 +991,8 @@ end;
 // Round 11, item 1: and when WriteHelper could not make the helper: a file
 // there already is left; a copy that failed or a helper that does not hash
 // to this setup's is deleted through the handle that made it (WriteHelper).
+// Round 12, item 2: and when the helper is not the one this setup carries
+// right before the entry is pointed at it (CheckHelperToBind).
 function StopSetup(Param: String): String;
 begin
   if HelperWriteWhy <> '' then
@@ -920,8 +1002,8 @@ begin
       'the new service was not set up. Run this setup again.');
   end;
   UninstallEntryFailed := True;
-  Log('host-setup: stopping Setup: the Apps entry would not uninstall through {#UninstallHelperName}');
-  RaiseException('The Apps entry for JerisLink Host could not be set to uninstall through {#UninstallHelperName} (see the setup log). ' +
+  Log('host-setup: stopping Setup: the Apps entry would not uninstall through {#UninstallHelperName}: ' + EntryWhy);
+  RaiseException('The Apps entry for JerisLink Host could not be set to uninstall through {#UninstallHelperName}: ' + EntryWhy + ' (see the setup log). ' +
     'Setup was stopped and what it did was undone (an install there was before is put back as it was); the new service was not set up. ' +
     'Run this setup again.');
   Result := '';
