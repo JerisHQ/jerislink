@@ -3172,6 +3172,162 @@ jobs:
           }
           if ($failed.Count) { throw "$($failed.Count) bootstrapper checks failed" }
           exit 0
+      - name: Settings window 確定 and 離開 (#107 hand test of 2026-12-14; 確定 with no password says 請先設定密碼 and the window stays, with a password set it closes; unsaved edits keep it open; 離開 closes and saves nothing, and the next open asks for the password again; driven with window messages only)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          $authTest = (Resolve-Path build\Release\JerisLinkHostAuthTest.exe).Path
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class JlWin {
+              public delegate bool EnumProc(IntPtr h, IntPtr l);
+              [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+              [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SmtoPtr(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SmtoSb(IntPtr h, uint m, IntPtr w, StringBuilder l, uint f, uint ms, out IntPtr r);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SmtoStr(IntPtr h, uint m, IntPtr w, string l, uint f, uint ms, out IntPtr r);
+              [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+              [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+              public static string Cls(IntPtr h) { var s = new StringBuilder(256); GetClassNameW(h, s, 256); return s.ToString(); }
+              public static string Text(IntPtr h) {
+                  IntPtr n;
+                  if (SmtoPtr(h, 0x000E, IntPtr.Zero, IntPtr.Zero, 2, 5000, out n) == IntPtr.Zero) return null;  // WM_GETTEXTLENGTH
+                  var s = new StringBuilder(n.ToInt32() + 1);
+                  IntPtr got;
+                  if (SmtoSb(h, 0x000D, new IntPtr(s.Capacity), s, 2, 5000, out got) == IntPtr.Zero) return null;  // WM_GETTEXT
+                  return s.ToString();
+              }
+              public static bool SetText(IntPtr h, string t) { IntPtr r; return SmtoStr(h, 0x000C, IntPtr.Zero, t, 2, 5000, out r) != IntPtr.Zero; }  // WM_SETTEXT
+              public static IntPtr[] Top(uint pid) {
+                  var l = new List<IntPtr>();
+                  EnumWindows((h, x) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) l.Add(h); return true; }, IntPtr.Zero);
+                  return l.ToArray();
+              }
+              public static IntPtr[] Kids(IntPtr parent) {
+                  var l = new List<IntPtr>();
+                  EnumChildWindows(parent, (h, x) => { l.Add(h); return true; }, IntPtr.Zero);
+                  return l.ToArray();
+              }
+              // A click as the button sends it: WM_COMMAND (BN_CLICKED) to its parent, posted.
+              public static bool Click(IntPtr parent, IntPtr button) { return PostMessageW(parent, 0x0111, new IntPtr(GetDlgCtrlID(button) & 0xFFFF), button); }
+          }
+          '@
+          $cls = 'JerisLinkHostConnectionSettings'
+          $title = 'JerisLink 連線設定'
+          $ask = '請先設定密碼：輸入新密碼兩次，再按「設定／更改密碼」。'
+          $failed = [System.Collections.Generic.List[string]]::new()
+          $opened = [System.Collections.Generic.List[object]]::new()
+          function Check($ok, $what) { if ($ok) { Write-Host "OK: $what" } else { Write-Host "FAILED: $what"; $failed.Add($what) } }
+          function Open-Settings {
+            $p = Start-Process -FilePath $exe -ArgumentList '--connection-settings' -PassThru
+            $null = $p.Handle
+            $opened.Add($p)
+            $w = $null
+            $deadline = (Get-Date).AddSeconds(20)
+            while (-not $w -and (Get-Date) -lt $deadline -and -not $p.HasExited) {
+              $w = [JlWin]::Top([uint32]$p.Id) | Where-Object { [JlWin]::Cls($_) -eq $cls } | Select-Object -First 1
+              if (-not $w) { Start-Sleep -Milliseconds 200 }
+            }
+            if (-not $w) { throw "no $cls window from pid $($p.Id) within 20 s (exited: $($p.HasExited))" }
+            Start-Sleep -Milliseconds 500
+            [pscustomobject]@{ Proc = $p; Win = $w }
+          }
+          function Kids($s, $class) { @([JlWin]::Kids($s.Win) | Where-Object { [JlWin]::Cls($_) -eq $class }) }
+          function Button($s, $text) { Kids $s 'Button' | Where-Object { [JlWin]::Text($_) -eq $text } | Select-Object -First 1 }
+          function Texts($s) { @(Kids $s 'Static' | ForEach-Object { [JlWin]::Text($_) }) }
+          function Box($s) {
+            $deadline = (Get-Date).AddSeconds(10)
+            do {
+              $b = [JlWin]::Top([uint32]$s.Proc.Id) | Where-Object { [JlWin]::Cls($_) -eq '#32770' -and [JlWin]::Text($_) -eq $title } | Select-Object -First 1
+              if ($b) { return $b }
+              Start-Sleep -Milliseconds 200
+            } while ((Get-Date) -lt $deadline)
+            return $null
+          }
+          function Box-Text($b) { [JlWin]::Kids($b) | Where-Object { [JlWin]::GetDlgCtrlID($_) -eq 0xFFFF } | ForEach-Object { [JlWin]::Text($_) } | Select-Object -First 1 }
+          # Clicks 確定 and wants a message box that starts with $start; closes it; the window stays.
+          function Ok-Refused($s, $start, $what) {
+            $ok = Button $s '確定'
+            if (-not $ok) { Check $false "$what (no 確定 button)"; return }
+            $null = [JlWin]::Click($s.Win, $ok)
+            $b = Box $s
+            $text = if ($b) { Box-Text $b } else { $null }
+            Write-Host "message box: [$text]"
+            Check ($b -and $text -and $text.StartsWith($start)) "$what`: a message box that starts with $start"
+            if ($b) { $null = [JlWin]::PostMessageW($b, 0x0111, [IntPtr]1, [IntPtr]::Zero) }  # IDOK
+            Start-Sleep -Seconds 1
+            Check ((-not $s.Proc.HasExited) -and [JlWin]::IsWindow($s.Win) -and -not (Box $s)) "$what`: the box closed and the window stayed open"
+          }
+          function Click-Ends($s, $text, $what) {
+            $btn = Button $s $text
+            if (-not $btn) { Check $false "$what (no $text button)"; return }
+            $null = [JlWin]::Click($s.Win, $btn)
+            $ended = $s.Proc.WaitForExit(10000)
+            Check ($ended -and $s.Proc.ExitCode -eq 0) "$what`: the window closed and the process ended with 0 (ended: $ended, code: $(if ($ended) { $s.Proc.ExitCode }))"
+          }
+          & $authTest --ci-host-password clear
+          if ($LASTEXITCODE -ne 0) { throw "--ci-host-password clear exit $LASTEXITCODE" }
+          try {
+            # 1. No password: the window asks for one; 確定 says 請先設定密碼 and stays.
+            $s = Open-Settings
+            $t = Texts $s
+            Check ($t -contains '狀態：未設定密碼') 'no password: 狀態：未設定密碼'
+            Check ($t -contains $ask) "no password: the status line asks for it ($ask)"
+            Check ((Button $s '確定') -and (Button $s '離開')) 'the window has 確定 and 離開'
+            Ok-Refused $s '請先設定密碼' '確定 with no password'
+            # 2. A password set meanwhile: 確定 closes the window.
+            $env:JLH_CI_PASSWORD = 'Ci-' + [guid]::NewGuid().ToString('N') + '!'
+            Write-Host "::add-mask::$env:JLH_CI_PASSWORD"
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            Click-Ends $s '確定' '確定 with a password set'
+            # 3. Unsaved edits keep it open; 離開 drops them.
+            $s = Open-Settings
+            Check ((Texts $s) -contains '狀態：已設定密碼') 'password set: 狀態：已設定密碼'
+            $edits = Kids $s 'Edit'
+            Check ($edits.Count -ge 3) "edit boxes: $($edits.Count) (password, again, whitelist, ...)"
+            if ($edits.Count -ge 3) {
+              $white = $edits[2]
+              $saved = [JlWin]::Text($white)
+              $null = [JlWin]::SetText($white, '100.64.0.9')
+              Ok-Refused $s '白名單有更改仲未儲存' '確定 with the whitelist edited and not saved'
+              $null = [JlWin]::SetText($white, $saved)
+              $null = [JlWin]::SetText($edits[0], 'typed-not-set')
+              Ok-Refused $s '新密碼仲未設定' '確定 with a new password typed and not set'
+              $null = [JlWin]::SetText($white, '100.64.0.9')
+              Click-Ends $s '離開' '離開 with unsaved edits'
+              $s = Open-Settings
+              $edits = Kids $s 'Edit'
+              Check ($edits.Count -ge 3 -and [JlWin]::Text($edits[2]) -eq $saved) "離開 saved nothing: the whitelist is as before ([$saved])"
+              Check ((Texts $s) -contains '狀態：已設定密碼') '離開 saved nothing: the password is still set'
+              Click-Ends $s '確定' '確定 with nothing left unsaved'
+            }
+            # 4. 離開 with no password: it stays unset, and the next open asks again.
+            & $authTest --ci-host-password clear
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password clear exit $LASTEXITCODE" }
+            $s = Open-Settings
+            Click-Ends $s '離開' '離開 with no password'
+            $s = Open-Settings
+            $t = Texts $s
+            Check ($t -contains '狀態：未設定密碼' -and $t -contains $ask) 'after 離開 with no password, the next open asks for it again'
+            # 5. The title bar's close box still closes, as 離開.
+            $null = [JlWin]::PostMessageW($s.Win, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
+            $ended = $s.Proc.WaitForExit(10000)
+            Check ($ended -and $s.Proc.ExitCode -eq 0) 'the close box closes the window and the process ends with 0'
+          } finally {
+            foreach ($p in $opened) { if (-not $p.HasExited) { Write-Host "killing settings pid $($p.Id), still open"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+            & $authTest --ci-host-password clear
+          }
+          if ($failed.Count) { throw "$($failed.Count) check(s) failed: $($failed -join '; ')" }
+          exit 0
       - name: Host desktop access as SYSTEM (H7b; the desktop access test again as SYSTEM in the console session on WinSta0\Default, started the way the service starts its agent, from a SYSTEM scheduled task; it has to pass on the user's desktop, then on the lock screen's desktop after the session is locked, where the capture thread's path has to open DDA; the last step that needs the desktop, as the session stays locked)
         shell: pwsh
         timeout-minutes: 8
