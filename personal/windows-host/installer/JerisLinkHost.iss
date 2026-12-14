@@ -97,7 +97,9 @@ Source: "..\USAGE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-opus.txt"; Flags: ignoreversion
 ; Review of #107 (round 5, item 3): the uninstall helper the Apps entry runs.
 ; Not in the uninstall log: it is still running while Uninstall deletes the
-; files; CurUninstallStepChanged deletes it once it has ended.
+; files; CurUninstallStepChanged deletes it once it has ended. So Setup's
+; rollback does not delete it either: round 8, item 3, DeinitializeSetup
+; does, whenever Setup wrote it and did not finish.
 Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall
 #ifdef CiFailAfterHelper
 ; CI only (windows-host.yml, T15): a file after the helper whose source is
@@ -133,7 +135,7 @@ Filename: "{code:StopSetup}"; Check: UninstallEntryNotBound; RunOnceId: "JLStopS
 [Code]
 var
   ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
-  PrepareRan, InstallDone: Boolean;
+  PrepareRan, PrepareOk, InstallDone: Boolean;
   RunDir: String;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
@@ -318,6 +320,7 @@ begin
   begin
     PrepareRan := True;
     Result := RunHostSetup(RunDir + '\host-setup.ps1', '-Prepare ' + RunDirArgs + BackupArgs);
+    PrepareOk := Result = '';
   end;
 end;
 
@@ -414,6 +417,7 @@ end;
 // exit code 4. DeinitializeSetup deletes the helper (not in the uninstall
 // log) when this Setup put it there. Round 7, item 1: on an upgrade, it
 // puts back the install there was before (see DeinitializeSetup).
+// Round 8, item 3: so it does for every other way Setup does not finish.
 function StopSetup(Param: String): String;
 begin
   UninstallEntryFailed := True;
@@ -472,10 +476,7 @@ begin
     Result := 0;
 end;
 
-// The run folder goes when Setup ends, whatever happened. When StopSetup
-// stopped Setup, the helper this Setup put in the install folder (kept out
-// of the uninstall log, so not rolled back) goes too, and the folder with it
-// when nothing else is left in it.
+// The run folder goes when Setup ends, but for the one case below.
 // Review of #107 (round 7, item 1): when -Prepare ran but Setup did not
 // finish (StopSetup, a failure, a cancel; Inno Setup has rolled back by
 // now), what -Prepare recorded is put back first (host-setup.ps1 -Restore,
@@ -483,37 +484,87 @@ end;
 // (the rollback keeps those that were there with Setup's new contents), the
 // Start menu shortcut and every value of the Apps entry (the rollback
 // deletes both), and the service started again when it was running.
+// Review of #107 (round 8, item 1): when -Prepare found that someone other
+// than SYSTEM, Administrators and TrustedInstaller could change a file that
+// was there before Setup, it recorded nothing to put back
+// (old\not-trusted.txt says why): nothing is put back, and Setup says so.
+// Round 8, item 2: when -Restore fails, the run folder is kept as it was
+// made (only SYSTEM and Administrators may change it), with what was
+// recorded and the script that puts it back; the log and the message name
+// it and give the command that puts it back once the cause is fixed.
+// Round 8, item 3: whenever -Prepare ran and Setup did not finish (StopSetup,
+// a file that cannot be copied, Cancel), the helper this Setup put in the
+// install folder (kept out of the uninstall log, so not rolled back; Inno
+// Setup 6.7.1, Setup.Install.pas, uninsneveruninstall) goes, and the folder
+// with it when nothing else is left in it.
 procedure DeinitializeSetup;
 var
-  App, Why: String;
+  App, Why, Retry: String;
+  Reasons: AnsiString;
+  KeepRunDir: Boolean;
 begin
-  if PrepareRan and not InstallDone and (RunDir <> '') and FileExists(RunDir + '\old\old-install.xml') then
+  KeepRunDir := False;
+  if PrepareRan and not InstallDone and (RunDir <> '') then
   begin
-    Why := CheckRunDir;
-    if Why = '' then
-      Why := RunHostSetup(RunDir + '\host-setup.ps1', '-Restore ' + RunDirArgs + BackupArgs);
-    if Why = '' then
-      Log('host-setup: put back the install there was before Setup')
-    else
+    if FileExists(RunDir + '\old\not-trusted.txt') then
     begin
-      Log('host-setup: could not put back the install there was before Setup: ' + Why);
-      SuppressibleMsgBox('Setup did not finish, and the JerisLink Host install there was before could not all be put back:' + #13#10#13#10 +
-        Why + #13#10 + 'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+      if not LoadStringFromFile(RunDir + '\old\not-trusted.txt', Reasons) then
+        Reasons := RunDir + '\old\not-trusted.txt could not be read';
+      Why := Reasons;
+      Why := Trim(Why);
+      StringChangeEx(Why, #13#10, '; ', True);
+      if not PrepareOk then
+        Why := Why + ' (-Prepare stopped Setup before Setup wrote any file)';
+      Log('host-setup: the install there was before Setup was not put back: nothing was recorded to put back, since someone other than' +
+        ' SYSTEM, Administrators and TrustedInstaller could change it before Setup: ' + Why);
+      if PrepareOk then
+        SuppressibleMsgBox('Setup did not finish, and the JerisLink Host install there was before was not put back: someone other than ' +
+          'SYSTEM, Administrators and TrustedInstaller could change it before Setup:' + #13#10#13#10 + Why + #13#10#13#10 +
+          'Run this setup again.', mbCriticalError, MB_OK, IDOK);
+    end
+    else if FileExists(RunDir + '\old\old-install.xml') then
+    begin
+      Why := CheckRunDir;
+      if Why = '' then
+        Why := RunHostSetup(RunDir + '\host-setup.ps1', '-Restore ' + RunDirArgs + BackupArgs);
+      if Why = '' then
+        Log('host-setup: put back the install there was before Setup')
+      else
+      begin
+        KeepRunDir := True;
+        Retry := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
+          AddQuotes(RunDir + '\host-setup.ps1') + ' -Restore ' + RunDirArgs + BackupArgs;
+        Log('host-setup: could not put back the install there was before Setup: ' + Why);
+        Log('host-setup: kept ' + RunDir + ' (what was there before Setup is in ' + RunDir + '\old; only SYSTEM and Administrators may change it)');
+        Log('host-setup: to put it back once the cause is fixed, run as an administrator: ' + Retry);
+        Log('host-setup: then delete ' + RunDir);
+        SuppressibleMsgBox('Setup did not finish, and the JerisLink Host install there was before could not all be put back:' + #13#10#13#10 +
+          Why + #13#10 + 'What was there before Setup is kept in ' + RunDir + '\old (only SYSTEM and Administrators may change it). ' +
+          'Once the cause is fixed, put it back by running this as an administrator (it is also in the setup log):' + #13#10#13#10 +
+          Retry + #13#10#13#10 + 'Then delete ' + RunDir + '. Or run this setup again.', mbCriticalError, MB_OK, IDOK);
+      end;
     end;
   end;
-  if UninstallEntryFailed and not HelperWasThere then
+  if PrepareRan and not InstallDone and not HelperWasThere then
   begin
     App := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
-    if DeleteFile(App + '\{#UninstallHelperName}') then
-      Log('host-setup: removed ' + App + '\{#UninstallHelperName}')
-    else if FileExists(App + '\{#UninstallHelperName}') then
-      Log('host-setup: could not remove ' + App + '\{#UninstallHelperName}');
-    if RemoveDir(App) then
-      Log('host-setup: removed ' + App)
-    else if DirExists(App) then
-      Log('host-setup: ' + App + ' is not empty; left there');
+    if FileExists(App + '\{#UninstallHelperName}') then
+    begin
+      if DeleteFile(App + '\{#UninstallHelperName}') then
+      begin
+        Log('host-setup: removed ' + App + '\{#UninstallHelperName}');
+        if RemoveDir(App) then
+          Log('host-setup: removed ' + App)
+        else if DirExists(App) then
+          Log('host-setup: ' + App + ' is not empty; left there');
+      end
+      else
+        Log('host-setup: could not remove ' + App + '\{#UninstallHelperName}');
+    end;
   end;
-  if RunDir <> '' then
+  if KeepRunDir then
+    Log('host-setup: kept ' + RunDir)
+  else if RunDir <> '' then
     if DelTree(RunDir, True, True, True) then
       Log('host-setup: removed ' + RunDir)
     else
