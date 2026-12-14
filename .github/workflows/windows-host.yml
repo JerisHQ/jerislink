@@ -1206,7 +1206,7 @@ jobs:
             $null = net.exe localgroup $nobody /delete 2>&1
           }
           exit 0
-      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it); in round 10, a file with the same content put in place of the helper this Setup wrote left as it is)
+      - name: Bootstrapper (#107 review, round 5, item 3, and round 6, items 1 to 5; the setup that is published is a native exe that makes a folder in Windows' own Temp folder only SYSTEM and Administrators may open (owner Administrators, protected DACL, read back), writes the Inno Setup setup it carries there, checks its SHA-256 against the one it was built with and runs it from there with TMP and TEMP on that folder; with TEMP on a folder anyone may change, Inno Setup's loader, setup and uninstaller run nothing from it and write nothing in it; a setup that does not hash to what it was built with refused (exit 23) before anything runs; it and the uninstall helper import only KERNEL32 and ADVAPI32, load DLLs from System32 only (DLLs put next to them are not loaded), ask for administrator rights in their manifest; the Apps entry uninstalls through the helper and the same kind of folder; the run folder gone after setup, and after uninstall only what Windows deletes at the next restart; in round 6, a run folder swapped for a junction refused and nothing deleted through it, host-setup.ps1 checked before uninstalling, the helper and Apps entry bound to the uninstaller Setup made (unins001.exe too) or Setup rolled back, a helper that cannot be deleted renamed first, build-setup.ps1 -BaseName '..' refused; in round 7, an upgrade that rolls back leaves the install there was before as it was (Apps entry, service running, files, Start menu shortcut), a run folder that cannot be opened again to be deleted left as it is (not marked for deletion by its path), build-setup.ps1 deletes nothing through a junction; in round 8, an earlier file someone else could change before Setup not put back, a record that could not all be put back kept with the command that puts it back, the helper gone when Setup stops after writing it (a copy that fails, the way Cancel ends Setup); in round 9, an upgrade over a file someone else could change stopped before anything is changed (its ACL, the service and the Apps entry as they were), a record kept with no command to run when the run folder script fails its check, only the helper this Setup wrote removed (not a file there when -Prepare refuses the folder, not a helper changed after Setup wrote it); in round 10, a file with the same content put in place of the helper this Setup wrote left as it is; in round 11, the helper Setup wrote held open until its file id is read (it cannot be replaced before), a file at its path before Setup writes it not written over, the file id the full 128-bit one with the 64-bit volume serial number, as Windows gives them, and a helper with no reliable file id left; one setup at a time (exit 27 while another runs, nothing made, no message box with /SUPPRESSMSGBOXES))
         shell: pwsh
         timeout-minutes: 35
         run: |
@@ -1229,6 +1229,9 @@ jobs:
           $spoilDir = Join-Path $env:RUNNER_TEMP 'jl-spoil-run'
           $foreignDir = Join-Path $env:RUNNER_TEMP 'jl-foreign-helper'
           $swapDir = Join-Path $env:RUNNER_TEMP 'jl-swap-helper'
+          $beforeIdDir = Join-Path $env:RUNNER_TEMP 'jl-swap-before-id'
+          $thereFirstDir = Join-Path $env:RUNNER_TEMP 'jl-helper-there-first'
+          $noIdDir = Join-Path $env:RUNNER_TEMP 'jl-no-file-id'
           $outside =Join-Path $env:RUNNER_TEMP 'jl-bs-outside'
           $failed = New-Object System.Collections.Generic.List[string]
           $logs = New-Object System.Collections.Generic.List[string]
@@ -1251,6 +1254,30 @@ jobs:
             foreach ($l in Get-Content -LiteralPath $log) { if ($l -match $pattern) { return $Matches[1].Trim() } }
             return $null
           }
+          # Review of #107 (round 11, item 2): a file's 64-bit volume serial number and 128-bit file
+          # id as Windows gives them (GetFileInformationByHandleEx, FileIdInfo), written as Setup logs
+          # them: "volume <16 hex digits>, file id <32 hex digits>" (FILE_ID_128 as one number).
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          public static class JlFileIdInfo {
+            [StructLayout(LayoutKind.Sequential)]
+            struct FILE_ID_INFO { public ulong VolumeSerialNumber; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public byte[] FileId; }
+            [DllImport("kernel32.dll", SetLastError = true)]
+            static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, out FILE_ID_INFO info, int size);
+            public static string Get(string path) {
+              using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                FILE_ID_INFO i;
+                if (!GetFileInformationByHandleEx(f.SafeFileHandle, 18, out i, 24)) { throw new System.ComponentModel.Win32Exception(); }
+                var b = new System.Text.StringBuilder();
+                for (int k = 15; k >= 0; k--) { b.Append(i.FileId[k].ToString("X2")); }
+                return "volume " + i.VolumeSerialNumber.ToString("X16") + ", file id " + b.ToString();
+              }
+            }
+          }
+          '@
 
           # A TEMP folder anyone may change (Users: full control, passed on), watched for anything
           # made, renamed or written in it.
@@ -1531,6 +1558,20 @@ jobs:
               $s = Get-Svc
               if (-not $s -or $s.State -ne 'Running') { Fail "T1: service not running ($($s.State))" }
               if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { Fail "T1: no $helper" }
+              # T20a (round 11, item 2). The file id Setup recorded for the helper it wrote is the full
+              # 128-bit one with the 64-bit volume serial number (FileIdInfo), as Windows gives them
+              # (and fsutil gives the same file id).
+              $wroteLine = Get-LogValue $setupLog ('host-setup: (wrote ' + [regex]::Escape($helper) + ' .*)$')
+              $idLine = Get-LogValue $setupLog ('host-setup: wrote ' + [regex]::Escape($helper) + ' \(SHA-256 [0-9A-Fa-f]{64}, (volume [0-9A-Fa-f]{16}, file id [0-9A-Fa-f]{32})\)$')
+              if (-not $idLine) { Fail "T20a: the setup log does not give the 64-bit volume serial number and 128-bit file id (FileIdInfo) of the helper Setup wrote: $wroteLine" }
+              else {
+                $want = [JlFileIdInfo]::Get($helper)
+                if ($idLine -ne $want) { Fail "T20a: Setup recorded '$idLine' for $helper; Windows gives '$want'" } else { Write-Host "T20a: Setup recorded $idLine for $helper, as Windows gives it" }
+                $fs = (fsutil.exe file queryFileID $helper 2>&1) -join ' '
+                if ($fs -notmatch '0x([0-9A-Fa-f]{32})') { Fail "T20a: fsutil file queryFileID: $fs" }
+                elseif ($idLine -notmatch ('file id ' + $Matches[1] + '$')) { Fail "T20a: fsutil gives file id 0x$($Matches[1]); Setup recorded '$idLine'" }
+                else { Write-Host "T20a: fsutil gives the same file id ($fs)" }
+              }
             } catch { Fail "T1: $($_.Exception.Message)" }
 
             # T7 (round 6, item 3). A run folder that is not the one the exe made (deleted, and a
@@ -2219,6 +2260,157 @@ jobs:
               $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
               if ($left.Count) { Fail "T18: left in $winTemp`: $($left -join ', ')" }
             } catch { Fail "T18: $($_.Exception.Message)" } finally { Remove-Install 'T18-cleanup' }
+
+            # T19 (round 11, item 1). The helper Setup wrote cannot be replaced before Setup has read
+            # its file id (built with /DCiFailAfterHelper and /DCiSwapBeforeId: once Setup has written
+            # the helper and before it reads its file id, a copy of it, the same content in another
+            # file, is put in its place when Windows lets it, as a second Setup writing the same helper
+            # there could; then Setup stops, exit 5). Setup holds the file it wrote open (no delete
+            # sharing) until it has read its file id, so the copy cannot be put there (the delete is
+            # refused: ERROR_SHARING_VIOLATION), and Setup then removes the helper it wrote, and the
+            # install folder. A copy put there all the same would be left as it is.
+            try {
+              Remove-Install 'T19-clean'
+              if (Test-Path -LiteralPath $beforeIdDir) { Remove-Item -LiteralPath $beforeIdDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $beforeIdDir -BaseName 'JerisLinkHost-swap-before-id-setup' -IsccArgs '/DCiFailAfterHelper=1', '/DCiSwapBeforeId=1'
+              $beforeIdSetup = Join-Path $beforeIdDir 'JerisLinkHost-swap-before-id-setup.exe'
+              if (-not (Test-Path -LiteralPath $beforeIdSetup)) { throw "no $beforeIdSetup" }
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $beforeIdSetup 'T19'
+              if ($code -ne 5) { Fail "T19: exit $code, expected 5" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T19.log'
+              $swap = Get-LogValue $log '(CI build \(CiSwapBeforeId\): .*)$'
+              if (-not $swap) { Fail 'T19: the helper Setup wrote was not tried (CiSwapBeforeId)' }
+              elseif ($swap -like '*replaced*') {
+                Fail "T19: Setup did not keep the helper it wrote from being replaced before it read its file id: $swap"
+                if (-not (Test-Path -LiteralPath $helper)) { Fail "T19: $helper, a copy put in place of the one Setup wrote before Setup read its file id, was deleted" }
+                else { Write-Host "T19: $helper, a copy put in place of the one Setup wrote, left" }
+              }
+              elseif ($swap -notmatch '\(error 32\)$') { Fail "T19: the helper could not be replaced, but not because Setup holds it open: $swap" }
+              else {
+                Write-Host "T19: $swap"
+                if (Test-Path -LiteralPath "$helper.ci-twin") { Fail "T19: $helper.ci-twin was left" }
+                if (Test-Path -LiteralPath $helper) { Fail "T19: $helper, which Setup wrote, was left" }
+                $removed = Get-LogValue $log ('host-setup: (removed ' + [regex]::Escape($helper) + ')$')
+                if ($removed) { Write-Host "T19: $removed" } else { Fail "T19: the setup log does not say Setup removed $helper" }
+                if (Test-Path -LiteralPath $dir) { Fail "T19: $dir is there: $(@(Get-ChildItem -LiteralPath $dir -Force -Recurse | ForEach-Object { $_.FullName }) -join ', ')" }
+              }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T19: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T19: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T19: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T19: $($_.Exception.Message)" } finally { Remove-Install 'T19-cleanup' }
+
+            # T19b (round 11, item 1). Setup writes the helper only as a new file it makes itself: a
+            # file at the helper's path that this Setup did not write (built with /DCiHelperThereFirst:
+            # put there on a new install once -Prepare has passed, just before Setup writes the helper)
+            # is not written over; Setup stops (exit 4) and rolls back, that file is left as it is, the
+            # setup log says why, and no Apps entry, service or run folder is left.
+            try {
+              Remove-Install 'T19b-clean'
+              if (Test-Path -LiteralPath $thereFirstDir) { Remove-Item -LiteralPath $thereFirstDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $thereFirstDir -BaseName 'JerisLinkHost-helper-there-first-setup' -IsccArgs '/DCiHelperThereFirst=1'
+              $thereFirstSetup = Join-Path $thereFirstDir 'JerisLinkHost-helper-there-first-setup.exe'
+              if (-not (Test-Path -LiteralPath $thereFirstSetup)) { throw "no $thereFirstSetup" }
+              $helperLeft = 'host-setup: (left ' + [regex]::Escape($helper) + ': .*)$'
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $thereFirstSetup 'T19b'
+              if ($code -ne 4) { Fail "T19b: exit $code, expected 4" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T19b.log'
+              if (-not (Get-LogValue $log '(CI build \(CiHelperThereFirst\): put .*)$')) { Fail 'T19b: no file was put at the helper path (CiHelperThereFirst)' }
+              if (-not (Test-Path -LiteralPath $helper)) { Fail "T19b: $helper, which Setup did not write, is gone" }
+              elseif ([IO.File]::ReadAllText($helper) -cne 'CI: put there before this Setup wrote the helper') { Fail "T19b: $helper, which Setup did not write, was written over" }
+              else { Write-Host "T19b: $helper left as it was" }
+              $why = Get-LogValue $log $helperLeft
+              if ($why) { Write-Host "T19b: $why" } else { Fail "T19b: the setup log does not say $helper was left" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T19b: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T19b: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T19b: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T19b: $($_.Exception.Message)" } finally { Remove-Install 'T19b-cleanup' }
+
+            # T20b (round 11, item 2). With no reliable file id (built with /DCiFailAfterHelper and
+            # /DCiNoFileId: every file id read as all zeros, as on a file system that gives none),
+            # Setup cannot tell the helper it wrote from another file at that path, so when it stops
+            # (exit 5) it leaves the helper, the setup log says why, and no Apps entry, service or run
+            # folder is left.
+            try {
+              Remove-Install 'T20b-clean'
+              if (Test-Path -LiteralPath $noIdDir) { Remove-Item -LiteralPath $noIdDir -Recurse -Force }
+              & (Join-Path $PWD.Path 'installer\build-setup.ps1') -OutDir $noIdDir -BaseName 'JerisLinkHost-no-file-id-setup' -IsccArgs '/DCiFailAfterHelper=1', '/DCiNoFileId=1'
+              $noIdSetup = Join-Path $noIdDir 'JerisLinkHost-no-file-id-setup.exe'
+              if (-not (Test-Path -LiteralPath $noIdSetup)) { throw "no $noIdSetup" }
+              $helperLeft = 'host-setup: (left ' + [regex]::Escape($helper) + ': .*)$'
+              $dirsBefore = & $runDirs
+              $code = Invoke-Setup $noIdSetup 'T20b'
+              if ($code -ne 5) { Fail "T20b: exit $code, expected 5" }
+              $log = Join-Path $env:RUNNER_TEMP 'jlboot-T20b.log'
+              if (-not (Get-LogValue $log '(CI build \(CiNoFileId\): .*)$')) { Fail 'T20b: no file id was read as all zeros (CiNoFileId)' }
+              if (-not (Test-Path -LiteralPath $helper)) { Fail "T20b: $helper was deleted with no reliable file id to tell it by" }
+              else { Write-Host "T20b: $helper left" }
+              $why = Get-LogValue $log $helperLeft
+              if ($why -notmatch 'file id') { Fail "T20b: the setup log does not say $helper was left for want of a reliable file id: $why" } else { Write-Host "T20b: $why" }
+              if (Test-Path -LiteralPath $uninstallKey) { Fail 'T20b: an Apps entry is there' }
+              if (Get-Svc) { Fail 'T20b: a JerisLinkHost service is there' }
+              $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+              if ($left.Count) { Fail "T20b: left in $winTemp`: $($left -join ', ')" }
+            } catch { Fail "T20b: $($_.Exception.Message)" } finally { Remove-Install 'T20b-cleanup' }
+
+            # T21 (round 11, item 1). One setup at a time: while another one runs (here this script
+            # holds the mutex Global\JerisLinkHostSetup, as a running setup does), the setup that is
+            # published stops before it makes its run folder: exit 27, the boot log says why, nothing
+            # is installed and no run folder made. (a) With /VERYSILENT /SUPPRESSMSGBOXES; (b) with only
+            # /SUPPRESSMSGBOXES (the wizard would show): no message box, so it does not wait for anyone.
+            # (c) With the mutex let go, the setup installs.
+            $mutex = $null
+            try {
+              Remove-Install 'T21-clean'
+              $created = $false
+              $mutex = [Threading.Mutex]::new($true, 'Global\JerisLinkHostSetup', [ref]$created)
+              if (-not $created) { throw 'Global\JerisLinkHostSetup is there already' }
+              foreach ($case in @(@('T21a', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'), @('T21b', '/SUPPRESSMSGBOXES /NORESTART'))) {
+                $tag = $case[0]
+                $log = New-LogPath "jlboot-$tag.log"
+                $bootLog = New-LogPath "jlboot-$tag-boot.log"
+                $dirsBefore = & $runDirs
+                $p = Start-Process -FilePath $setup -ArgumentList "$($case[1]) /LOG=`"$log`" /BOOTLOG=`"$bootLog`"" -PassThru
+                $null = $p.Handle
+                if (-not $p.WaitForExit(120000)) {
+                  Fail "$tag`: the setup still runs after 120 s while another setup runs"
+                  try { $p.Kill() } catch { }
+                  foreach ($q in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and (Test-Under $_.ExecutablePath $winTemp) })) {
+                    Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue
+                    Write-Host "$tag`: stopped $($q.ExecutablePath)"
+                  }
+                  Start-Sleep -Seconds 2
+                }
+                else {
+                  Write-Host "$tag`: exit $($p.ExitCode)"
+                  if ($p.ExitCode -ne 27) { Fail "$tag`: exit $($p.ExitCode), expected 27 (another setup runs)" }
+                }
+                $why = Get-LogValue $bootLog '^error: (.*)$'
+                if ($why -like '*nother JerisLink Host Setup*') { Write-Host "$tag`: $why" } else { Fail "$tag`: the boot log does not say another setup runs: $why" }
+                $run = Get-LogValue $bootLog '^run folder: (\S+)'
+                if ($run) { Fail "$tag`: a run folder was made: $run" }
+                if (Test-Path -LiteralPath $uninstallKey) { Fail "$tag`: an Apps entry is there" }
+                if (Get-Svc) { Fail "$tag`: a JerisLinkHost service is there" }
+                if (Test-Path -LiteralPath $dir) { Fail "$tag`: $dir is there" }
+                $left = @(& $runDirs | Where-Object { $dirsBefore -notcontains $_ })
+                if ($left.Count) {
+                  Fail "$tag`: left in $winTemp`: $($left -join ', ')"
+                  foreach ($k in $left) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Continue }
+                }
+                Remove-Install "$tag-cleanup"
+              }
+              try { $mutex.ReleaseMutex() } catch { Write-Host "::warning::T21: $($_.Exception.Message)" }
+              $mutex.Dispose()
+              $mutex = $null
+              Install-Host 'T21c'
+              Write-Host 'T21c: with no other setup running, the setup installs'
+            } catch { Fail "T21: $($_.Exception.Message)" } finally {
+              if ($mutex) { try { $mutex.ReleaseMutex() } catch { }; $mutex.Dispose() }
+              Remove-Install 'T21-cleanup'
+            }
 
             # T8 (round 6, item 1). With a file named unins000.* in the install folder already, Inno
             # Setup names its uninstaller unins001.exe: the Apps entry runs the helper with

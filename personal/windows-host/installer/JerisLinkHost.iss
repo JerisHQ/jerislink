@@ -103,7 +103,13 @@ Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-o
 ; what HelperWritten read back once Setup wrote it (see DeinitializeSetup);
 ; round 10: that same file (its volume and file id), not another file with
 ; the same content.
+#ifdef CiHelperThereFirst
+; CI only (windows-host.yml, T19b): a file this Setup did not write is put
+; at the helper's path just before Setup writes the helper there.
+Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; BeforeInstall: CiHelperThereFirst; AfterInstall: HelperWritten
+#else
 Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; AfterInstall: HelperWritten
+#endif
 #ifdef CiFailAfterHelper
 ; CI only (windows-host.yml, T15): a file after the helper whose source is
 ; never there, so Setup stops once it has written the helper. With
@@ -366,6 +372,21 @@ begin
 end;
 #endif
 
+#ifdef CiHelperThereFirst
+// CI only (windows-host.yml, T19b): on a new install, a file this Setup did
+// not write put at the helper's path once -Prepare has passed, just before
+// Setup writes the helper there, as a second Setup writing it could.
+procedure CiHelperThereFirst;
+var
+  Helper: String;
+begin
+  Helper := ExpandConstant('{app}\{#UninstallHelperName}');
+  if not HelperWasThere then
+    if SaveStringToFile(Helper, 'CI: put there before this Setup wrote the helper', False) then
+      Log('host-setup: CI build (CiHelperThereFirst): put a file this Setup did not write at ' + Helper);
+end;
+#endif
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
@@ -424,6 +445,22 @@ function SetFileInformationByHandle(hFile, FileInformationClass: Integer; var In
 function CloseHandle(hObject: Integer): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
 
+// GetFileInformationByHandle; in CI (windows-host.yml, T20b, built with
+// /DCiNoFileId) as on a file system that gives no file id (all zeros).
+function GetIdentity(H: Integer; var Id: TFileIdentity): Integer;
+begin
+  Result := GetFileInformationByHandle(H, Id);
+#ifdef CiNoFileId
+  if Result <> 0 then
+  begin
+    Id.Volume := 0;
+    Id.IndexHigh := 0;
+    Id.IndexLow := 0;
+    Log('host-setup: CI build (CiNoFileId): a file id read as all zeros');
+  end;
+#endif
+end;
+
 // A file opened by its path with share read only (no one may write, rename or
 // delete it while the handle is open), not through a link at that path.
 function OpenFileOnly(const Path: String; Access: Cardinal): Integer;
@@ -448,6 +485,38 @@ begin
   Result := 'volume ' + IntToStr(Volume) + ', file id ' + IntToStr(IndexHigh) + ':' + IntToStr(IndexLow);
 end;
 
+#ifdef CiSwapBeforeId
+function CiDeleteFileW(lpFileName: String): Integer;
+  external 'DeleteFileW@kernel32.dll stdcall';
+
+// CI only (windows-host.yml, T19): the helper this Setup wrote, replaced by a
+// copy of it (the same content, another file) after Setup wrote it and before
+// Setup reads its file id, as a second Setup writing the same helper there
+// could.
+procedure CiSwapBeforeIdNow(const Helper, Source: String);
+var
+  Twin: String;
+  Err: Integer;
+begin
+  Twin := Helper + '.ci-twin';
+  if not CopyFile(Source, Twin, True) then
+  begin
+    Log('host-setup: CI build (CiSwapBeforeId): could not copy ' + Source);
+    Exit;
+  end;
+  if CiDeleteFileW(Helper) = 0 then
+  begin
+    Err := DLLGetLastError;
+    DeleteFile(Twin);
+    Log(Format('host-setup: CI build (CiSwapBeforeId): could not replace %s before Setup read its file id: %s (error %d)', [Helper, SysErrorMessage(Err), Err]));
+  end
+  else if not RenameFile(Twin, Helper) then
+    Log('host-setup: CI build (CiSwapBeforeId): deleted ' + Helper + ' but could not rename ' + Twin + ' to it')
+  else
+    Log('host-setup: CI build (CiSwapBeforeId): replaced ' + Helper + ' with a copy of it (the same content, another file) before Setup read its file id');
+end;
+#endif
+
 // Review of #107 (round 9, item 3): the helper this Setup wrote, read back
 // right after (AfterInstall; the install folder is locked down by then:
 // -Prepare passed), so DeinitializeSetup removes that file and no other.
@@ -462,6 +531,9 @@ begin
   Path := ExpandConstant('{app}\{#UninstallHelperName}');
   HelperWrote := True;
   HelperSha := '';
+#ifdef CiSwapBeforeId
+  CiSwapBeforeIdNow(Path, Path);
+#endif
   H := OpenFileOnly(Path, JL_FILE_READ_DATA or JL_FILE_READ_ATTRIBUTES);
   if H = -1 then
   begin
@@ -470,7 +542,7 @@ begin
   end;
   try
     try
-      if GetFileInformationByHandle(H, Id) = 0 then
+      if GetIdentity(H, Id) = 0 then
         Log('host-setup: the file id of ' + Path + ' could not be read once written: ' + SysErrorMessage(DLLGetLastError))
       else
       begin
@@ -510,7 +582,7 @@ begin
   end;
   try
     try
-      if GetFileInformationByHandle(H, Id) = 0 then
+      if GetIdentity(H, Id) = 0 then
         Result := 'its file id could not be read: ' + SysErrorMessage(DLLGetLastError)
       else if (Id.Attributes and $410) <> 0 then
         Result := 'it is not a plain file (attributes ' + IntToStr(Id.Attributes) + ')'
