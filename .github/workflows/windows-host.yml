@@ -2381,17 +2381,35 @@ jobs:
             $first = $null
             $firstRun = $null
             # A process and every process it started (and they started), the process itself first.
+            # A process and what it started. A process id is used again once its process has ended, and a
+            # process still names its parent's id after the parent has ended (a session's csrss and
+            # winlogon name the smss that started them, long gone): so a child counts only when it was
+            # started after the process whose id it names, and a root that no longer runs has none.
             function Get-ProcTree([int]$root) {
               $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+              $byId = @{}
+              foreach ($c in $all) { $byId[[int]$c.ProcessId] = $c }
               $ids = New-Object System.Collections.Generic.List[int]
+              if (-not $byId.ContainsKey($root)) { return ,$ids }
               $ids.Add($root)
-              for ($i = 0; $i -lt $ids.Count; $i++) { foreach ($c in $all) { if ([int]$c.ParentProcessId -eq $ids[$i] -and -not $ids.Contains([int]$c.ProcessId)) { $ids.Add([int]$c.ProcessId) } } }
+              for ($i = 0; $i -lt $ids.Count; $i++) {
+                $parent = $byId[$ids[$i]]
+                foreach ($c in $all) {
+                  if ([int]$c.ParentProcessId -eq $ids[$i] -and -not $ids.Contains([int]$c.ProcessId) -and $c.CreationDate -and $parent.CreationDate -and $c.CreationDate -ge $parent.CreationDate) { $ids.Add([int]$c.ProcessId) }
+                }
+              }
               return ,$ids
             }
             function Stop-Tree([int]$root, [string]$tag) {
               foreach ($id in (Get-ProcTree $root)) {
                 $q = Get-Process -Id $id -ErrorAction SilentlyContinue
-                if ($q) { Write-Host "$tag`: ending $($q.ProcessName) ($id)"; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+                if (-not $q) { continue }
+                if (@('csrss', 'winlogon', 'smss', 'wininit', 'services', 'lsass', 'svchost', 'dwm', 'explorer', 'Runner.Listener', 'Runner.Worker') -contains $q.ProcessName) {
+                  Fail "$tag`: $($q.ProcessName) ($id) was taken for a process of the setup; not ended"
+                  continue
+                }
+                Write-Host "$tag`: ending $($q.ProcessName) ($id)"
+                Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
               }
             }
             function Read-Squat { $n = Join-Path $squatDir 'squat.txt'; if (Test-Path -LiteralPath $n) { @(Get-Content -LiteralPath $n) } else { @() } }
