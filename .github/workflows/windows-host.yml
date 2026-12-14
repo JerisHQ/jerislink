@@ -2479,6 +2479,8 @@ jobs:
             static extern bool CreateWellKnownSid(int type, IntPtr domain, byte[] sid, ref uint size);
             [DllImport("advapi32.dll", SetLastError = true)]
             static extern bool CheckTokenMembership(IntPtr token, byte[] sid, out bool member);
+            [DllImport("advapi32.dll", SetLastError = true)]
+            static extern bool DuplicateToken(IntPtr token, int level, out IntPtr copy);
             [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
             static extern bool GetUserNameW(StringBuilder name, ref uint size);
             [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -2520,6 +2522,20 @@ jobs:
               }
               if (type == 0) { Note("could not log on as " + user); notes.Dispose(); return 1; }
               Note("logon type " + type);
+              // Whether the user is in Administrators, from an impersonation copy of its token,
+              // before acting as the user (who may not open the thread's own token).
+              {
+                byte[] sid = new byte[68];
+                uint size = 68;
+                bool member = false;
+                IntPtr copy;
+                if (!DuplicateToken(token, 2, out copy)) Note("administrator: unknown (error " + Marshal.GetLastWin32Error() + ")");
+                else {
+                  if (CreateWellKnownSid(26, IntPtr.Zero, sid, ref size) && CheckTokenMembership(copy, sid, out member)) Note("administrator: " + member);
+                  else Note("administrator: unknown (error " + Marshal.GetLastWin32Error() + ")");
+                  CloseHandle(copy);
+                }
+              }
               IntPtr mutex = IntPtr.Zero;
               IntPtr held = Bad;
               if (!ImpersonateLoggedOnUser(token)) { Note("could not act as " + user + ": error " + Marshal.GetLastWin32Error()); notes.Dispose(); return 1; }
@@ -2527,11 +2543,6 @@ jobs:
                 StringBuilder name = new StringBuilder(256);
                 uint n = 256;
                 Note("as: " + (GetUserNameW(name, ref n) ? name.ToString() : "?"));
-                byte[] sid = new byte[68];
-                uint size = 68;
-                bool member = false;
-                if (CreateWellKnownSid(26, IntPtr.Zero, sid, ref size) && CheckTokenMembership(IntPtr.Zero, sid, out member)) Note("administrator: " + member);
-                else Note("administrator: unknown (error " + Marshal.GetLastWin32Error() + ")");
                 mutex = CreateMutexW(IntPtr.Zero, true, "Global\\JerisLinkHostSetup");
                 int e = Marshal.GetLastWin32Error();
                 if (mutex != IntPtr.Zero && e != 183) Note("made Global\\JerisLinkHostSetup");
