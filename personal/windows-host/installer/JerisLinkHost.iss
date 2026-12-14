@@ -47,6 +47,8 @@
 #ifndef HostExeSha256
   #define HostExeSha256 GetSHA256OfFile(AddBackslash(SourcePath) + "..\build\Release\JerisLinkHost.exe")
 #endif
+; Round 11, item 1: what the helper WriteHelper makes has to hash to.
+#define UninstallHelperSha256 GetSHA256OfFile(UninstallHelperExe)
 
 [Setup]
 AppId={{E3002435-4E12-4829-8BBA-7EF7A77FF3E3}
@@ -100,15 +102,21 @@ Source: "..\..\third_party\opus\COPYING"; DestDir: "{app}"; DestName: "COPYING-o
 ; files; CurUninstallStepChanged deletes it once it has ended. So Setup's
 ; rollback does not delete it either: round 8, item 3, DeinitializeSetup
 ; does, whenever Setup wrote it and did not finish. Round 9, item 3: only
-; what HelperWritten read back once Setup wrote it (see DeinitializeSetup);
-; round 10: that same file (its volume and file id), not another file with
-; the same content.
+; what Setup read back once it wrote it (see DeinitializeSetup); round 10:
+; that same file (its volume and file id), not another file with the same
+; content. Round 11, item 1: over an install that has the helper (an
+; upgrade), Setup writes it as before, and never removes it. On a new install,
+; Setup puts it in {tmp} and WriteHelper makes the one in the install folder:
+; a new file (never one that is there already), held open with no one else
+; let write, rename or delete it until its file id and SHA-256 are read
+; through that same handle, so what is recorded is the file Setup wrote.
+Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; Check: HelperWasThereBefore
 #ifdef CiHelperThereFirst
 ; CI only (windows-host.yml, T19b): a file this Setup did not write is put
 ; at the helper's path just before Setup writes the helper there.
-Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; BeforeInstall: CiHelperThereFirst; AfterInstall: HelperWritten
+Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion deleteafterinstall; Check: HelperNotThereBefore; BeforeInstall: CiHelperThereFirst; AfterInstall: WriteHelper
 #else
-Source: "{#UninstallHelperExe}"; DestDir: "{app}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion uninsneveruninstall; AfterInstall: HelperWritten
+Source: "{#UninstallHelperExe}"; DestDir: "{tmp}"; DestName: "{#UninstallHelperName}"; Flags: ignoreversion deleteafterinstall; Check: HelperNotThereBefore; AfterInstall: WriteHelper
 #endif
 #ifdef CiFailAfterHelper
 ; CI only (windows-host.yml, T15): a file after the helper whose source is
@@ -164,12 +172,19 @@ type
     Links: Cardinal;
     IndexHigh, IndexLow: Cardinal;
   end;
+  // FILE_ID_INFO (GetFileInformationByHandleEx, FileIdInfo): the 64-bit
+  // volume serial number, then the 128-bit file id (FILE_ID_128), as DWORDs
+  // (low first).
+  TFileIdInfo = record
+    VolumeLow, VolumeHigh: Cardinal;
+    Id0, Id1, Id2, Id3: Cardinal;
+  end;
 
 var
   ServiceSetupFailed, UninstallEntryFailed, UninstallEntryBound, HelperWasThere: Boolean;
-  PrepareRan, PrepareOk, InstallDone, HelperWrote: Boolean;
-  RunDir, HelperSha: String;
-  HelperVolume, HelperIndexHigh, HelperIndexLow: Cardinal;
+  PrepareRan, PrepareOk, InstallDone, HelperWrote, HelperIdOk: Boolean;
+  RunDir, HelperSha, HelperIdWhy: String;
+  HelperId: TFileIdInfo;
 
 // Runs host-setup.ps1 in the 64-bit Windows PowerShell; everything it
 // prints goes to Setup's (or Uninstall's) log. '' when it worked, else
@@ -387,6 +402,17 @@ begin
 end;
 #endif
 
+// Round 11, item 1: which [Files] entry writes the helper (see there).
+function HelperWasThereBefore: Boolean;
+begin
+  Result := HelperWasThere;
+end;
+
+function HelperNotThereBefore: Boolean;
+begin
+  Result := not HelperWasThere;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   HelperWasThere := FileExists(ExpandConstant('{app}\{#UninstallHelperName}'));
@@ -418,48 +444,49 @@ end;
 function GetFileAttributesW(lpFileName: String): Integer;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
-// Review of #107 (round 10): a file is known by its volume serial number and
-// file index (as jlboot.cpp knows its run folder), read through a handle that
-// is then what reads its SHA-256 and, in DeinitializeSetup, deletes it.
+// Review of #107 (round 10): a file is known by its volume and file id, read
+// through a handle that is then what reads its SHA-256 and, in
+// DeinitializeSetup, deletes it. Round 11, item 2: the 64-bit volume serial
+// number and the 128-bit file id (FILE_ID_INFO), as Windows gives them; the
+// 64-bit file index GetFileInformationByHandle gives need not be unique on
+// ReFS.
 const
   JL_FILE_READ_DATA = $1;
+  JL_FILE_WRITE_DATA = $2;
   JL_FILE_READ_ATTRIBUTES = $80;
   JL_FILE_DELETE = $10000;
   JL_FILE_SHARE_READ = 1;
+  JL_CREATE_NEW = 1;
   JL_OPEN_EXISTING = 3;
+  JL_FILE_ATTRIBUTE_NORMAL = $80;
   JL_FILE_FLAG_OPEN_REPARSE_POINT = $200000;
   JL_FILE_DISPOSITION_INFO = 4;
+  JL_FILE_ID_INFO = 18;
   JL_FILE_DISPOSITION_INFO_EX = 21;
   // FILE_DISPOSITION_FLAG_DELETE or FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: the
   // name goes at once, as DeleteFileW does, even while another program (a
   // scanner) still has the file open.
   JL_DISPOSITION_DELETE_POSIX = 3;
+  JL_LMEM_ZEROINIT = $40;
+  JL_FILE_ID_INFO_SIZE = 24;
 
 function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: Cardinal; lpSecurityAttributes: Integer;
   dwCreationDisposition, dwFlagsAndAttributes: Cardinal; hTemplateFile: Integer): Integer;
   external 'CreateFileW@kernel32.dll stdcall';
 function GetFileInformationByHandle(hFile: Integer; var Info: TFileIdentity): Integer;
   external 'GetFileInformationByHandle@kernel32.dll stdcall';
+function GetFileInformationByHandleEx(hFile, FileInformationClass, lpFileInformation: Integer; dwBufferSize: Cardinal): Integer;
+  external 'GetFileInformationByHandleEx@kernel32.dll stdcall';
 function SetFileInformationByHandle(hFile, FileInformationClass: Integer; var Info: Cardinal; dwBufferSize: Cardinal): Integer;
   external 'SetFileInformationByHandle@kernel32.dll stdcall';
 function CloseHandle(hObject: Integer): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
-
-// GetFileInformationByHandle; in CI (windows-host.yml, T20b, built with
-// /DCiNoFileId) as on a file system that gives no file id (all zeros).
-function GetIdentity(H: Integer; var Id: TFileIdentity): Integer;
-begin
-  Result := GetFileInformationByHandle(H, Id);
-#ifdef CiNoFileId
-  if Result <> 0 then
-  begin
-    Id.Volume := 0;
-    Id.IndexHigh := 0;
-    Id.IndexLow := 0;
-    Log('host-setup: CI build (CiNoFileId): a file id read as all zeros');
-  end;
-#endif
-end;
+function LocalAlloc(uFlags, uBytes: Cardinal): Integer;
+  external 'LocalAlloc@kernel32.dll stdcall';
+function LocalFree(hMem: Integer): Integer;
+  external 'LocalFree@kernel32.dll stdcall';
+procedure MoveFileIdInfo(var Destination: TFileIdInfo; Source: Integer; Length: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall';
 
 // A file opened by its path with share read only (no one may write, rename or
 // delete it while the handle is open), not through a link at that path.
@@ -480,9 +507,93 @@ begin
   end;
 end;
 
-function IdentityText(Volume, IndexHigh, IndexLow: Cardinal): String;
+// A DWORD as 8 hex digits.
+function Hex8(V: Cardinal): String;
+var
+  I, D: Integer;
+  W: Cardinal;
 begin
-  Result := 'volume ' + IntToStr(Volume) + ', file id ' + IntToStr(IndexHigh) + ':' + IntToStr(IndexLow);
+  Result := '';
+  W := V;
+  for I := 1 to 8 do
+  begin
+    D := W and 15;
+    Result := Copy('0123456789ABCDEF', D + 1, 1) + Result;
+    W := W shr 4;
+  end;
+end;
+
+// "volume <16 hex digits>, file id <32 hex digits>": each one number, as
+// fsutil file queryFileID gives the file id.
+function FileIdText(const Id: TFileIdInfo): String;
+begin
+  Result := 'volume ' + Hex8(Id.VolumeHigh) + Hex8(Id.VolumeLow) + ', file id ' + Hex8(Id.Id3) + Hex8(Id.Id2) + Hex8(Id.Id1) +
+    Hex8(Id.Id0);
+end;
+
+function SameFileId(const A, B: TFileIdInfo): Boolean;
+begin
+  Result := (A.VolumeLow = B.VolumeLow) and (A.VolumeHigh = B.VolumeHigh) and (A.Id0 = B.Id0) and (A.Id1 = B.Id1) and
+    (A.Id2 = B.Id2) and (A.Id3 = B.Id3);
+end;
+
+// Review of #107 (round 11, item 2): the volume serial number and file id of
+// the file H is open on (FileIdInfo, read into memory LocalAlloc gives, so it
+// is aligned as Windows wants it). False when they cannot be read, or there
+// is none (all zeros), and Why says so: then which file it is cannot be told
+// for sure. In CI (windows-host.yml, T20b, built with /DCiNoFileId) every
+// file id reads as all zeros, as on a file system that gives none.
+function ReadFileId(H: Integer; var Id: TFileIdInfo; var Why: String): Boolean;
+var
+  Buf: Integer;
+begin
+  Result := False;
+  Why := '';
+  Id.VolumeLow := 0;
+  Id.VolumeHigh := 0;
+  Id.Id0 := 0;
+  Id.Id1 := 0;
+  Id.Id2 := 0;
+  Id.Id3 := 0;
+  Buf := LocalAlloc(JL_LMEM_ZEROINIT, JL_FILE_ID_INFO_SIZE);
+  if Buf = 0 then
+  begin
+    Why := 'its file id could not be read: ' + SysErrorMessage(DLLGetLastError);
+    Exit;
+  end;
+  if GetFileInformationByHandleEx(H, JL_FILE_ID_INFO, Buf, JL_FILE_ID_INFO_SIZE) = 0 then
+    Why := 'its file id could not be read: ' + SysErrorMessage(DLLGetLastError)
+  else
+    MoveFileIdInfo(Id, Buf, JL_FILE_ID_INFO_SIZE);
+  LocalFree(Buf);
+  if Why <> '' then
+    Exit;
+#ifdef CiNoFileId
+  Id.Id0 := 0;
+  Id.Id1 := 0;
+  Id.Id2 := 0;
+  Id.Id3 := 0;
+  Log('host-setup: CI build (CiNoFileId): a file id read as all zeros');
+#endif
+  if ((Id.VolumeLow = 0) and (Id.VolumeHigh = 0)) or ((Id.Id0 = 0) and (Id.Id1 = 0) and (Id.Id2 = 0) and (Id.Id3 = 0)) then
+    Why := 'Windows gives no file id for it (' + FileIdText(Id) + ')'
+  else
+    Result := True;
+end;
+
+// Deletes the file H is open on (with delete access) through H.
+function DeleteThroughHandle(H: Integer): String;
+var
+  Gone: Cardinal;
+begin
+  Result := '';
+  Gone := JL_DISPOSITION_DELETE_POSIX;
+  if SetFileInformationByHandle(H, JL_FILE_DISPOSITION_INFO_EX, Gone, 4) = 0 then
+  begin
+    Gone := 1;
+    if SetFileInformationByHandle(H, JL_FILE_DISPOSITION_INFO, Gone, 1) = 0 then
+      Result := 'it could not be deleted: ' + SysErrorMessage(DLLGetLastError);
+  end;
 end;
 
 #ifdef CiSwapBeforeId
@@ -517,62 +628,108 @@ begin
 end;
 #endif
 
-// Review of #107 (round 9, item 3): the helper this Setup wrote, read back
-// right after (AfterInstall; the install folder is locked down by then:
-// -Prepare passed), so DeinitializeSetup removes that file and no other.
-// Round 10: its volume and file id too, through the handle its SHA-256 is
-// read through: another file with the same content is not that file.
-procedure HelperWritten;
+// Review of #107 (round 11, item 1): on a new install, makes the helper in
+// the install folder, once Setup has put it in {tmp} (AfterInstall; the
+// install folder is locked down by then: -Prepare passed). A new file only
+// (CREATE_NEW): a file that is there already is not this Setup's, is never
+// written over, and is left (Setup stops, exit code 4). The handle that
+// makes it lets no one else write, rename or delete it (share read only)
+// and is held until what DeinitializeSetup goes by (its volume serial number
+// and 128-bit file id, and its SHA-256 read back) has been read through it,
+// so that is the file Setup wrote and no other (round 9, item 3; round 10).
+// A copy that fails, or a helper that does not hash to the one this setup
+// was built with, is deleted through that handle, and Setup stops (exit
+// code 4). With no reliable file id, Setup goes on, and leaves the helper if
+// it does not finish.
+procedure WriteHelper;
 var
-  Path: String;
-  H: Integer;
-  Id: TFileIdentity;
+  Path, Source, Why, Left: String;
+  H, Err: Integer;
+  Src: TFileStream;
+  Dst: THandleStream;
 begin
   Path := ExpandConstant('{app}\{#UninstallHelperName}');
-  HelperWrote := True;
+  Source := ExpandConstant('{tmp}\{#UninstallHelperName}');
+  HelperWrote := False;
+  HelperIdOk := False;
+  HelperIdWhy := '';
   HelperSha := '';
-#ifdef CiSwapBeforeId
-  CiSwapBeforeIdNow(Path, Path);
-#endif
-  H := OpenFileOnly(Path, JL_FILE_READ_DATA or JL_FILE_READ_ATTRIBUTES);
+  H := CreateFileW(Path, JL_FILE_READ_DATA or JL_FILE_WRITE_DATA or JL_FILE_READ_ATTRIBUTES or JL_FILE_DELETE, JL_FILE_SHARE_READ, 0,
+    JL_CREATE_NEW, JL_FILE_ATTRIBUTE_NORMAL or JL_FILE_FLAG_OPEN_REPARSE_POINT, 0);
   if H = -1 then
   begin
-    Log('host-setup: ' + Path + ' could not be opened once written: ' + SysErrorMessage(DLLGetLastError));
-    Exit;
+    Err := DLLGetLastError;
+    Log('host-setup: ' + Path + ' could not be made: ' + SysErrorMessage(Err) + ' (error ' + IntToStr(Err) + ')');
+    RaiseException('Setup could not make ' + Path + ': ' + SysErrorMessage(Err));
   end;
+  HelperWrote := True;
+  Why := '';
   try
     try
-      if GetIdentity(H, Id) = 0 then
-        Log('host-setup: the file id of ' + Path + ' could not be read once written: ' + SysErrorMessage(DLLGetLastError))
-      else
-      begin
-        HelperVolume := Id.Volume;
-        HelperIndexHigh := Id.IndexHigh;
-        HelperIndexLow := Id.IndexLow;
-        HelperSha := ShaOfHandle(H);
-        Log('host-setup: wrote ' + Path + ' (SHA-256 ' + HelperSha + ', ' + IdentityText(Id.Volume, Id.IndexHigh, Id.IndexLow) + ')');
+      Src := TFileStream.Create(Source, $20);
+      try
+        Dst := THandleStream.Create(H);
+        try
+          Dst.CopyFrom(Src, Src.Size, 65536);
+#ifdef CiSwapBeforeId
+          CiSwapBeforeIdNow(Path, Source);
+#endif
+          HelperIdOk := ReadFileId(H, HelperId, HelperIdWhy);
+          Dst.Seek(0, 0);
+          HelperSha := GetSHA256OfStream(Dst);
+        finally
+          Dst.Free;
+        end;
+      finally
+        Src.Free;
       end;
+      if CompareText(HelperSha, '{#UninstallHelperSha256}') <> 0 then
+        Why := Path + ' is not the helper this setup was built with (SHA-256 ' + HelperSha + ', not {#UninstallHelperSha256})';
     except
+      Why := Path + ' could not be written: ' + GetExceptionMessage;
+    end;
+    if Why = '' then
+    begin
+      if HelperIdOk then
+        Log('host-setup: wrote ' + Path + ' (SHA-256 ' + HelperSha + ', ' + FileIdText(HelperId) + ')')
+      else
+        Log('host-setup: wrote ' + Path + ' (SHA-256 ' + HelperSha + '), with no reliable file id (' + HelperIdWhy +
+          '): it is left there if Setup does not finish');
+    end
+    else
+    begin
       HelperSha := '';
-      Log('host-setup: ' + Path + ' could not be read once written: ' + GetExceptionMessage);
+      Log('host-setup: ' + Why);
+      Left := DeleteThroughHandle(H);
+      if Left = '' then
+      begin
+        HelperWrote := False;
+        Log('host-setup: removed ' + Path);
+      end
+      else
+        Log('host-setup: left ' + Path + ': ' + Left);
     end;
   finally
     CloseHandle(H);
   end;
+  if Why <> '' then
+    RaiseException(Why);
 end;
 
 // Review of #107 (round 10): deletes the helper at Path only when it is the
-// file HelperWritten read (its volume and file id) with the SHA-256 it read
+// file WriteHelper made (its volume and file id) with the SHA-256 read back
 // then, both checked through one handle that no one else may write, rename
 // or delete through while it is open, and deleted through that handle (so not
-// by its path, where another file could be by then). Returns '' once it is
-// deleted, else why it is left.
+// by its path, where another file could be by then). Round 11, item 2: the
+// 128-bit file id and 64-bit volume serial number; with no reliable file id
+// for what is there, it is left. Returns '' once it is deleted, else why it
+// is left.
 function DeleteHelperWritten(const Path: String): String;
 var
   H: Integer;
-  Id: TFileIdentity;
-  Got: String;
-  Gone: Cardinal;
+  Info: TFileIdentity;
+  Id: TFileIdInfo;
+  Got, Why: String;
 begin
   H := OpenFileOnly(Path, JL_FILE_READ_DATA or JL_FILE_READ_ATTRIBUTES or JL_FILE_DELETE);
   if H = -1 then
@@ -582,29 +739,21 @@ begin
   end;
   try
     try
-      if GetIdentity(H, Id) = 0 then
-        Result := 'its file id could not be read: ' + SysErrorMessage(DLLGetLastError)
-      else if (Id.Attributes and $410) <> 0 then
-        Result := 'it is not a plain file (attributes ' + IntToStr(Id.Attributes) + ')'
-      else if (Id.Volume <> HelperVolume) or (Id.IndexHigh <> HelperIndexHigh) or (Id.IndexLow <> HelperIndexLow) then
-        Result := 'it is not the file this Setup wrote (' + IdentityText(Id.Volume, Id.IndexHigh, Id.IndexLow) + ', not ' +
-          IdentityText(HelperVolume, HelperIndexHigh, HelperIndexLow) + ')'
+      if GetFileInformationByHandle(H, Info) = 0 then
+        Result := 'it could not be read: ' + SysErrorMessage(DLLGetLastError)
+      else if (Info.Attributes and $410) <> 0 then
+        Result := 'it is not a plain file (attributes ' + IntToStr(Info.Attributes) + ')'
+      else if not ReadFileId(H, Id, Why) then
+        Result := 'no reliable file id to tell it by: ' + Why
+      else if not SameFileId(Id, HelperId) then
+        Result := 'it is not the file this Setup wrote (' + FileIdText(Id) + ', not ' + FileIdText(HelperId) + ')'
       else
       begin
         Got := ShaOfHandle(H);
         if CompareText(Got, HelperSha) <> 0 then
           Result := 'it is not the helper this Setup wrote (SHA-256 ' + Got + ', not ' + HelperSha + ')'
         else
-        begin
-          Result := '';
-          Gone := JL_DISPOSITION_DELETE_POSIX;
-          if SetFileInformationByHandle(H, JL_FILE_DISPOSITION_INFO_EX, Gone, 4) = 0 then
-          begin
-            Gone := 1;
-            if SetFileInformationByHandle(H, JL_FILE_DISPOSITION_INFO, Gone, 1) = 0 then
-              Result := 'it could not be deleted: ' + SysErrorMessage(DLLGetLastError);
-          end;
-        end;
+          Result := DeleteThroughHandle(H);
       end;
     except
       Result := 'it could not be read: ' + GetExceptionMessage;
@@ -800,11 +949,14 @@ end;
 // Setup 6.7.1, Setup.Install.pas, uninsneveruninstall) goes, and the folder
 // with it when nothing else is left in it. Round 9, item 3: only when
 // -Prepare passed (the folder is locked down) and Setup wrote the helper,
-// and only a plain file there with the SHA-256 HelperWritten read back;
-// anything else at that path is left, and the log says why. Round 10: only
-// the same file too (its volume and file id), checked and deleted through
-// one handle (DeleteHelperWritten): another file with the same content put
-// there, as a second Setup writing the same helper could, is left.
+// and only a plain file there with the SHA-256 Setup read back; anything
+// else at that path is left, and the log says why. Round 10: only the same
+// file too (its volume and file id), checked and deleted through one handle
+// (DeleteHelperWritten): another file with the same content put there, as a
+// second Setup writing the same helper could, is left. Round 11: what is
+// gone by is what WriteHelper read through the handle that made the file
+// (item 1), the 128-bit file id and 64-bit volume serial number (item 2); a
+// helper with no reliable file id is left.
 procedure DeinitializeSetup;
 var
   App, Helper, Why, Retry: String;
@@ -863,6 +1015,8 @@ begin
         Why := 'this Setup did not write it'
       else if HelperSha = '' then
         Why := 'what this Setup wrote there could not be read back'
+      else if not HelperIdOk then
+        Why := 'no reliable file id was read for what this Setup wrote there (' + HelperIdWhy + ')'
       else if (Attr and $410) <> 0 then
         Why := 'it is not a plain file (attributes ' + IntToStr(Attr) + ')'
       else
