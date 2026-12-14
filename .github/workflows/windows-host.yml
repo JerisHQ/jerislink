@@ -24,7 +24,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build host and tests (unsigned, dev only)
-        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest JerisLinkHostDesktopTest
+        run: cmake --build build --config Release --target JerisLinkHost JerisLinkHostTest JerisLinkHostAuthTest JerisLinkHostFileTest JerisLinkHostRotationTest JerisLinkHostDesktopTest JerisLinkHostViewerProbe
       - name: Check JerisLinkHost.exe does not need the VC++ runtime DLLs (static CRT, #95)
         shell: pwsh
         run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
@@ -3225,6 +3225,82 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
           }
+          exit 0
+      - name: Lock screen input through the service (#107 hand test of 2026-12-14; the session stays locked from the step before; tools/host-service-dev.ps1 installs the service the way the installer runs it, LocalSystem with --service, its agent as SYSTEM in the console session; with a CI-only password and ListenMode loopback, JerisLinkHostViewerProbe runs the viewer's own AUTH and VIDEO_CONFIG; the host logs the caps it got (viewer_caps=0x3d) with capture_time=on frame_shown=on, the gate waits for a frame shown (input=await_frame), FRAME_SHOWN for the first frame sent proves the visit and Shift goes onto the Winlogon desktop; then as a viewer from before H7b (caps 0x0d, no FRAME_SHOWN) frame_shown=off, the gate keeps H7a's rule (input=user_only), the host says that viewer's input stays off on the lock, sign-in and UAC screens, and nothing goes onto Winlogon)
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = (Resolve-Path tools\host-service-dev.ps1).Path
+          $exe = (Resolve-Path build\Release\JerisLinkHost.exe).Path
+          $authTest = (Resolve-Path build\Release\JerisLinkHostAuthTest.exe).Path
+          $probe = (Resolve-Path build\Release\JerisLinkHostViewerProbe.exe).Path
+          $desktopTest = (Resolve-Path build\Release\JerisLinkHostDesktopTest.exe).Path
+          $dir = Join-Path $env:ProgramFiles 'JerisLinkHostDev'
+          $svcLog = Join-Path $dir 'service.log'
+          $hostLog = Join-Path $dir 'host.log'
+          function Read-Log($p) { if (Test-Path -LiteralPath $p) { @(Get-Content -LiteralPath $p) } else { @() } }
+          function Get-Listener { Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 38400 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          function Last-Agent { $m = Read-Log $svcLog | Where-Object { $_ -match 'agent\.started pid=(\d+) session=(\d+)' } | Select-Object -Last 1; if ($m -and $m -match 'pid=(\d+) session=(\d+)') { [pscustomobject]@{ Pid = [int]$Matches[1]; Session = [int]$Matches[2] } } }
+          $failed = [System.Collections.Generic.List[string]]::new()
+          function Check($ok, $what) { if ($ok) { Write-Host "OK: $what" } else { Write-Host "FAILED: $what"; $failed.Add($what) } }
+          function First($lines, $pattern) { $lines | Where-Object { $_ -match $pattern } | Select-Object -First 1 }
+          function Run-Probe($mode) {
+            $from = (Read-Log $hostLog).Count
+            $out = @(& $probe $mode $hostLog 2>&1)
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host "  $_" }
+            Check ($code -eq 0) "probe ($mode): exit $code"
+            $lines = @(Read-Log $hostLog | Select-Object -Skip $from)
+            $vc = First $lines ' video\.config peer=127\.0\.0\.1 '
+            Write-Host "host ($mode): $vc"
+            return [pscustomobject]@{ Lines = $lines; Config = "$vc" }
+          }
+          if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) { throw 'a JerisLinkHost service is left from an earlier step' }
+          $now = & $desktopTest --input-desktop
+          Write-Host "input desktop: $now"
+          if ($now -eq 'input=Default') { throw 'the session is not locked (the step before locks it)' }
+          & $authTest --ci-host-password clear
+          if ($LASTEXITCODE -ne 0) { throw "--ci-host-password clear exit $LASTEXITCODE" }
+          try {
+            $env:JLH_CI_PASSWORD = 'Ci-' + [guid]::NewGuid().ToString('N') + '!'
+            Write-Host "::add-mask::$env:JLH_CI_PASSWORD"
+            & $authTest --ci-host-password set
+            if ($LASTEXITCODE -ne 0) { throw "--ci-host-password set exit $LASTEXITCODE" }
+            & $script -Install -Exe $exe
+            $deadline = (Get-Date).AddSeconds(60)
+            $a = $null
+            do {
+              Start-Sleep -Milliseconds 500
+              $a = Last-Agent
+              $l = Get-Listener
+            } while (-not ($a -and $l -and $l.OwningProcess -eq $a.Pid) -and (Get-Date) -lt $deadline)
+            if (-not ($a -and $l -and $l.OwningProcess -eq $a.Pid)) { throw 'the service''s agent does not listen on 127.0.0.1:38400 within 60 s' }
+            Write-Host "agent $($a.Pid) in session $($a.Session) listens on 127.0.0.1:38400"
+            # 1. The viewer as it is: its input goes onto the lock screen once it showed a frame of it.
+            $v = Run-Probe 'viewer'
+            Check ($v.Config -match ' capture_time=on frame_shown=on') 'viewer: its VIDEO_CONFIG asks for capture times and FRAME_SHOWN (capture_time=on frame_shown=on)'
+            Check (First $v.Lines 'desktop\.gate mode=follow input_desktop=Winlogon capture=on input=await_frame ') 'viewer: the gate waits for a frame shown on Winlogon (input=await_frame)'
+            Check (First $v.Lines 'desktop\.input proof=shown gen=\d+ fid=\d+ first=\d+ visit=\d+ input_desktop=Winlogon$') 'viewer: FRAME_SHOWN proves the visit on Winlogon (proof=shown)'
+            Check (First $v.Lines 'desktop\.gate mode=follow input_desktop=Winlogon capture=on input=on ') 'viewer: input on for Winlogon (input=on)'
+            Check (First $v.Lines 'desktop\.input sent=key desktop=Winlogon ') 'viewer: Shift went onto the Winlogon desktop (sent=key desktop=Winlogon)'
+            Check (-not (First $v.Lines 'desktop\.gate viewer_no_frame_shown ')) 'viewer: no viewer_no_frame_shown line for a viewer that sends FRAME_SHOWN'
+            Check ($v.Config -match ' viewer_caps=0x3d gen=\d+$') 'viewer: video.config names the caps the viewer sent and its session (viewer_caps=0x3d gen=N)'
+            # 2. A viewer from before H7b: H7a's rule, nothing onto the lock screen, and the host says why.
+            $o = Run-Probe 'old'
+            Check ($o.Config -match ' capture_time=off frame_shown=off') 'old: capture_time=off frame_shown=off'
+            Check (First $o.Lines 'desktop\.gate mode=follow input_desktop=Winlogon capture=on input=user_only ') 'old: the gate keeps H7a''s rule on Winlogon (input=user_only)'
+            Check (-not (First $o.Lines 'desktop\.input (sent=|proof=shown)')) 'old: nothing went onto Winlogon and no visit was proven'
+            Check ($o.Config -match ' viewer_caps=0x0d gen=\d+$') 'old: video.config names the caps the viewer sent and its session (viewer_caps=0x0d gen=N)'
+            Check (First $o.Lines 'desktop\.gate viewer_no_frame_shown gen=\d+ peer=127\.0\.0\.1 viewer_caps=0x0d: this viewer does not send FRAME_SHOWN') 'old: the host says that viewer''s input stays off on the lock, sign-in and UAC screens (desktop.gate viewer_no_frame_shown)'
+          } finally {
+            foreach ($p in $svcLog, $hostLog) { Write-Host "--- $p"; Read-Log $p | ForEach-Object { Write-Host $_ } }
+            if (Get-Service -Name JerisLinkHost -ErrorAction SilentlyContinue) {
+              try { & $script -Uninstall } catch { Write-Host "::warning::uninstall: $($_.Exception.Message)" }
+            }
+            & $authTest --ci-host-password clear
+          }
+          if ($failed.Count) { throw "$($failed.Count) lock screen input checks failed: $($failed -join '; ')" }
           exit 0
       - name: Service install script next to the host (for hand tests)
         shell: pwsh

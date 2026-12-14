@@ -104,6 +104,14 @@ add_executable(JerisLinkHostDesktopTest desktop_access_test.cpp)
 target_compile_definitions(JerisLinkHostDesktopTest PRIVATE ${JERISLINK_HOST_DEFS})
 target_link_libraries(JerisLinkHostDesktopTest PRIVATE ${JERISLINK_HOST_LIBS})
 
+# CI only (#107 hand test of 2026-12-14): the viewer's own AUTH and
+# VIDEO_CONFIG (../windows-client/control_channel.hpp) against the service's
+# agent on the lock screen, then FRAME_SHOWN and a key, or the same as a
+# viewer from before H7b. Built as the viewer's own tests build that header.
+add_executable(JerisLinkHostViewerProbe viewer_probe_ci.cpp)
+target_compile_definitions(JerisLinkHostViewerProbe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(JerisLinkHostViewerProbe PRIVATE ws2_32 bcrypt crypt32 normaliz)
+
 if(MSVC)
     target_compile_options(JerisLinkHost PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostRotationTest PRIVATE /W3 /utf-8)
@@ -111,4 +119,5 @@ if(MSVC)
     target_compile_options(JerisLinkHostAuthTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostFileTest PRIVATE /W3 /utf-8)
     target_compile_options(JerisLinkHostDesktopTest PRIVATE /W3 /utf-8)
+    target_compile_options(JerisLinkHostViewerProbe PRIVATE /W3 /utf-8)
 endif()
