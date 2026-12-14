@@ -3464,7 +3464,8 @@ jobs:
                   $pt = New-Object JlWin+POINT
                   $pt.X = [int][math]::Floor(($br.Left + $br.Right) / 2); $pt.Y = [int][math]::Floor(($br.Top + $br.Bottom) / 2)
                   $hit = [JlWin]::WindowFromPoint($pt)
-                  Check ($b -and $hit -eq $b) "$what`: the middle of $t ($($pt.X),$($pt.Y)), inside the work area, is $t (a click there gets it)"
+                  $inWork = $pt.X -ge $work.Left -and $pt.X -lt $work.Right -and $pt.Y -ge $work.Top -and $pt.Y -lt $work.Bottom
+                  Check ($b -and $inWork -and $hit -eq $b) "$what`: the middle of $t ($($pt.X),$($pt.Y)) is inside the work area and is $t (a click there gets it)"
                 }
                 Click-Ends $s '離開' "$what`: 離開"
               }
