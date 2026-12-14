@@ -19,10 +19,19 @@
 //   old     the same with caps 0x0d, as a viewer from before H7b (and
 //           before MR02 capture times) asks, and no FRAME_SHOWN: its keys
 //           are refused on the lock screen.
+//   old-ignored  (#107 review, round 15, item 2) as old, but the key it
+//           sends is semantic 0, which has no Windows key: the host drops
+//           it before the gate. The step's checks for an old viewer have
+//           to fail for it, or they would pass for keys that never got to
+//           the gate.
+// Each mode prints the host's stats line from before its keys and one from
+// after them ("probe: stats before: ...", "probe: stats after: ..."): the
+// gate's counts (gate_sent, gate_refused) and the key counts there count
+// from the host's start, so the step reads what these keys did.
 // The step in windows-host.yml reads the host log for the rest.
 //
 // Usage (CI=true, the password the service has in JLH_CI_PASSWORD):
-//   JerisLinkHostViewerProbe viewer|old <host.log>
+//   JerisLinkHostViewerProbe viewer|old|old-ignored <host.log>
 // Connects to 127.0.0.1:38400 (ListenMode loopback). Exit 0 when each
 // action went out; anything else says which did not.
 #include "../windows-client/control_channel.hpp"  // its Winsock headers before any windows.h
@@ -47,6 +56,7 @@ using Clock = std::chrono::steady_clock;
 constexpr uint16_t kControlPort = 38400;
 constexpr uint16_t kVideoPort = 38402;  // the viewer's MR02 port the host sends to (host_main.cpp kVideoPort)
 constexpr uint16_t kShift = 4;          // keymap.hpp kShift
+constexpr uint16_t kNoKey = 0;          // semanticToVk(0) == 0: no Windows key (host_test.cpp)
 
 uint64_t fileSize(const std::wstring& path) {
     WIN32_FILE_ATTRIBUTE_DATA a{};
@@ -148,6 +158,16 @@ std::optional<std::string> waitLine(const std::wstring& log, uint64_t from, cons
     return std::nullopt;
 }
 
+// The newest stats line of the log from `from` on, waiting up to `ms`
+// (the host writes one a second while a viewer is connected).
+std::optional<std::string> statsFrom(const std::wstring& log, uint64_t from, int ms) {
+    return waitLine(log, from, " stats ", ms, [](const std::string& l) {
+        return field(l, "gate_sent").has_value() && field(l, "gate_refused").has_value() &&
+               field(l, "input_keys").has_value() && field(l, "input_keys_fail").has_value() &&
+               field(l, "control_conns").has_value();
+    });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -157,11 +177,13 @@ int main(int argc, char** argv) {
         std::printf("FAIL JerisLinkHostViewerProbe runs on CI only (CI=true)\n");
         return 64;
     }
-    if (argc != 3 || (std::string(argv[1]) != "viewer" && std::string(argv[1]) != "old")) {
-        std::printf("usage: JerisLinkHostViewerProbe viewer|old <host.log>\n");
+    const std::string mode = argc == 3 ? std::string(argv[1]) : std::string();
+    if (mode != "viewer" && mode != "old" && mode != "old-ignored") {
+        std::printf("usage: JerisLinkHostViewerProbe viewer|old|old-ignored <host.log>\n");
         return 64;
     }
-    const bool viewer = std::string(argv[1]) == "viewer";
+    const bool viewer = mode == "viewer";
+    const uint16_t keyCode = mode == "old-ignored" ? kNoKey : kShift;
     const std::wstring log = widen(argv[2]);
     const char* pw = std::getenv("JLH_CI_PASSWORD");
     const std::wstring password = pw ? widen(pw) : std::wstring();
@@ -242,7 +264,7 @@ int main(int argc, char** argv) {
     // The viewer's own VIDEO_CONFIG (an old viewer: without 0x20 and 0x10).
     std::vector<uint8_t> payload = ControlChannel::videoConfigPayload("h264", true, false, 18, true);
     if (!viewer) payload[2] = uint8_t(payload[2] & ~(jl::hostinfo::kViewerCapFrameShown | jl::hostinfo::kViewerCapCaptureTime));
-    std::printf("probe: mode=%s viewer_caps=0x%02x\n", viewer ? "viewer" : "old", unsigned(payload[2]));
+    std::printf("probe: mode=%s viewer_caps=0x%02x\n", mode.c_str(), unsigned(payload[2]));
     VideoConfigResult vc;
     const auto x = ControlChannel::exchangeVideoConfig(s, 2000, payload, false, vc);
     const bool hostFrameShown = jl::hostinfo::frameShownFor(vc.hostInfo);
@@ -301,14 +323,25 @@ int main(int argc, char** argv) {
         keysFrom = fileSize(log);
     }
 
-    // Shift down and up, as the viewer sends a key (MRC1 0x10).
-    if (!sendAll(s, mrc1(0x10, {1, uint8_t(kShift >> 8), uint8_t(kShift)})) ||
-        !sendAll(s, mrc1(0x10, {0, uint8_t(kShift >> 8), uint8_t(kShift)}))) {
+    // The host's counts before the keys: a stats line written after this
+    // connection's set-up (and, for the viewer, its proof).
+    const auto before = statsFrom(log, keysFrom, 5000);
+    if (!before) {
+        std::printf("FAIL no stats line in the host log within 5 s before the keys\n");
+        closesocket(s);
+        return finish(10);
+    }
+    std::printf("probe: stats before: %s\n", before->c_str());
+
+    // Shift (or, old-ignored, semantic 0) down and up, as the viewer sends a
+    // key (MRC1 0x10).
+    if (!sendAll(s, mrc1(0x10, {1, uint8_t(keyCode >> 8), uint8_t(keyCode)})) ||
+        !sendAll(s, mrc1(0x10, {0, uint8_t(keyCode >> 8), uint8_t(keyCode)}))) {
         std::printf("FAIL the key was not sent\n");
         closesocket(s);
         return finish(8);
     }
-    std::printf("probe: Shift down and up sent\n");
+    std::printf("probe: %s down and up sent\n", keyCode == kShift ? "Shift" : "semantic 0 (no Windows key)");
     if (viewer) {
         const auto key = waitLine(log, keysFrom, "desktop.input sent=key desktop=", 10000,
                                   [](const std::string&) { return true; });
@@ -318,8 +351,16 @@ int main(int argc, char** argv) {
             std::printf("FAIL no 'desktop.input sent=key' in the host log within 10 s\n");
             code = 9;
         }
+    }
+    // The counts after them: a stats line written from 1.5 s after the keys
+    // went out (the host takes them as they come, well within that).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    const auto after = statsFrom(log, fileSize(log), 5000);
+    if (after) {
+        std::printf("probe: stats after: %s\n", after->c_str());
     } else {
-        std::this_thread::sleep_for(std::chrono::seconds(3));  // time for the host to refuse it
+        std::printf("FAIL no stats line in the host log within 5 s after the keys\n");
+        if (code == 0) code = 11;
     }
     closesocket(s);
     return finish(code);
