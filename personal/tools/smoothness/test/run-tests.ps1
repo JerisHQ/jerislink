@@ -38,7 +38,10 @@
     name one plain folder right under -Root that is not a runner folder
     (no path, device name, trailing dot or space, 8.3 short name or
     -runner), and a bad name or a junction, file or open permission already
-    there is refused before anything is made or any permission changes
+    there is refused before anything is made or any permission changes; an
+    old run folder is used again only when Administrators own it, it has
+    the OWNER RIGHTS rule and nobody else may change it, checked before
+    anything in it is looked at
   - an elevated probe refuses to read arguments, scripts or folders anyone
     but admins may change (needs admin; uses an admin-only copy of the tools
     under ProgramData, removed at the end); reusing an old run, it refuses
@@ -57,15 +60,20 @@
     expected rules is still checked for links in it; whole-file writes make
     a new tmp file of their own each time and never write through a link
     or hard link; with -Base a write checks the file and its tmp file on the
-    way; the ready file and the probe's copy of the outage CSV are read only
-    from plain files
-  - elevated, the console-session helper compiles only in an admin-only
-    folder, and the runner loads modules only from the system module folder
-    (a module put on PSModulePath is not loaded)
-  - every place the runner, the outage script and the guard read a file,
-    write, make or list a folder, change an owner or rule, delete, load or
-    parse code or register a task (found in their code, nothing runs) is on
-    a list with the check it goes through; a new one fails until added
+    way; what the elevated runner reads from the probe (ready file, the
+    probe's copy of the outage CSV, log, done file) is read through one
+    handle per folder and file, a link refused, not followed, with a size
+    cap: a folder or file swapped for a link after the check is refused
+  - elevated, the console-session helper and the probe's JlSmooth.cs compile
+    only in an admin-only folder (not in %TMP%), and the runner and the probe
+    load modules only from the system module folder (a module put on
+    PSModulePath is not loaded)
+  - every place the runner, the outage script, the guard and the probe read
+    a file, write, make or list a folder, change an owner or rule, delete,
+    load, compile or parse code, start a program, register a task or read
+    or set an environment variable (found in their code, nothing runs), and
+    every file call and DllImport in JlSmooth.cs, is on a list with the
+    check it goes through; a new one fails until added
 
   Exit code 0 when every check passes, 1 otherwise.
 #>
@@ -683,6 +691,13 @@ if ($IsAdmin) {
     if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner on ' + $Safe + ' failed') }
     Write-Host ('admin-only layout ' + $Safe)
 }
+# The guard's native helper (handle reads, new admin-owned folders)
+# compiles once per process; elevated, only in a folder only admins can
+# change, as the runner compiles it in -Root.
+if ($GuardMod -and $Safe) {
+    try { & $GuardMod { param($d) Initialize-JlsNative -TempDir $d } $Safe }
+    catch { Write-Host ('could not compile the guard helper: ' + $_.Exception.Message) }
+}
 
 Section 'outage script with a fake firewall' {
     $calls = New-Object 'System.Collections.Generic.List[string]'
@@ -1292,23 +1307,273 @@ Section 'the console-session helper compiles only in an admin-only folder' {
     Ok ('the admin-only folder: compiled, %TMP% and %TEMP% restored [' + $t + ']') (@($o | Where-Object { $_ -like 'admin-only: id=* restored=True' }).Count -eq 1)
 }
 
-Section 'every place the elevated runner reads, writes or loads code is on the list' {
+Section 'an old run folder is used again only when nobody else could have changed it' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    # New-JlsRunFolders checks an old run folder's owner and rules before it
+    # looks at anything in it: a folder the user owns (or may change) could
+    # change while it is scanned, before the owner and new rules are set.
+    # Such a folder stops the run (owner) or is a problem (a rule), with
+    # nothing made or changed.
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $u = 'S-1-5-21-1-2-3-1001'
+    $own = Join-Path $Safe 'own'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $own
+    function Mine($p) { & icacls $p /setowner ('*' + $me) | Out-Null; if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner on ' + $p + ' failed') } }
+    function Snap { return (@(Get-ChildItem -LiteralPath $own -Force | Sort-Object Name | ForEach-Object { $_.Name + ' ' + (Get-Acl -LiteralPath $_.FullName).Sddl + ' [' + ((Get-ChildItem -LiteralPath $_.FullName -Force -Name | Sort-Object) -join ',') + ']' }) -join ' | ') }
+    function Folders([string]$run, [string]$sid, [bool]$elev) {
+        try { $f = & $GuardMod { param($r, $n, $s, $e) New-JlsRunFolders -Root $r -Run $n -ProbeSid $s -ProbeElevated $e } $own $run $sid $elev; return ('problems: ' + (@($f.Problems) -join '; ')) }
+        catch { return ('threw: ' + $_.Exception.Message) }
+    }
+
+    # A runner folder the user made (owned by the user).
+    $pa = Join-Path $own 'pa-runner'
+    New-Item -ItemType Directory -Path $pa | Out-Null
+    Mine $pa
+    $before = Snap
+    $r = Folders 'pa' $me $true
+    Ok ('runner folder owned by the user: stops [' + $r + ']') ($r -like ('threw: *' + $pa + ' is owned by ' + $me + '*'))
+    Eq 'runner folder owned by the user: nothing made or changed' (Snap) $before
+
+    # The same with a junction in it: stops on the owner, before the
+    # junction is looked at; nothing changed where it points.
+    $vt = Join-Path $Work 'own-victim'
+    New-Item -ItemType Directory -Force -Path $vt | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $vt 'v.txt'), 'original')
+    $pe = Join-Path $own 'pe-runner'
+    New-Item -ItemType Directory -Path $pe | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $pe 'sub') -Target $vt | Out-Null
+    Mine $pe
+    $vb = ((Get-ChildItem -LiteralPath $vt -Force -Name | Sort-Object) -join ',') + ' ' + (Get-Acl -LiteralPath $vt).Sddl
+    $before = Snap
+    $r = Folders 'pe' $me $true
+    Ok ('runner folder owned by the user, a junction in it: stops on the owner, not scanned [' + $r + ']') ($r -like ('threw: *' + $pe + ' is owned by *') -and $r -notlike '*junction or link*')
+    Eq 'runner folder owned by the user, a junction in it: nothing made or changed' (Snap) $before
+    Eq 'runner folder owned by the user, a junction in it: where it points not changed' (((Get-ChildItem -LiteralPath $vt -Force -Name | Sort-Object) -join ',') + ' ' + (Get-Acl -LiteralPath $vt).Sddl) $vb
+
+    # A run folder of a filtered probe the runner made, its owner changed
+    # since to the user (the account the probe runs as).
+    Eq 'filtered probe: folders made' (Folders 'pb' $u $false) 'problems: '
+    $pb = Join-Path $own 'pb'
+    Mine $pb
+    $before = Snap
+    $r = Folders 'pb' $u $false
+    Ok ('filtered probe, run folder now owned by the user: stops [' + $r + ']') ($r -like ('threw: *' + $pb + ' is owned by ' + $me + '*'))
+    Eq 'filtered probe, run folder now owned by the user: nothing made or changed' (Snap) $before
+
+    # The same for an elevated probe.
+    Eq 'elevated probe: folders made' (Folders 'pd' $me $true) 'problems: '
+    $pd = Join-Path $own 'pd'
+    Mine $pd
+    $before = Snap
+    $r = Folders 'pd' $me $true
+    Ok ('elevated probe, run folder now owned by the user: stops [' + $r + ']') ($r -like ('threw: *' + $pd + ' is owned by ' + $me + '*'))
+    Eq 'elevated probe, run folder now owned by the user: nothing made or changed' (Snap) $before
+
+    # A run folder of a filtered probe with a rule added since that lets
+    # Users change it: a problem, nothing changed.
+    Eq 'filtered probe, second run: folders made' (Folders 'pc' $u $false) 'problems: '
+    $pc = Join-Path $own 'pc'
+    & icacls $pc /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    $before = Snap
+    $r = Folders 'pc' $u $false
+    Ok ('filtered probe, run folder Users may change: a problem [' + $r + ']') ($r -like ('problems: *' + [System.IO.Path]::GetFullPath($pc) + ': S-1-5-32-545 *'))
+    Eq 'filtered probe, run folder Users may change: nothing made or changed' (Snap) $before
+
+    # Folders the runner made, used again: fine.
+    Eq 'filtered probe, folders again' (Folders 'pb2' $u $false) 'problems: '
+    Eq 'filtered probe, folders again: no problem' (Folders 'pb2' $u $false) 'problems: '
+    Eq 'elevated probe, folders again' (Folders 'pd2' $me $true) 'problems: '
+    Eq 'elevated probe, folders again: no problem' (Folders 'pd2' $me $true) 'problems: '
+
+    # A new folder is owned by Administrators from the start.
+    $nf = Join-Path $own 'made-admin'
+    $r = [string](& $GuardMod { param($p) try { [JlsGuard.Native]::CreateAdminDir($p); 'made ' + (Get-Acl -LiteralPath $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { 'threw: ' + $_.Exception.Message } } $nf)
+    Eq 'a new folder: owner Administrators from the start' $r 'made S-1-5-32-544'
+}
+
+Section 'the elevated runner reads a probe file through one checked handle' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    # Read-JlsDataFile: every folder below -Base and the file are opened by
+    # name relative to the folder above, a junction or link is refused, not
+    # followed, and the bytes come from the handle that was checked; no
+    # check by path and then a read by path, which a probe that may change
+    # its run folder could swap in between.
+    $hr = Join-Path $Work 'hread'
+    $vt = Join-Path $Work 'hread-victim'
+    New-Item -ItemType Directory -Force -Path (Join-Path $hr 'task') | Out-Null
+    New-Item -ItemType Directory -Force -Path $vt | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $vt 'secret.txt'), 'secret')
+    [System.IO.File]::WriteAllText((Join-Path $hr 'plain.txt'), 'plain text')
+    [System.IO.File]::WriteAllText((Join-Path $hr 'task\deep.txt'), 'deep')
+    function R([string]$p, [string]$b, [int]$m = 1024) {
+        return [string](& $OutageMod { param($p, $b, $m) try { $x = Read-JlsDataFile -Path $p -Base $b -MaxBytes $m; 'read ' + [System.Text.Encoding]::UTF8.GetString([byte[]]$x) } catch { 'threw ' + $_.Exception.GetType().Name + ': ' + $_.Exception.Message } } $p $b $m)
+    }
+    Eq 'a plain file' (R (Join-Path $hr 'plain.txt') $hr) 'read plain text'
+    Eq 'a plain file two folders down' (R (Join-Path $hr 'task\deep.txt') $hr) 'read deep'
+    $r = R (Join-Path $hr 'plain.txt') $hr 4
+    Ok ('over the size cap: refused [' + $r + ']') ($r -like 'threw *over 4 bytes*')
+    $r = R (Join-Path $hr 'none.txt') $hr
+    Ok ('missing: FileNotFoundException [' + $r + ']') ($r -like 'threw FileNotFoundException:*missing*')
+    New-Item -ItemType SymbolicLink -Path (Join-Path $hr 'link.txt') -Target (Join-Path $vt 'secret.txt') | Out-Null
+    $r = R (Join-Path $hr 'link.txt') $hr
+    Ok ('a file link: refused, not followed [' + $r + ']') ($r -like 'threw *junction or link*')
+    New-Item -ItemType Junction -Path (Join-Path $hr 'j') -Target $vt | Out-Null
+    $r = R (Join-Path $hr 'j\secret.txt') $hr
+    Ok ('a junction below the base: refused, not followed [' + $r + ']') ($r -like 'threw *junction or link*')
+    $r = R (Join-Path $hr 'j\secret.txt') (Join-Path $hr 'j')
+    Ok ('the base a junction: refused [' + $r + ']') ($r -like 'threw *junction or link*')
+    [System.IO.File]::WriteAllText((Join-Path $hr 'two.txt'), 'two')
+    New-Item -ItemType HardLink -Path (Join-Path $hr 'two-b.txt') -Target (Join-Path $hr 'two.txt') | Out-Null
+    $r = R (Join-Path $hr 'two.txt') $hr
+    Ok ('a file with another name (hard link): refused [' + $r + ']') ($r -like 'threw *hard link*')
+    $r = R (Join-Path $hr 'task') $hr
+    Ok ('a folder: refused [' + $r + ']') ($r -like 'threw *a folder, not a file*')
+    $r = R (Join-Path $vt 'secret.txt') $hr
+    Ok ('outside the base: refused [' + $r + ']') ($r -like 'threw *not under*')
+    # The probe may still be writing its log: read what is there.
+    $open = Join-Path $hr 'open.log'
+    $w = New-Object System.IO.FileStream($open, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try {
+        $t = [System.Text.Encoding]::ASCII.GetBytes('line 1')
+        $w.Write($t, 0, $t.Length); $w.Flush()
+        Eq 'a file the probe still writes' (R $open $hr) 'read line 1'
+    }
+    finally { $w.Dispose() }
+
+    # Swapped between the check and the read: Get-JlsReparseOnPath (the
+    # check by path) swaps a folder or file for a link right after it ran,
+    # as a probe that may change its run folder could. Read by path after
+    # the check, the read would follow the link.
+    & $OutageMod {
+        $script:JlsRealReparse = ${function:Get-JlsReparseOnPath}
+        Set-Item function:script:Get-JlsReparseOnPath {
+            param([Parameter(Mandatory = $true)][string]$Path)
+            $r = @(& $script:JlsRealReparse -Path $Path)
+            if ($script:JlsSwap -and $Path -like $script:JlsSwapWhen) { $s = $script:JlsSwap; $script:JlsSwap = $null; & $s }
+            return $r
+        }
+    }
+    try {
+        # The ready file: its folder swapped for a junction to one that
+        # names the expected app and session.
+        $rr = Join-Path $Work 'race-ready'
+        $rs = Join-Path $Work 'race-ready-secret'
+        New-Item -ItemType Directory -Force -Path (Join-Path $rr 'task') | Out-Null
+        New-Item -ItemType Directory -Force -Path $rs | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $rr 'task\x.ready'), '{"app":"parsec","session":3}')
+        [System.IO.File]::WriteAllText((Join-Path $rs 'x.ready'), '{"app":"jerislink","session":3}')
+        $swap = { Rename-Item -LiteralPath (Join-Path $rr 'task') -NewName 'task-old'; New-Item -ItemType Junction -Path (Join-Path $rr 'task') -Target $rs | Out-Null }.GetNewClosure()
+        & $OutageMod { param($s, $w) $script:JlsSwap = $s; $script:JlsSwapWhen = $w } $swap '*'
+        $why = [string](& $OutageMod { param($p) Test-JlsReady -Path $p -App 'jerislink' -SessionId 3 } (Join-Path $rr 'task\x.ready'))
+        Ok ('ready file, its folder swapped for a junction after the check: refused [' + $why + ']') ($why -like '*junction or link*')
+        Ok 'ready file race: the swap ran' (Test-Path -LiteralPath (Join-Path $rr 'task-old'))
+
+        # The probe's copy of the outage CSV: swapped for a link to a file
+        # with the runner's bytes.
+        $cr = Join-Path $Work 'race-csv-runner'
+        $cp = Join-Path $Work 'race-csv-probe'
+        $co = Join-Path $Work 'race-csv-other'
+        foreach ($d in @($cr, $cp, $co)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        [System.IO.File]::WriteAllText((Join-Path $cr 'x.csv'), "a,b`n1,2`n")
+        [System.IO.File]::WriteAllText((Join-Path $cp 'x.csv'), "a,b`n9,9`n")
+        [System.IO.File]::WriteAllText((Join-Path $co 'same.csv'), "a,b`n1,2`n")
+        $swap = { Remove-Item -LiteralPath (Join-Path $cp 'x.csv'); New-Item -ItemType SymbolicLink -Path (Join-Path $cp 'x.csv') -Target (Join-Path $co 'same.csv') | Out-Null }.GetNewClosure()
+        & $OutageMod { param($s, $w) $script:JlsSwap = $s; $script:JlsSwapWhen = $w } $swap ($cp + '*')
+        $why = [string](& $OutageMod { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } (Join-Path $cr 'x.csv') (Join-Path $cp 'x.csv'))
+        Ok ('copy of the outage CSV swapped for a link after the check: refused [' + $why + ']') ($why -like '*junction or link*')
+        Ok 'outage CSV race: the swap ran' ((Get-Item -LiteralPath (Join-Path $cp 'x.csv') -Force).Attributes.ToString() -match 'ReparsePoint')
+
+        # With -Base: a folder below it swapped for a junction.
+        $rb = Join-Path $Work 'race-base'
+        $rbs = Join-Path $Work 'race-base-secret'
+        New-Item -ItemType Directory -Force -Path (Join-Path $rb 'sub') | Out-Null
+        New-Item -ItemType Directory -Force -Path $rbs | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $rb 'sub\f.txt'), 'mine')
+        [System.IO.File]::WriteAllText((Join-Path $rbs 'f.txt'), 'secret')
+        $swap = { Rename-Item -LiteralPath (Join-Path $rb 'sub') -NewName 'sub-old'; New-Item -ItemType Junction -Path (Join-Path $rb 'sub') -Target $rbs | Out-Null }.GetNewClosure()
+        & $OutageMod { param($s, $w) $script:JlsSwap = $s; $script:JlsSwapWhen = $w } $swap '*'
+        $r = R (Join-Path $rb 'sub\f.txt') $rb
+        Ok ('-Base given, a folder below it swapped for a junction after the check: refused [' + $r + ']') ($r -like 'threw *junction or link*')
+    }
+    finally {
+        & $OutageMod { Set-Item function:script:Get-JlsReparseOnPath $script:JlsRealReparse; $script:JlsSwap = $null }
+    }
+}
+
+Section 'an elevated probe loads modules and compiles only from admin-only folders' {
+    # Modules: the first thing the probe does is pin PSModulePath to the
+    # system module folder (read as code, nothing runs).
+    $tk = $null; $pe = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Here 'jlsmooth.ps1'), [ref]$tk, [ref]$pe)
+    Eq 'probe: first statement pins PSModulePath' $ast.EndBlock.Statements[0].Extent.Text '$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, ''Modules'')'
+    if (-not $Safe) { Write-Host 'the rest skipped (not admin)'; return }
+    $bin = Join-Path $Safe 'bin'
+
+    # Elevated, a module put in a folder on PSModulePath (the user's own
+    # Documents folder is one) is not loaded, here for Get-Acl, which the
+    # probe's first check uses.
+    $mods = Join-Path $Work 'planted-probe-modules'
+    $canary = Join-Path $Work 'planted-probe-canary.txt'
+    New-Item -ItemType Directory -Force -Path (Join-Path $mods 'JlsPlantedProbe') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $mods 'JlsPlantedProbe\JlsPlantedProbe.psm1'), ("function Get-Acl { [System.IO.File]::WriteAllText('" + $canary + "', 'loaded'); throw 'planted module' }`r`nExport-ModuleMember -Function Get-Acl`r`n"))
+    $cmd = "`$env:PSModulePath = '" + $mods + ";' + `$env:PSModulePath; & '" + (Join-Path $bin 'jlsmooth.ps1') + "' -Mode selftest -Root '" + $Work + "' -Run planted-probe; exit `$LASTEXITCODE"
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+    Eq 'probe, a module put on PSModulePath: exit (the root others may change)' $LASTEXITCODE 4
+    Ok ('probe, a module put on PSModulePath: not loaded [' + ($o -join ' | ') + ']') (-not (Test-Path -LiteralPath $canary))
+
+    # JlSmooth.cs compiles in -Root (admin-only), not in %TMP%: with %TMP%
+    # and %TEMP% pointing nowhere, the probe still compiles, then stops
+    # where outage mode without the runner stops.
+    $nowhere = Join-Path $Work 'no-such-tmp-probe'
+    $log = Join-Path $Safe 'compile-probe.log'
+    $cmd = "`$env:TMP = '" + $nowhere + "'; `$env:TEMP = `$env:TMP; & '" + (Join-Path $bin 'jlsmooth.ps1') + "' -Mode outage -App jerislink -Root '" + $Safe + "' -Run compile-probe -LogFile '" + $log + "'; exit `$LASTEXITCODE"
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+    Eq 'probe, %TMP% nowhere: exit' $LASTEXITCODE 2
+    $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+    Ok 'probe, %TMP% nowhere: compiled in -Root, then outage mode refused' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') ($text + ($o -join ' | '))
+    Ok 'probe, %TMP% nowhere: nothing made there' (-not (Test-Path -LiteralPath $nowhere))
+
+    # Add-JlsCompiledType: elevated, only with -Dir, and only a -Dir only
+    # admins can change.
+    $r = [string](& $GuardMod { try { Add-JlsCompiledType -TypeDefinition 'public static class JlsNeverCompiledA { }'; 'compiled' } catch { 'refused: ' + $_.Exception.Message } })
+    Ok ('elevated, no folder given: refused [' + $r + ']') ($r -like 'refused: elevated, Add-Type compiles only*')
+    $r = [string](& $GuardMod { param($d) try { Add-JlsCompiledType -Dir $d -TypeDefinition 'public static class JlsNeverCompiledB { }'; 'compiled' } catch { 'refused: ' + $_.Exception.Message } } $Work)
+    Ok ('elevated, a folder others may change: refused [' + $r + ']') ($r -like ('refused: others can change ' + $Work + '*'))
+    Ok 'refused: nothing compiled' (-not ('JlsNeverCompiledA' -as [type]) -and -not ('JlsNeverCompiledB' -as [type]))
+}
+
+Section 'every place the elevated runner and probe read, write or load code is on the list' {
     # The runner and the scripts it loads (jlsmooth-run.ps1,
-    # jlsmooth-outage.ps1, jlsmooth-guard.ps1), read as code (nothing runs):
-    # every place that reads a file's content, writes, makes or lists a
-    # folder, changes an owner or a rule, deletes, loads or parses code or
-    # registers a task, by file, function and operation. Each is on this
-    # list with the check it goes through; a new one fails here until it is
-    # checked and added. Comments say where each one is checked.
+    # jlsmooth-outage.ps1, jlsmooth-guard.ps1) and the probe (jlsmooth.ps1,
+    # elevated when its account gets a full token), read as code (nothing
+    # runs): every place that reads a file's content, writes, makes or
+    # lists a folder, changes an owner or a rule, deletes, loads, compiles or
+    # parses code, starts a program or registers a task, and every
+    # environment variable read or set, by file, function and operation.
+    # Each is on this list with the check it goes through; a new one fails
+    # here until it is checked and added. Comments say where each one is
+    # checked. (JlSmooth.cs: the C# list in the next section.)
     $cmdOps = @('New-Item', 'Remove-Item', 'Set-Content', 'Add-Content', 'Out-File', 'Copy-Item', 'Move-Item', 'Rename-Item', 'Set-Acl', 'Export-Csv',
         'Get-Content', 'Import-Csv', 'Get-ChildItem', 'Import-Module', 'New-Module', 'Add-Type', 'Get-Command', 'Start-Process', 'Invoke-Expression',
-        'Register-ScheduledTask', 'Start-ScheduledTask', 'Stop-ScheduledTask', 'Unregister-ScheduledTask', 'Get-AuthenticodeSignature', 'icacls', 'takeown', 'cmd')
+        'Register-ScheduledTask', 'Start-ScheduledTask', 'Stop-ScheduledTask', 'Unregister-ScheduledTask', 'Get-AuthenticodeSignature', 'icacls', 'takeown', 'cmd',
+        'Add-JlsCompiledType', 'Read-JlsDataFile', 'Initialize-JlsNative', 'Resolve-Path')
     $ioOps = @('ReadAllText', 'ReadAllBytes', 'ReadAllLines', 'ReadLines', 'WriteAllText', 'WriteAllBytes', 'WriteAllLines', 'AppendAllText', 'AppendAllLines',
         'Replace', 'Move', 'Delete', 'Copy', 'Create', 'CreateText', 'Open', 'OpenRead', 'OpenWrite', 'OpenText', 'CreateDirectory', 'SetAttributes', 'Exists')
+    $envOps = @('GetEnvironmentVariable', 'GetEnvironmentVariables', 'SetEnvironmentVariable', 'ExpandEnvironmentVariables', 'GetFolderPath')
+    $staticOps = @{
+        'System.IO.File' = $ioOps; 'System.IO.Directory' = $ioOps
+        'JlSmooth.Png' = @('Save', 'Load'); 'JlSmooth.Csv' = @('Read', 'ReadKv'); 'JlSmooth.Probe' = @('WriteFrames')
+        'JlsGuard.Native' = @('Read', 'CreateAdminDir')
+        'Environment' = $envOps; 'System.Environment' = $envOps
+    }
     $memberOps = @('SetAccessControl', 'GetFileSystemInfos', 'Delete', 'MoveTo', 'CopyTo', 'CreateSubdirectory', 'Encrypt', 'Decrypt')
     $want = @(
-        # Loaded before the checks (they are in it); checked with this
-        # script before anything is made.
+        # --- jlsmooth-run.ps1 (the elevated runner)
+        # Modules only from the system module folder, before anything else.
+        'jlsmooth-run.ps1 (script) $env:PSModulePath',
+        # jlsmooth-guard.ps1, next to it; checked with this script before
+        # anything is made.
         'jlsmooth-run.ps1 (script) dot-source',
         # jlsmooth-outage.ps1, outage only: checked with the scripts first.
         'jlsmooth-run.ps1 (script) New-Module',
@@ -1317,15 +1582,20 @@ Section 'every place the elevated runner reads, writes or loads code is on the l
         'jlsmooth-run.ps1 (script) New-Item',
         # Parses jlsmooth.ps1 for its parameters: checked with the scripts.
         'jlsmooth-run.ps1 (script) Get-Command',
-        # The probe task, run level Limited; the probe checks itself.
+        # The probe task, run level Limited, powershell.exe from the system
+        # folder Windows reports; the probe checks itself.
         'jlsmooth-run.ps1 (script) Register-ScheduledTask',
         'jlsmooth-run.ps1 (script) Start-ScheduledTask',
         'jlsmooth-run.ps1 (script) Stop-ScheduledTask',
         'jlsmooth-run.ps1 (script) Stop-ScheduledTask',
-        # The done file: Get-JlsDataFileProblem first.
-        'jlsmooth-run.ps1 (script) [System.IO.File]::ReadAllText',
-        # The probe log: Get-JlsDataFileProblem first.
-        'jlsmooth-run.ps1 Show-NewLog Get-Content',
+        # The probe log and the done file: elevated, Read-JlsDataFile below
+        # -Root (one handle, no link followed, a size cap); not elevated, a
+        # plain read.
+        'jlsmooth-run.ps1 Read-ProbeFile Read-JlsDataFile',
+        'jlsmooth-run.ps1 Read-ProbeFile [System.IO.File]::ReadAllBytes',
+        # --- jlsmooth-outage.ps1
+        # Run as a script only (the runner dot-sources it after its own pin).
+        'jlsmooth-outage.ps1 (script) $env:PSModulePath',
         # jlsmooth-guard.ps1, next to it.
         'jlsmooth-outage.ps1 (script) dot-source',
         # powershell.exe for the SYSTEM cleanup task: signature and
@@ -1333,43 +1603,138 @@ Section 'every place the elevated runner reads, writes or loads code is on the l
         'jlsmooth-outage.ps1 New-JlsFirewallBackend Get-AuthenticodeSignature',
         'jlsmooth-outage.ps1 New-JlsFirewallBackend Register-ScheduledTask',
         'jlsmooth-outage.ps1 New-JlsFirewallBackend Unregister-ScheduledTask',
-        # Compiles only in -TempDir after Get-JlsPathProblems.
-        'jlsmooth-outage.ps1 Get-JlsConsoleSession Add-Type',
-        # Data reads: Get-JlsDataFileProblem before each read.
-        'jlsmooth-outage.ps1 Test-JlsReady [System.IO.File]::Exists',
-        'jlsmooth-outage.ps1 Test-JlsReady [System.IO.File]::ReadAllText',
-        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::Exists',
-        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::Exists',
-        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::ReadAllBytes',
-        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::ReadAllBytes',
+        # Compiles only in -TempDir (Add-JlsCompiledType).
+        'jlsmooth-outage.ps1 Get-JlsConsoleSession Add-JlsCompiledType',
+        # The ready file and both outage CSVs: Read-JlsDataFile.
+        'jlsmooth-outage.ps1 Test-JlsReady Read-JlsDataFile',
+        'jlsmooth-outage.ps1 Test-JlsOutageCopy Read-JlsDataFile',
+        'jlsmooth-outage.ps1 Test-JlsOutageCopy Read-JlsDataFile',
+        # --- jlsmooth-guard.ps1
+        # Not elevated without -Dir: a plain Add-Type; else only in -Dir
+        # after Get-JlsPathProblems on -Dir and -Path, with %TMP%, %TEMP%,
+        # %LIB% and the current folder pointing there and set back after
+        # (never read for a path).
+        'jlsmooth-guard.ps1 Add-JlsCompiledType Add-Type',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType Add-Type',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:TMP',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:TMP',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:TMP',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:TEMP',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:TEMP',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:TEMP',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:LIB',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:LIB',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType $env:LIB',
+        # The native helper: compiled with Add-JlsCompiledType -Dir (callers
+        # pass -Root after checking it); not elevated only from
+        # Read-JlsDataFile (elevated it throws instead).
+        'jlsmooth-guard.ps1 Initialize-JlsNative Add-JlsCompiledType',
+        'jlsmooth-guard.ps1 Read-JlsDataFile Initialize-JlsNative',
+        'jlsmooth-guard.ps1 New-JlsRunFolders Initialize-JlsNative',
+        'jlsmooth-guard.ps1 Initialize-JlsAdminOutput Initialize-JlsNative',
+        # One handle per folder and file, opened relative to the one above
+        # without following a link; base checked with Get-JlsReparseOnPath.
+        'jlsmooth-guard.ps1 Read-JlsDataFile [JlsGuard.Native]::Read',
         # Lists without following; a junction or link is reported.
         'jlsmooth-guard.ps1 Get-JlsReparseInside .GetFileSystemInfos',
         'jlsmooth-guard.ps1 Initialize-JlsAdminOutput .GetFileSystemInfos',
-        # Owner and rule changes, new folders: Assert-JlsNoReparse first.
+        # Owner and rule changes: Assert-JlsNoReparse first.
         'jlsmooth-guard.ps1 Set-JlsAdminOwner .SetAccessControl',
         'jlsmooth-guard.ps1 Add-JlsAce .SetAccessControl',
-        'jlsmooth-guard.ps1 New-JlsAdminFolder New-Item',
+        # New folders: Assert-JlsNoReparse first; owner Administrators from
+        # the start, never one that is there already.
+        'jlsmooth-guard.ps1 New-JlsAdminFolder [JlsGuard.Native]::CreateAdminDir',
         # Writes: a new tmp name, CreateNew; with -Base, Assert-JlsBelow
         # before the tmp file is made and before each Replace or Move.
         'jlsmooth-guard.ps1 Write-JlsFile New-Object System.IO.FileStream',
         'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Exists',
         'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Replace',
         'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Move',
-        'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Delete'
+        'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Delete',
+        # --- jlsmooth.ps1 (the probe; elevated when its account gets a full
+        # token). Modules only from the system module folder: the first
+        # statement.
+        'jlsmooth.ps1 (script) $env:PSModulePath',
+        # jlsmooth-guard.ps1, next to it; elevated, checked admin-only with
+        # the other probe files right after ($JlsProbeFiles).
+        'jlsmooth.ps1 (script) dot-source',
+        # -ArgsFile: elevated, Get-JlsPathProblems first; then itself again.
+        'jlsmooth.ps1 (script) Get-Content',
+        'jlsmooth.ps1 (script) & $PSCommandPath',
+        # -LogFile and -DoneFile: elevated, Initialize-JlsAdminOutput -Files
+        # (under the admin-only -Root, no link on the way).
+        'jlsmooth.ps1 Log [System.IO.File]::AppendAllText',
+        'jlsmooth.ps1 (script) [System.IO.File]::WriteAllText',
+        # Not elevated only (elevated: Initialize-JlsAdminOutput,
+        # New-JlsAdminFolder).
+        'jlsmooth.ps1 (script) New-Item',
+        'jlsmooth.ps1 New-OutFolder New-Item',
+        # System.Drawing from the GAC (nothing compiled); JlSmooth.cs
+        # compiled with Add-JlsCompiledType -Dir -Root when elevated.
+        'jlsmooth.ps1 Load-Core Add-Type',
+        'jlsmooth.ps1 Load-Core Add-JlsCompiledType',
+        'jlsmooth.ps1 Load-Core Add-JlsCompiledType',
+        # Files in the run folder: Use-Path / Run-Path (elevated:
+        # Get-JlsBelowProblems, admin-only and no link on the way) on the
+        # same line or just before.
+        'jlsmooth.ps1 Write-Text [System.IO.File]::WriteAllText',
+        'jlsmooth.ps1 Current-App [JlSmooth.Csv]::ReadKv',
+        'jlsmooth.ps1 Load-Map [JlSmooth.Csv]::ReadKv',
+        'jlsmooth.ps1 Run-Fps [JlSmooth.Probe]::WriteFrames',
+        'jlsmooth.ps1 Run-Latency New-Object System.IO.StreamWriter',
+        'jlsmooth.ps1 Run-Quality [JlSmooth.Png]::Save',
+        'jlsmooth.ps1 Mode-Selftest [JlSmooth.Png]::Save',
+        'jlsmooth.ps1 Mode-Calib [JlSmooth.Png]::Save',
+        'jlsmooth.ps1 Mode-Calib [JlSmooth.Csv]::Read',
+        'jlsmooth.ps1 Mode-Calib [JlSmooth.Png]::Load',
+        'jlsmooth.ps1 Mode-Find [JlSmooth.Png]::Save',
+        'jlsmooth.ps1 Mode-Find [JlSmooth.Png]::Save',
+        'jlsmooth.ps1 Mode-Shot [JlSmooth.Png]::Save',
+        # The Edge profile folder: in calib-edge (New-OutFolder), then
+        # Use-Path.
+        'jlsmooth.ps1 Mode-Calib New-Item',
+        # golden.json: one of the probe files checked at the start.
+        'jlsmooth.ps1 Mode-Selftest Get-Content',
+        # Edge, the page, the viewer and parsecd.exe: Assert-AdminOnly
+        # before each start; default paths from the Program Files folders
+        # Windows reports, not the environment.
+        'jlsmooth.ps1 Mode-Calib [Environment]::GetFolderPath',
+        'jlsmooth.ps1 Mode-Calib [Environment]::GetFolderPath',
+        'jlsmooth.ps1 Mode-Calib Resolve-Path',
+        'jlsmooth.ps1 Mode-Calib Start-Process',
+        'jlsmooth.ps1 Mode-Launch [Environment]::GetFolderPath',
+        'jlsmooth.ps1 Mode-Launch Start-Process',
+        'jlsmooth.ps1 Mode-Launch Start-Process',
+        # The runner's outage CSV and end file (the admin-only runner
+        # folder) and the probe's own outage files: Use-Path first.
+        'jlsmooth.ps1 Read-OutageRows [System.IO.File]::Exists',
+        'jlsmooth.ps1 Read-OutageRows New-Object System.IO.FileStream',
+        'jlsmooth.ps1 Read-OutageRows New-Object System.IO.StreamReader',
+        'jlsmooth.ps1 Watch-Outages [System.IO.File]::Exists',
+        'jlsmooth.ps1 Watch-Outages [JlSmooth.Csv]::ReadKv',
+        'jlsmooth.ps1 Mode-Outage [System.IO.File]::Move',
+        'jlsmooth.ps1 Mode-Outage [JlSmooth.Probe]::WriteFrames',
+        'jlsmooth.ps1 Mode-Outage [System.IO.File]::Exists',
+        'jlsmooth.ps1 Mode-Outage [System.IO.File]::Copy'
     )
     $got = New-Object System.Collections.Generic.List[string]
     $where = New-Object System.Collections.Generic.List[string]
-    foreach ($name in @('jlsmooth-run.ps1', 'jlsmooth-outage.ps1', 'jlsmooth-guard.ps1')) {
+    foreach ($name in @('jlsmooth-run.ps1', 'jlsmooth-outage.ps1', 'jlsmooth-guard.ps1', 'jlsmooth.ps1')) {
         $tk = $null
         $pe = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Here $name), [ref]$tk, [ref]$pe)
         Eq ($name + ': parses') @($pe).Count 0
-        $nodes = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)
+        $nodes = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $x -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
         foreach ($x in $nodes) {
             $op = ''
-            if ($x -is [System.Management.Automation.Language.CommandAst]) {
+            if ($x -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                if ($x.VariablePath.DriveName -eq 'env') { $op = '$' + $x.VariablePath.UserPath }
+            }
+            elseif ($x -is [System.Management.Automation.Language.CommandAst]) {
                 $c = [string]$x.GetCommandName()
+                $e0 = $x.CommandElements[0]
                 if ([string]$x.InvocationOperator -eq 'Dot') { $op = 'dot-source' }
+                elseif ([string]$x.InvocationOperator -eq 'Ampersand' -and $e0 -is [System.Management.Automation.Language.VariableExpressionAst] -and $e0.VariablePath.UserPath -eq 'PSCommandPath') { $op = '& $PSCommandPath' }
                 elseif ($c -eq 'New-Object') {
                     if ($x.CommandElements.Count -gt 1 -and [string]$x.CommandElements[1].Extent.Text -match '^System\.IO\.(FileStream|StreamWriter|StreamReader)$') { $op = 'New-Object ' + $x.CommandElements[1].Extent.Text }
                 }
@@ -1383,7 +1748,7 @@ Section 'every place the elevated runner reads, writes or loads code is on the l
                 if ($x.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $mn = $x.Member.Value }
                 if ($x.Static -and $x.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
                     $t = $x.Expression.TypeName.FullName
-                    if (@('System.IO.File', 'System.IO.Directory') -contains $t -and $ioOps -contains $mn) { $op = '[' + $t + ']::' + $mn }
+                    if ($staticOps.ContainsKey($t) -and $staticOps[$t] -contains $mn) { $op = '[' + $t + ']::' + $mn }
                 }
                 elseif ($memberOps -contains $mn) { $op = '.' + $mn }
             }
@@ -1395,6 +1760,63 @@ Section 'every place the elevated runner reads, writes or loads code is on the l
         }
     }
     foreach ($w in $where) { Write-Host ('     ' + $w) }
+    $g = (@($got | Sort-Object) -join '; ')
+    $e = (@($want | Sort-Object) -join '; ')
+    Ok ('the places found are the places on the list (' + $got.Count + ')') ($g -ceq $e) ('found [' + $g + '] list [' + $e + ']')
+    $miss = @($want | Where-Object { -not $got.Contains($_) } | Select-Object -Unique)
+    $more = @($got | Where-Object { -not ($want -ccontains $_) } | Select-Object -Unique)
+    if ($miss.Count -gt 0 -or $more.Count -gt 0) { Write-Host ('     on the list, not found: ' + ($miss -join '; ')); Write-Host ('     found, not on the list: ' + ($more -join '; ')) }
+}
+
+Section 'every place JlSmooth.cs reads, writes or loads a library is on the list' {
+    # The probe compiles JlSmooth.cs (Add-JlsCompiledType, -Dir -Root when
+    # elevated) and calls it with paths it made below -Root or the runner
+    # folder (Use-Path / Run-Path: only admins can change them, no link on
+    # the way). Read as text, by line and method: every file or folder call,
+    # stream, bitmap load or save, process start, assembly load, environment
+    # read and DllImport. A new one fails here until it is checked and added.
+    $decl = '^\s*(?:(?:public|private|internal|static|protected)\s+)+[\w<>\[\],\. ]+?\s+(\w+)\s*\('
+    $op = '\bFile\.\w+|\bDirectory\.\w+|\bnew (?:FileStream|StreamReader|StreamWriter|Bitmap)\(|\bbmp\.Save\(|\bProcess\.Start|\bImage\.FromFile|\bAssembly\.Load\w*|\bEnvironment\.\w+|\bLoadLibrary\w*|DllImport\("[^"]+"'
+    $want = @(
+        # Png.Save / Png.Load: the probe's shots and calibration PNGs, below
+        # -Root or the run folder (Use-Path / Run-Path).
+        'Save new Bitmap(', 'Save bmp.Save(', 'Load new Bitmap(',
+        # Csv.Read / ReadKv: the calibration CSV, current.txt, the app map and
+        # the outage end file, below -Root or the run folder (Use-Path /
+        # Run-Path). (The elevated runner reads probe files only through
+        # Read-JlsDataFile.)
+        'Read File.ReadAllLines', 'ReadKv File.Exists', 'ReadKv File.ReadAllLines',
+        # System DLLs by name. user32, kernel32 and advapi32 are known DLLs
+        # (always the system copy); dxgi and d3d11 are looked for in the
+        # folder of powershell.exe, then the system folder, before the
+        # current folder and PATH (only admins can change the first two).
+        'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"',
+        'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"',
+        'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"', 'extern DllImport("user32.dll"',
+        'extern DllImport("kernel32.dll"', 'extern DllImport("kernel32.dll"',
+        'extern DllImport("advapi32.dll"', 'extern DllImport("advapi32.dll"', 'extern DllImport("advapi32.dll"', 'extern DllImport("advapi32.dll"',
+        'extern DllImport("dxgi.dll"', 'extern DllImport("d3d11.dll"',
+        # Probe.WriteFrames: the frames CSV, below -Root (Use-Path).
+        'WriteFrames new StreamWriter(',
+        # Analyzer (jlsmooth-analyze.ps1, not elevated): reads the run folder,
+        # writes its summary.
+        'QualitySet File.Exists', 'Run Directory.GetFiles', 'Run File.Exists', 'Run Directory.CreateDirectory',
+        'Run File.WriteAllText', 'Run File.WriteAllText', 'Run File.WriteAllText'
+    )
+    $got = New-Object System.Collections.Generic.List[string]
+    $m = '(none)'
+    $n = 0
+    foreach ($l in [System.IO.File]::ReadAllLines((Join-Path $Here 'JlSmooth.cs'))) {
+        $n++
+        $d = [regex]::Match($l, $decl)
+        if ($d.Success -and $l -notmatch 'extern ') { $m = $d.Groups[1].Value }
+        $mm = $m
+        if ($l -match 'DllImport') { $mm = 'extern' }
+        foreach ($x in [regex]::Matches($l, $op)) {
+            $got.Add($mm + ' ' + $x.Value)
+            Write-Host ('     JlSmooth.cs:' + $n + ' ' + $mm + ' ' + $x.Value)
+        }
+    }
     $g = (@($got | Sort-Object) -join '; ')
     $e = (@($want | Sort-Object) -join '; ')
     Ok ('the places found are the places on the list (' + $got.Count + ')') ($g -ceq $e) ('found [' + $g + '] list [' + $e + ']')
