@@ -34,6 +34,15 @@
   be admin-only (checked here and again by the probe, which exits 4
   otherwise) and so must -Viewer, -Page and -Edge when given.
 
+  -Run must name one plain folder right under -Root: letters, digits, dots,
+  dashes and underscores, not ending in -runner or a dot, not a device name
+  such as CON or NUL. Elevated, New-JlsRunFolders (jlsmooth-guard.ps1) then
+  checks what is there already before it makes anything or changes any
+  permission: a junction, link, file or folder of another owner in place of
+  a run folder, a runner folder others may change, and a junction or link
+  inside a run folder whose permissions it is about to change all stop the
+  run with nothing changed.
+
   -Mode outage needs -App jerislink or parsec: this script binds the outage
   set to that app and to the console session, which it checks itself (an
   active session of the current user at the screen). The probe's
@@ -108,6 +117,12 @@ $taskDir = Join-Path $runDir 'task'
 
 # Who may change a path, and the run folders.
 . $guardScript
+
+# -Run names one plain folder right under -Root that is not a runner folder
+# (another run's <Run>-runner would get the probe's grants), checked before
+# anything is made.
+$nameBad = @(Get-JlsRunNameProblems -Root $Root -Run $Run)
+if ($nameBad.Count -gt 0) { Write-Host ('refused: -Run must name one plain folder right under -Root that is not a runner folder: ' + ($nameBad -join '; ')); exit 2 }
 
 $outage = ($Mode -eq 'outage')
 $letter = ''

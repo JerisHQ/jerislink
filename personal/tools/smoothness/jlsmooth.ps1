@@ -42,16 +42,26 @@
   failed (the set is not valid, see the log), 2 error, 4 refused to run
   elevated (below).
 
+  -Run must name one plain folder right under <Root> that is not a runner
+  folder: letters, digits, dots, dashes and underscores, not ending in
+  -runner or a dot, not a device name such as CON or NUL. Otherwise the
+  probe stops (exit 2, or 4 elevated) having written nothing.
+
   Elevated: the probe task has run level Limited, but Windows still gives
   some accounts their full token (UAC off, or the built-in Administrator
   without FilterAdministratorToken; see the README). Then, before it reads
   its parameters, the probe checks that only SYSTEM, Administrators and
-  TrustedInstaller can change or swap its own files and the arguments file,
-  and before it writes, that <Root> and every output folder are admin-only.
-  It exits 4 otherwise, having written nothing. Before it starts a program
-  or opens a page (Edge, the page, the viewer, parsecd) it checks that the
-  program is admin-only too; otherwise it stops with exit 2 and the reason
-  in its log.
+  TrustedInstaller can change or swap its own files and the arguments file.
+  Before it writes it checks <Root>, every output folder, the files the
+  runner named and each file and folder an old run left in <Run>: all
+  admin-only, no junction or link. It exits 4 otherwise, having written
+  nothing. Each file or folder below <Root> is checked again just before
+  the probe reads, writes or makes it (png\ and the PNGs too), and the
+  calibration Edge profile is a new folder each time
+  (<Run>\calib-edge\<time>-<hex>); a problem there stops it with exit 2.
+  Before it starts a program or opens a page (Edge, the page, the viewer,
+  parsecd) it checks that the program is admin-only too; otherwise it stops
+  with exit 2 and the reason in its log.
 
   Keys: before it sends any key to the app window, the probe logs its own
   integrity level and the window's, and stops when the window's is higher
@@ -140,7 +150,31 @@ function Log([string]$m) {
 }
 function Fail([string]$m) { Log ('CHECK FAILED: ' + $m); $script:ExitCode = [math]::Max($script:ExitCode, 1) }
 function Fmt([double]$v, [int]$dp) { return $v.ToString('F' + $dp, $Inv) }
-function Write-Text([string]$path, [string]$text) { [System.IO.File]::WriteAllText($path, $text, $Utf8) }
+function Write-Text([string]$path, [string]$text) { [System.IO.File]::WriteAllText((Use-Path $path), $text, $Utf8) }
+
+# Elevated, the probe reads, writes or makes a file or folder below -Root
+# only after checking that no one else may change or swap it or a folder on
+# the way (Get-JlsBelowProblems): an old run may hold junctions, links or
+# files with other permissions. Returns the path.
+function Use-Path([string]$path, [string]$kind = 'file') {
+    if (-not $script:Elevated) { return $path }
+    $bad = @(Get-JlsBelowProblems -Base $Root -Path $path -Kind $kind -Owner $script:Me)
+    if ($bad.Count -gt 0) { throw ('this probe runs elevated and others can change or swap ' + $path + ': ' + ($bad -join '; ')) }
+    return $path
+}
+
+# A file (or folder) in the run folder, checked.
+function Run-Path([string]$name, [string]$kind = 'file') { return (Use-Path (Join-Path $OutDir $name) $kind) }
+
+# A folder below -Root, made when missing (elevated: owner Administrators,
+# an OWNER RIGHTS read rule), checked before and after.
+function New-OutFolder([string]$path) {
+    [void](Use-Path $path 'dir')
+    if (-not (Test-Path -LiteralPath $path)) {
+        if ($script:Elevated) { New-JlsAdminFolder -Path $path } else { New-Item -ItemType Directory -Force -Path $path | Out-Null }
+    }
+    return (Use-Path $path 'dir')
+}
 
 function MetaPath([string]$csv) { return [System.IO.Path]::ChangeExtension($csv, $null).TrimEnd('.') + '.meta.txt' }
 function Write-Meta([string]$csv, $pairs, $map) {
@@ -184,8 +218,6 @@ function Park-Cursor {
     [JlSmooth.Ui]::Park($s[0] - 1, [int]($s[1] / 2))
 }
 
-function Edge-Profile { return (Join-Path $OutDir 'calib-edge-profile') }
-
 # Elevated, the probe starts only programs (and opens only pages) that
 # admins alone can change.
 function Assert-AdminOnly([string[]]$files) {
@@ -212,7 +244,7 @@ function App-Pids([string]$a) {
         'jerislink' { return @(Get-Process -Name Jerislink -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession } | ForEach-Object { $_.Id }) }
         'parsec' { return @(Get-Process -Name parsecd -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession } | ForEach-Object { $_.Id }) }
         'local' {
-            $prof = Edge-Profile
+            $prof = (Join-Path $OutDir 'calib-edge') + '\'
             return @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($prof) } | ForEach-Object { [int]$_.ProcessId })
         }
     }
@@ -247,13 +279,13 @@ function Save-Map([string]$a, $m) {
 
 function Current-App {
     if ($App) { return $App }
-    $kv = [JlSmooth.Csv]::ReadKv((Join-Path $OutDir 'current.txt'))
+    $kv = [JlSmooth.Csv]::ReadKv((Run-Path 'current.txt'))
     if (-not $kv.ContainsKey('app')) { throw 'no current.txt in the run folder: run -Mode find first (or give -App)' }
     return $kv['app']
 }
 
 function Load-Map([string]$a) {
-    $p = Join-Path $OutDir ('map-' + $a + '.txt')
+    $p = Run-Path ('map-' + $a + '.txt')
     if (-not (Test-Path -LiteralPath $p)) { throw ('no ' + $p + ': run -Mode find -App ' + $a + ' first') }
     return [JlSmooth.Map]::Load([JlSmooth.Csv]::ReadKv($p))
 }
@@ -304,7 +336,7 @@ function Run-Fps($p, [string]$a, [string]$set, [string]$content, [double]$secs) 
     $p.Busy.Clear()
     $recs = $p.CaptureFor($secs * 1000)
     Log $p.BusyText()
-    $csv = Join-Path $OutDir ($set + '-fps-' + $content + '.csv')
+    $csv = Run-Path ($set + '-fps-' + $content + '.csv')
     [JlSmooth.Probe]::WriteFrames($csv, $recs)
     Write-Meta $csv ([ordered]@{ app = $a; set = $set; content = $content; mode = $mode; qpc_freq = [JlSmooth.Probe]::Freq; seconds = $secs; dda = $p.D.W.ToString() + 'x' + $p.D.H + '@' + (Fmt $p.D.Hz 2) }) $p.M
     Log ('wrote ' + $csv + ' (' + $recs.Count + ' frames)')
@@ -316,7 +348,7 @@ function Run-Fps($p, [string]$a, [string]$set, [string]$content, [double]$secs) 
 function Run-Latency($p, [string]$a, [string]$set, [int]$n) {
     Set-PageMode $p 0
     [void]$p.CaptureFor(1000)
-    $csv = Join-Path $OutDir ($set + '-latency.csv')
+    $csv = Run-Path ($set + '-latency.csv')
     $w = New-Object System.IO.StreamWriter($csv, $false, $Utf8)
     $rnd = New-Object System.Random
     $valid = 0; $loops = New-Object System.Collections.Generic.List[double]
@@ -365,12 +397,11 @@ function Run-Quality($p, [string]$a, [string]$set, [string]$content, [int]$shots
     Set-PageMode $p $mode
     Log ('settling ' + $settleSec + ' s')
     [void]$p.CaptureFor($settleSec * 1000)
-    $pngDir = Join-Path $OutDir 'png'
-    New-Item -ItemType Directory -Force -Path $pngDir | Out-Null
+    [void](New-OutFolder (Join-Path $OutDir 'png'))
     $nicName = Pick-Nic
     Log ('NIC for the byte count: ' + $nicName)
-    $csv = Join-Path $OutDir ($set + '-quality-' + $content + '.csv')
-    $nicCsv = Join-Path $OutDir ($set + '-quality-' + $content + '-nic.csv')
+    $csv = Run-Path ($set + '-quality-' + $content + '.csv')
+    $nicCsv = Run-Path ($set + '-quality-' + $content + '-nic.csv')
     $rows = New-Object System.Text.StringBuilder
     [void]$rows.Append("shot,qpc,id16,mode,valid,png`n")
     $nicRows = New-Object System.Text.StringBuilder
@@ -388,7 +419,7 @@ function Run-Quality($p, [string]$a, [string]$set, [string]$content, [int]$shots
         $qpc = $p.D.Fi.LastPresentTime
         $fr = [JlSmooth.Locate]::Read($img, 0, 0, $p.M)
         $rel = 'png\' + $set + '-' + $content + '-' + $i.ToString('000') + '.png'
-        [JlSmooth.Png]::Save($img, (Join-Path $OutDir $rel))
+        [JlSmooth.Png]::Save($img, (Run-Path $rel))
         if ($fr.Valid) { $validShots++ } else { Log ('shot ' + $i + ': barcode not readable (' + $fr.Reason + ')') }
         [void]$rows.Append(('{0},{1},{2},{3},{4},{5}' -f $i, $qpc, $(if ($fr.Valid) { [int]$fr.Id16 } else { -1 }), $(if ($fr.Valid) { $fr.Mode } else { -1 }), $(if ($fr.Valid) { 1 } else { 0 }), $rel) + "`n")
         [void]$nicRows.Append($qpc.ToString() + ',' + (Nic-Rx $nicName).ToString('R', $Inv) + "`n")
@@ -423,7 +454,7 @@ function Mode-Selftest {
         if ($ExpectHz -gt 0 -and [math]::Abs($d.Hz - $ExpectHz) -gt 1) { Fail ('refresh ' + (Fmt $d.Hz 2) + ' Hz, expected ' + $ExpectHz) }
         if ($ExpectAdapter -and $d.Adapter -notlike ('*' + $ExpectAdapter + '*')) { Fail ('adapter [' + $d.Adapter + '], expected *' + $ExpectAdapter + '*') }
         $img = Grab-Full $d
-        $png = Join-Path $OutDir 'selftest-screen.png'
+        $png = Run-Path 'selftest-screen.png'
         [JlSmooth.Png]::Save($img, $png)
         Log ('saved ' + $png)
         $n = 0; $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -445,7 +476,12 @@ function Mode-Calib {
     $secs = $(if ($Seconds -gt 0) { $Seconds } else { 60 })
     $n = $(if ($Trials -gt 0) { $Trials } else { 100 })
     $url = ([Uri](Resolve-Path -LiteralPath $Page).Path).AbsoluteUri + '?mode=1'
-    $prof = Edge-Profile
+    # A new Edge profile for each calibration, in a folder made now (Edge
+    # writes there with the probe's token); an old profile is never reused.
+    $base = New-OutFolder (Join-Path $OutDir 'calib-edge')
+    $prof = Join-Path $base ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    New-Item -ItemType Directory -Path $prof | Out-Null
+    [void](Use-Path $prof 'dir')
     $edgeArgs = @('--user-data-dir="' + $prof + '"', '--no-first-run', '--no-default-browser-check', '--kiosk', $url, '--edge-kiosk-type=fullscreen')
     Log ('starting Edge kiosk: ' + $url)
     $proc = Start-Process -FilePath $Edge -ArgumentList $edgeArgs -PassThru
@@ -461,7 +497,7 @@ function Mode-Calib {
         $m = $found[0]
         Log ('map ' + $m.ToString())
         Save-Map 'local' $m
-        [JlSmooth.Png]::Save($found[1], (Join-Path $OutDir 'calib-find.png'))
+        [JlSmooth.Png]::Save($found[1], (Run-Path 'calib-find.png'))
         $p = Open-Probe 'local'
         try {
             $fr = Run-Fps $p 'local' 'calib' 'heavy' $secs
@@ -471,11 +507,11 @@ function Mode-Calib {
             # Local page: the picture is the page 1:1, so the capture and the
             # reference must match. The best shot checks the probe; a shot the
             # local browser painted badly (seen without a GPU) only warns.
-            $rows = [JlSmooth.Csv]::Read($csv)
+            $rows = [JlSmooth.Csv]::Read((Use-Path $csv))
             $good = 0; $scored = 0
             foreach ($r in $rows) {
                 if ($r['valid'] -ne '1') { continue }
-                $sc = [JlSmooth.Quality]::Compare([JlSmooth.Png]::Load((Join-Path $OutDir $r['png'])), $p.M, [int]$r['mode'], [uint32]$r['id16'])
+                $sc = [JlSmooth.Quality]::Compare([JlSmooth.Png]::Load((Run-Path $r['png'])), $p.M, [int]$r['mode'], [uint32]$r['id16'])
                 $scored++
                 if ($sc.SsimAll -ge $MinSsim) { $good++ }
                 Log ('calib shot ' + $r['shot'] + ': SSIM ' + (Fmt $sc.SsimAll 5) + ' PSNR ' + (Fmt $sc.PsnrAll 2) + ' dB ' + $sc.Note)
@@ -538,14 +574,14 @@ function Mode-Find {
     $d = Open-Dda
     try { $found = Find-Map $d 10 } finally { $d.Close() }
     if (-not $found) {
-        $png = Join-Path $OutDir ('find-' + $App + '-failed.png')
+        $png = Run-Path ('find-' + $App + '-failed.png')
         $d2 = Open-Dda; try { [JlSmooth.Png]::Save((Grab-Full $d2), $png) } finally { $d2.Close() }
         Fail ('page not found on the screen; picture in ' + $png)
         return
     }
     $m = $found[0]
     Save-Map $App $m
-    $png = Join-Path $OutDir ('find-' + $App + '.png')
+    $png = Run-Path ('find-' + $App + '.png')
     [JlSmooth.Png]::Save($found[1], $png)
     Log ('map ' + $m.ToString())
     Log ('shown at ' + (Fmt ($m.Sx * 100) 1) + '% of the page size; saved ' + $png)
@@ -560,7 +596,7 @@ function Mode-Find {
 function Mode-Shot {
     $d = Open-Dda
     try {
-        $png = Join-Path $OutDir ('shot-' + (Get-Date -Format 'HHmmss') + '.png')
+        $png = Run-Path ('shot-' + (Get-Date -Format 'HHmmss') + '.png')
         [JlSmooth.Png]::Save((Grab-Full $d), $png)
         Log ('saved ' + $png)
     }
@@ -600,7 +636,7 @@ function Mode-Quality {
 # The outage CSV as the runner last wrote it (read with sharing, so the
 # runner can replace it meanwhile); no rows while it is missing.
 function Read-OutageRows([string]$path) {
-    if (-not [System.IO.File]::Exists($path)) { return @() }
+    if (-not [System.IO.File]::Exists((Use-Path $path))) { return @() }
     $text = $null
     try {
         $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
@@ -623,8 +659,8 @@ function Watch-Outages($p, [string]$csv, $durs) {
     $checked = 0
     while ($true) {
         Start-Sleep -Milliseconds 250
-        $ended = [System.IO.File]::Exists($EndFile)
-        if ($ended -and -not $script:OutageEnd) { $script:OutageEnd = [JlSmooth.Csv]::ReadKv($EndFile) }
+        $ended = [System.IO.File]::Exists((Use-Path $EndFile))
+        if ($ended -and -not $script:OutageEnd) { $script:OutageEnd = [JlSmooth.Csv]::ReadKv((Use-Path $EndFile)) }
         $rows = @(Read-OutageRows $csv)
         $now = [System.Diagnostics.Stopwatch]::GetTimestamp()
         while ($checked -lt $rows.Count) {
@@ -666,8 +702,8 @@ function Mode-Outage {
     $durs = @($Durations.Split(',') | Where-Object { $_.Trim() } | ForEach-Object { [double]::Parse($_.Trim(), $Inv) })
     $p = Open-Probe $a
     $freq = [JlSmooth.Probe]::Freq
-    $csv = Join-Path $OutDir ($letter + '-outage.csv')
-    $framesCsv = Join-Path $OutDir ($letter + '-outage-frames.csv')
+    $csv = Run-Path ($letter + '-outage.csv')
+    $framesCsv = Run-Path ($letter + '-outage-frames.csv')
     $recs = $null
     $script:OutageEnd = $null
     try {
@@ -677,15 +713,15 @@ function Mode-Outage {
         Log ('frames before the first outage: ' + $p.BackgroundCount + '; jlsmooth-run.ps1 runs ' + $durs.Count + ' outages')
         $tmp = $ReadyFile + '.tmp'
         Write-Text $tmp (([ordered]@{ app = $a; session = (Get-Process -Id $PID).SessionId }) | ConvertTo-Json -Compress)
-        [System.IO.File]::Move($tmp, $ReadyFile)
+        [System.IO.File]::Move((Use-Path $tmp), (Use-Path $ReadyFile))
         Watch-Outages $p $OutageFile $durs
     }
     finally {
         try { if ($p.BackgroundRunning) { $recs = $p.StopBackground() } }
         catch { Log ('ERROR: ' + $_.Exception.Message); $script:ExitCode = 2 }
         $p.D.Close()
-        if ($recs) { [JlSmooth.Probe]::WriteFrames($framesCsv, $recs) }
-        if ([System.IO.File]::Exists($OutageFile)) { [System.IO.File]::Copy($OutageFile, $csv, $true) }
+        if ($recs) { [JlSmooth.Probe]::WriteFrames((Use-Path $framesCsv), $recs) }
+        if ([System.IO.File]::Exists((Use-Path $OutageFile))) { [System.IO.File]::Copy($OutageFile, (Use-Path $csv), $true) }
         $prog = $(if ($script:OutageEnd -and $script:OutageEnd.ContainsKey('program')) { $script:OutageEnd['program'] } else { '' })
         Write-Meta $csv ([ordered]@{ app = $a; qpc_freq = $freq; program = $prog; durations = $Durations; gap_seconds = $GapSeconds; mode = 1 }) $p.M
     }
@@ -716,16 +752,27 @@ function Mode-Close {
 
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 if (-not $Run) { $Run = 'run-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
+$script:Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# -Run names one plain folder right under -Root, not a runner folder.
+$nameBad = @(Get-JlsRunNameProblems -Root $Root -Run $Run)
+if ($nameBad.Count -gt 0) {
+    Write-Host ('refused: -Run must name one plain folder right under -Root that is not a runner folder: ' + ($nameBad -join '; '))
+    exit $(if ($script:Elevated) { 4 } else { 2 })
+}
 $OutDir = Join-Path $Root $Run
 # Output folders: the run folder and the folders of the files the runner
-# named. Elevated, only admin-only ones under an admin-only root.
+# named. Elevated, only admin-only ones under an admin-only root, and
+# nothing in an old run folder that others may change or swap.
 $outDirs = @($OutDir)
 foreach ($f in @($LogFile, $DoneFile, $ReadyFile)) { if ($f) { $outDirs += [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($f)) } }
 $outDirs = @($outDirs | Select-Object -Unique)
 if ($script:Elevated) {
-    $bad = @(Initialize-JlsAdminOutput -Root $Root -Dirs $outDirs)
+    $files = @($LogFile, $DoneFile, $ReadyFile, $(if ($ReadyFile) { $ReadyFile + '.tmp' } else { '' }), $EndFile, $OutageFile)
+    $bad = @()
+    try { $bad = @(Initialize-JlsAdminOutput -Root $Root -Dirs $outDirs -Files $files -RunDir $OutDir -Owner $script:Me) }
+    catch { $bad = @($_.Exception.Message) }
     if ($bad.Count -gt 0) {
-        Write-Host 'refused: this probe runs elevated, and others can change or swap where it would write; use a -Root only admins can change (README, Elevation):'
+        Write-Host 'refused: this probe runs elevated, and others can change or swap where it would write or what an old run left there; use a -Root only admins can change and a new -Run (README, Elevation):'
         foreach ($l in $bad) { Write-Host ('  ' + $l) }
         exit 4
     }

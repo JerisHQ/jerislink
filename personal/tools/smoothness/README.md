@@ -159,6 +159,13 @@ guesses which before it makes the run folders; a wrong guess fails closed:
 an elevated probe refuses a `<Run>` the user may modify (exit 4), and a
 probe with a filtered token cannot write to an admin-only `<Run>`.
 
+`-Run` must name one plain folder right under `-Root`: 1 to 64 letters,
+digits, dots, dashes and underscores, starting with a letter or digit, not
+ending in `-runner` (any case) or a dot, not a device name (`CON`, `NUL`,
+`COM1`, ... also with an extension). Both scripts refuse any other name
+before they make anything, so a run cannot leave `-Root` or land on the
+runner folder of another run.
+
 An elevated process must not read, run or write anything that others could
 change or swap. So, elevated:
 
@@ -170,13 +177,30 @@ change or swap. So, elevated:
   probe the user gets Modify on `<Run>` and read on `<Run>-runner`; with an
   elevated probe `<Run>` stays admin-only and the probe's files (and
   `-Viewer`, `-Page`, `-Edge` when given) must be admin-only too.
+  Before it makes a folder or changes a permission it checks what is there
+  already, and stops with nothing changed for a junction, link, file or
+  folder of another owner in place of a run folder, a `<Run>-runner` others
+  may change (or, with an elevated probe, a `<Run>` or `<Run>\task`), and
+  a junction or link inside a run folder whose permissions it would change
+  (new rules spread into what the folder holds).
 - `jlsmooth.ps1` checks its own files and the arguments file before it reads
-  the arguments, and every output folder (only under an admin-only `-Root`)
-  before it writes; it exits 4 otherwise, having written nothing. Then it
-  checks every program or page before it starts it (Edge, the page, the
-  viewer, parsecd); otherwise it stops with exit 2, and its log (in a folder
-  already checked) says `others can change what it would start`, names the
-  program or page and lists what others can change.
+  the arguments. Before it writes it checks every output folder (only under
+  an admin-only `-Root`), the files the runner named (log, done, ready, end
+  file, outage CSV) and each file and folder an old run left in `<Run>`:
+  none may be a junction or link, and none may be changeable by others; a
+  file or folder owned by the user (an elevated admin's new files may be)
+  passes only where an OWNER RIGHTS rule takes away the owner's right to
+  change its permissions, as in the folders the tools make. It exits 4
+  otherwise, having written nothing; use a new `-Run` then. Each file or
+  folder below `-Root` is checked again, with every folder on the way, just
+  before the probe reads, writes or makes it (`png\` and the PNGs in it,
+  the map and CSV files, the runner's end file and outage CSV); a problem
+  there stops it with exit 2. Each calibration starts Edge with a new
+  profile folder, `<Run>\calib-edge\<time>-<hex>`; an old profile is never
+  reused. Then it checks every program or page before it starts it (Edge,
+  the page, the viewer, parsecd); otherwise it stops with exit 2, and its
+  log (in a folder already checked) says `others can change what it would
+  start`, names the program or page and lists what others can change.
 
 A layout that passes (Administrators own it; Administrators and SYSTEM full
 control, Users read):
@@ -219,6 +243,7 @@ Output, in `<Root>\<Run>\` (Root defaults to the folder above the scripts;
 | `<set>-quality-<content>.csv`, `-nic.csv`, `png\` | shots with their frame id and PNG, NIC byte counters |
 | `*.meta.txt` | key=value context next to each CSV (app, QPC frequency, screen, page map) |
 | `map-<app>.txt`, `current.txt` | where the page sits in the screen for each app |
+| `calib-edge\<time>-<hex>\` | the Edge profile of one `calib` run (a new one each time) |
 | `task\<time>-<mode>.log`, `.done` (`outage`: also `.ready`) | log and exit code of each `jlsmooth-run.ps1` run (written by the probe) |
 | `<Run>-runner\<time>-<mode>.json` (`outage`: also `.end`, `<A\|B>-outage.csv`) | parameters, end of the outage set and the outage CSV (written by `jlsmooth-run.ps1`; the probe may only read them) |
 | `analysis\summary.md`, `summary.csv`, `quality-scores.csv` | analyzer output |
