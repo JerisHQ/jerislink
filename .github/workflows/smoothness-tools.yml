@@ -216,9 +216,18 @@ jobs:
             $text = $(if (Test-Path -LiteralPath $log) { [IO.File]::ReadAllText($log) } else { '' })
             Write-Host $text
             if (-not (Test-Path -LiteralPath $done)) { throw 'no done file within 180 s' }
-            Write-Host ('probe exit ' + [IO.File]::ReadAllText($done).Trim())
+            $code = [IO.File]::ReadAllText($done).Trim()
+            Write-Host ('probe exit ' + $code)
             foreach ($want in @('run=ci-filtered', ('user=' + $name + ' '), 'elevated=False', 'page frames match golden.json')) {
               if (-not $text.Contains($want)) { throw ('the probe log has no ' + $want) }
+            }
+            # A batch logon runs in session 0, which has no screen, so the
+            # capture part of the selftest stops with exit 2 there. The
+            # permission path (arguments read from the runner folder, page
+            # checked, own log written) has run by then. Any other exit fails.
+            if ($code -ne '0') {
+              if ($code -ne '2' -or -not $text.Contains('session=0 ') -or -not $text.Contains('no DXGI output')) { throw ('probe exit ' + $code + ', not the expected stop for a session without a screen') }
+              Write-Host 'probe exit 2 is the expected stop: session 0 has no screen to capture'
             }
             if ($text.Contains('CHECK FAILED')) { throw 'a check failed in the probe' }
             $owner = (Get-Acl -LiteralPath $log).GetOwner([Security.Principal.SecurityIdentifier]).Value
