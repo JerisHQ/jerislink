@@ -30,8 +30,10 @@
   Dot-source it (or load it with New-Module, as jlsmooth-run.ps1 does, so
   its parameters do not overwrite the caller's variables) to get
   New-JlsFirewallBackend, Invoke-JlsOutage, Invoke-JlsOutageSchedule,
-  Invoke-JlsCleanup and Get-JlsRunnerProblems. A backend is a hashtable of script blocks: AddRule,
-  RemoveRule, ListRules, DeadMan, UnregisterDeadMan (tests use a fake).
+  Invoke-JlsRunnerOutages, Invoke-JlsCleanup and the console and ready-file
+  checks; it dot-sources jlsmooth-guard.ps1 (who may change a path). A
+  backend is a hashtable of script blocks: AddRule, RemoveRule, ListRules,
+  DeadMan, UnregisterDeadMan (tests use a fake).
   Needs an elevated session (rules and the SYSTEM task).
 #>
 param(
@@ -46,69 +48,9 @@ $JlsOutageGroup = 'JLSMOOTH'
 $JlsCleanupTaskName = 'JLSmoothCleanup'
 $JlsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
-# SYSTEM, Administrators, TrustedInstaller: the only ones that may be able
-# to change what the cleanup task runs.
-$JlsTrustedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-
-# Whether one access rule lets someone outside $JlsTrustedSids change what
-# runs from a path. Kind: 'file' (the program), 'dir' (its folder: new
-# files there could be loaded), 'parent' (a folder further up: deleting or
-# renaming a child would swap the path), 'root' (the drive root, where
-# Windows lets users create folders; only deleting children counts).
-# Rights are FileSystemRights bits: 0x2 write / create files, 0x4 append /
-# create folders, 0x40 delete child, 0x10000 delete, 0x40000 change
-# permissions, 0x80000 take ownership, 0x10000000 generic all,
-# 0x40000000 generic write.
-function Test-JlsAce {
-    param([string]$Sid, [int]$Rights, [bool]$Allow, [bool]$InheritOnly,
-        [ValidateSet('file', 'dir', 'parent', 'root')][string]$Kind)
-    if (-not $Allow -or $InheritOnly) { return $false }
-    if ($JlsTrustedSids -contains $Sid) { return $false }
-    $mask = switch ($Kind) {
-        'file' { 0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000 }
-        'dir' { 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000 }
-        'parent' { 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 }
-        'root' { 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000 }
-    }
-    return (($Rights -band $mask) -ne 0)
-}
-
-# Owners and access rules on a file (or, with -Kind dir, a folder) and
-# every folder above it that let someone outside $JlsTrustedSids change it;
-# one line per problem.
-function Get-JlsWriteProblems {
-    param([Parameter(Mandatory = $true)][string]$Path, [ValidateSet('file', 'dir')][string]$Kind = 'file')
-    $sidType = [System.Security.Principal.SecurityIdentifier]
-    $p = [System.IO.Path]::GetFullPath($Path)
-    $level = $Kind
-    while ($p) {
-        $up = [System.IO.Path]::GetDirectoryName($p)
-        $k = $(if (-not $up) { 'root' } else { $level })
-        $acl = Get-Acl -LiteralPath $p
-        $owner = $acl.GetOwner($sidType).Value
-        if ($JlsTrustedSids -notcontains $owner) { $p + ': owner ' + $owner }
-        foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {
-            $io = (([int]$r.PropagationFlags -band 2) -ne 0)
-            if (Test-JlsAce -Sid $r.IdentityReference.Value -Rights ([int]$r.FileSystemRights) -Allow ($r.AccessControlType -eq 'Allow') -InheritOnly $io -Kind $k) {
-                $p + ': ' + $r.IdentityReference.Value + ' ' + $r.FileSystemRights
-            }
-        }
-        $level = $(if ($level -eq 'file') { 'dir' } else { 'parent' })
-        $p = $up
-    }
-}
-
-# What an elevated jlsmooth-run.ps1 -Mode outage relies on: the scripts it
-# runs and the root folder it writes the run into, with every folder above
-# them (one that others may delete or rename can be swapped). One line per
-# problem, no repeats.
-function Get-JlsRunnerProblems {
-    param([Parameter(Mandatory = $true)][string[]]$Scripts, [Parameter(Mandatory = $true)][string]$Root)
-    $all = New-Object System.Collections.Generic.List[string]
-    foreach ($s in $Scripts) { foreach ($l in @(Get-JlsWriteProblems -Path $s)) { if (-not $all.Contains($l)) { $all.Add($l) } } }
-    foreach ($l in @(Get-JlsWriteProblems -Path $Root -Kind dir)) { if (-not $all.Contains($l)) { $all.Add($l) } }
-    return $all.ToArray()
-}
+# Test-JlsAce, Get-JlsWriteProblems, Get-JlsRunnerProblems, Test-JlsElevated
+# and the run-folder helpers: who may change what runs or is written.
+. (Join-Path $PSScriptRoot 'jlsmooth-guard.ps1')
 
 # The cleanup task's arguments: a fixed inline command that removes every
 # rule of the group (up to 5 passes, as RemoveRule does).
@@ -298,10 +240,6 @@ function Invoke-JlsOutage {
 # a test checks they match).
 $JlsOutageHeader = 'n,seconds,t_block_qpc,t_unblock_qpc,rules_added,rules_left,note'
 
-function Test-JlsElevated {
-    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
 # The program path of the app's process in the given session (the path the
 # firewall rules block).
 function Get-JlsAppProgram {
@@ -375,6 +313,125 @@ function Invoke-JlsOutageSchedule {
         if ($stopped) { $res.Note = 'the probe stopped after outage ' + $i; break }
     }
     return $res
+}
+
+# The console session (the one at the screen): Id (-1 when there is none),
+# User, Domain and Active. The runner binds the outage set to this session;
+# the probe task must run there too.
+function Get-JlsConsoleSession {
+    if (-not ('JlsWts' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JlsWts
+{
+    [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr p);
+    // WTSUserName 5, WTSDomainName 7: strings; WTSConnectState 8: an int.
+    public static string Text(int session, int infoClass)
+    {
+        IntPtr buf; int n;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, session, infoClass, out buf, out n) || buf == IntPtr.Zero) return "";
+        try { return Marshal.PtrToStringUni(buf) ?? ""; } finally { WTSFreeMemory(buf); }
+    }
+    public static int State(int session)
+    {
+        IntPtr buf; int n;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 8, out buf, out n) || buf == IntPtr.Zero) return -1;
+        try { return Marshal.ReadInt32(buf); } finally { WTSFreeMemory(buf); }
+    }
+}
+'@
+    }
+    $raw = [JlsWts]::WTSGetActiveConsoleSessionId()
+    if ($raw -eq [uint32]::MaxValue) { return New-Object psobject -Property @{ Id = -1; User = ''; Domain = ''; Active = $false } }
+    $id = [int]$raw
+    return New-Object psobject -Property @{ Id = $id; User = [JlsWts]::Text($id, 5); Domain = [JlsWts]::Text($id, 7); Active = ([JlsWts]::State($id) -eq 0) }
+}
+
+# '' when the console session is an active session (not 0) of the given
+# user; otherwise why not.
+function Get-JlsConsoleProblem {
+    param([Parameter(Mandatory = $true)]$Session, [Parameter(Mandatory = $true)][string]$User, [string]$Domain = '')
+    $id = [int]$Session.Id
+    if ($id -lt 0) { return 'nobody is logged on at the screen' }
+    if ($id -eq 0) { return 'the console session is session 0 (no desktop)' }
+    $who = [string]$Session.Domain + '\' + [string]$Session.User
+    if (-not [string]::Equals([string]$Session.User, $User, [System.StringComparison]::OrdinalIgnoreCase) -or
+        ($Domain -and -not [string]::Equals([string]$Session.Domain, $Domain, [System.StringComparison]::OrdinalIgnoreCase))) {
+        return ('the console session ' + $id + ' belongs to ' + $who + ', not to ' + $Domain + '\' + $User)
+    }
+    if (-not $Session.Active) { return ('the console session ' + $id + ' (' + $who + ') is not active') }
+    return ''
+}
+
+# The probe's ready file only says that the probe is ready. '' when it
+# names exactly the app and session the runner bound itself; otherwise why
+# not (then the runner stops).
+function Test-JlsReady {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$App, [Parameter(Mandatory = $true)][int]$SessionId)
+    if (-not [System.IO.File]::Exists($Path)) { return 'no ready file' }
+    $j = $null
+    try { $j = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { return ('ready file unreadable: ' + $_.Exception.Message) }
+    if (-not $j) { return 'ready file empty' }
+    $a = [string]$j.app
+    if ($a -cne $App) { return ('ready file names app ' + $a + ', this runner was given ' + $App) }
+    $s = -1
+    if (-not [int]::TryParse([string]$j.session, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$s)) { return ('ready file session unreadable: ' + [string]$j.session) }
+    if ($s -ne $SessionId) { return ('ready file names session ' + $s + ', this runner checked console session ' + $SessionId) }
+    return ''
+}
+
+# The outage set as the elevated runner runs it, once the probe is ready:
+# the app comes from the runner's -App and the session from the console
+# session the runner checked itself; the ready file must agree with both,
+# else nothing is blocked. The program is that app's process in that
+# session. Always ends with the end file (code, program, note), which the
+# probe waits for. Returns Code, Done, Note and Program.
+function Invoke-JlsRunnerOutages {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Backend,
+        [Parameter(Mandatory = $true)][ValidateSet('jerislink', 'parsec')][string]$App,
+        [Parameter(Mandatory = $true)][int]$SessionId,
+        [Parameter(Mandatory = $true)][string]$ReadyPath,
+        [Parameter(Mandatory = $true)][string]$EndPath,
+        [Parameter(Mandatory = $true)][string]$CsvPath,
+        [Parameter(Mandatory = $true)][double[]]$Durations,
+        [double]$GapSeconds = 20,
+        [scriptblock]$GetProgram = { param($a, $s) Get-JlsAppProgram -App $a -SessionId $s },
+        [scriptblock]$Alive = { $true },
+        [scriptblock]$Log = { param($m) }
+    )
+    $res = New-Object psobject -Property @{ Code = 2; Done = 0; Note = ''; Program = '' }
+    try {
+        $why = Test-JlsReady -Path $ReadyPath -App $App -SessionId $SessionId
+        if ($why) { throw ('the probe is not where this runner expects it (ready file): ' + $why) }
+        $res.Program = [string](& $GetProgram $App $SessionId)
+        & $Log ($Durations.Count.ToString() + ' outages for ' + $res.Program + ' (' + $App + ', session ' + $SessionId + '), gap ' + $GapSeconds + ' s -> ' + $CsvPath)
+        $s = Invoke-JlsOutageSchedule -Backend $Backend -App $App -Program $res.Program -Durations $Durations -GapSeconds $GapSeconds -CsvPath $CsvPath -Alive $Alive -Log $Log
+        $res.Code = $s.Code; $res.Done = $s.Done; $res.Note = $s.Note
+    }
+    catch { $res.Code = 2; $res.Note = 'outage set failed: ' + $_.Exception.Message }
+    if ($res.Note) { & $Log $res.Note }
+    $text = 'code=' + $res.Code + "`nprogram=" + $res.Program + "`nnote=" + ([string]$res.Note).Replace("`r", ' ').Replace("`n", ' ') + "`n"
+    Write-JlsFile -Path $EndPath -Text $text
+    return $res
+}
+
+# The probe keeps a copy of the runner's outage CSV in the run folder (the
+# analyzer reads that one). '' when it has the same bytes as the runner's;
+# otherwise why not.
+function Test-JlsOutageCopy {
+    param([Parameter(Mandatory = $true)][string]$RunnerCsv, [Parameter(Mandatory = $true)][string]$ProbeCsv)
+    if (-not [System.IO.File]::Exists($RunnerCsv)) { return ('no outage CSV from the runner (' + $RunnerCsv + ')') }
+    if (-not [System.IO.File]::Exists($ProbeCsv)) { return ('no copy of the outage CSV in the run folder (' + $ProbeCsv + ')') }
+    $x = [System.IO.File]::ReadAllBytes($RunnerCsv)
+    $y = [System.IO.File]::ReadAllBytes($ProbeCsv)
+    if ($x.Length -ne $y.Length) { return ($ProbeCsv + ' differs from ' + $RunnerCsv) }
+    for ($i = 0; $i -lt $x.Length; $i++) { if ($x[$i] -ne $y[$i]) { return ($ProbeCsv + ' differs from ' + $RunnerCsv) } }
+    return ''
 }
 
 # Run as a script (not dot-sourced).

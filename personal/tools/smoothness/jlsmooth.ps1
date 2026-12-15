@@ -28,9 +28,10 @@
     outage    [-Durations 1,1,1,1,1,3,3,3,3,3] [-GapSeconds 20]
                                                  -> <A|B>-outage.csv, -outage-frames.csv
               only through jlsmooth-run.ps1 -Mode outage, elevated: the
-              runner adds and removes the firewall rules, the probe (not
-              elevated) watches the picture and stops the set when an
-              outage does not freeze it
+              runner adds and removes the firewall rules, the probe watches
+              the picture and stops the set when an outage does not freeze
+              it; it reads the runner's outage CSV (-OutageFile) and keeps a
+              copy in the run folder
     quality   -Set <name> -Content still|motion [-Frames 30|60]
                                                  -> <set>-quality-<content>.csv, png\
     close     closes the viewer (Parsec: its disconnect hotkey; parsecd is
@@ -38,7 +39,21 @@
 
   Output goes to <Root>\<Run>\ (Root defaults to the folder above this
   script). Every CSV has a .meta.txt next to it. Exit code: 0 ok, 1 a check
-  failed (the set is not valid, see the log), 2 error.
+  failed (the set is not valid, see the log), 2 error, 4 refused to run
+  elevated (below).
+
+  Elevated: the probe task has run level Limited, but Windows still gives
+  some accounts their full token (UAC off, or the built-in Administrator
+  without FilterAdministratorToken; see the README). Then, before it reads
+  its parameters, the probe checks that only SYSTEM, Administrators and
+  TrustedInstaller can change or swap its own files and the arguments file;
+  before it writes, that <Root> and every output folder are admin-only; and
+  before it starts a program (Edge, the page, the viewer, parsecd), that the
+  program is too. It exits 4 otherwise, having written nothing.
+
+  Keys: before it sends any key to the app window, the probe logs its own
+  integrity level and the window's, and stops when the window's is higher
+  (Windows would drop the keys).
 #>
 param(
     [ValidateSet('selftest', 'calib', 'launch', 'find', 'shot', 'click', 'latency', 'fps', 'outage', 'quality', 'close')]
@@ -77,8 +92,30 @@ param(
     [string]$LogFile = '',
     [string]$DoneFile = '',
     [string]$ReadyFile = '',
-    [string]$EndFile = ''
+    [string]$EndFile = '',
+    [string]$OutageFile = ''
 )
+
+# An elevated probe reads nothing that others could change: its own files
+# and the arguments file, checked before the arguments are read. (This
+# catches a wrong layout; code someone else already changed has run by now,
+# so the layout itself is what keeps the scripts safe.)
+. (Join-Path $PSScriptRoot 'jlsmooth-guard.ps1')
+$script:Elevated = Test-JlsElevated
+if ($script:Elevated) {
+    $files = @($JlsProbeFiles | ForEach-Object { Join-Path $PSScriptRoot $_ })
+    if ($ArgsFile) { $files += $ArgsFile }
+    $refused = $false
+    foreach ($f in $files) {
+        $bad = @(Get-JlsPathProblems -Files @($f))
+        if ($bad.Count -eq 0) { continue }
+        if (-not $refused) { Write-Host 'refused: this probe runs elevated, and others can change or swap what it reads; keep the tools and the arguments where only admins can change them (README, Elevation):' }
+        $refused = $true
+        Write-Host ('  ' + $f)
+        foreach ($l in $bad) { Write-Host ('    ' + $l) }
+    }
+    if ($refused) { exit 4 }
+}
 
 # jlsmooth-run.ps1 passes the parameters as a JSON file.
 if ($ArgsFile) {
@@ -147,6 +184,26 @@ function Park-Cursor {
 
 function Edge-Profile { return (Join-Path $OutDir 'calib-edge-profile') }
 
+# Elevated, the probe starts only programs (and opens only pages) that
+# admins alone can change.
+function Assert-AdminOnly([string[]]$files) {
+    if (-not $script:Elevated) { return }
+    $bad = @(Get-JlsPathProblems -Files $files)
+    if ($bad.Count -gt 0) { throw ('this probe runs elevated and others can change what it would start: ' + ($bad -join '; ')) }
+}
+
+# Windows drops keys a process sends to a window at a higher integrity level
+# (UIPI). Logs both levels; stops when the window's is higher.
+function Check-Integrity([IntPtr]$win, [string]$what) {
+    $wp = [JlSmooth.Ui]::WindowPid($win)
+    $mine = [JlSmooth.Ui]::IntegrityLevel($PID)
+    $theirs = [JlSmooth.Ui]::IntegrityLevel($wp)
+    Log ('integrity: probe ' + [JlSmooth.Ui]::LevelName($mine) + ', ' + $what + ' window pid ' + $wp + ' ' + [JlSmooth.Ui]::LevelName($theirs))
+    if ([JlSmooth.Ui]::KeysBlocked($mine, $theirs)) {
+        throw ('the ' + $what + ' window runs at a higher integrity level (' + [JlSmooth.Ui]::LevelName($theirs) + ') than the probe (' + [JlSmooth.Ui]::LevelName($mine) + '): Windows drops the keys. Start it at the probe''s level or lower')
+    }
+}
+
 function App-Pids([string]$a) {
     $mySession = (Get-Process -Id $PID).SessionId
     switch ($a) {
@@ -212,6 +269,7 @@ function Open-Probe([string]$a) {
         $d.Close()
         throw ('no window found for ' + $a + '; keys are only sent to the app window')
     }
+    try { Check-Integrity $p.Target $a } catch { $d.Close(); throw }
     Park-Cursor
     [void][JlSmooth.Ui]::Focus($p.Target)
     $rows = $p.CaptureFor(2000)
@@ -381,6 +439,7 @@ function Mode-Calib {
         }
     }
     if (-not $Edge) { throw 'Edge not found; give -Edge <msedge.exe>' }
+    Assert-AdminOnly @($Edge, $Page)
     $secs = $(if ($Seconds -gt 0) { $Seconds } else { 60 })
     $n = $(if ($Trials -gt 0) { $Trials } else { 100 })
     $url = ([Uri](Resolve-Path -LiteralPath $Page).Path).AbsoluteUri + '?mode=1'
@@ -443,6 +502,7 @@ function Mode-Launch {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     if ($App -eq 'jerislink') {
         if (-not $Viewer -or -not $HostIp) { throw 'launch jerislink needs -Viewer <path of Jerislink.exe> and -HostIp <host address>' }
+        Assert-AdminOnly @($Viewer)
         $va = @('--source-ip', $HostIp, '--codec', 'h264', '--bitrate-mbps', $Bitrate, '--fps', '60', '--start-maximized')
         Log ('starting ' + $Viewer + ' ' + ($va -join ' '))
         $proc = Start-Process -FilePath $Viewer -ArgumentList $va -WorkingDirectory (Split-Path -Parent $Viewer) -PassThru
@@ -454,6 +514,7 @@ function Mode-Launch {
         $pp = @(Get-Process -Name parsecd -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession -and $_.Path })
         $exe = $(if ($pp.Count -gt 0) { $pp[0].Path } else { Join-Path $env:ProgramFiles 'Parsec\parsecd.exe' })
         if (-not (Test-Path -LiteralPath $exe)) { throw ('parsecd.exe not found (' + $exe + ')') }
+        Assert-AdminOnly @($exe)
         Log ('starting ' + $exe + ' peer_id=<given>')
         Start-Process -FilePath $exe -ArgumentList @('peer_id=' + $PeerId) | Out-Null
     }
@@ -589,12 +650,14 @@ function Watch-Outages($p, [string]$csv, $durs) {
 }
 
 # The firewall work is done by jlsmooth-run.ps1 (elevated, over ssh); this
-# probe runs with the user's normal rights and only watches the screen.
-# It writes ReadyFile (the app and this session) once its capture runs,
-# then follows the outages (Watch-Outages). The runner writes the outage
-# CSV; the probe writes the frames CSV and the meta file.
+# probe only watches the screen. It writes ReadyFile (the app and this
+# session; the runner only checks them against its own) once its capture
+# runs, then follows the outages (Watch-Outages) in the runner's outage CSV
+# (OutageFile, in the runner's folder). The probe writes the frames CSV,
+# the meta file and a copy of the outage CSV, which the runner compares
+# with its own.
 function Mode-Outage {
-    if (-not $ReadyFile -or -not $EndFile) { throw 'outage runs through jlsmooth-run.ps1 -Mode outage (elevated), which adds the firewall rules; the probe only watches the screen' }
+    if (-not $ReadyFile -or -not $EndFile -or -not $OutageFile) { throw 'outage runs through jlsmooth-run.ps1 -Mode outage (elevated), which adds the firewall rules; the probe only watches the screen' }
     $a = Current-App
     if ($a -ne 'jerislink' -and $a -ne 'parsec') { throw 'outage needs app jerislink or parsec' }
     $letter = $(if ($a -eq 'jerislink') { 'A' } else { 'B' })
@@ -613,17 +676,18 @@ function Mode-Outage {
         $tmp = $ReadyFile + '.tmp'
         Write-Text $tmp (([ordered]@{ app = $a; session = (Get-Process -Id $PID).SessionId }) | ConvertTo-Json -Compress)
         [System.IO.File]::Move($tmp, $ReadyFile)
-        Watch-Outages $p $csv $durs
+        Watch-Outages $p $OutageFile $durs
     }
     finally {
         try { if ($p.BackgroundRunning) { $recs = $p.StopBackground() } }
         catch { Log ('ERROR: ' + $_.Exception.Message); $script:ExitCode = 2 }
         $p.D.Close()
         if ($recs) { [JlSmooth.Probe]::WriteFrames($framesCsv, $recs) }
+        if ([System.IO.File]::Exists($OutageFile)) { [System.IO.File]::Copy($OutageFile, $csv, $true) }
         $prog = $(if ($script:OutageEnd -and $script:OutageEnd.ContainsKey('program')) { $script:OutageEnd['program'] } else { '' })
         Write-Meta $csv ([ordered]@{ app = $a; qpc_freq = $freq; program = $prog; durations = $Durations; gap_seconds = $GapSeconds; mode = 1 }) $p.M
     }
-    Log ('wrote ' + $framesCsv + ' (' + $csv + ' is written by jlsmooth-run.ps1)')
+    Log ('wrote ' + $framesCsv + ' and ' + $csv + ' (a copy of the outage CSV of jlsmooth-run.ps1)')
 }
 
 function Mode-Close {
@@ -638,6 +702,7 @@ function Mode-Close {
     elseif ($a -eq 'parsec') {
         $win = App-Window 'parsec'
         if ($win -eq [IntPtr]::Zero) { Fail 'no Parsec window in this session'; return }
+        Check-Integrity $win 'parsec'
         if (-not [JlSmooth.Ui]::Focus($win)) { Log 'warning: could not bring the Parsec window to the front' }
         [JlSmooth.Ui]::Chord([uint16[]]@([JlSmooth.Ui]::ScanCtrl, [JlSmooth.Ui]::ScanAlt, [JlSmooth.Ui]::ScanBacktick), 80)
         Log 'sent the Parsec disconnect hotkey (Ctrl+Alt+`); parsecd keeps running'
@@ -650,10 +715,23 @@ function Mode-Close {
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 if (-not $Run) { $Run = 'run-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
 $OutDir = Join-Path $Root $Run
+# Output folders: the run folder and the folders of the files the runner
+# named. Elevated, only admin-only ones under an admin-only root.
+$outDirs = @($OutDir)
+foreach ($f in @($LogFile, $DoneFile, $ReadyFile)) { if ($f) { $outDirs += [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($f)) } }
+$outDirs = @($outDirs | Select-Object -Unique)
+if ($script:Elevated) {
+    $bad = @(Initialize-JlsAdminOutput -Root $Root -Dirs $outDirs)
+    if ($bad.Count -gt 0) {
+        Write-Host 'refused: this probe runs elevated, and others can change or swap where it would write; use a -Root only admins can change (README, Elevation):'
+        foreach ($l in $bad) { Write-Host ('  ' + $l) }
+        exit 4
+    }
+}
+else { foreach ($d in $outDirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null } }
 try {
-    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     Log ('jlsmooth ' + $Mode + ' run=' + $Run + ' app=' + $App + ' set=' + $Set + ' content=' + $Content + ' user=' + [Environment]::UserName + ' session=' + (Get-Process -Id $PID).SessionId +
-        ' elevated=' + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
+        ' elevated=' + $script:Elevated)
     Load-Core
     switch ($Mode) {
         'selftest' { Mode-Selftest }

@@ -876,6 +876,13 @@ namespace JlSmooth
         [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT p, uint flags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+        [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int len, out int needed);
+        [DllImport("advapi32.dll")] public static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+        [DllImport("advapi32.dll")] public static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
     }
 
     public static class Ui
@@ -967,6 +974,59 @@ namespace JlSmooth
             }
             return IsForeground(h);
         }
+
+        public static int WindowPid(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return 0;
+            uint pid; Native.GetWindowThreadProcessId(h, out pid);
+            return (int)pid;
+        }
+
+        // Mandatory integrity level of a process: the last RID of its
+        // integrity SID (0x1000 low, 0x2000 medium, 0x2100 medium plus,
+        // 0x3000 high, 0x4000 system), or -1 when it cannot be read.
+        public static int IntegrityLevel(int pid)
+        {
+            if (pid <= 0) return -1;
+            IntPtr proc = Native.OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (proc == IntPtr.Zero) return -1;
+            IntPtr tok = IntPtr.Zero, buf = IntPtr.Zero;
+            try
+            {
+                if (!Native.OpenProcessToken(proc, 0x8, out tok)) return -1; // TOKEN_QUERY
+                int need;
+                Native.GetTokenInformation(tok, 25, IntPtr.Zero, 0, out need); // TokenIntegrityLevel
+                if (need <= 0) return -1;
+                buf = Marshal.AllocHGlobal(need);
+                if (!Native.GetTokenInformation(tok, 25, buf, need, out need)) return -1;
+                IntPtr sid = Marshal.ReadIntPtr(buf); // TOKEN_MANDATORY_LABEL.Label.Sid
+                int n = Marshal.ReadByte(Native.GetSidSubAuthorityCount(sid));
+                if (n < 1) return -1;
+                return Marshal.ReadInt32(Native.GetSidSubAuthority(sid, (uint)(n - 1)));
+            }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                if (tok != IntPtr.Zero) Native.CloseHandle(tok);
+                Native.CloseHandle(proc);
+            }
+        }
+
+        public static string LevelName(int level)
+        {
+            if (level < 0) return "unknown";
+            if (level >= 0x4000) return "system";
+            if (level >= 0x3000) return "high";
+            if (level >= 0x2100) return "medium+";
+            if (level >= 0x2000) return "medium";
+            if (level >= 0x1000) return "low";
+            return "untrusted";
+        }
+
+        // Windows drops input a process sends to a window of a process at a
+        // higher integrity level (UIPI). Unknown levels are not counted here;
+        // the page mode switch still checks that keys arrive.
+        public static bool KeysBlocked(int probe, int app) { return probe >= 0 && app >= 0 && app > probe; }
     }
 
     public class Dda : IDisposable

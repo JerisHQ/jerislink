@@ -5,38 +5,58 @@
 .DESCRIPTION
   Over ssh a command runs in a session that has no screen, so Desktop
   Duplication and SendInput do not work there. This script writes the
-  parameters to <Root>\<Run>\task\<stamp>.json, registers the scheduled task
-  JLSmoothProbe for the current user (interactive logon, run level Limited:
-  the task never asks for elevation; see the README for the accounts that
-  Windows still runs elevated) that runs
+  parameters to <Root>\<Run>-runner\<stamp>.json, registers the scheduled
+  task JLSmoothProbe for the current user (interactive logon, run level
+  Limited: the task never asks for elevation; see the README for the
+  accounts that Windows still runs elevated) that runs
   jlsmooth.ps1 -ArgsFile <that file>, starts it, prints the probe's log as it
   grows and exits with the probe's exit code.
 
-  So that the probe can write its results without elevation, this script
-  gives the current user Modify on <Root>\<Run> (inherited by what is
-  created in it). It stops if <Root>\<Run> or its task folder is a junction
-  or link.
+  Folders of a run:
+    <Root>\<Run>-runner  this script's own files: the arguments file, the
+                         end file and the outage CSV. The probe may only
+                         read them.
+    <Root>\<Run>         the probe's results; <Run>\task has its log, done
+                         file and ready file. This script only reads them, as
+                         data (the exit code, the app and session the probe
+                         reports, the copy of the outage CSV).
 
-  -Mode outage needs this script elevated, because the firewall work stays
-  here and in the SYSTEM cleanup task (jlsmooth-outage.ps1); the probe only
-  watches the picture. Before anything else it checks that only SYSTEM,
-  Administrators and TrustedInstaller can change or swap this script,
-  jlsmooth-outage.ps1 and -Root (and every folder above them), and stops
-  otherwise; -Root must exist. Once the probe writes <stamp>.ready (its app and
-  session), this script runs the outages for that app's program in that
-  session, rewrites <A|B>-outage.csv after each one and writes <stamp>.end
-  (code, program, note) when done. It runs no further outage once the probe
-  has ended (the probe stops at the first outage that did not freeze the
-  picture), after a block that did not happen, or after a rule was left.
+  Elevated (needed for -Mode outage, which adds firewall rules), this script
+  writes only where admins alone can write. Before it makes anything it
+  checks that only SYSTEM, Administrators and TrustedInstaller can change or
+  swap this script, jlsmooth-guard.ps1, jlsmooth-outage.ps1 (outage) and
+  -Root, with every folder above them, and stops otherwise; -Root must
+  exist. It makes both folders with owner Administrators. Where Windows runs
+  the probe with a filtered token (UAC on; for the built-in Administrator,
+  RID 500, only with FilterAdministratorToken 1) the user gets Modify on
+  <Run> and read on <Run>-runner. Where it runs the probe elevated even at
+  run level Limited, <Run> stays admin-only too, the probe's own files must
+  be admin-only (checked here and again by the probe, which exits 4
+  otherwise) and so must -Viewer, -Page and -Edge when given.
+
+  -Mode outage needs -App jerislink or parsec: this script binds the outage
+  set to that app and to the console session, which it checks itself (an
+  active session of the current user at the screen). The probe's
+  <stamp>.ready file only says that the probe is ready; if the app or the
+  session in it differs, no rule is added. The program is that app's
+  running process in that session. This script rewrites <A|B>-outage.csv in
+  <Run>-runner after each outage and writes <stamp>.end (code, program,
+  note) when done; the probe keeps a copy of the CSV in <Run>, and this
+  script checks that the copy has the same bytes. It runs no further outage
+  once the probe has ended (the probe stops at the first outage that did
+  not freeze the picture), after a block that did not happen, or after a
+  rule was left.
 
   The user must be logged on at the screen (console or a session attached to
   the console). The task stays registered after the run (it is re-registered
   with -Force each time); it never starts on its own.
 
   Takes the same parameters as jlsmooth.ps1, plus -TaskTimeoutMin.
-  Exit code: the probe's (0 ok, 1 check failed, 2 error); 3 the task did not
-  start or did not finish in time. For outage at least 1 when a block did
-  not happen and 2 when a rule was left or the outage set failed.
+  Exit code: the probe's (0 ok, 1 check failed, 2 error); 2 also when this
+  script stops before the run; 3 the task did not start or did not finish in
+  time; 4 the probe refused to run elevated. For outage at least 1 when a
+  block did not happen or the probe's copy of the outage CSV differs, and 2
+  when a rule was left or the outage set failed.
 #>
 param(
     [ValidateSet('selftest', 'calib', 'launch', 'find', 'shot', 'click', 'latency', 'fps', 'outage', 'quality', 'close')]
@@ -77,62 +97,110 @@ param(
 $ErrorActionPreference = 'Stop'
 $TaskName = 'JLSmoothProbe'
 $probe = Join-Path $PSScriptRoot 'jlsmooth.ps1'
+$guardScript = Join-Path $PSScriptRoot 'jlsmooth-guard.ps1'
+$outageScript = Join-Path $PSScriptRoot 'jlsmooth-outage.ps1'
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 if (-not $Run) { $Run = 'run-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
 $runDir = Join-Path $Root $Run
+$runnerDir = Join-Path $Root ($Run + '-runner')
 $taskDir = Join-Path $runDir 'task'
 
-# Outage: the firewall work is done here, so this script must be elevated.
-$outage = $null
-if ($Mode -eq 'outage') {
-    $outage = New-Module -Name jlsmooth-outage -ScriptBlock { param($path) . $path } -ArgumentList (Join-Path $PSScriptRoot 'jlsmooth-outage.ps1')
-    if (-not (& $outage { Test-JlsElevated })) { Write-Host 'outage needs this script elevated (it adds the firewall rules; the probe task has run level Limited)'; exit 2 }
+# Who may change a path, and the run folders.
+. $guardScript
+
+$outage = ($Mode -eq 'outage')
+$letter = ''
+if ($outage) {
+    # The app is bound here, from -App; the probe cannot change it.
+    if (@('jerislink', 'parsec') -cnotcontains $App) { Write-Host 'outage needs -App jerislink or parsec (this script binds the outage set to that app)'; exit 2 }
+    $letter = $(if ($App -eq 'jerislink') { 'A' } else { 'B' })
+    if (-not (Test-JlsElevated)) { Write-Host 'outage needs this script elevated (it adds the firewall rules; the probe task has run level Limited)'; exit 2 }
     $durs = @($Durations.Split(',') | Where-Object { $_.Trim() } | ForEach-Object { [double]::Parse($_.Trim(), $Inv) })
     if ($durs.Count -eq 0) { Write-Host 'outage needs -Durations'; exit 2 }
     if ($GapSeconds -lt 3) { Write-Host '-GapSeconds must be at least 3 (the probe checks each outage 1 s after it ends)'; exit 2 }
-    # Elevated, this script must not run or write anything others could
-    # change or swap: its scripts and the run root, and every folder above.
-    # This catches a wrong layout before the run starts; it cannot undo a
-    # script someone else already changed (that code has run by now), so the
-    # layout itself is what keeps the scripts safe.
-    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { Write-Host ('-Root ' + $Root + ' does not exist'); exit 2 }
-    $bad = @(& $outage { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($PSCommandPath, (Join-Path $PSScriptRoot 'jlsmooth-outage.ps1')) $Root)
+}
+
+# Elevated, every mode: this script must not run, read or write anything
+# others could change or swap. This catches a wrong layout before anything
+# is made; it cannot undo a script someone else already changed (that code
+# has run by now), so the layout itself is what keeps the scripts safe.
+$elev = Test-JlsElevated
+$probeElevated = $false
+if ($elev) {
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { Write-Host ('-Root ' + $Root + ' does not exist; elevated, this script makes no folder above the run (README, Elevation)'); exit 2 }
+    # Whether Windows runs the probe elevated even at run level Limited.
+    $probeElevated = Test-JlsFullTokenAccount
+    $files = @($PSCommandPath, $guardScript)
+    if ($outage) { $files += $outageScript }
+    if ($probeElevated) {
+        $files += @($JlsProbeFiles | ForEach-Object { Join-Path $PSScriptRoot $_ })
+        foreach ($f in @($Viewer, $Page, $Edge)) { if ($f) { $files += $f } }
+    }
+    $report = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($files | Select-Object -Unique)) {
+        $bad = @(Get-JlsPathProblems -Files @($p))
+        if ($bad.Count -eq 0) { continue }
+        $report.Add('  ' + $p + ':')
+        foreach ($l in $bad) { $report.Add('    ' + $l) }
+    }
+    $bad = @(Get-JlsPathProblems -Dirs @($Root))
     if ($bad.Count -gt 0) {
-        Write-Host ('outage: others can change or swap what this elevated script runs or writes to; put the tools and -Root in folders only admins can change (and no folder above them that others may delete or rename):')
-        foreach ($l in $bad) { Write-Host ('  ' + $l) }
+        $report.Add('  ' + $Root + ':')
+        foreach ($l in $bad) { $report.Add('    ' + $l) }
+    }
+    if ($report.Count -gt 0) {
+        Write-Host 'refused: this script runs elevated, and others can change or swap what it runs, reads or writes; put the tools and -Root where only admins can change them, with no folder above them that others may delete or rename (README, Elevation):'
+        foreach ($l in $report) { Write-Host $l }
         exit 2
     }
 }
 
-function Test-Reparse([string]$p) { return (([int](Get-Item -LiteralPath $p -Force).Attributes -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) }
-New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-if (Test-Reparse $runDir) { Write-Host ($runDir + ' is a junction or link; use a plain folder'); exit 2 }
-# The probe runs with the user's normal rights: let it write in the run
-# folder.
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
-try {
-    $dir = Get-Item -LiteralPath $runDir
-    $acl = $dir.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-    $dir.SetAccessControl($acl)
+# Outage: the session is bound here too, the console session of this user.
+$om = $null
+$consoleId = -1
+if ($outage) {
+    $om = New-Module -Name jlsmooth-outage -ScriptBlock { param($path) . $path } -ArgumentList $outageScript
+    $c = & $om { Get-JlsConsoleSession }
+    $why = [string](& $om { param($s, $u, $d) Get-JlsConsoleProblem -Session $s -User $u -Domain $d } $c $env:USERNAME $env:USERDOMAIN)
+    if ($why) { Write-Host ('outage: ' + $why + '. The probe must run at the screen as ' + $env:USERDOMAIN + '\' + $env:USERNAME + ': log on at the console, or attach this session to the console (README, Use), then run again'); exit 2 }
+    $consoleId = [int]$c.Id
+    Write-Host ('console session ' + $consoleId + ' (' + $c.Domain + '\' + $c.User + '), app ' + $App)
 }
-catch { Write-Host ('could not give ' + $env:USERNAME + ' Modify on ' + $runDir + ' (' + $_.Exception.Message + '); the probe may not be able to write there') }
-New-Item -ItemType Directory -Force -Path $taskDir | Out-Null
-if (Test-Reparse $taskDir) { Write-Host ($taskDir + ' is a junction or link; use a plain folder'); exit 2 }
+
+# The run folders. Elevated, both admin-only (owner Administrators); the
+# probe may read <Run>-runner and, with a filtered token, modify <Run>.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($elev) {
+    $folders = $null
+    try { $folders = New-JlsRunFolders -Root $Root -Run $Run -ProbeSid $me -ProbeElevated $probeElevated }
+    catch { Write-Host ('refused: ' + $_.Exception.Message); exit 2 }
+    if (@($folders.Problems).Count -gt 0) {
+        Write-Host 'refused: others can change or swap the run folders (README, Elevation):'
+        foreach ($l in $folders.Problems) { Write-Host ('  ' + $l) }
+        exit 2
+    }
+    Write-Host ('run folders ' + $runDir + ' and ' + $runnerDir + '; the probe runs ' + $(if ($probeElevated) { 'elevated (this account gets its full token at run level Limited): both admin-only' } else { 'with a filtered token: it may modify ' + $runDir }))
+}
+else {
+    foreach ($d in @($runDir, $runnerDir)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+}
 
 $stamp = (Get-Date -Format 'HHmmss-fff') + '-' + $Mode
-$argsPath = Join-Path $taskDir ($stamp + '.json')
+# This script's files: only in <Run>-runner.
+$argsPath = Join-Path $runnerDir ($stamp + '.json')
+$endPath = Join-Path $runnerDir ($stamp + '.end')
+$outageCsv = $(if ($outage) { Join-Path $runnerDir ($letter + '-outage.csv') } else { '' })
+# The probe's files: in <Run>\task (the probe makes the folder).
 $logPath = Join-Path $taskDir ($stamp + '.log')
 $donePath = Join-Path $taskDir ($stamp + '.done')
 $readyPath = Join-Path $taskDir ($stamp + '.ready')
-$endPath = Join-Path $taskDir ($stamp + '.end')
 
 # Every parameter of this script that jlsmooth.ps1 also has, with its value
 # (given or default), plus the fixed Run and Root.
 $h = [ordered]@{}
 foreach ($name in (Get-Command $probe).Parameters.Keys) {
-    if (@('ArgsFile', 'LogFile', 'DoneFile', 'ReadyFile', 'EndFile') -contains $name) { continue }
+    if (@('ArgsFile', 'LogFile', 'DoneFile', 'ReadyFile', 'EndFile', 'OutageFile') -contains $name) { continue }
     $v = Get-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
     if ($v) { $h[$name] = $v.Value }
 }
@@ -140,8 +208,9 @@ $h['Run'] = $Run
 $h['Root'] = $Root
 $h['LogFile'] = $logPath
 $h['DoneFile'] = $donePath
-if ($outage) { $h['ReadyFile'] = $readyPath; $h['EndFile'] = $endPath }
+if ($outage) { $h['ReadyFile'] = $readyPath; $h['EndFile'] = $endPath; $h['OutageFile'] = $outageCsv }
 [System.IO.File]::WriteAllText($argsPath, ($h | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+if ($elev) { Set-JlsAdminOwner -Path $argsPath }
 
 $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $probe + '" -ArgsFile "' + $argsPath + '"'
@@ -152,6 +221,7 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
     -ExecutionTimeLimit (New-TimeSpan -Minutes ([math]::Ceiling($TaskTimeoutMin)))
 Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
 Write-Host ('task ' + $TaskName + ' as ' + $user + ' (run level Limited): ' + $Mode + ', log ' + $logPath)
+$started = Get-Date
 Start-ScheduledTask -TaskName $TaskName
 
 $shown = 0
@@ -162,32 +232,22 @@ function Show-NewLog {
     $script:shown = $lines.Count
 }
 
-# The outage set, once the probe is ready: app and session from the ready
-# file (the app must be jerislink or parsec; the program is that app's
-# running process in that session), the CSV path fixed here. Always ends
-# with the end file, which the probe waits for.
+# The outage set, once the probe says it is ready: for the app and console
+# session bound above (jlsmooth-outage.ps1 Invoke-JlsRunnerOutages; it stops
+# when the ready file names anything else). Always ends with the end file,
+# which the probe waits for.
 function Invoke-Outages {
-    $res = New-Object psobject -Property @{ Code = 2; Done = 0; Note = '' }
-    $program = ''
-    try {
-        $j = [System.IO.File]::ReadAllText($readyPath) | ConvertFrom-Json
-        $a = [string]$j.app
-        $sid = [int]$j.session
-        if (@('jerislink', 'parsec') -cnotcontains $a) { throw ('outage needs app jerislink or parsec, not ' + $a) }
-        if ($sid -lt 1) { throw ('no interactive session (' + $sid + ')') }
-        $program = & $outage { param($a, $s) Get-JlsAppProgram -App $a -SessionId $s } $a $sid
-        $csv = Join-Path $runDir ($(if ($a -eq 'jerislink') { 'A' } else { 'B' }) + '-outage.csv')
-        Write-Host ('runner: ' + $durs.Count + ' outages for ' + $program + ' (session ' + $sid + '), gap ' + $GapSeconds + ' s -> ' + $csv)
-        $backend = & $outage { New-JlsFirewallBackend }
-        $alive = { Show-NewLog; (-not (Test-Path -LiteralPath $donePath)) -and ([string](Get-ScheduledTask -TaskName $TaskName).State -eq 'Running') }
-        $say = { param($m) Write-Host ('runner: ' + $m) }
-        $res = & $outage { param($b, $a, $p, $d, $g, $c, $al, $l) Invoke-JlsOutageSchedule -Backend $b -App $a -Program $p -Durations $d -GapSeconds $g -CsvPath $c -Alive $al -Log $l } $backend $a $program $durs $GapSeconds $csv $alive $say
+    $backend = $null
+    try { $backend = & $om { New-JlsFirewallBackend } }
+    catch {
+        $note = 'outage set failed: ' + $_.Exception.Message
+        Write-Host ('runner: ' + $note)
+        & $om { param($p, $t) Write-JlsFile -Path $p -Text $t } $endPath ("code=2`nprogram=`nnote=" + $note.Replace("`r", ' ').Replace("`n", ' ') + "`n")
+        return (New-Object psobject -Property @{ Code = 2; Done = 0; Note = $note; Program = '' })
     }
-    catch { $res.Code = 2; $res.Note = 'outage set failed: ' + $_.Exception.Message }
-    if ($res.Note) { Write-Host ('runner: ' + $res.Note) }
-    $text = 'code=' + $res.Code + "`nprogram=" + $program + "`nnote=" + ([string]$res.Note).Replace("`r", ' ').Replace("`n", ' ') + "`n"
-    & $outage { param($p, $t) Write-JlsFile -Path $p -Text $t } $endPath $text
-    return $res
+    $alive = { Show-NewLog; (-not (Test-Path -LiteralPath $donePath)) -and ([string](Get-ScheduledTask -TaskName $TaskName).State -eq 'Running') }
+    $say = { param($m) Write-Host ('runner: ' + $m) }
+    return (& $om { param($b, $a, $s, $r, $e, $c, $d, $g, $al, $l) Invoke-JlsRunnerOutages -Backend $b -App $a -SessionId $s -ReadyPath $r -EndPath $e -CsvPath $c -Durations $d -GapSeconds $g -Alive $al -Log $l } $backend $App $consoleId $readyPath $endPath $outageCsv $durs $GapSeconds $alive $say)
 }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -203,11 +263,29 @@ while ($true) {
     if (Test-Path -LiteralPath $donePath) {
         Start-Sleep -Milliseconds 300
         Show-NewLog
-        $code = [int]([System.IO.File]::ReadAllText($donePath).Trim())
-        if ($sched) { $code = [math]::Max($code, [int]$sched.Code) }
+        # The done file is only data: 0 to 4, anything else counts as 2.
+        $code = Read-JlsExitCode -Text ([System.IO.File]::ReadAllText($donePath))
+        if ($outage) {
+            if (-not $sched) { Write-Host 'runner: the probe ended before it was ready; no outage was run'; $code = [math]::Max($code, 2) }
+            else {
+                $code = [math]::Max($code, [int]$sched.Code)
+                $why = [string](& $om { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } $outageCsv (Join-Path $runDir ($letter + '-outage.csv')))
+                if ($why) { Write-Host ('runner: ' + $why + '; this script''s copy is the record'); $code = [math]::Max($code, 1) }
+            }
+        }
         break
     }
     $t = Get-ScheduledTask -TaskName $TaskName
+    if ($t.State -ne 'Running') {
+        # An elevated probe that refuses (exit 4) writes nothing, not even
+        # its log.
+        $info = Get-ScheduledTaskInfo -TaskName $TaskName
+        if ($info.LastRunTime -and $info.LastRunTime -ge $started.AddSeconds(-2) -and $info.LastTaskResult -eq 4 -and -not (Test-Path -LiteralPath $donePath)) {
+            Write-Host 'the probe refused to run elevated: Windows gives this account its full token even at run level Limited, and others can change what the probe would read, run or write (README, Elevation)'
+            $code = 4
+            break
+        }
+    }
     if ($sw.Elapsed.TotalSeconds -gt 30 -and $t.State -ne 'Running' -and -not (Test-Path -LiteralPath $logPath)) {
         $info = Get-ScheduledTaskInfo -TaskName $TaskName
         Write-Host ('the task did not start (state ' + $t.State + ', last result 0x' + ('{0:X}' -f $info.LastTaskResult) + '). Is ' + $user + ' logged on at the screen?')
