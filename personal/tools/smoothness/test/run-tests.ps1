@@ -1080,6 +1080,30 @@ Section 'an elevated probe reads only what admins alone can change' {
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
     Ok 'outage without the runner: says to use jlsmooth-run.ps1' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') ($text + ($o -join ' | '))
     Ok 'outage without the runner: logged elevated=True' ($text -match 'elevated=True') $text
+
+    # All admin-only, but the program or page it would start is not: it
+    # stops with exit 2 before starting it, the reason in its log. The fake
+    # viewer is a text file, so a start would fail with another message.
+    $fake = Join-Path $Work 'swap\Jerislink.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fake) | Out-Null
+    [System.IO.File]::WriteAllText($fake, 'not a program')
+    $log = Join-Path $Safe 'launch-swap.log'
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Mode launch -App jerislink -Viewer $fake -HostIp 127.0.0.1 -Root $Safe -Run launch-swap -LogFile $log | ForEach-Object { [string]$_ })
+    Eq 'viewer others may change: exit' $LASTEXITCODE 2
+    $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+    Ok 'viewer others may change: log says why and names it' ($text.Contains('others can change what it would start') -and $text.Contains($fake)) ($text + ($o -join ' | '))
+    Ok 'viewer others may change: not started' (-not ($text -match 'starting ') -and -not (Test-Path -LiteralPath (Join-Path $Safe 'launch-swap\pid-jerislink.txt'))) $text
+
+    $edgeExe = @((Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'), (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $edgeExe) { Write-Host 'page others may change: skipped (no Edge)'; return }
+    $page = Join-Path $Work 'swap\page.html'
+    [System.IO.File]::WriteAllText($page, '<html></html>')
+    $log = Join-Path $Safe 'calib-swap.log'
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Mode calib -Edge $edgeExe -Page $page -Seconds 1 -Trials 1 -Root $Safe -Run calib-swap -LogFile $log | ForEach-Object { [string]$_ })
+    Eq 'page others may change: exit' $LASTEXITCODE 2
+    $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+    Ok 'page others may change: log says why and names it' ($text.Contains('others can change what it would start') -and $text.Contains($page)) ($text + ($o -join ' | '))
+    Ok 'page others may change: Edge not started' (-not ($text -match 'starting Edge')) $text
 }
 
 Section 'outage script with the real Windows Firewall' {

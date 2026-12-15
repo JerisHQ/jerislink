@@ -17,7 +17,7 @@ to. One clock (QPC on the viewer machine) times everything.
 | File | What it is |
 | --- | --- |
 | `jlsmooth-page.html` | T1. Test page for the host. Draws corner finders, a 5-word barcode (frame id, mode, missed vsyncs, key count, key lag, canvas size, DPR), a latency patch that flips on each `J` key, and content: `0` flat, `1` heavy scroll, `2` light box, `3` still detail, `4` slow scroll. Keys `0`-`4` pick the content; `?mode=N` sets it at load. `?selftest=1` draws fixed frames and prints their hashes. |
-| `jlsmooth.ps1` | T2. Probe for the viewer machine (Windows PowerShell 5.1). DXGI Desktop Duplication + SendInput. Modes: `selftest`, `calib`, `launch`, `find`, `shot`, `click`, `latency`, `fps`, `outage`, `quality`, `close`. Elevated, it reads, starts and writes only what admins alone can change and exits 4 otherwise ([Elevation](#elevation)); before any key it logs its own integrity level and the app window's and stops when the window's is higher. See the comment at the top of the file. |
+| `jlsmooth.ps1` | T2. Probe for the viewer machine (Windows PowerShell 5.1). DXGI Desktop Duplication + SendInput. Modes: `selftest`, `calib`, `launch`, `find`, `shot`, `click`, `latency`, `fps`, `outage`, `quality`, `close`. Elevated, it reads, starts and writes only what admins alone can change: exit 4 before it reads or writes anything, exit 2 with the reason in its log before it starts a program ([Elevation](#elevation)); before any key it logs its own integrity level and the app window's and stops when the window's is higher. See the comment at the top of the file. |
 | `jlsmooth-run.ps1` | Runs `jlsmooth.ps1` in the interactive session through a scheduled task (`JLSmoothProbe`, run level Limited: the task never asks for elevation; see [Elevation](#elevation) for the accounts Windows still runs elevated), for use over ssh. Keeps its own files (arguments, end file, outage CSV) in `<Run>-runner`, which the probe may only read, and only reads, as data, what the probe writes in `<Run>`. Elevated, in every mode, it first checks that only SYSTEM, Administrators and TrustedInstaller can change or swap its scripts and `-Root` (with every folder above them) and makes both run folders admin-only. For `-Mode outage` it must be elevated and needs `-App jerislink` or `-App parsec`: it binds the set to that app and to the console session it checks itself, and does the firewall work (through `jlsmooth-outage.ps1`) while the probe watches the picture. Same parameters, plus `-TaskTimeoutMin`. |
 | `jlsmooth-outage.ps1` | T3. Cuts one app's UDP for N seconds with two Windows Firewall rules (group `JLSMOOTH`) through the COM API, removes them in `finally`, and arms a SYSTEM task (`JLSmoothCleanup`) that removes every `JLSMOOTH` rule 60 s later in case of a crash. That task runs only the signed `powershell.exe` from System32 with a fixed inline command (no file from this folder); the script checks the signature and that only SYSTEM, Administrators and TrustedInstaller can change `powershell.exe` or its folders, reads the task back after registering it, and adds no rule unless all of that holds. `-Cleanup` removes every `JLSMOOTH` rule, then removes the task only if no rule is left (otherwise it keeps the task, sets it to run again in 60 s and exits 1); `-List` lists the rules. |
 | `jlsmooth-guard.ps1` | Who may change a path (owners and access rules up to the drive root), which accounts Windows runs elevated at run level Limited, and the admin-only run folders. Dot-sourced by the three scripts above; does nothing on its own. |
@@ -171,9 +171,12 @@ change or swap. So, elevated:
   elevated probe `<Run>` stays admin-only and the probe's files (and
   `-Viewer`, `-Page`, `-Edge` when given) must be admin-only too.
 - `jlsmooth.ps1` checks its own files and the arguments file before it reads
-  the arguments, every output folder (only under an admin-only `-Root`)
-  before it writes, and every program or page before it starts it (Edge, the
-  page, the viewer, parsecd). It exits 4 otherwise, having written nothing.
+  the arguments, and every output folder (only under an admin-only `-Root`)
+  before it writes; it exits 4 otherwise, having written nothing. Then it
+  checks every program or page before it starts it (Edge, the page, the
+  viewer, parsecd); otherwise it stops with exit 2, and its log (in a folder
+  already checked) says `others can change what it would start` and names
+  the path.
 
 A layout that passes (Administrators own it; Administrators and SYSTEM full
 control, Users read):

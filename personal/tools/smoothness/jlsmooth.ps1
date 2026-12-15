@@ -46,10 +46,12 @@
   some accounts their full token (UAC off, or the built-in Administrator
   without FilterAdministratorToken; see the README). Then, before it reads
   its parameters, the probe checks that only SYSTEM, Administrators and
-  TrustedInstaller can change or swap its own files and the arguments file;
-  before it writes, that <Root> and every output folder are admin-only; and
-  before it starts a program (Edge, the page, the viewer, parsecd), that the
-  program is too. It exits 4 otherwise, having written nothing.
+  TrustedInstaller can change or swap its own files and the arguments file,
+  and before it writes, that <Root> and every output folder are admin-only.
+  It exits 4 otherwise, having written nothing. Before it starts a program
+  or opens a page (Edge, the page, the viewer, parsecd) it checks that the
+  program is admin-only too; otherwise it stops with exit 2 and the reason
+  in its log.
 
   Keys: before it sends any key to the app window, the probe logs its own
   integrity level and the window's, and stops when the window's is higher
