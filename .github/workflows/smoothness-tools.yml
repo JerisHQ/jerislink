@@ -53,7 +53,7 @@ jobs:
       # FilterAdministratorToken 1) the probe must log elevated=False.
       # The runner gives the user Modify on the run folder so the probe can
       # write there without elevation.
-      - name: Probe selftest in the interactive session (not elevated)
+      - name: Probe selftest in the interactive session (run level Limited)
         if: ${{ !cancelled() }}
         shell: powershell
         run: |

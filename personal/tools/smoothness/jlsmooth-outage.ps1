@@ -2,7 +2,7 @@
 .SYNOPSIS
   Cuts one app's UDP traffic for a few seconds with Windows Firewall rules,
   then removes the rules. Used by jlsmooth-run.ps1 -Mode outage (elevated);
-  the probe, jlsmooth.ps1, runs without elevation and never loads this.
+  the probe, jlsmooth.ps1, runs at run level Limited and never loads this.
 
 .DESCRIPTION
   Two rules, JLSMOOTH-<app>-in and JLSMOOTH-<app>-out, block UDP for the

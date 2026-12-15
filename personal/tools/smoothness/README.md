@@ -18,7 +18,7 @@ to. One clock (QPC on the viewer machine) times everything.
 | --- | --- |
 | `jlsmooth-page.html` | T1. Test page for the host. Draws corner finders, a 5-word barcode (frame id, mode, missed vsyncs, key count, key lag, canvas size, DPR), a latency patch that flips on each `J` key, and content: `0` flat, `1` heavy scroll, `2` light box, `3` still detail, `4` slow scroll. Keys `0`-`4` pick the content; `?mode=N` sets it at load. `?selftest=1` draws fixed frames and prints their hashes. |
 | `jlsmooth.ps1` | T2. Probe for the viewer machine (Windows PowerShell 5.1). DXGI Desktop Duplication + SendInput. Modes: `selftest`, `calib`, `launch`, `find`, `shot`, `click`, `latency`, `fps`, `outage`, `quality`, `close`. See the comment at the top of the file. |
-| `jlsmooth-run.ps1` | Runs `jlsmooth.ps1` in the interactive session through a scheduled task (`JLSmoothProbe`, run level Limited: the probe never runs elevated), for use over ssh. Gives the current user Modify on the run folder so the probe can write there, and stops if the run folder or its `task` folder is a junction or link. For `-Mode outage` it must itself be elevated: it does the firewall work (through `jlsmooth-outage.ps1`) while the probe watches the picture. Before that it stops unless only SYSTEM, Administrators and TrustedInstaller can change or swap its scripts and `-Root` (with every folder above them, so no folder up the path that others may delete or rename). Same parameters, plus `-TaskTimeoutMin`. |
+| `jlsmooth-run.ps1` | Runs `jlsmooth.ps1` in the interactive session through a scheduled task (`JLSmoothProbe`, run level Limited: the task never asks for elevation; see [Use](#use) for the accounts Windows still runs elevated), for use over ssh. Gives the current user Modify on the run folder so the probe can write there, and stops if the run folder or its `task` folder is a junction or link. For `-Mode outage` it must itself be elevated: it does the firewall work (through `jlsmooth-outage.ps1`) while the probe watches the picture. Before that it stops unless only SYSTEM, Administrators and TrustedInstaller can change or swap its scripts and `-Root` (with every folder above them, so no folder up the path that others may delete or rename). Same parameters, plus `-TaskTimeoutMin`. |
 | `jlsmooth-outage.ps1` | T3. Cuts one app's UDP for N seconds with two Windows Firewall rules (group `JLSMOOTH`) through the COM API, removes them in `finally`, and arms a SYSTEM task (`JLSmoothCleanup`) that removes every `JLSMOOTH` rule 60 s later in case of a crash. That task runs only the signed `powershell.exe` from System32 with a fixed inline command (no file from this folder); the script checks the signature and that only SYSTEM, Administrators and TrustedInstaller can change `powershell.exe` or its folders, reads the task back after registering it, and adds no rule unless all of that holds. `-Cleanup` removes every `JLSMOOTH` rule, then removes the task only if no rule is left (otherwise it keeps the task, sets it to run again in 60 s and exits 1); `-List` lists the rules. |
 | `jlsmooth-analyze.ps1` | T4. Turns one run folder into `analysis\summary.md`, `summary.csv` and `quality-scores.csv`. Runs on any Windows machine. |
 | `JlSmooth.cs` | Shared code (C# 5, compiled by `Add-Type`): page model, finder and barcode reader, DDA capture, SendInput, statistics, SSIM-Y/PSNR-Y, PNG, CSV, analyzer. |
@@ -54,11 +54,14 @@ hand-computed values and a naive SSIM, the analyzer on a made-up run folder
 with known answers, the outage script and the outage set the runner drives
 with a fake firewall and (elevated, without `-NoFirewall`) with the real
 firewall, that every script parses, that the probe task is registered
-without elevation and that the probe refuses `outage` without the runner.
+with run level Limited and that the probe refuses `outage` without the runner.
 
 The `smoothness-tools` workflow runs all of the above, plus the probe's
-`selftest` (checking that it ran without elevation and that the run folder
-grants the user Modify) and a short `calib` against a local Edge window on the CI runner,
+`selftest` (checking that the task has run level Limited, that the probe
+ran without elevation where Windows gives the account a filtered token, and
+that the run folder grants the user Modify; the GitHub runner's account is
+the built-in Administrator with no filtered token, so there only the run
+level is checked) and a short `calib` against a local Edge window on the CI runner,
 and `jlsmooth-analyze.ps1` on that calibration run. The runner has no GPU:
 its desktop updates only about 31 times a second, each update merging two
 frames, so CI runs `calib` with `-MinFps 5 -MaxUncertainPct 100`; on the
@@ -77,8 +80,13 @@ that screen; if p95 is small but frames still merge, the screen itself is slow.
 
 On the viewer machine, from an elevated shell (over ssh: always through
 `jlsmooth-run.ps1`, because an ssh session has no screen). The probe itself
-runs with the logged-on user's normal rights; only `jlsmooth-run.ps1`
-(`outage`: the firewall rules) and the SYSTEM cleanup task are elevated:
+runs at run level Limited; only `jlsmooth-run.ps1` (`outage`: the firewall
+rules) and the SYSTEM cleanup task ask for elevation. Run level Limited gives
+the probe the user's filtered token, which is not elevated, as long as
+Windows makes one: with UAC off, or for the built-in Administrator (RID 500)
+unless FilterAdministratorToken is 1, there is no filtered token and the
+probe runs elevated too. The probe's log says which (`elevated=` on its
+first line):
 
 ```
 $t = 'C:\path\to\smoothness'

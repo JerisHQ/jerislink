@@ -23,7 +23,7 @@
     write-access check for what the cleanup task runs and, unless
     -NoFirewall, the real Windows Firewall and cleanup task (needs admin)
   - all scripts parse; jlsmooth-run.ps1 has the same parameters as
-    jlsmooth.ps1 and registers the probe task without elevation; the probe
+    jlsmooth.ps1 and registers the probe task with run level Limited; the probe
     never loads the outage script and refuses outage mode without the runner
 
   Exit code 0 when every check passes, 1 otherwise.
@@ -913,7 +913,7 @@ Section 'scripts parse; runner matches probe parameters' {
     $rp = Params $asts['jlsmooth-run.ps1'] @('TaskTimeoutMin')
     Eq 'runner parameters = probe parameters (names, types, defaults, order)' ($rp -join "`n") ($pp -join "`n")
 
-    # The probe task runs with the user's normal (not elevated) rights; the
+    # The probe task has run level Limited (it never asks for elevation); the
     # firewall work stays in the elevated runner and the SYSTEM cleanup task.
     $prin = @($asts['jlsmooth-run.ps1'].FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-ScheduledTaskPrincipal' }, $true))
     Eq 'runner registers one task principal' $prin.Count 1

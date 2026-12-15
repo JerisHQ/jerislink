@@ -7,7 +7,8 @@
   Duplication and SendInput do not work there. This script writes the
   parameters to <Root>\<Run>\task\<stamp>.json, registers the scheduled task
   JLSmoothProbe for the current user (interactive logon, run level Limited:
-  the probe gets the user's normal rights, never elevated ones) that runs
+  the task never asks for elevation; see the README for the accounts that
+  Windows still runs elevated) that runs
   jlsmooth.ps1 -ArgsFile <that file>, starts it, prints the probe's log as it
   grows and exits with the probe's exit code.
 
@@ -86,7 +87,7 @@ $taskDir = Join-Path $runDir 'task'
 $outage = $null
 if ($Mode -eq 'outage') {
     $outage = New-Module -Name jlsmooth-outage -ScriptBlock { param($path) . $path } -ArgumentList (Join-Path $PSScriptRoot 'jlsmooth-outage.ps1')
-    if (-not (& $outage { Test-JlsElevated })) { Write-Host 'outage needs this script elevated (it adds the firewall rules; the probe runs without elevation)'; exit 2 }
+    if (-not (& $outage { Test-JlsElevated })) { Write-Host 'outage needs this script elevated (it adds the firewall rules; the probe task has run level Limited)'; exit 2 }
     $durs = @($Durations.Split(',') | Where-Object { $_.Trim() } | ForEach-Object { [double]::Parse($_.Trim(), $Inv) })
     if ($durs.Count -eq 0) { Write-Host 'outage needs -Durations'; exit 2 }
     if ($GapSeconds -lt 3) { Write-Host '-GapSeconds must be at least 3 (the probe checks each outage 1 s after it ends)'; exit 2 }
@@ -150,7 +151,7 @@ $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -Ru
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes ([math]::Ceiling($TaskTimeoutMin)))
 Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-Write-Host ('task ' + $TaskName + ' as ' + $user + ' (not elevated): ' + $Mode + ', log ' + $logPath)
+Write-Host ('task ' + $TaskName + ' as ' + $user + ' (run level Limited): ' + $Mode + ', log ' + $logPath)
 Start-ScheduledTask -TaskName $TaskName
 
 $shown = 0
