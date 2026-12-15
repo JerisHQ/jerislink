@@ -993,6 +993,7 @@ namespace JlSmooth
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void CopySubD(IntPtr s, IntPtr dst, uint dstSub, uint x, uint y, uint z, IntPtr src, uint srcSub, ref BOX box);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int MapD(IntPtr s, IntPtr res, uint sub, int type, uint flags, out MAPPED m);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void UnmapD(IntPtr s, IntPtr res, uint sub);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void VoidD(IntPtr s);
         [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid g, out IntPtr f);
         [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr levels, uint nLevels, uint sdk, out IntPtr device, out int level, out IntPtr ctx);
 
@@ -1007,6 +1008,7 @@ namespace JlSmooth
 
         public const int WaitTimeout = unchecked((int)0x887A0027), AccessLost = unchecked((int)0x887A0026);
         IntPtr dev, ctx, dup, staging, tex;
+        IntPtr[] boxStg = new IntPtr[2];
         bool held;
         public int W, H;
         public uint RefNum, RefDen;
@@ -1052,6 +1054,7 @@ namespace JlSmooth
             W = (int)d.W; H = (int)d.H; RefNum = d.RefNum; RefDen = d.RefDen;
             var sd = new TEX2D_DESC(); sd.Width = d.W; sd.Height = d.H; sd.MipLevels = 1; sd.ArraySize = 1; sd.Format = 87; sd.SampleCount = 1; sd.Usage = 3; sd.CPUAccessFlags = 0x20000;
             Chk(F<CreateTex2DD>(dev, 5)(dev, ref sd, IntPtr.Zero, out staging), "staging texture");
+            for (int i = 0; i < 2; i++) Chk(F<CreateTex2DD>(dev, 5)(dev, ref sd, IntPtr.Zero, out boxStg[i]), "box staging texture");
             return string.Format(CultureInfo.InvariantCulture, "dda {0}x{1} refresh={2}/{3} ({4:F2} Hz) adapter=[{5}] output={6}", W, H, RefNum, RefDen, Hz, Adapter, Output);
         }
         public double Hz { get { return RefDen == 0 ? 0 : (double)RefNum / RefDen; } }
@@ -1064,7 +1067,7 @@ namespace JlSmooth
             held = false;
         }
 
-        // 1 = a new desktop image is held (read it with ReadFull/ReadBox),
+        // 1 = a new desktop image is held (read it with ReadFull/CopyBox),
         // 0 = nothing new within the timeout (or only the pointer moved),
         // 3 = access lost (mode change, secure desktop); reopened.
         public int Acquire(int timeoutMs)
@@ -1085,37 +1088,43 @@ namespace JlSmooth
             return 1;
         }
 
-        void MapInto(Img dst, int w, int h)
+        void MapInto(IntPtr stg, Img dst, int w, int h)
         {
-            MAPPED m; Chk(F<MapD>(ctx, 14)(ctx, staging, 0, 1, 0, out m), "Map");
+            MAPPED m; Chk(F<MapD>(ctx, 14)(ctx, stg, 0, 1, 0, out m), "Map");
             try
             {
                 for (int y = 0; y < h; y++) Marshal.Copy(new IntPtr(m.pData.ToInt64() + (long)y * m.RowPitch), dst.P, y * w * 4, w * 4);
             }
-            finally { F<UnmapD>(ctx, 15)(ctx, staging, 0); }
+            finally { F<UnmapD>(ctx, 15)(ctx, stg, 0); }
         }
         public Img ReadFull()
         {
             if (tex == IntPtr.Zero) throw new Exception("no frame held");
             var im = new Img(W, H);
             F<CopyResD>(ctx, 47)(ctx, staging, tex);
-            MapInto(im, W, H);
+            MapInto(staging, im, W, H);
             return im;
         }
-        // Copies only the box [x0, x1) x [y0, y1) into dst (size x1-x0 by y1-y0).
-        public void ReadBox(int x0, int y0, int x1, int y1, Img dst)
+        // Box reads in two steps. CopyBox queues a copy of the box
+        // [x0, x1) x [y0, y1) of the held frame into staging slot 0 or 1 and
+        // submits it; MapBox reads a slot back into dst (x1-x0 by y1-y0).
+        // Map waits for the copy. Without a GPU that wait lasts up to one
+        // refresh, so the probe maps a slot one frame later, when its copy
+        // is done, and never waits on the frame it just got.
+        public void CopyBox(int slot, int x0, int y0, int x1, int y1)
         {
             if (tex == IntPtr.Zero) throw new Exception("no frame held");
             var b = new BOX(); b.Left = (uint)x0; b.Top = (uint)y0; b.Front = 0; b.Right = (uint)x1; b.Bottom = (uint)y1; b.Back = 1;
-            F<CopySubD>(ctx, 46)(ctx, staging, 0, 0, 0, 0, tex, 0, ref b);
-            MapInto(dst, x1 - x0, y1 - y0);
+            F<CopySubD>(ctx, 46)(ctx, boxStg[slot], 0, 0, 0, 0, tex, 0, ref b);
+            F<VoidD>(ctx, 111)(ctx); // Flush
         }
+        public void MapBox(int slot, int w, int h, Img dst) { MapInto(boxStg[slot], dst, w, h); }
 
         public void Close()
         {
             if (dup != IntPtr.Zero) ReleaseHeld();
-            Rel(staging); Rel(dup); Rel(ctx); Rel(dev);
-            staging = dup = ctx = dev = IntPtr.Zero; held = false;
+            Rel(staging); Rel(boxStg[0]); Rel(boxStg[1]); Rel(dup); Rel(ctx); Rel(dev);
+            staging = boxStg[0] = boxStg[1] = dup = ctx = dev = IntPtr.Zero; held = false;
         }
         public void Dispose() { Close(); }
     }
@@ -1154,19 +1163,37 @@ namespace JlSmooth
             Band = new Img(Box[2] - Box[0], Box[3] - Box[1]);
         }
 
-        // Time from a new picture to its barcode read, per frame (ms). If it
-        // nears one refresh, the probe itself makes the screen merge frames.
+        // Time the probe spends on each new frame besides waiting for it
+        // (copy, map, read; ms). If it nears one refresh, the probe itself
+        // makes the screen merge frames.
         public List<double> Busy = new List<double>();
+
+        // Frames are read one step late: a new frame's box is copied, then
+        // the frame before it (whose copy is done) is read and returned. With
+        // no new frame within the timeout, the waiting frame is read then.
+        // Each record keeps its own present time, so timing is not shifted.
+        FrameRec pending; int pendingSlot, nextSlot;
 
         public FrameRec Next(int timeoutMs)
         {
             int r = D.Acquire(timeoutMs);
-            if (r != 1) return null;
+            if (r == 3) { pending = null; return null; } // reopened: the copies are gone
+            if (r != 1) return pending != null ? ReadPending() : null;
             long b0 = Stopwatch.GetTimestamp();
-            D.ReadBox(Box[0], Box[1], Box[2], Box[3], Band);
             var rec = new FrameRec(); rec.Qpc = D.Fi.LastPresentTime; rec.Accum = D.Fi.AccumulatedFrames;
-            rec.R = Locate.Read(Band, Box[0], Box[1], M);
+            int slot = nextSlot; nextSlot ^= 1;
+            D.CopyBox(slot, Box[0], Box[1], Box[2], Box[3]);
+            FrameRec done = pending != null ? ReadPending() : null;
+            pending = rec; pendingSlot = slot;
             if (Busy.Count < 100000) Busy.Add(Ms(Stopwatch.GetTimestamp() - b0));
+            return done;
+        }
+
+        FrameRec ReadPending()
+        {
+            var rec = pending; pending = null;
+            D.MapBox(pendingSlot, Box[2] - Box[0], Box[3] - Box[1], Band);
+            rec.R = Locate.Read(Band, Box[0], Box[1], M);
             Last = rec; Frames++;
             if (rec.R.Valid) { LastValid = rec; ValidFrames++; }
             return rec;
