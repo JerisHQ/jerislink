@@ -503,9 +503,9 @@ namespace JlSmooth
             // Provisional map from the module (one module = k page px), to read W, H, dpr4.
             var pm = new Map();
             pm.W = 0; pm.Dpr4 = 1; pm.L = new Layout(1000, 1000, 1);
-            double mh = (tl.M + tr.M + bl.M + br.M) / 4;
+            double mAvg = (tl.M + tr.M + bl.M + br.M) / 4;
             int kk = pm.L.K;
-            pm.Sx = mh / kk; pm.Sy = mh / kk;
+            pm.Sx = mAvg / kk; pm.Sy = mAvg / kk;
             pm.Ox = tl.X - 4.5 * kk * pm.Sx; pm.Oy = tl.Y - 4.5 * kk * pm.Sy;
             FrameRead fr = Read(pic, 0, 0, pm);
             if (fr.MinDiff < 40 || fr.Ver != Page.Version || (fr.Words[2] & 15) != 0xA)
@@ -520,7 +520,7 @@ namespace JlSmooth
             double cxl = 4.5 * k, cxr = fr.W - 4.5 * k, cyt = 4.5 * k, cyb = fr.H - 4.5 * k;
             m2.Ox = ((tl.X - cxl * m2.Sx) + (bl.X - cxl * m2.Sx) + (tr.X - cxr * m2.Sx) + (br.X - cxr * m2.Sx)) / 4;
             m2.Oy = ((tl.Y - cyt * m2.Sy) + (tr.Y - cyt * m2.Sy) + (bl.Y - cyb * m2.Sy) + (br.Y - cyb * m2.Sy)) / 4;
-            double modRatio = mh / (k * (m2.Sx + m2.Sy) / 2);
+            double modRatio = mAvg / (k * (m2.Sx + m2.Sy) / 2);
             if (modRatio < 0.8 || modRatio > 1.25) { log += " | finder module does not match the page size (ratio " + modRatio.ToString("F2", CultureInfo.InvariantCulture) + ")"; return null; }
             FrameRead fr2 = Read(pic, 0, 0, m2);
             if (!fr2.Valid) { log += " | barcode check through the final map failed: " + fr2.Reason; return null; }

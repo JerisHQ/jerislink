@@ -30,6 +30,12 @@ jobs:
       T: personal\tools\smoothness
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Compile JlSmooth.cs with the C# 5 compiler that Add-Type uses (lists every error)
+        shell: powershell
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /noconfig /target:library /warn:4 /reference:System.dll /reference:System.Drawing.dll "/out:$env:RUNNER_TEMP\JlSmooth.dll" "$env:T\JlSmooth.cs"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Self-tests (Windows PowerShell 5.1, real firewall)
         shell: powershell
         run: |
