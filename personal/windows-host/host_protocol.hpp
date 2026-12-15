@@ -355,6 +355,7 @@ struct VideoConfigDecision {
     bool hostInfo = false;     // the viewer asked for HOST_INFO (caps 0x08)
     bool captureTime = false;  // accepted, and the viewer reads MR02 capture times (caps 0x10)
     bool frameShown = false;   // accepted, and the viewer sends FRAME_SHOWN (caps 0x20)
+    uint8_t viewerCaps = 0;    // the caps byte as sent (0 for a bad shape), for the log
     int bitrateMbps = 25;
     bool bitrateChanged = false;
 };
@@ -365,6 +366,7 @@ inline VideoConfigDecision decideVideoConfig(const uint8_t* p, size_t n, int cur
     const uint8_t codec = shapeOk ? p[1] : 0;
     const uint8_t caps = shapeOk ? p[2] : 0;
     const int bitrate = shapeOk ? int((uint16_t(p[4]) << 8) | p[5]) : 0;
+    d.viewerCaps = caps;
     d.hostInfo = (caps & kViewerCapHostInfo) != 0;
     auto ack = [&](uint8_t status, uint8_t flags, int bitrate, int w, int h) {
         d.ack = {1, status, 1, flags, uint8_t(bitrate >> 8), uint8_t(bitrate), uint8_t(w >> 8), uint8_t(w),

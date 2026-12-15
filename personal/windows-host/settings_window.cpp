@@ -10,6 +10,7 @@
 #include "settings_window.hpp"
 
 #include "host_config_win.hpp"
+#include "service_autostart_win.hpp"
 
 #include "../windows-client/ui_theme.hpp"
 
@@ -44,6 +45,9 @@ enum : int {
     kSecTheme,
     kThemeGreen,
     kThemeBlue,
+    kSecAuto,
+    kAutoOn,
+    kAutoOff,
     kSecBlack,
     kBlackLabel,
     kBlackList,
@@ -56,6 +60,8 @@ enum : int {
     kFailList,
     kRefresh,
     kStatus,
+    kOk,
+    kLeave,
 };
 
 // Logical (96 dpi) layout: two columns, 800 x 680.
@@ -70,7 +76,7 @@ constexpr int kClientW = 800, kClientH = 680;
 const Slot kSlots[] = {
     {kBanner, L"STATIC", SS_LEFT, kL, 14, kClientW - 2 * kL, 40},
     {kListen, L"STATIC", SS_LEFT | SS_NOPREFIX, kL, 58, kClientW - 2 * kL, 20},
-    // left: password, whitelist, theme
+    // left: password, whitelist, theme, autostart
     {kSecPassword, L"STATIC", SS_LEFT, kL, 96, kW, 20},
     {kPwStatus, L"STATIC", SS_LEFT, kL, 120, kW, 20},
     {kPwLabel1, L"STATIC", SS_LEFT, kL, 146, kW, 18},
@@ -83,9 +89,12 @@ const Slot kSlots[] = {
     {kWhiteLabel, L"STATIC", SS_LEFT, kL, 370, kW, 36},
     {kWhite, L"EDIT", WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, kL + 6, 414, kW - 12, 92},
     {kWhiteSave, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL, 516, 130, 32},
-    {kSecTheme, L"STATIC", SS_LEFT, kL, 566, kW, 20},
+    {kSecTheme, L"STATIC", SS_LEFT, kL, 566, 190, 20},
     {kThemeGreen, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL, 590, 90, 32},
     {kThemeBlue, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL + 100, 590, 90, 32},
+    {kSecAuto, L"STATIC", SS_LEFT, kL + 200, 566, 170, 20},
+    {kAutoOn, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL + 200, 590, 75, 32},
+    {kAutoOff, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kL + 285, 590, 75, 32},
     // right: blacklist, failures
     {kSecBlack, L"STATIC", SS_LEFT, kR, 96, kW, 20},
     {kBlackLabel, L"STATIC", SS_LEFT, kR, 120, kW, 36},
@@ -98,7 +107,10 @@ const Slot kSlots[] = {
     {kFailLabel, L"STATIC", SS_LEFT, kR, 448, kW, 18},
     {kFailList, L"EDIT", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, kR + 6, 474, kW - 12, 106},
     {kRefresh, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kR, 590, 120, 32},
-    {kStatus, L"STATIC", SS_LEFT | SS_NOPREFIX, kL, 636, kClientW - 2 * kL, 36},
+    {kStatus, L"STATIC", SS_LEFT | SS_NOPREFIX, kL, 636, kClientW - 2 * kL - 250, 36},
+    // bottom right: leave the window (#107 hand test of 2026-12-14)
+    {kOk, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kClientW - kL - 230, 638, 110, 32},
+    {kLeave, L"BUTTON", WS_TABSTOP | BS_OWNERDRAW, kClientW - kL - 110, 638, 110, 32},
 };
 // Fields get a drawn rounded border (the controls have none).
 constexpr int kFields[] = {kPw1, kPw2, kWhite, kBlackList, kBlockField, kFailList};
@@ -185,9 +197,14 @@ private:
             const RECT* r = reinterpret_cast<const RECT*>(lp);
             SetWindowPos(hwnd_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            applyDpi();
+            fit(false);
             return 0;
         }
+        // The work area or the screen changed: fit it again (#107 review, round 15, item 4).
+        case WM_DISPLAYCHANGE: fit(false); return 0;
+        case WM_SETTINGCHANGE:
+            if (wp == SPI_SETWORKAREA) fit(false);
+            break;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(); return 0;
         case WM_CTLCOLORSTATIC: return colorStatic(reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp));
@@ -202,9 +219,11 @@ private:
         case WM_DRAWITEM: {
             const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             const int id = int(di->CtlID);
-            const bool primary = id == kPwSet || id == kWhiteSave || id == kBlockAdd ||
+            const bool primary = id == kPwSet || id == kWhiteSave || id == kBlockAdd || id == kOk ||
                                  (id == kThemeGreen && themeName_ == "green") ||
-                                 (id == kThemeBlue && themeName_ == "blue");
+                                 (id == kThemeBlue && themeName_ == "blue") ||
+                                 (id == kAutoOn && autostart_ == jlh::autostart::State::on) ||
+                                 (id == kAutoOff && autostart_ == jlh::autostart::State::off);
             ui::drawButton(*di, theme_, primary, ui::color::kBody);
             return TRUE;
         }
@@ -233,11 +252,14 @@ private:
         setText(kPwLabel2, "再輸入一次");
         setText(kPwSet, "設定／更改密碼");
         setText(kSecWhite, "白名單");
-        setText(kWhiteLabel, "白名單：每行一個 tailnet IPv4（100.64.0.0/10）。空白 = 任何 IP 都要密碼。");
+        setText(kWhiteLabel, "白名單：每行一個 tailnet IPv4（100.64.0.0/10）。空白=任何 IP; 有填=只限名單上嘅 IP");
         setText(kWhiteSave, "儲存白名單");
         setText(kSecTheme, "主題");
         setText(kThemeGreen, "綠色");
         setText(kThemeBlue, "藍色");
+        setText(kSecAuto, "開機自動啟動");
+        setText(kAutoOn, "開");
+        setText(kAutoOff, "關");
         setText(kSecBlack, "黑名單");
         setText(kBlackLabel, "黑名單：永遠拒絕（優先過白名單）。錯密碼太多次會自動加入。揀一行再按解除封鎖。");
         setText(kUnblock, "解除封鎖");
@@ -245,43 +267,77 @@ private:
         setText(kSecFail, "最近 auth 失敗");
         setText(kFailLabel, "最近 auth 失敗（最新喺最底，最多 " + std::to_string(auth::kFailureRecordLimit) + " 條）");
         setText(kRefresh, "重新整理");
+        setText(kOk, "確定");
+        setText(kLeave, "離開");
         ui::applyWindowChrome(hwnd_);
         const auto s = cfg::readSettings(loc_);
         themeName_ = s.theme == "blue" ? "blue" : "green";
         ui::setAccent(themeName_ == "blue" ? ui::Accent::Blue : ui::Accent::Green);
-        applyDpi();
-        RECT wr{};
-        GetWindowRect(hwnd_, &wr);
-        HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-            const int w = wr.right - wr.left, hgt = wr.bottom - wr.top;
-            const int x = mi.rcWork.left + std::max(0L, (mi.rcWork.right - mi.rcWork.left - w) / 2);
-            const int y = mi.rcWork.top + std::max(0L, (mi.rcWork.bottom - mi.rcWork.top - hgt) / 2);
-            SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        fit(true);
         reload();
+        // With no password the status line asks for one, each time the window
+        // opens (離開 saves nothing, so the next open asks again).
+        if (!cfg::readSecret(loc_).secret)
+            show(2, st::kAskPassword);
+        else if (autostart_ == jlh::autostart::State::no_service)
+            show(0, "未安裝 JerisLinkHost service（用 installer 安裝）：開機自動啟動用唔到。");
         updateRules();
         SetFocus(item(kPw1));
     }
 
-    void applyDpi() {
-        theme_.build(hwnd_, 12);
+    // Sizes the window for its monitor's work area and keeps it there (#107
+    // review, round 15, item 4): laid out at the monitor's DPI when it fits,
+    // else at the largest DPI at which it does (st::layoutDpi), so 確定 and
+    // 離開 stay on screen. `centre`: centred in the work area, else moved only
+    // as far as it takes to be inside it.
+    void fit(bool centre) {
+        const UINT got = GetDpiForWindow(hwnd_);
+        const UINT monitorDpi = got ? got : 96;
+        const DWORD style = DWORD(GetWindowLongPtrW(hwnd_, GWL_STYLE));
+        const DWORD exStyle = DWORD(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE));
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const bool work = GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi) != 0;
+        UINT layout = monitorDpi;
+        if (work) {
+            RECT frame{0, 0, 0, 0};
+            AdjustWindowRectExForDpi(&frame, style, FALSE, exStyle, monitorDpi);
+            const int availW = int(mi.rcWork.right - mi.rcWork.left) - int(frame.right - frame.left);
+            const int availH = int(mi.rcWork.bottom - mi.rcWork.top) - int(frame.bottom - frame.top);
+            layout = st::layoutDpi(monitorDpi, availW, availH, kClientW, kClientH);
+        }
+        applyDpi(layout, monitorDpi);
+        if (!work) return;
+        RECT wr{};
+        GetWindowRect(hwnd_, &wr);
+        const RECT& a = mi.rcWork;
+        const int w = int(wr.right - wr.left), h = int(wr.bottom - wr.top);
+        int x = centre ? int(a.left) + (int(a.right - a.left) - w) / 2 : int(wr.left);
+        int y = centre ? int(a.top) + (int(a.bottom - a.top) - h) / 2 : int(wr.top);
+        x = std::max(int(a.left), std::min(x, int(a.right) - w));
+        y = std::max(int(a.top), std::min(y, int(a.bottom) - h));
+        SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    // Fonts, window size and every control at `layout` dpi; the frame at the
+    // monitor's.
+    void applyDpi(UINT layout, UINT monitorDpi) {
+        theme_.build(hwnd_, 12, layout);
         if (mono_) DeleteObject(mono_);
         mono_ = CreateFontW(-MulDiv(9, int(theme_.dpi), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
                             L"Consolas");
         RECT want{0, 0, px(kClientW), px(kClientH)};
         AdjustWindowRectExForDpi(&want, DWORD(GetWindowLongPtrW(hwnd_, GWL_STYLE)), FALSE,
-                                 DWORD(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)), theme_.dpi);
+                                 DWORD(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)), monitorDpi);
         SetWindowPos(hwnd_, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
                      SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
         for (const Slot& s : kSlots) {
             HWND c = item(s.id);
             MoveWindow(c, px(s.x), px(s.y), px(s.w), px(s.h), FALSE);
             HFONT f = theme_.text;
-            if (s.id == kSecPassword || s.id == kSecWhite || s.id == kSecTheme || s.id == kSecBlack || s.id == kSecFail)
+            if (s.id == kSecPassword || s.id == kSecWhite || s.id == kSecTheme || s.id == kSecAuto || s.id == kSecBlack ||
+                s.id == kSecFail)
                 f = theme_.section;
             else if (s.id == kPwStatus || s.id == kBanner)
                 f = theme_.label;
@@ -326,6 +382,7 @@ private:
         case kSecPassword:
         case kSecWhite:
         case kSecTheme:
+        case kSecAuto:
         case kSecBlack:
         case kSecFail: fg = ui::accent().accent; break;
         case kBanner: fg = bannerError_ ? ui::color::kError : ui::color::kWarning; break;
@@ -349,12 +406,16 @@ private:
         setText(kStatus, s);
         InvalidateRect(item(kStatus), nullptr, TRUE);
     }
-    void show(const st::Outcome& o) {
-        reload();
+    // An action's outcome: the window reloaded, then the outcome on the status
+    // line. The whitelist box keeps a draft (an edit not saved) unless the
+    // action saved it (`refillWhite`): #107 review, round 15, item 3.
+    void show(const st::Outcome& o, bool refillWhite = false) {
+        reload(refillWhite);
         show(o.ok ? 1 : 2, o.text);
     }
 
-    void reload() {
+    // `refillWhite`: the stored whitelist goes into its box even over a draft.
+    void reload(bool refillWhite = false) {
         const cfg::Settings s = cfg::readSettings(loc_);
         const cfg::SecretRead sec = cfg::readSecret(loc_);
         const bool hasPassword = sec.secret != nullptr;
@@ -385,7 +446,15 @@ private:
         if (s.whitelistProblem.empty()) {
             std::string wl;
             for (const auto& ip : s.whitelist) wl += ip + "\r\n";
-            setText(kWhite, wl);
+            const bool draft = textOf(item(kWhite)) != whiteShown_;
+            if (refillWhite || !draft) {
+                setText(kWhite, wl);
+                whiteShown_ = textOf(item(kWhite));
+            } else {
+                // A draft stays until 儲存白名單 saves it or 離開 drops it; 確定
+                // still finds it, against what is stored now.
+                whiteShown_ = W(wl);
+            }
         }
 
         blockIps_.clear();
@@ -419,6 +488,12 @@ private:
         const LRESULT lines = SendMessageW(item(kFailList), EM_GETLINECOUNT, 0, 0);
         SendMessageW(item(kFailList), EM_LINESCROLL, 0, lines);
 
+        // H8: on or off is the service's start type; with no service, or one
+        // an administrator disabled, neither button is lit.
+        autostart_ = jlh::autostart::query();
+        EnableWindow(item(kAutoOn), autostart_ != jlh::autostart::State::no_service);
+        EnableWindow(item(kAutoOff), autostart_ != jlh::autostart::State::no_service);
+
         const std::string theme = s.theme == "blue" ? "blue" : "green";
         if (theme != themeName_) {
             themeName_ = theme;
@@ -450,6 +525,26 @@ private:
         InvalidateRect(item(kPwRules), nullptr, TRUE);
     }
 
+    // 確定: closes the window only when a password is set and nothing typed is
+    // left unsaved; otherwise says what is missing and the window stays.
+    void confirmAndClose() {
+        std::wstring a = textOf(item(kPw1)), b = textOf(item(kPw2));
+        const bool typed = !a.empty() || !b.empty();
+        wipe(a);
+        wipe(b);
+        const bool set = cfg::readSecret(loc_).secret != nullptr;
+        const st::CloseCheck c = st::confirmClose(set, typed, textOf(item(kWhite)) != whiteShown_);
+        if (c == st::CloseCheck::close) {
+            DestroyWindow(hwnd_);
+            return;
+        }
+        const std::string text = st::closeCheckText(c);
+        show(2, text.substr(0, text.find('\n')));
+        MessageBoxW(hwnd_, W(text).c_str(), L"JerisLink 連線設定", MB_OK | MB_ICONWARNING);
+        SetFocus(item(c == st::CloseCheck::needPassword ? kPw1 : c == st::CloseCheck::unsavedPassword ? kPwSet : kWhiteSave));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     void command(int id, int code) {
         if ((id == kPw1 || id == kPw2) && code == EN_CHANGE) return updateRules();
         if (code == EN_SETFOCUS || code == EN_KILLFOCUS || code == LBN_SETFOCUS || code == LBN_KILLFOCUS) {
@@ -471,7 +566,12 @@ private:
             show(o);
             break;
         }
-        case kWhiteSave: show(cfg::saveWhitelist(loc_, cfg::narrow(textOf(item(kWhite))))); break;
+        case kWhiteSave: {
+            // Saved: the box shows the list as stored. Refused: the draft stays to be fixed.
+            const auto o = cfg::saveWhitelist(loc_, cfg::narrow(textOf(item(kWhite))));
+            show(o, o.ok);
+            break;
+        }
         case kUnblock: {
             const LRESULT i = SendMessageW(item(kBlackList), LB_GETCURSEL, 0, 0);
             if (i == LB_ERR || size_t(i) >= blockIps_.size()) {
@@ -491,10 +591,25 @@ private:
             reload();
             show(0, "");
             break;
+        case kOk: confirmAndClose(); break;
+        // 離開, as the title bar's close box: closes and saves nothing typed.
+        case kLeave: DestroyWindow(hwnd_); break;
         case kThemeGreen:
         case kThemeBlue: {
             const auto o = cfg::setTheme(loc_, id == kThemeBlue ? "blue" : "green");
             show(o);
+            break;
+        }
+        case kAutoOn:
+        case kAutoOff: {
+            const bool on = id == kAutoOn;
+            const DWORD e = jlh::autostart::set(on);
+            reload();
+            if (e == 0)
+                show(1, on ? "已設定：開機自動啟動 host（下次開機生效）。"
+                           : "已設定：開機唔自動啟動 host。而家行緊嘅 host 唔受影響。");
+            else
+                show(2, "改唔到開機自動啟動（error " + std::to_string(e) + "）。");
             break;
         }
         }
@@ -505,7 +620,9 @@ private:
     ui::DialogTheme theme_;
     HFONT mono_ = nullptr;
     std::string themeName_ = "green";
+    jlh::autostart::State autostart_ = jlh::autostart::State::unknown;
     std::vector<std::string> blockIps_;
+    std::wstring whiteShown_;  // the whitelist as stored when reload() last read it, as the box shows it
     int statusKind_ = 0;
     bool bannerError_ = false;
     bool rulesOk_ = false;

@@ -1,0 +1,42 @@
+// Resources of the host setup bootstrapper and the uninstall helper (written
+// by CMakeLists.txt from jlboot.rc.in).
+#include <windows.h>
+
+@JL_ICON_LINE@
+
+// The manifest (RT_MANIFEST 1): administrator, Windows 10 and 11, no
+// side-by-side DLL.
+1 24 "@JL_MANIFEST@"
+
+// JerisLinkHostSetup only: the Inno Setup setup it runs (jlboot.cpp,
+// kPayloadId).
+@JL_PAYLOAD_LINE@
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @JL_VERSION_MAJOR@,@JL_VERSION_MINOR@,@JL_VERSION_PATCH@,0
+PRODUCTVERSION @JL_VERSION_MAJOR@,@JL_VERSION_MINOR@,@JL_VERSION_PATCH@,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Jeris"
+            VALUE "FileDescription", "@JL_DESCRIPTION@"
+            VALUE "FileVersion", "@JL_VERSION@.0"
+            VALUE "InternalName", "@JL_ORIGINAL@"
+            VALUE "LegalCopyright", "Copyright 2026 jeris.org"
+            VALUE "OriginalFilename", "@JL_ORIGINAL@"
+            VALUE "ProductName", "JerisLink"
+            VALUE "ProductVersion", "@JL_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

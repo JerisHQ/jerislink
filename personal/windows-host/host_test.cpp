@@ -42,6 +42,7 @@
 #include <objbase.h>
 #include <shellapi.h>  // H7a: CommandLineToArgvW
 #include "input_kind_win.hpp"  // review of e7647b3: a key's INPUT and the kind the gate logs
+#include "service_autostart_win.hpp"  // H8: the service's start type (開機自動啟動)
 #endif
 #include "keep_display.hpp"  // H7b: --keep-display
 
@@ -435,6 +436,12 @@ static void testFrameShownProtocol() {
     const uint8_t refused[6] = {1, 3, 0x21, 0, 0, 0};
     CHECK(!jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).frameShown);
     CHECK(!jlh::decideVideoConfig(shows, 5, 25, 1920, 1080).frameShown);  // malformed
+    // #107 hand test: the caps byte as sent, for the video.config log (a
+    // refused one too, so the log tells an old viewer apart), 0 when the
+    // shape is wrong.
+    CHECK(d0.viewerCaps == 0x1D && d1.viewerCaps == 0x3D);
+    CHECK(jlh::decideVideoConfig(refused, 6, 25, 1920, 1080).viewerCaps == 0x21);
+    CHECK(jlh::decideVideoConfig(shows, 5, 25, 1920, 1080).viewerCaps == 0);
 
     for (const uint64_t fid : {uint64_t(1), uint64_t(2), uint64_t(0x0102030405060708), ~uint64_t(0)}) {
         const auto p = jl::hostinfo::frameShownPayload(fid);
@@ -6399,13 +6406,32 @@ static void testServiceOptionRefusal() {
                              "--video-bench", "--snapshot",            "--seconds",
                              "--send-to",     "--send-to-too-many",    "--install-send-to",
                              "--service",     "--agent",               "--audio-probe-keepalive-fault",
-                             "--check-service-path", "--check-service-folder"};
+                             "--check-service-path", "--check-service-folder", "--autostart"};
     for (const char* r : refused) {
         const auto why = serviceOptionRefusal({"--fps", "30", r, "1"});
         CHECK(why && why->find(r) == 0);
     }
     CHECK(!serviceOptionRefusal({"--probes"}));   // exact names only; the host's parser refuses the rest
 }
+
+#ifdef _WIN32
+// H8 (design D12): the service's start type as --autostart and the
+// 開機自動啟動 toggle read it; a driver's start types are not a service's.
+static void testAutostartStartType() {
+    using jlh::autostart::fromStartType;
+    using jlh::autostart::State;
+    CHECK(fromStartType(SERVICE_AUTO_START) == State::on);
+    CHECK(fromStartType(SERVICE_DEMAND_START) == State::off);
+    CHECK(fromStartType(SERVICE_DISABLED) == State::disabled);
+    CHECK(fromStartType(SERVICE_BOOT_START) == State::unknown);
+    CHECK(fromStartType(SERVICE_SYSTEM_START) == State::unknown);
+    CHECK(std::string(jlh::autostart::name(State::on)) == "on");
+    CHECK(std::string(jlh::autostart::name(State::off)) == "off");
+    CHECK(std::string(jlh::autostart::name(State::disabled)) == "disabled");
+    CHECK(std::string(jlh::autostart::name(State::no_service)) == "no_service");
+    CHECK(std::string(jlh::autostart::name(State::unknown)) == "unknown");
+}
+#endif
 
 // Review of #102 (item 4): the agent shows and drives only the user's own
 // desktop; the UAC prompt, lock and sign-in screens ("Winlogon"), a screen
@@ -7700,12 +7726,14 @@ static jlh::service::ObjectSecurity svcSec(const std::string& owner, std::vector
     return s;
 }
 
-static jlh::service::Ace svcAce(const std::string& sid, uint32_t mask, bool allow = true, bool inheritOnly = false) {
+static jlh::service::Ace svcAce(const std::string& sid, uint32_t mask, bool allow = true, bool inheritOnly = false,
+                                bool inherits = false) {
     jlh::service::Ace a;
     a.sid = sid;
     a.mask = mask;
     a.allow = allow;
     a.inheritOnly = inheritOnly;
+    a.inherits = inherits;
     return a;
 }
 
@@ -7713,6 +7741,7 @@ static void testServicePathTrust() {
     using namespace jlh::service;
     const std::string SY = sid::kSystem, BA = sid::kAdministrators, TI = sid::kTrustedInstaller;
     const std::string AU = "S-1-5-11", Users = "S-1-5-32-545", Everyone = "S-1-1-0", CreatorOwner = "S-1-3-0";
+    const std::string CreatorGroup = "S-1-3-1";
     const std::string AppPackages = "S-1-15-2-1", Someone = "S-1-5-21-1-2-3-1001";
     const uint32_t full = 0x1F01FF, modify = 0x1301BF, rx = 0x1200A9;
     const PathRole roles[] = {PathRole::Exe, PathRole::ExeFolder, PathRole::Ancestor, PathRole::NewFolderParent};
@@ -7721,17 +7750,20 @@ static void testServicePathTrust() {
     const ObjectSecurity installed = svcSec(BA, {svcAce(SY, full), svcAce(BA, full), svcAce(Users, rx)});
     for (PathRole r : roles) CHECK(!pathTrust(installed, r));
     // "C:\Program Files" (TrustedInstaller's, with the app package groups).
+    // Its inheritable ACEs as Windows has them: (OI)(CI)(IO) for the creator,
+    // SYSTEM and Administrators, (OI)(CI) read and run for the rest.
     const ObjectSecurity programFiles =
-        svcSec(TI, {svcAce(TI, full), svcAce(SY, modify), svcAce(BA, modify), svcAce(Users, rx),
-                    svcAce(CreatorOwner, 0x10000000, true, true), svcAce(AppPackages, rx)});
+        svcSec(TI, {svcAce(TI, full), svcAce(SY, modify), svcAce(BA, modify), svcAce(Users, rx, true, false, true),
+                    svcAce(CreatorOwner, 0x10000000, true, true, true), svcAce(SY, 0x10000000, true, true, true),
+                    svcAce(BA, 0x10000000, true, true, true), svcAce(AppPackages, rx, true, false, true)});
     CHECK(!pathTrust(programFiles, PathRole::Ancestor));
     CHECK(!pathTrust(programFiles, PathRole::ExeFolder));
     CHECK(!pathTrust(programFiles, PathRole::NewFolderParent));   // the install folder may be made there
     // "C:\": anyone signed in may make a folder there (append data on this
     // folder, modify on what they make): fine above, not as the exe's folder.
     const ObjectSecurity driveRoot =
-        svcSec(TI, {svcAce(BA, full), svcAce(SY, full), svcAce(Users, rx), svcAce(AU, 0x4),
-                    svcAce(AU, modify, true, true), svcAce(CreatorOwner, 0x10000000, true, true)});
+        svcSec(TI, {svcAce(BA, full), svcAce(SY, full), svcAce(Users, rx, true, false, true), svcAce(AU, 0x4),
+                    svcAce(AU, modify, true, true, true), svcAce(CreatorOwner, 0x10000000, true, true, true)});
     CHECK(!pathTrust(driveRoot, PathRole::Ancestor));
     CHECK(pathTrust(driveRoot, PathRole::ExeFolder) == std::optional<std::string>("grant S-1-5-11 0x4"));
     // Review of #102 (round 2, item 1): nor as the folder the install folder
@@ -7787,8 +7819,27 @@ static void testServicePathTrust() {
             else CHECK(!got);
             // The same right to SYSTEM, Administrators or TrustedInstaller is fine.
             for (const std::string& t : {SY, BA, TI}) CHECK(!pathTrust(svcSec(BA, {svcAce(t, b.mask)}), roles[i]));
-            // Inherit-only: for what is made inside later, not this object.
+            // Inherit-only and passed on to nothing (no OI or CI): no effect.
             CHECK(!pathTrust(svcSec(BA, {svcAce(Users, b.mask, true, true)}), roles[i]));
+            // Review of #107 (item 1): inherit-only, for what is made inside
+            // later: unsafe in the exe's folder and in the folder it is made
+            // in (what the exe's folder forbids, as the folder and the exe
+            // made there would get it), ignored above them and on the exe.
+            const bool passesOn = roles[i] == PathRole::ExeFolder || roles[i] == PathRole::NewFolderParent;
+            const auto inheritOnly = pathTrust(svcSec(BA, {svcAce(Users, b.mask, true, true, true)}), roles[i]);
+            if (passesOn && b.folder) CHECK(inheritOnly == "inheritable grant " + Users + " " + hex);
+            else CHECK(!inheritOnly);
+            // The same for CREATOR OWNER (whoever makes it: only those the
+            // folder's own grants let in, and the owner is checked on its own),
+            // and for a trusted group.
+            for (const std::string& t : {CreatorOwner, SY, BA, TI})
+                CHECK(!pathTrust(svcSec(BA, {svcAce(t, b.mask, true, true, true)}), roles[i]));
+            // Review of #107 (round 2, item 1): not for CREATOR GROUP. What
+            // is made inside gets that ACE for the primary group of whoever
+            // makes it (Domain Users, say), not for its maker.
+            const auto creatorGroup = pathTrust(svcSec(BA, {svcAce(CreatorGroup, b.mask, true, true, true)}), roles[i]);
+            if (passesOn && b.folder) CHECK(creatorGroup == "inheritable grant " + CreatorGroup + " " + hex);
+            else CHECK(!creatorGroup);
             // A deny ACE is never a grant, and never makes a grant safe.
             CHECK(!pathTrust(svcSec(BA, {svcAce(Everyone, b.mask, false)}), roles[i]));
             const auto denied = pathTrust(svcSec(BA, {svcAce(Users, b.mask, false), svcAce(Users, b.mask)}), roles[i]);
@@ -7800,6 +7851,37 @@ static void testServicePathTrust() {
           std::optional<std::string>("grant S-1-5-11 0x10006"));
     CHECK(pathTrust(svcSec(BA, {svcAce(AU, modify)}), PathRole::Ancestor) ==
           std::optional<std::string>("grant S-1-5-11 0x10000"));
+    // Review of #107 (item 1): a folder a user's group may not write to,
+    // whose new files and folders that group may change. Windows writes
+    // generic rights on an inherit-only ACE as they are.
+    const ObjectSecurity passesOnModify =
+        svcSec(BA, {svcAce(SY, full, true, false, true), svcAce(BA, full, true, false, true),
+                    svcAce(Users, rx, true, false, true), svcAce(Someone, modify, true, true, true)});
+    CHECK(!pathTrust(passesOnModify, PathRole::Ancestor));
+    CHECK(!pathTrust(passesOnModify, PathRole::Exe));
+    CHECK(pathTrust(passesOnModify, PathRole::ExeFolder) == "inheritable grant " + Someone + " 0x10006");
+    CHECK(pathTrust(passesOnModify, PathRole::NewFolderParent) == "inheritable grant " + Someone + " 0x10006");
+    // Review of #107 (round 2, item 1): "C:\Program Files" with an explicit
+    // CREATOR GROUP (OI)(CI)(IO) modify added: fine above, refused as the
+    // exe's folder and as the folder the install folder is made in. Its
+    // CREATOR OWNER ACE (as Windows has it) stays fine.
+    ObjectSecurity programFilesGroup = programFiles;
+    programFilesGroup.aces.push_back(svcAce(CreatorGroup, modify, true, true, true));
+    CHECK(!pathTrust(programFilesGroup, PathRole::Ancestor));
+    CHECK(pathTrust(programFilesGroup, PathRole::ExeFolder) == "inheritable grant " + CreatorGroup + " 0x10006");
+    CHECK(pathTrust(programFilesGroup, PathRole::NewFolderParent) == "inheritable grant " + CreatorGroup + " 0x10006");
+    for (uint32_t generic : {access::kGenericAll, access::kGenericWrite}) {
+        const ObjectSecurity g = svcSec(BA, {svcAce(SY, full), svcAce(AU, generic, true, true, true)});
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "0x%x", unsigned(generic));
+        CHECK(pathTrust(g, PathRole::ExeFolder) == "inheritable grant " + AU + " " + hex);
+        CHECK(!pathTrust(g, PathRole::Ancestor));
+    }
+    CHECK(pathTrust(svcSec(BA, {svcAce(Users, access::kWriteData, true, true, true)}), PathRole::NewFolderParent) ==
+          "inheritable grant " + Users + " 0x2");
+    // A grant that applies here and is passed on is named as a grant.
+    CHECK(pathTrust(svcSec(BA, {svcAce(Users, modify, true, false, true)}), PathRole::ExeFolder) ==
+          "grant " + Users + " 0x10006");
     // The first unsafe ACE is the one named.
     CHECK(pathTrust(svcSec(BA, {svcAce(SY, full), svcAce(Everyone, access::kWriteDac), svcAce(AU, access::kDelete)}),
                     PathRole::Ancestor) == std::optional<std::string>("grant S-1-1-0 0x40000"));
@@ -8309,6 +8391,9 @@ int main() {
     testServiceSessionKey();
     testServiceSignOutCheck();
     testServiceOptionRefusal();
+#ifdef _WIN32
+    testAutostartStartType();
+#endif
     testServiceNormalDesktop();
     testServiceGateLock();
     testServiceFollowMode();

@@ -88,6 +88,48 @@ jobs:
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
+  windows-host:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: personal/windows-host
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Build host (Release x64, unsigned)
+        run: cmake --build build --config Release --target JerisLinkHost
+      - name: Check JerisLinkHost.exe does not need the VC++ runtime DLLs (static CRT, #95)
+        run: pwsh -NoProfile -File ../../.github/scripts/check-no-dynamic-crt.ps1 build/Release/JerisLinkHost.exe
+      - name: Install Inno Setup 6.7.1
+        run: choco install innosetup --version 6.7.1 -y --no-progress
+      # The published setup is the native bootstrapper carrying the Inno Setup setup and the
+      # uninstall helper (review of #107, round 5, item 3); build-setup.ps1 throws when a step fails.
+      - name: Build host setup (bootstrapper, Inno Setup setup, uninstall helper; unsigned)
+        run: ./installer/build-setup.ps1 -Version $env:VERSION
+      - name: Collect the host installer and check its file metadata
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $setup = "installer\dist\JerisLinkHost-$env:VERSION-windows-x64-setup.exe"
+          # Trimmed, as Inno Setup pads its version strings (the bootstrapper does not).
+          $vi = (Get-Item $setup).VersionInfo
+          $name = "$($vi.ProductName)".Trim()
+          $ver = "$($vi.ProductVersion)".Trim()
+          Write-Host "$setup ProductName=$name ProductVersion=$ver"
+          if ($name -ne 'JerisLink') { throw "$setup ProductName is '$name', expected 'JerisLink'" }
+          if ($ver -ne $env:VERSION) { throw "$setup ProductVersion is '$ver', expected '$env:VERSION'" }
+          Copy-Item $setup $out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jerislink-windows-host
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
   macos:
     needs: version
     runs-on: macos-latest
@@ -185,7 +227,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [version, windows, macos]
+    needs: [version, windows, windows-host, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

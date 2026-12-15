@@ -1,4 +1,4 @@
-# JerisLink Windows host (H1 to H6, dev only)
+# JerisLink Windows host (H1 to H8, dev only)
 
 Phase H1 of the Windows host design (2026-11-27): capture the screen, encode
 H.264 with the Media Foundation software encoder and send it as MR02 to one
@@ -29,7 +29,8 @@ quality below). Nothing changes in the viewer.
 
 Not in H1 to H6: secure desktop (UAC prompts, lock screen, sign-in screen;
 H7b adds them to the service agent, see USAGE.md section 2a),
-HEVC, hardware encoders, service/installer. The viewer's requests for
+HEVC, hardware encoders. The service (H7a) and the unsigned installer
+(H8, `installer/`) are described in USAGE.md. The viewer's requests for
 those are refused or ignored the way an older macOS host would.
 
 ## Running (H4)
@@ -425,7 +426,10 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   meanwhile waits and lands after, and the next tick starts a new
   window). A new player gets the delay the controller holds
   at once, so the two never differ.
-- Log: `video.config ... capture_time=on|off`; `stats` adds
+- Log: `video.config ... capture_time=on|off frame_shown=on|off
+  viewer_caps=0x<caps> gen=<n|none|->` (`viewer_caps` is the caps byte
+  the viewer sent; `gen` the session it applied to, `none` when the
+  connection no longer announces one, `-` when refused); `stats` adds
   `capture_timed` (frames sent with a time) and `capture_to_send_ms_avg`
   (age of the capture time when the frame's packets went out). The viewer
   logs `av_sync.first` and `av_sync.change` (`skew_ms`, `video_ms`,
@@ -490,7 +494,11 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   input desktop is named again under the gate's lock, and the packet is held
   back when its visit is over or the name cannot be read
   (USAGE.md section 2a). Not input: it neither arms nor takes ownership. A
-  host without cap 0x40 never gets it.
+  host without cap 0x40 never gets it. A viewer that leaves caps 0x20 out
+  against a host with cap 0x40 gets
+  `desktop.gate viewer_no_frame_shown gen=<n> peer=<address> viewer_caps=0x<caps>`
+  in the host log, once per accepted VIDEO_CONFIG: its input stays off on
+  the lock, sign-in and UAC screens.
 - H2 development builds must be used in pairs: a host and a viewer from the
   same build. Mixing an earlier H2 development viewer or host with this one
   is not supported. For example, a build with the early 8-byte 0x27

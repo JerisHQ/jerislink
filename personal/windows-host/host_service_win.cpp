@@ -134,6 +134,7 @@ ObjectSecurity readSecurity(PSECURITY_DESCRIPTOR sd) {
         }
         const auto* head = static_cast<const ACE_HEADER*>(ace);
         a.inheritOnly = (head->AceFlags & INHERIT_ONLY_ACE) != 0;
+        a.inherits = (head->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) != 0;
         if (head->AceType == ACCESS_ALLOWED_ACE_TYPE) {
             const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace);
             a.mask = allowed->Mask;

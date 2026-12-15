@@ -17,6 +17,7 @@
 
 #include "host_auth_conn.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdlib>
@@ -223,7 +224,53 @@ inline std::string joined(const std::vector<std::string>& v, const char* sep) {
     return out;
 }
 inline Outcome whitelistSaved(size_t n) {
-    return done(n == 0 ? "白名單已清空：任何 IP 都要輸入密碼。" : "白名單已儲存（" + std::to_string(n) + " 個 IP）。");
+    return done(n == 0 ? "白名單已清空（任何 IP）。" : "白名單已儲存（" + std::to_string(n) + " 個 IP）。");
+}
+
+// The window's status line while no password is set: shown each time the
+// window opens with none (離開 does not save one, so the next open asks again).
+inline const std::string kAskPassword = "請先設定密碼：輸入新密碼兩次，再按「設定／更改密碼」。";
+
+// What 確定 finds before it closes the window (#107 hand test of 2026-12-14:
+// the window had no button to leave it). 離開 and the title bar's close box
+// close it without these checks and save nothing.
+enum class CloseCheck { close, needPassword, unsavedPassword, unsavedWhitelist };
+// `passwordSet`: a password is saved; `passwordTyped`: a password box is not
+// empty; `whitelistEdited`: the whitelist box differs from what was loaded.
+inline CloseCheck confirmClose(bool passwordSet, bool passwordTyped, bool whitelistEdited) {
+    if (!passwordSet) return CloseCheck::needPassword;
+    if (passwordTyped) return CloseCheck::unsavedPassword;
+    if (whitelistEdited) return CloseCheck::unsavedWhitelist;
+    return CloseCheck::close;
+}
+// The message box text for a check that keeps the window open; its first
+// line also goes on the status line. Empty for close.
+inline std::string closeCheckText(CloseCheck c) {
+    switch (c) {
+    case CloseCheck::needPassword:
+        return "請先設定密碼。\n\n喺「連線密碼」輸入新密碼兩次，再按「設定／更改密碼」。"
+               "未設定密碼，host 唔會聽網絡，冇 viewer 可以連線。";
+    case CloseCheck::unsavedPassword:
+        return "新密碼仲未設定。\n\n請按「設定／更改密碼」，或者清空兩格密碼再按「確定」。";
+    case CloseCheck::unsavedWhitelist:
+        return "白名單有更改仲未儲存。\n\n請按「儲存白名單」，或者按「離開」放棄更改。";
+    case CloseCheck::close: break;
+    }
+    return {};
+}
+
+// The DPI the window lays itself out at (#107 review, round 15, item 4: on a
+// small work area 確定 and 離開 fell below the screen). `logW` x `logH` is the
+// client area at 96 dpi and `availW` x `availH` what the monitor's work area
+// leaves for it once the frame is taken off: the monitor's DPI when the
+// layout fits there, else the largest DPI at which it does, but not under
+// kMinLayoutDpi.
+constexpr unsigned kMinLayoutDpi = 48;
+inline unsigned layoutDpi(unsigned monitorDpi, int availW, int availH, int logW, int logH) {
+    unsigned dpi = monitorDpi ? monitorDpi : 96;
+    if (logW > 0) dpi = std::min(dpi, unsigned(int64_t(std::max(availW, 0)) * 96 / logW));
+    if (logH > 0) dpi = std::min(dpi, unsigned(int64_t(std::max(availH, 0)) * 96 / logH));
+    return std::max(dpi, kMinLayoutDpi);
 }
 
 inline std::string trimmed(const std::string& s) {

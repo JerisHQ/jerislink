@@ -2432,7 +2432,7 @@ static void testSettingsTexts() {
     CHECK(st::kNotTailnet + st::joined(l.invalid, ", ") ==
           "唔係 tailnet IPv4 地址（要喺 100.64.0.0/10 範圍內）：192.168.1.4, bogus, 100.128.0.1");
     CHECK(st::parseTailnetList(" \n").ips.empty() && st::parseTailnetList("").invalid.empty());
-    CHECK(st::whitelistSaved(0).text == "白名單已清空：任何 IP 都要輸入密碼。");
+    CHECK(st::whitelistSaved(0).text == "白名單已清空（任何 IP）。");
     CHECK(st::whitelistSaved(2).text == "白名單已儲存（2 個 IP）。");
     CHECK(st::trimmed("  100.64.0.1 \r\n") == "100.64.0.1" && st::trimmed(" \t").empty());
     CHECK(st::reasonText("manual") == "人手加入" && st::reasonText("20 wrong passwords") == "錯密碼 20 次");
@@ -2442,6 +2442,37 @@ static void testSettingsTexts() {
     CHECK(st::failureSummaryText(f, "") == "最近 24 小時錯 0 次。");
     f.last24h = 3, f.lastIp = "100.64.0.9", f.capped = true;
     CHECK(st::failureSummaryText(f, "11-28 10:00") == "最近 24 小時錯至少 3 次；最後一個 IP：100.64.0.9（11-28 10:00）。");
+
+    // 確定 (#107 hand test of 2026-12-14): no password first, then a typed
+    // but unset password, then an unsaved whitelist; only then it closes.
+    using CC = st::CloseCheck;
+    CHECK(st::confirmClose(false, false, false) == CC::needPassword);
+    CHECK(st::confirmClose(false, true, true) == CC::needPassword);
+    CHECK(st::confirmClose(true, true, true) == CC::unsavedPassword);
+    CHECK(st::confirmClose(true, false, true) == CC::unsavedWhitelist);
+    CHECK(st::confirmClose(true, false, false) == CC::close);
+    CHECK(st::closeCheckText(CC::close).empty());
+    const auto firstLine = [](const std::string& t) { return t.substr(0, t.find('\n')); };
+    CHECK(firstLine(st::closeCheckText(CC::needPassword)) == "請先設定密碼。");
+    CHECK(firstLine(st::closeCheckText(CC::unsavedPassword)) == "新密碼仲未設定。");
+    CHECK(firstLine(st::closeCheckText(CC::unsavedWhitelist)) == "白名單有更改仲未儲存。");
+    CHECK(st::closeCheckText(CC::unsavedWhitelist).find("「離開」") != std::string::npos);
+    CHECK(st::kAskPassword == "請先設定密碼：輸入新密碼兩次，再按「設定／更改密碼」。");
+
+    // The window's layout DPI (#107 review, round 15, item 4): the monitor's
+    // when 800 x 680 fits, else scaled down to fit, never under 48.
+    CHECK(st::layoutDpi(96, 1018, 680, 800, 680) == 96);   // fits exactly
+    CHECK(st::layoutDpi(96, 1018, 551, 800, 680) == 77);   // a 1024 x 580 work area
+    CHECK(st::layoutDpi(120, 1016, 683, 800, 680) == 96);  // 1024 x 768 at 125 %: 120 would not fit
+    CHECK(st::layoutDpi(144, 4000, 3000, 800, 680) == 144);
+    CHECK(st::layoutDpi(96, 634, 411, 800, 680) == 58);    // a 640 x 440 work area
+    CHECK(st::layoutDpi(96, 100, 100, 800, 680) == st::kMinLayoutDpi);
+    CHECK(st::layoutDpi(96, -5, 500, 800, 680) == st::kMinLayoutDpi);
+    CHECK(st::layoutDpi(0, 2000, 2000, 800, 680) == 96);   // no DPI known: 96
+    for (int h = 300; h <= 1200; h += 7) {                  // what it gives fits
+        const unsigned d = st::layoutDpi(96, 1018, h, 800, 680);
+        CHECK(d == st::kMinLayoutDpi || (680 * int(d) + 48) / 96 <= h);  // as MulDiv rounds
+    }
 }
 
 static void testResolveListen() {
