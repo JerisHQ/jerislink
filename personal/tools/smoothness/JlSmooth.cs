@@ -1163,6 +1163,15 @@ namespace JlSmooth
             Band = new Img(Box[2] - Box[0], Box[3] - Box[1]);
         }
 
+        // Test seams. A probe made with no screen takes its frames from
+        // Source; the window and key calls can be swapped the same way.
+        public Probe() { }
+        public Func<int, FrameRec> Source;
+        public Func<IntPtr, bool> IsForeground = Ui.IsForeground;
+        public Func<IntPtr, bool> Focus = Ui.Focus;
+        public Func<ushort, int, long> Tap = Ui.Tap;
+        public Action<ushort, int> TapNow = Ui.TapNow;
+
         // Time the probe spends on each new frame besides waiting for it
         // (copy, map, read; ms). If it nears one refresh, the probe itself
         // makes the screen merge frames.
@@ -1176,6 +1185,7 @@ namespace JlSmooth
 
         public FrameRec Next(int timeoutMs)
         {
+            if (Source != null) { var s = Source(timeoutMs); if (s != null) Took(s); return s; }
             int r = D.Acquire(timeoutMs);
             if (r == 3) { pending = null; return null; } // reopened: the copies are gone
             if (r != 1) return pending != null ? ReadPending() : null;
@@ -1194,9 +1204,14 @@ namespace JlSmooth
             var rec = pending; pending = null;
             D.MapBox(pendingSlot, Box[2] - Box[0], Box[3] - Box[1], Band);
             rec.R = Locate.Read(Band, Box[0], Box[1], M);
+            Took(rec);
+            return rec;
+        }
+
+        void Took(FrameRec rec)
+        {
             Last = rec; Frames++;
             if (rec.R.Valid) { LastValid = rec; ValidFrames++; }
-            return rec;
         }
 
         public List<FrameRec> CaptureFor(double ms)
@@ -1222,8 +1237,8 @@ namespace JlSmooth
                 if (LastValid != null && LastValid.R.Mode == mode && presses > 0) return true;
                 if (presses == 0 || Ms(Stopwatch.GetTimestamp() - start) > presses * 1500)
                 {
-                    if (Target != IntPtr.Zero && !Ui.IsForeground(Target)) Ui.Focus(Target);
-                    Ui.TapNow(Ui.ScanDigit(mode), 30); presses++;
+                    if (Target != IntPtr.Zero && !IsForeground(Target)) Focus(Target);
+                    TapNow(Ui.ScanDigit(mode), 30); presses++;
                 }
                 Next(20);
             }
@@ -1239,12 +1254,12 @@ namespace JlSmooth
             long ws = Stopwatch.GetTimestamp();
             while (Ms(Stopwatch.GetTimestamp() - ws) < wait) Next(5);
             string focus = "ok";
-            if (Target != IntPtr.Zero && !Ui.IsForeground(Target)) focus = Ui.Focus(Target) ? "refocused" : "lost";
+            if (Target != IntPtr.Zero && !IsForeground(Target)) focus = Focus(Target) ? "refocused" : "lost";
             if (LastValid == null || Last == null || !Last.R.Valid)
                 return Row(n, wait, 0, 0, false, "no valid frame before the key", null, -1, -1, focus);
             bool before = LastValid.R.PatchLuma < 128;
             int keysBefore = LastValid.R.Keys;
-            long t0 = Ui.Tap(Ui.ScanJ, holdMs);
+            long t0 = Tap(Ui.ScanJ, holdMs);
             while (true)
             {
                 double el = Ms(Stopwatch.GetTimestamp() - t0);

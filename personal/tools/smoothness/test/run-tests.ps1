@@ -10,9 +10,15 @@
     offset, HiDPI, 1:1, brightness shift, noise)
   - percentiles, PSNR-Y and SSIM-Y against hand values and a naive SSIM
   - the analyzer on a made-up run folder (latency, fps, outage, quality)
-    through summary.csv and jlsmooth-analyze.ps1 exit codes
-  - the outage script with a fake firewall (call order, cleanup on failure)
-    and, unless -NoFirewall, with the real Windows Firewall (needs admin)
+    through summary.csv and jlsmooth-analyze.ps1 exit codes; an id gap
+    with an unread frame in it is uncertain, not dropped; an outage set
+    with a failed block, a rule left or a missing outage does not count
+  - latency trials on a fake screen: no key without a confirmed focus, and
+    the flip frame must read with the expected key count
+  - the outage script with a fake firewall (call order, cleanup on failure,
+    no rules unless the cleanup task is verified), the write-access check
+    for what the cleanup task runs and, unless -NoFirewall, the real
+    Windows Firewall and cleanup task (needs admin)
   - all scripts parse; jlsmooth-run.ps1 has the same parameters as
     jlsmooth.ps1
 
@@ -273,6 +279,22 @@ Section 'fps check limit for merged frames' {
     Eq 'merged ids counted as uncertain' $b.UncertainIds 59
 }
 
+Section 'an id gap with an unread frame in it is uncertain' {
+    # 100, an unreadable frame, 102 (AccumulatedFrames 1 each): the unread
+    # frame may have shown 101, so 101 is not a proven drop. 103 -> 105
+    # with nothing unread between is one.
+    $recs = New-Object 'System.Collections.Generic.List[JlSmooth.FrameRec]'
+    $recs.Add((New-Rec 10000000 1 100 1 $true))
+    $recs.Add((New-Rec 10166667 1 0 0 $false))
+    $recs.Add((New-Rec 10333333 1 102 1 $true))
+    $recs.Add((New-Rec 10500000 1 103 1 $true))
+    $recs.Add((New-Rec 10833333 1 105 1 $true))
+    $a = [JlSmooth.Analyzer]::Fps([JlSmooth.Analyzer]::Frames($recs), 10000000, 1, 100)
+    Eq 'dropped: only the gap read on both sides' $a.Dropped 1
+    Eq 'uncertain: the gap with the unread frame' $a.UncertainIds 1
+    Eq 'garbled' $a.Garbled 1
+}
+
 function Make-Run([string]$dir, [bool]$withInvalid) {
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'png') | Out-Null
     $hdr = [JlSmooth.Probe]::LatencyHeader
@@ -337,8 +359,12 @@ function Make-Run([string]$dir, [bool]$withInvalid) {
         if ($live - $i3 -gt 0) { $i3 += 2 } else { $i3 += 1 }
     }
     [JlSmooth.Probe]::WriteFrames((Join-Path $dir 'A-outage-frames.csv'), $recs)
-    Write-Lines (Join-Path $dir 'A-outage.csv') @([JlSmooth.Analyzer]::OutageHeader, ('1,1.0,{0},{1},2,0,' -f $tb1, $tu1), ('2,3.0,{0},{1},2,0,' -f $tb2, $tu2), '3,1.0,0,90000000000,1,0,add failed: test')
-    Write-Lines (Join-Path $dir 'A-outage.meta.txt') @('app=jerislink', 'qpc_freq=10000000')
+    # With $withInvalid a third outage whose block failed (the set does not count).
+    $ol = @([JlSmooth.Analyzer]::OutageHeader, ('1,1.0,{0},{1},2,0,' -f $tb1, $tu1), ('2,3.0,{0},{1},2,0,' -f $tb2, $tu2))
+    $od = '1,3'
+    if ($withInvalid) { $ol += '3,1.0,0,90000000000,1,0,add failed: test'; $od = '1,3,1' }
+    Write-Lines (Join-Path $dir 'A-outage.csv') $ol
+    Write-Lines (Join-Path $dir 'A-outage.meta.txt') @('app=jerislink', 'qpc_freq=10000000', ('durations=' + $od))
 
     # Quality: 10 shots of a still page shown at 0.6; NIC 25 MB in 10 s.
     $m6 = New-Map 1600 900 4 0.6 0.6 37.3 51.7
@@ -360,7 +386,7 @@ Section 'analyzer on a made-up run' {
     $invalid = $null
     $md = [JlSmooth.Analyzer]::Run($dir, $out, 10, 12, [ref]$invalid)
     Ok 'summary.md written' (Test-Path -LiteralPath (Join-Path $out 'summary.md'))
-    Eq 'invalid sets' ($invalid -join ' | ') 'latency B1: invalid 10.0% > 5%'
+    Eq 'invalid sets' ($invalid -join ' | ') 'latency B1: invalid 10.0% > 5% | outage A: outage 3: no block, 1 of 2 rules added (add failed: test)'
     $v = @{}
     foreach ($r in [JlSmooth.Csv]::Read((Join-Path $out 'summary.csv'))) { $v[$r['kind'] + '|' + $r['set'] + '|' + $r['app'] + '|' + $r['content'] + '|' + $r['metric']] = $r['value'] }
     $want = [ordered]@{
@@ -446,6 +472,117 @@ Section 'analyzer on a made-up run' {
     Eq 'jlsmooth-analyze.ps1 exit when all sets are valid' $LASTEXITCODE 0
 }
 
+Section 'outage set: failed blocks, rules left and the planned count' {
+    $src = Join-Path $Work 'run-synthetic-valid'
+    if (-not (Test-Path -LiteralPath (Join-Path $src 'A-outage-frames.csv'))) { Make-Run $src $false }
+    $rows = @(Get-Content -LiteralPath (Join-Path $src 'A-outage.csv'))
+    $h = $rows[0]; $r1 = $rows[1]; $r2 = $rows[2]
+    $f = $r2.Split(','); $f[5] = '1'; $f[6] = 'rules left: JLSMOOTH-jerislink-in'; $r2left = $f -join ','
+    function Outage-Case([string]$name, [string[]]$lines, [string]$durations) {
+        $d = Join-Path $Work ('outage-' + $name)
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        Copy-Item -LiteralPath (Join-Path $src 'A-outage-frames.csv') -Destination $d -Force
+        Write-Lines (Join-Path $d 'A-outage.csv') $lines
+        $meta = @('app=jerislink', 'qpc_freq=10000000')
+        if ($durations) { $meta += 'durations=' + $durations }
+        Write-Lines (Join-Path $d 'A-outage.meta.txt') $meta
+        $inv = $null
+        [void][JlSmooth.Analyzer]::Run($d, (Join-Path $d 'analysis'), 10, 12, [ref]$inv)
+        return (@($inv | Where-Object { $_ -like 'outage A*' }) -join ' | ')
+    }
+    Eq 'all planned outages done, no rule left: valid' (Outage-Case 'ok' @($h, $r1, $r2) '1,3') ''
+    $v = Outage-Case 'left' @($h, $r1, $r2left) '1,3'
+    Ok ('a rule left: invalid [' + $v + ']') ($v -like 'outage A: outage 2: 1 rules left*')
+    $v = Outage-Case 'failed' @($h, $r1, $r2, '3,1.0,0,90000000000,1,0,add failed: test') '1,3,1'
+    Ok ('a failed block: invalid [' + $v + ']') ($v -like 'outage A: outage 3: no block*')
+    $v = Outage-Case 'short' @($h, $r1, $r2) '1,3,3'
+    Ok ('fewer outages than planned: invalid [' + $v + ']') ($v -like 'outage A: 2 outages in the file, 3 planned*')
+    $v = Outage-Case 'noplan' @($h, $r1, $r2) ''
+    Ok ('no planned durations: invalid [' + $v + ']') ($v -like 'outage A: no planned durations*')
+    $v = Outage-Case 'seconds' @($h, $r1, $r2) '3,3'
+    Ok ('an outage of another length than planned: invalid [' + $v + ']') ($v -like 'outage A: outage 1: 1.0 s, planned 3.0 s*')
+}
+
+# A probe with no screen: frames, focus and keys come from script blocks.
+# Before a J press the patch is white with key count 3; after it the flip
+# frame is what $st.Flip says. Digit presses switch the page mode.
+function New-FakeProbe($st) {
+    $p = New-Object JlSmooth.Probe
+    $p.Target = [IntPtr]1
+    $p.Source = [Func[int, JlSmooth.FrameRec]] {
+        param([int]$ms)
+        Start-Sleep -Milliseconds 3
+        $r = New-Object JlSmooth.FrameRec
+        $r.Qpc = [System.Diagnostics.Stopwatch]::GetTimestamp(); $r.Accum = 1
+        $r.R = New-Object JlSmooth.FrameRead
+        $st.Id = ($st.Id + 1) -band 0xFFFF
+        $r.R.Valid = $true; $r.R.Id16 = [uint32]$st.Id; $r.R.Mode = $st.Mode; $r.R.PatchLuma = 250; $r.R.Keys = 3
+        if ($st.Taps -gt 0) {
+            $r.R.PatchLuma = 10
+            switch ($st.Flip) {
+                'ok' { $r.R.Keys = 4 }
+                'unreadable' { $r.R.Valid = $false; $r.R.Keys = 0 }
+                'keys' { $r.R.Keys = 6 }
+            }
+        }
+        return $r
+    }.GetNewClosure()
+    $p.IsForeground = [Func[IntPtr, bool]] { param($h) return [bool]$st.Fg }.GetNewClosure()
+    $p.Focus = [Func[IntPtr, bool]] { param($h) $st.Focuses++; if ($st.FocusOk) { $st.Fg = $true }; return [bool]$st.FocusOk }.GetNewClosure()
+    $p.Tap = [Func[uint16, int, long]] { param($s, $hold) $st.Taps++; return [System.Diagnostics.Stopwatch]::GetTimestamp() }.GetNewClosure()
+    $p.TapNow = [Action[uint16, int]] { param($s, $hold) $st.Digits++; $st.Mode = $(if ($s -eq 0x0B) { 0 } else { [int]$s - 1 }) }.GetNewClosure()
+    return $p
+}
+function Fake-Trial($st) {
+    $p = New-FakeProbe $st
+    $row = $p.Trial(1, (New-Object System.Random 7), 30, 300)
+    return $row.Split(',')
+}
+
+Section 'latency trial: focus before the key, a readable flip frame' {
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok' }
+    $f = Fake-Trial $st
+    Eq 'focused, flip reads with key count +1: valid' ($f[5] + ' ' + $f[6] + ' ' + $f[12]) '1  ok'
+    Eq 'one key sent' $st.Taps 1
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $false; FocusOk = $false; Flip = 'ok' }
+    $f = Fake-Trial $st
+    Eq 'focus lost: no key sent' $st.Taps 0
+    Eq 'focus lost: invalid trial' ($f[5] + ' ' + $f[6] + ' ' + $f[12]) '0 focus lost; no key sent lost'
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $false; FocusOk = $true; Flip = 'ok' }
+    $f = Fake-Trial $st
+    Eq 'refocused: valid' ($f[5] + ' ' + $f[12]) '1 refocused'
+    Eq 'refocused: one key sent' $st.Taps 1
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'unreadable' }
+    $f = Fake-Trial $st
+    Eq 'flip frame with an unreadable barcode: invalid' ($f[5] + ' ' + $f[6]) '0 barcode unreadable on the flip frame'
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'keys' }
+    $f = Fake-Trial $st
+    Eq 'flip frame with another key count: invalid' ($f[5] + ' ' + $f[6]) '0 key count 3->6'
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok' }
+    $p = New-FakeProbe $st
+    $p.Target = [IntPtr]::Zero
+    $f = $p.Trial(1, (New-Object System.Random 7), 30, 300).Split(',')
+    Eq 'no target window: no key sent' $st.Taps 0
+    Eq 'no target window: invalid trial' ($f[5] + ' ' + $f[6]) '0 no target window'
+}
+
+Section 'page mode switch: no key without focus' {
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok' }
+    $p = New-FakeProbe $st
+    Eq 'focused: switches to mode 2' $p.SetMode(2, 1000) $true
+    Eq 'focused: one digit sent' $st.Digits 1
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $false; FocusOk = $false; Flip = 'ok' }
+    $p = New-FakeProbe $st
+    Eq 'focus lost: no switch' $p.SetMode(2, 1000) $false
+    Eq 'focus lost: no digit sent' $st.Digits 0
+}
+
 # ---------------------------------------------------------------- outage
 $OutageScript = Join-Path $Here 'jlsmooth-outage.ps1'
 $OutageMod = New-Module -Name jlsmooth-outage-test -ScriptBlock { param($p) . $p } -ArgumentList $OutageScript
@@ -453,12 +590,12 @@ $OutageMod = New-Module -Name jlsmooth-outage-test -ScriptBlock { param($p) . $p
 Section 'outage script with a fake firewall' {
     $calls = New-Object 'System.Collections.Generic.List[string]'
     $present = New-Object 'System.Collections.Generic.List[string]'
-    $cfg = @{ FailOut = $false; KeepIn = $false }
+    $cfg = @{ FailOut = $false; KeepIn = $false; DeadMan = 'ok' }
     $fake = @{}
     $fake.AddRule = { param($Name, $Program, $Direction) $calls.Add('add ' + $Name + ' ' + $Direction); if ($cfg.FailOut -and $Direction -eq 'Outbound') { throw 'fake add failure' }; $present.Add($Name) }.GetNewClosure()
     $fake.RemoveRule = { param($Name) $calls.Add('remove ' + $Name); if (-not ($cfg.KeepIn -and $Name -like '*-in')) { [void]$present.Remove($Name) } }.GetNewClosure()
     $fake.ListRules = { $calls.Add('list'); foreach ($n in $present) { $n } }.GetNewClosure()
-    $fake.DeadMan = { param($s) $calls.Add('deadman ' + $s) }.GetNewClosure()
+    $fake.DeadMan = { param($s) $calls.Add('deadman ' + $s); if ($cfg.DeadMan -eq 'throw') { throw 'fake register failure' }; $cfg.DeadMan }.GetNewClosure()
 
     $r = & $OutageMod { param($b) Invoke-JlsOutage -Backend $b -App 'jerislink' -Program 'C:\x\viewer.exe' -Seconds 0.1 } $fake
     Eq 'call order' ($calls -join ' | ') 'deadman 60 | add JLSMOOTH-jerislink-in Inbound | add JLSMOOTH-jerislink-out Outbound | remove JLSMOOTH-jerislink-out | remove JLSMOOTH-jerislink-in | list'
@@ -478,6 +615,51 @@ Section 'outage script with a fake firewall' {
     $r = & $OutageMod { param($b) Invoke-JlsOutage -Backend $b -App 'a' -Program 'C:\x\a.exe' -Seconds 0.05 } $fake
     Eq 'rule left behind is reported' $r.RulesLeft 1
     Ok 'rule left behind is noted, no commas' ($r.Note -eq 'rules left: JLSMOOTH-a-in') $r.Note
+
+    # No rules unless the cleanup task was registered and read back as
+    # expected: a dead-man that reports a problem, throws or says nothing.
+    foreach ($dm in @('not registered', 'throw', $null)) {
+        $calls.Clear(); $present.Clear(); $cfg.KeepIn = $false; $cfg.DeadMan = $dm
+        $r = & $OutageMod { param($b) Invoke-JlsOutage -Backend $b -App 'b' -Program 'C:\x\b.exe' -Seconds 0.05 } $fake
+        $label = 'cleanup task not verified (' + $(if ($dm) { $dm } else { 'no answer' }) + ')'
+        Eq ($label + ': no rule added') ($calls -join ' | ') 'deadman 60 | list'
+        Eq ($label + ': no block') ('{0} {1}/{2}' -f $r.TBlock, $r.RulesAdded, $r.RulesLeft) '0 0/0'
+        Ok ($label + ': noted') ($r.Note -like 'cleanup task not verified; no rules added*') $r.Note
+    }
+    $cfg.DeadMan = 'ok'
+}
+
+Section 'outage script: who can change what the cleanup task runs' {
+    function Ace($sid, [int]$rights, $kind, [bool]$allow = $true, [bool]$io = $false) {
+        & $OutageMod { param($s, $r, $k, $a, $i) Test-JlsAce -Sid $s -Rights $r -Allow $a -InheritOnly $i -Kind $k } $sid $rights $kind $allow $io
+    }
+    Eq 'Users modify on the file' (Ace 'S-1-5-32-545' 0x1301BF 'file') $true
+    Eq 'Users read and execute on the file' (Ace 'S-1-5-32-545' 0x1200A9 'file') $false
+    Eq 'Administrators full control' (Ace 'S-1-5-32-544' 0x1F01FF 'file') $false
+    Eq 'SYSTEM full control' (Ace 'S-1-5-18' 0x1F01FF 'dir') $false
+    Eq 'TrustedInstaller full control' (Ace 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' 0x1F01FF 'dir') $false
+    Eq 'Authenticated Users create folders on the drive root' (Ace 'S-1-5-11' 0x4 'root') $false
+    Eq 'Authenticated Users delete children on the drive root' (Ace 'S-1-5-11' 0x40 'root') $true
+    Eq 'Authenticated Users create files next to the exe' (Ace 'S-1-5-11' 0x2 'dir') $true
+    Eq 'a user may delete a folder further up' (Ace 'S-1-5-21-1-2-3-1001' 0x10000 'parent') $true
+    Eq 'a user may create files further up (no effect)' (Ace 'S-1-5-21-1-2-3-1001' 0x2 'parent') $false
+    Eq 'inherit-only modify does not count' (Ace 'S-1-5-32-545' 0x1301BF 'file' $true $true) $false
+    Eq 'deny does not count' (Ace 'S-1-5-32-545' 0x1301BF 'file' $false $false) $false
+    Eq 'generic all counts' (Ace 'S-1-5-32-545' 0x10000000 'parent') $true
+    Eq 'generic read and execute does not' (Ace 'S-1-5-32-545' -1610612736 'dir') $false
+
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $bad = @(& $OutageMod { param($p) Get-JlsWriteProblems $p } $ps)
+    Ok ('powershell.exe and its folders: admins only [' + ($bad -join '; ') + ']') ($bad.Count -eq 0)
+    $file = Join-Path $Work 'acl\viewer.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
+    [System.IO.File]::WriteAllText($file, 'x')
+    $acl = Get-Acl -LiteralPath $file
+    $users = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($users, 'Modify', 'Allow')))
+    Set-Acl -LiteralPath $file -AclObject $acl
+    $bad = @(& $OutageMod { param($p) Get-JlsWriteProblems $p } $file)
+    Ok ('a file Users may modify is caught [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($file + ': S-1-5-32-545 *') }).Count -ge 1)
 }
 
 Section 'outage script with the real Windows Firewall' {
@@ -504,11 +686,37 @@ Section 'outage script with the real Windows Firewall' {
     Eq 'real outage: rules added / left' ('{0}/{1} {2}' -f $r.RulesAdded, $r.RulesLeft, $r.Note) '2/0 '
     $ms = ($r.TUnblock - $r.TBlock) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
     Ok ('real outage: blocked ' + [math]::Round($ms) + ' ms (300 asked)') ($ms -ge 295 -and $ms -lt 800)
-    $task = Get-ScheduledTask -TaskName 'JLSmoothCleanup' -ErrorAction SilentlyContinue
-    Ok 'dead-man task registered as SYSTEM' ($task -and $task.Principal.UserId -eq 'SYSTEM')
-    if ($task) { Ok 'dead-man task runs -Cleanup' ($task.Actions[0].Arguments -like '*-Cleanup*') $task.Actions[0].Arguments }
-
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $task = Get-ScheduledTask -TaskName 'JLSmoothCleanup' -TaskPath '\' -ErrorAction SilentlyContinue
+    Ok 'dead-man task registered as SYSTEM' ($task -and $task.Principal.UserId -eq 'SYSTEM')
+    if ($task) {
+        Eq 'dead-man task runs powershell.exe from System32' $task.Actions[0].Execute $ps
+        $a = $task.Actions[0].Arguments
+        Ok ('dead-man task runs a fixed inline command, no script file [' + $a + ']') (($a -match '-EncodedCommand ') -and ($a -notmatch '\.ps1|-File'))
+    }
+
+    # The dead-man task, run now as SYSTEM, removes JLSMOOTH rules.
+    Eq 'dead-man registered and read back' (@(& $b.DeadMan 300) -join ' ') 'ok'
+    & $b.AddRule 'JLSMOOTH-dm-in' $prog 'Inbound' | Out-Null
+    Start-ScheduledTask -TaskName 'JLSmoothCleanup' -TaskPath '\'
+    $t0 = Get-Date
+    do { Start-Sleep -Milliseconds 500; $info = Get-ScheduledTaskInfo -TaskName 'JLSmoothCleanup' -TaskPath '\' }
+    while (((Get-Date) - $t0).TotalSeconds -lt 60 -and ($info.LastTaskResult -eq 267011 -or $info.LastTaskResult -eq 267009 -or @(& $b.ListRules).Count -gt 0))
+    Eq 'dead-man task ran as SYSTEM: exit code' $info.LastTaskResult 0
+    Eq 'dead-man task removed the rule' @(& $b.ListRules).Count 0
+
+    # A cleanup task changed after registration is caught.
+    $other = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -File "' + (Join-Path $Work 'other.ps1') + '"')
+    $trig = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(10))
+    $prin = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName 'JLSmoothCleanup' -TaskPath '\' -Action $other -Trigger $trig -Principal $prin -Force | Out-Null
+    $want = & $OutageMod { Get-JlsCleanupArguments }
+    $v = & $OutageMod { param($a) Test-JlsCleanupTask -Arguments $a -NotAfter ((Get-Date).AddHours(1)) } $want
+    Ok ('a changed cleanup task is caught [' + $v + ']') ($v -ne 'ok' -and $v -like '*arguments*')
+    Unregister-ScheduledTask -TaskName 'JLSmoothCleanup' -TaskPath '\' -Confirm:$false
+    $v = & $OutageMod { param($a) Test-JlsCleanupTask -Arguments $a -NotAfter ((Get-Date).AddHours(1)) } $want
+    Eq 'a missing cleanup task is caught' $v 'not registered'
+
     $o = & $ps -NoProfile -ExecutionPolicy Bypass -File $OutageScript -Program $prog -App cli -Seconds 0.2
     Eq 'script mode: one outage exits 0' $LASTEXITCODE 0
     Ok ('script mode output: ' + (@($o) -join ' ')) ((@($o) -join ' ') -match 'rules_added=2 rules_left=0')
