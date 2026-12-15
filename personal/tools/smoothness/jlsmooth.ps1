@@ -27,6 +27,10 @@
     fps       -Set <name> -Content heavy|light   -> <set>-fps-<content>.csv
     outage    [-Durations 1,1,1,1,1,3,3,3,3,3] [-GapSeconds 20]
                                                  -> <A|B>-outage.csv, -outage-frames.csv
+              only through jlsmooth-run.ps1 -Mode outage, elevated: the
+              runner adds and removes the firewall rules, the probe (not
+              elevated) watches the picture and stops the set when an
+              outage does not freeze it
     quality   -Set <name> -Content still|motion [-Frames 30|60]
                                                  -> <set>-quality-<content>.csv, png\
     close     closes the viewer (Parsec: its disconnect hotkey; parsecd is
@@ -71,7 +75,9 @@ param(
     [int]$TimeoutMs = 1000,
     [string]$ArgsFile = '',
     [string]$LogFile = '',
-    [string]$DoneFile = ''
+    [string]$DoneFile = '',
+    [string]$ReadyFile = '',
+    [string]$EndFile = ''
 )
 
 # jlsmooth-run.ps1 passes the parameters as a JSON file.
@@ -528,58 +534,96 @@ function Mode-Quality {
     try { [void](Run-Quality $p $a $Set $Content $n $(if ($Content -eq 'still') { 10 } else { 2 })) } finally { $p.D.Close() }
 }
 
-function App-Program([string]$a) {
-    $mySession = (Get-Process -Id $PID).SessionId
-    $name = $(if ($a -eq 'jerislink') { 'Jerislink' } elseif ($a -eq 'parsec') { 'parsecd' } else { $null })
-    if (-not $name) { throw 'outage needs app jerislink or parsec' }
-    $pp = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession -and $_.Path })
-    if ($pp.Count -eq 0) { throw ('no running ' + $name + ' in this session') }
-    return $pp[0].Path
+# The outage CSV as the runner last wrote it (read with sharing, so the
+# runner can replace it meanwhile); no rows while it is missing.
+function Read-OutageRows([string]$path) {
+    if (-not [System.IO.File]::Exists($path)) { return @() }
+    $text = $null
+    try {
+        $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try { $text = (New-Object System.IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+    }
+    catch { return @() }
+    return @($text | ConvertFrom-Csv)
 }
 
+# Follows the outages jlsmooth-run.ps1 runs: each row it adds to the outage
+# CSV is checked 1 s after its unblock. The picture must have stood still
+# for at least 80% of the outage; the first outage where it did not (or
+# whose block did not happen) ends the set: the probe stops, and the runner
+# sees that and runs no more outages. Returns once the runner wrote the end
+# file (code, program, note).
+function Watch-Outages($p, [string]$csv, $durs) {
+    $freq = [JlSmooth.Probe]::Freq
+    $wait = [System.Diagnostics.Stopwatch]::StartNew()
+    $limit = 120 + ($durs | Measure-Object -Sum).Sum + $durs.Count * ($GapSeconds + 30)
+    $checked = 0
+    while ($true) {
+        Start-Sleep -Milliseconds 250
+        $ended = [System.IO.File]::Exists($EndFile)
+        if ($ended -and -not $script:OutageEnd) { $script:OutageEnd = [JlSmooth.Csv]::ReadKv($EndFile) }
+        $rows = @(Read-OutageRows $csv)
+        $now = [System.Diagnostics.Stopwatch]::GetTimestamp()
+        while ($checked -lt $rows.Count) {
+            $r = $rows[$checked]
+            $n = [int]$r.n; $s = [double]::Parse($r.seconds, $Inv)
+            $tb = [long]::Parse($r.t_block_qpc, $Inv); $tu = [long]::Parse($r.t_unblock_qpc, $Inv); $left = [int]$r.rules_left
+            if ($tb -gt 0 -and $now -lt $tu + $freq) { break }
+            $checked++
+            if ($tb -le 0) { Fail ('outage ' + $n + ': the block did not happen (' + $r.note + ')'); return }
+            $fz = [JlSmooth.Analyzer]::FreezeFromRecs($p.Snapshot(), $tu, $freq)
+            Log ('outage {0} ({1} s): blocked {2} ms, picture still for {3} ms, rules left {4} {5}' -f $n, $s, (Fmt (($tu - $tb) * 1000.0 / $freq) 0), (Fmt $fz 0), $left, $r.note)
+            if ($left -ne 0) { throw ('firewall rules left after outage ' + $n + ' (jlsmooth-run.ps1 says how to remove them)') }
+            if (-not ($fz -ge 0.8 * $s * 1000)) { Fail ('outage ' + $n + ': the picture did not stop (' + (Fmt $fz 0) + ' ms < 80% of ' + $s + ' s); the firewall rule does not cut this stream. Stop and report.'); return }
+        }
+        if ($ended -and $checked -ge $rows.Count) { break }
+        if ($wait.Elapsed.TotalSeconds -gt $limit) { Fail ('no end of the outage set from jlsmooth-run.ps1 within ' + [int]$limit + ' s'); return }
+    }
+    $e = $script:OutageEnd
+    $code = $(if ($e.ContainsKey('code')) { [int]$e['code'] } else { 2 })
+    $note = $(if ($e.ContainsKey('note')) { $e['note'] } else { '' })
+    if ($note) { Log ('jlsmooth-run.ps1: ' + $note) }
+    if ($code -ge 2) { throw ('the outage set ended with an error in jlsmooth-run.ps1: ' + $note) }
+    if ($code -eq 1) { Fail $note }
+    elseif ($checked -lt $durs.Count) { Fail ($checked + ' of ' + $durs.Count + ' outages done') }
+}
+
+# The firewall work is done by jlsmooth-run.ps1 (elevated, over ssh); this
+# probe runs with the user's normal rights and only watches the screen.
+# It writes ReadyFile (the app and this session) once its capture runs,
+# then follows the outages (Watch-Outages). The runner writes the outage
+# CSV; the probe writes the frames CSV and the meta file.
 function Mode-Outage {
+    if (-not $ReadyFile -or -not $EndFile) { throw 'outage runs through jlsmooth-run.ps1 -Mode outage (elevated), which adds the firewall rules; the probe only watches the screen' }
     $a = Current-App
-    $prog = App-Program $a
-    $letter = $(if ($a -eq 'jerislink') { 'A' } elseif ($a -eq 'parsec') { 'B' } else { 'L' })
+    if ($a -ne 'jerislink' -and $a -ne 'parsec') { throw 'outage needs app jerislink or parsec' }
+    $letter = $(if ($a -eq 'jerislink') { 'A' } else { 'B' })
     $durs = @($Durations.Split(',') | Where-Object { $_.Trim() } | ForEach-Object { [double]::Parse($_.Trim(), $Inv) })
-    $mod = New-Module -Name jlsmooth-outage -ScriptBlock { param($path) . $path } -ArgumentList (Join-Path $PSScriptRoot 'jlsmooth-outage.ps1')
-    $backend = & $mod { New-JlsFirewallBackend }
     $p = Open-Probe $a
     $freq = [JlSmooth.Probe]::Freq
-    $events = New-Object System.Text.StringBuilder
-    [void]$events.Append([JlSmooth.Analyzer]::OutageHeader + "`n")
     $csv = Join-Path $OutDir ($letter + '-outage.csv')
     $framesCsv = Join-Path $OutDir ($letter + '-outage-frames.csv')
     $recs = $null
+    $script:OutageEnd = $null
     try {
         Set-PageMode $p 1
         $p.StartBackground()
         Start-Sleep -Seconds 6
-        Log ('program ' + $prog + '; frames before the first outage: ' + $p.BackgroundCount)
-        $i = 0
-        foreach ($s in $durs) {
-            $i++
-            $r = & $mod { param($b, $a, $prog, $s) Invoke-JlsOutage -Backend $b -App $a -Program $prog -Seconds $s } $backend $a $prog $s
-            [void]$events.Append(('{0},{1},{2},{3},{4},{5},{6}' -f $i, (Fmt $s 1), $r.TBlock, $r.TUnblock, $r.RulesAdded, $r.RulesLeft, $r.Note) + "`n")
-            Write-Text $csv $events.ToString()
-            Start-Sleep -Milliseconds ([int]($GapSeconds * 1000))
-            $fz = [JlSmooth.Analyzer]::FreezeFromRecs($p.Snapshot(), $r.TUnblock, $freq)
-            Log ('outage {0} ({1} s): blocked {2} ms, picture still for {3} ms, rules left {4} {5}' -f $i, $s, (Fmt (($r.TUnblock - $r.TBlock) * 1000.0 / $freq) 0), (Fmt $fz 0), $r.RulesLeft, $r.Note)
-            if ($r.RulesLeft -ne 0) { throw ('firewall rules left after outage ' + $i + ': run jlsmooth-outage.ps1 -Cleanup') }
-            if ($r.TBlock -le 0) { Fail ('outage ' + $i + ': the block did not happen (' + $r.Note + ')'); break }
-            if (-not ($fz -ge 0.8 * $s * 1000)) { Fail ('outage ' + $i + ': the picture did not stop (' + (Fmt $fz 0) + ' ms < 80% of ' + $s + ' s); the firewall rule does not cut this stream. Stop and report.'); break }
-        }
+        Log ('frames before the first outage: ' + $p.BackgroundCount + '; jlsmooth-run.ps1 runs ' + $durs.Count + ' outages')
+        $tmp = $ReadyFile + '.tmp'
+        Write-Text $tmp (([ordered]@{ app = $a; session = (Get-Process -Id $PID).SessionId }) | ConvertTo-Json -Compress)
+        [System.IO.File]::Move($tmp, $ReadyFile)
+        Watch-Outages $p $csv $durs
     }
     finally {
         try { if ($p.BackgroundRunning) { $recs = $p.StopBackground() } }
         catch { Log ('ERROR: ' + $_.Exception.Message); $script:ExitCode = 2 }
         $p.D.Close()
         if ($recs) { [JlSmooth.Probe]::WriteFrames($framesCsv, $recs) }
-        Write-Text $csv $events.ToString()
+        $prog = $(if ($script:OutageEnd -and $script:OutageEnd.ContainsKey('program')) { $script:OutageEnd['program'] } else { '' })
         Write-Meta $csv ([ordered]@{ app = $a; qpc_freq = $freq; program = $prog; durations = $Durations; gap_seconds = $GapSeconds; mode = 1 }) $p.M
-        Remove-Module jlsmooth-outage -ErrorAction SilentlyContinue
     }
-    Log ('wrote ' + $csv + ' and ' + $framesCsv)
+    Log ('wrote ' + $framesCsv + ' (' + $csv + ' is written by jlsmooth-run.ps1)')
 }
 
 function Mode-Close {
@@ -608,7 +652,8 @@ if (-not $Run) { $Run = 'run-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
 $OutDir = Join-Path $Root $Run
 try {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    Log ('jlsmooth ' + $Mode + ' run=' + $Run + ' app=' + $App + ' set=' + $Set + ' content=' + $Content + ' user=' + [Environment]::UserName + ' session=' + (Get-Process -Id $PID).SessionId)
+    Log ('jlsmooth ' + $Mode + ' run=' + $Run + ' app=' + $App + ' set=' + $Set + ' content=' + $Content + ' user=' + [Environment]::UserName + ' session=' + (Get-Process -Id $PID).SessionId +
+        ' elevated=' + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     Load-Core
     switch ($Mode) {
         'selftest' { Mode-Selftest }

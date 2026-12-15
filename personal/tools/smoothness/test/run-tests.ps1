@@ -11,16 +11,20 @@
   - percentiles, PSNR-Y and SSIM-Y against hand values and a naive SSIM
   - the analyzer on a made-up run folder (latency, fps, outage, quality)
     through summary.csv and jlsmooth-analyze.ps1 exit codes; an id gap
-    with an unread frame in it is uncertain, not dropped; an outage set
-    with a failed block, a rule left or a missing outage does not count
+    with an unread or merged frame in it is uncertain, not dropped; an
+    outage set with a failed block, a rule left or a missing outage does
+    not count
   - latency trials on a fake screen: no key without a confirmed focus, and
     the flip frame must read with the expected key count
   - the outage script with a fake firewall (call order, cleanup on failure,
-    no rules unless the cleanup task is verified), the write-access check
-    for what the cleanup task runs and, unless -NoFirewall, the real
-    Windows Firewall and cleanup task (needs admin)
+    no rules unless the cleanup task is verified; -Cleanup keeps the
+    cleanup task while a rule is left; the outage set the runner drives:
+    CSV rows, stop on a failed block, a rule left or a stopped probe), the
+    write-access check for what the cleanup task runs and, unless
+    -NoFirewall, the real Windows Firewall and cleanup task (needs admin)
   - all scripts parse; jlsmooth-run.ps1 has the same parameters as
-    jlsmooth.ps1
+    jlsmooth.ps1 and registers the probe task without elevation; the probe
+    never loads the outage script and refuses outage mode without the runner
 
   Exit code 0 when every check passes, 1 otherwise.
 #>
@@ -696,6 +700,82 @@ Section 'outage -Cleanup with a fake firewall' {
     Ok 'remove throws: noted' ($c.Note -like '*fake remove failure*') $c.Note
 }
 
+Section 'outage set run by the runner, with a fake firewall' {
+    Eq 'outage csv header = analyzer header' (& $OutageMod { $JlsOutageHeader }) ([JlSmooth.Analyzer]::OutageHeader)
+    $calls = New-Object 'System.Collections.Generic.List[string]'
+    $present = New-Object 'System.Collections.Generic.List[string]'
+    $cfg = @{ FailOut = 0; KeepIn = 0; N = 0; AliveFor = 1000; AliveCalls = 0 }
+    $fake = @{}
+    $fake.AddRule = { param($Name, $Program, $Direction) if ($Direction -eq 'Inbound') { $cfg.N++ }; $calls.Add('add ' + $Name); if ($cfg.FailOut -eq $cfg.N -and $Direction -eq 'Outbound') { throw 'fake add failure' }; $present.Add($Name) }.GetNewClosure()
+    $fake.RemoveRule = { param($Name) $calls.Add('remove ' + $Name); if (-not ($cfg.KeepIn -eq $cfg.N -and $Name -like '*-in')) { [void]$present.Remove($Name) } }.GetNewClosure()
+    $fake.ListRules = { foreach ($n in $present) { $n } }.GetNewClosure()
+    $fake.DeadMan = { param($s) $calls.Add('deadman ' + $s); 'ok' }.GetNewClosure()
+    $fake.UnregisterDeadMan = { $calls.Add('unregister') }.GetNewClosure()
+    $alive = { $cfg.AliveCalls++; $cfg.AliveCalls -le $cfg.AliveFor }.GetNewClosure()
+    $csv = Join-Path $Work 'sched\A-outage.csv'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $csv) | Out-Null
+    function Run-Set([double[]]$d, [double]$gap) {
+        $calls.Clear(); $present.Clear(); $cfg.N = 0; $cfg.AliveCalls = 0
+        if (Test-Path -LiteralPath $csv) { Remove-Item -LiteralPath $csv }
+        return (& $OutageMod { param($b, $d, $g, $c, $a) Invoke-JlsOutageSchedule -Backend $b -App 'jerislink' -Program 'C:\x\viewer.exe' -Durations $d -GapSeconds $g -CsvPath $c -Alive $a } $fake $d $gap $csv $alive)
+    }
+    function Csv-Lines { return @([System.IO.File]::ReadAllLines($csv) | Where-Object { $_ }) }
+
+    # Every outage done, a gap after each, the CSV the analyzer reads.
+    $t0 = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Run-Set @(0.1, 0.2) 0.6
+    $el = $t0.Elapsed.TotalSeconds
+    Eq 'all ok: code / done / note' ('{0} {1} [{2}]' -f $r.Code, $r.Done, $r.Note) '0 2 []'
+    Eq 'all ok: calls' ($calls -join ' | ') ('deadman 60 | add JLSMOOTH-jerislink-in | add JLSMOOTH-jerislink-out | remove JLSMOOTH-jerislink-out | remove JLSMOOTH-jerislink-in | ' +
+        'deadman 60 | add JLSMOOTH-jerislink-in | add JLSMOOTH-jerislink-out | remove JLSMOOTH-jerislink-out | remove JLSMOOTH-jerislink-in')
+    Ok ('all ok: outages and gaps take about 1.5 s [' + $el.ToString('F2', $Inv) + ']') ($el -ge 1.45 -and $el -lt 4)
+    Ok ('all ok: the probe was asked during the gaps [' + $cfg.AliveCalls + ']') ($cfg.AliveCalls -ge 4)
+    $l = @(Csv-Lines)
+    Eq 'all ok: csv lines' $l.Count 3
+    Eq 'all ok: csv header' $l[0] ([JlSmooth.Analyzer]::OutageHeader)
+    $rows = @($l | ConvertFrom-Csv)
+    Eq 'all ok: rows n / seconds' (($rows | ForEach-Object { $_.n + '/' + $_.seconds }) -join ' ') '1/0.1 2/0.2'
+    Ok 'all ok: block times in order' ([long]$rows[0].t_block_qpc -gt 0 -and [long]$rows[0].t_unblock_qpc -gt [long]$rows[0].t_block_qpc -and [long]$rows[1].t_block_qpc -gt [long]$rows[0].t_unblock_qpc)
+    Eq 'all ok: rules added / left / note' (($rows | ForEach-Object { $_.rules_added + '/' + $_.rules_left + '/' + $_.note }) -join ' ') '2/0/ 2/0/'
+
+    # A block that did not happen: the set stops there.
+    $cfg.FailOut = 1
+    $r = Run-Set @(0.1, 0.1, 0.1) 0.2
+    Eq 'failed block: code / done' ('{0} {1}' -f $r.Code, $r.Done) '1 1'
+    Ok 'failed block: noted' ($r.Note -like 'outage 1: the block did not happen*fake add failure*') $r.Note
+    $l = @(Csv-Lines)
+    Eq 'failed block: csv has the one row' $l.Count 2
+    Ok 'failed block: no block time in the row' ($l[1] -like '1,0.1,0,*') $l[1]
+    $cfg.FailOut = 0
+
+    # A rule left after outage 2: stop, code 2, and say how to remove it.
+    $cfg.KeepIn = 2
+    $r = Run-Set @(0.1, 0.1, 0.1) 0.2
+    Eq 'rule left: code / done' ('{0} {1}' -f $r.Code, $r.Done) '2 2'
+    Ok 'rule left: says to run -Cleanup' ($r.Note -like 'firewall rules left after outage 2*-Cleanup*') $r.Note
+    Eq 'rule left: no third outage' (@($calls | Where-Object { $_ -like 'deadman*' }).Count) 2
+    Ok 'rule left: row says 1 left' (@(Csv-Lines)[2] -like '2,0.1,*,2,1,rules left: JLSMOOTH-jerislink-in') (@(Csv-Lines)[2])
+    $cfg.KeepIn = 0
+
+    # The probe stops: no further outage.
+    $cfg.AliveFor = 0
+    $r = Run-Set @(0.1, 0.1) 0.2
+    Eq 'probe gone before: code / done / note' ('{0} {1} [{2}]' -f $r.Code, $r.Done, $r.Note) '0 0 [the probe stopped before outage 1]'
+    Eq 'probe gone before: no rule touched' ($calls -join ' | ') ''
+    Eq 'probe gone before: csv has the header only' (@(Csv-Lines).Count) 1
+    $cfg.AliveFor = 1
+    $r = Run-Set @(0.1, 0.1) 5
+    Eq 'probe gone in the gap: code / done / note' ('{0} {1} [{2}]' -f $r.Code, $r.Done, $r.Note) '0 1 [the probe stopped after outage 1]'
+    $cfg.AliveFor = 1000
+
+    # Files written whole: the old copy is replaced, no tmp file left.
+    $f = Join-Path $Work 'sched\x.end'
+    & $OutageMod { param($p) Write-JlsFile $p "code=1`n" } $f
+    & $OutageMod { param($p) Write-JlsFile $p "code=0`nnote=done`n" } $f
+    Eq 'whole-file write: new content' ([System.IO.File]::ReadAllText($f)) "code=0`nnote=done`n"
+    Ok 'whole-file write: no tmp file left' (-not (Test-Path -LiteralPath ($f + '.tmp')))
+}
+
 Section 'outage script: who can change what the cleanup task runs' {
     function Ace($sid, [int]$rights, $kind, [bool]$allow = $true, [bool]$io = $false) {
         & $OutageMod { param($s, $r, $k, $a, $i) Test-JlsAce -Sid $s -Rights $r -Allow $a -InheritOnly $i -Kind $k } $sid $rights $kind $allow $io
@@ -790,6 +870,7 @@ Section 'outage script with the real Windows Firewall' {
     & $b.AddRule 'JLSMOOTH-left-in' $prog 'Inbound' | Out-Null
     $o = & $ps -NoProfile -ExecutionPolicy Bypass -File $OutageScript -Cleanup
     Eq '-Cleanup exit' $LASTEXITCODE 0
+    Eq '-Cleanup output' (@($o) -join ' ') 'JLSMOOTH rules left: 0; cleanup task removed'
     Eq '-Cleanup removed the left rule' @(& $b.ListRules).Count 0
     Ok '-Cleanup removed the cleanup task' (-not (Get-ScheduledTask -TaskName 'JLSmoothCleanup' -TaskPath '\' -ErrorAction SilentlyContinue))
     $o = & $ps -NoProfile -ExecutionPolicy Bypass -File $OutageScript -List

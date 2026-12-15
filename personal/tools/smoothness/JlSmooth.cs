@@ -1396,23 +1396,27 @@ namespace JlSmooth
         // the id unwrapped to a running count; Step is how far it moved.
         // UnreadBefore: a frame whose barcode did not read was captured
         // since the previous new frame (it may have shown the skipped ids).
-        public class NewFrame { public long Qpc, Idx; public int Step; public uint Accum; public bool UnreadBefore; }
+        // MergedBefore: a frame captured since the previous new frame merged
+        // presents (AccumulatedFrames > 1) though it read as a repeat, an
+        // older id or another page mode (the merged presents may have shown
+        // the skipped ids).
+        public class NewFrame { public long Qpc, Idx; public int Step; public uint Accum; public bool UnreadBefore, MergedBefore; }
 
         public static List<NewFrame> NewFrames(List<Frame> fs, int mode, out int repeats, out int reorders)
         {
             var l = new List<NewFrame>(); repeats = 0; reorders = 0;
-            int prev = -1; long idx = 0; bool unread = false;
+            int prev = -1; long idx = 0; bool unread = false, merged = false;
             foreach (var f in fs)
             {
                 if (!f.Valid) { unread = true; continue; }
-                if (mode >= 0 && f.Mode != mode) continue;
+                if (mode >= 0 && f.Mode != mode) { if (f.Accum > 1) merged = true; continue; }
                 int d = prev < 0 ? 0 : IdDelta(f.Id16, prev);
-                if (prev >= 0 && d == 0) { repeats++; continue; }
-                if (d < 0) { reorders++; continue; }
+                if (prev >= 0 && d == 0) { repeats++; if (f.Accum > 1) merged = true; continue; }
+                if (d < 0) { reorders++; if (f.Accum > 1) merged = true; continue; }
                 if (prev < 0) idx = f.Id16; else idx += d;
                 prev = f.Id16;
-                var n = new NewFrame(); n.Qpc = f.Qpc; n.Idx = idx; n.Step = d; n.Accum = f.Accum; n.UnreadBefore = unread;
-                l.Add(n); unread = false;
+                var n = new NewFrame(); n.Qpc = f.Qpc; n.Idx = idx; n.Step = d; n.Accum = f.Accum; n.UnreadBefore = unread; n.MergedBefore = merged;
+                l.Add(n); unread = false; merged = false;
             }
             return l;
         }
@@ -1458,10 +1462,11 @@ namespace JlSmooth
                 if (iv > r.FreezeMaxMs) r.FreezeMaxMs = iv;
                 // Skipped ids are dropped only when nothing between the two
                 // readable frames could have shown them: one present
-                // (AccumulatedFrames 1) and no unread frame in the gap.
+                // (AccumulatedFrames 1), no unread frame and no merged frame
+                // in the gap.
                 if (nf[i].Step > 1)
                 {
-                    if (nf[i].Accum <= 1 && !nf[i].UnreadBefore) r.Dropped += nf[i].Step - 1;
+                    if (nf[i].Accum <= 1 && !nf[i].UnreadBefore && !nf[i].MergedBefore) r.Dropped += nf[i].Step - 1;
                     else r.UncertainIds += nf[i].Step - 1;
                 }
             }

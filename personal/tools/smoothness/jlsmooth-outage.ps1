@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
   Cuts one app's UDP traffic for a few seconds with Windows Firewall rules,
-  then removes the rules. Used by jlsmooth.ps1 -Mode outage.
+  then removes the rules. Used by jlsmooth-run.ps1 -Mode outage (elevated);
+  the probe, jlsmooth.ps1, runs without elevation and never loads this.
 
 .DESCRIPTION
   Two rules, JLSMOOTH-<app>-in and JLSMOOTH-<app>-out, block UDP for the
@@ -21,13 +22,16 @@
 
   Run as a script:
     jlsmooth-outage.ps1 -Program <exe> -App <name> -Seconds 1   one outage
-    jlsmooth-outage.ps1 -Cleanup                               remove all JLSMOOTH rules
-                                                               and the JLSmoothCleanup task
+    jlsmooth-outage.ps1 -Cleanup                               remove all JLSMOOTH rules;
+                                                               then the JLSmoothCleanup task
+                                                               only if no rule is left (else
+                                                               it is kept and set again; exit 1)
     jlsmooth-outage.ps1 -List                                  list them
-  Dot-source it (or load it with New-Module, as jlsmooth.ps1 does, so its
-  parameters do not overwrite the caller's variables) to get
-  New-JlsFirewallBackend and Invoke-JlsOutage. A backend is a hashtable of
-  script blocks: AddRule, RemoveRule, ListRules, DeadMan (tests use a fake).
+  Dot-source it (or load it with New-Module, as jlsmooth-run.ps1 does, so
+  its parameters do not overwrite the caller's variables) to get
+  New-JlsFirewallBackend, Invoke-JlsOutage, Invoke-JlsOutageSchedule and
+  Invoke-JlsCleanup. A backend is a hashtable of script blocks: AddRule,
+  RemoveRule, ListRules, DeadMan, UnregisterDeadMan (tests use a fake).
   Needs an elevated session (rules and the SYSTEM task).
 #>
 param(
@@ -197,14 +201,30 @@ function New-JlsFirewallBackend {
     return $b
 }
 
-# -Cleanup: removes every JLSMOOTH rule and the cleanup task. Returns
-# RulesLeft, TaskRemoved and a Note.
+# -Cleanup: removes every JLSMOOTH rule. The cleanup task is removed only
+# when no rule is left; otherwise it is kept and set to run again
+# (DeadMan), so SYSTEM still removes the rules if nobody looks again.
+# Returns RulesLeft, TaskRemoved and a Note.
 function Invoke-JlsCleanup {
     param([Parameter(Mandatory = $true)][hashtable]$Backend)
-    foreach ($n in @(& $Backend.ListRules)) { & $Backend.RemoveRule $n }
+    $notes = New-Object System.Collections.Generic.List[string]
+    foreach ($n in @(& $Backend.ListRules)) {
+        try { & $Backend.RemoveRule $n | Out-Null } catch { $notes.Add('remove ' + $n + ' failed: ' + $_.Exception.Message) }
+    }
     $left = @(& $Backend.ListRules)
-    & $Backend.UnregisterDeadMan
-    return (New-Object psobject -Property @{ RulesLeft = $left.Count; TaskRemoved = $true; Note = '' })
+    $res = New-Object psobject -Property @{ RulesLeft = $left.Count; TaskRemoved = $false; Note = '' }
+    if ($left.Count -eq 0) {
+        & $Backend.UnregisterDeadMan | Out-Null
+        $res.TaskRemoved = $true
+    }
+    else {
+        $dm = $null
+        try { $dm = @(& $Backend.DeadMan 60) } catch { $dm = @('failed: ' + $_.Exception.Message) }
+        $set = $(if ($dm.Count -eq 1 -and [string]$dm[0] -ceq 'ok') { 'set to run again in 60 s' } else { 'could not be set again: ' + ((@($dm) | ForEach-Object { [string]$_ }) -join ' ') })
+        $notes.Add('rules left: ' + ($left -join ' ') + '; cleanup task kept, ' + $set)
+    }
+    $res.Note = ($notes -join '; ')
+    return $res
 }
 
 # One outage. Returns TBlock / TUnblock (QPC ticks, same clock as the probe),
@@ -261,13 +281,96 @@ function Invoke-JlsOutage {
     return $res
 }
 
+# Header of <A|B>-outage.csv (same as [JlSmooth.Analyzer]::OutageHeader;
+# a test checks they match).
+$JlsOutageHeader = 'n,seconds,t_block_qpc,t_unblock_qpc,rules_added,rules_left,note'
+
+function Test-JlsElevated {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# The program path of the app's process in the given session (the path the
+# firewall rules block).
+function Get-JlsAppProgram {
+    param([Parameter(Mandatory = $true)][ValidateSet('jerislink', 'parsec')][string]$App,
+        [Parameter(Mandatory = $true)][int]$SessionId)
+    $name = $(if ($App -eq 'jerislink') { 'Jerislink' } else { 'parsecd' })
+    $pp = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $SessionId -and $_.Path })
+    if ($pp.Count -eq 0) { throw ('no running ' + $name + ' in session ' + $SessionId) }
+    return $pp[0].Path
+}
+
+# Writes a whole file at once (a reader sees the old or the new content,
+# never a part).
+function Write-JlsFile {
+    param([Parameter(Mandatory = $true)][string]$Path, [string]$Text = '')
+    $tmp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    # A reader may hold the file open for a moment: retry (up to 1 s).
+    for ($i = 1; ; $i++) {
+        try {
+            if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
+            else { [System.IO.File]::Move($tmp, $Path) }
+            return
+        }
+        catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 50 }
+    }
+}
+
+# The outage set: one outage per duration, each followed by GapSeconds for
+# the picture to come back. The CSV (header and one row per outage) is
+# rewritten after each outage. Stops after an outage whose block did not
+# happen (Code 1) or that left a rule (Code 2), and before or during a gap
+# when Alive answers false (the probe stopped). Alive is called about every
+# 500 ms. Returns Code, Done (outages done) and Note.
+function Invoke-JlsOutageSchedule {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Backend,
+        [Parameter(Mandatory = $true)][string]$App,
+        [Parameter(Mandatory = $true)][string]$Program,
+        [Parameter(Mandatory = $true)][double[]]$Durations,
+        [double]$GapSeconds = 20,
+        [Parameter(Mandatory = $true)][string]$CsvPath,
+        [scriptblock]$Alive = { $true },
+        [scriptblock]$Log = { param($m) },
+        [int]$DeadManSeconds = 60
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $freq = [System.Diagnostics.Stopwatch]::Frequency
+    $rows = New-Object System.Text.StringBuilder
+    [void]$rows.Append($JlsOutageHeader + "`n")
+    Write-JlsFile $CsvPath $rows.ToString()
+    $res = New-Object psobject -Property @{ Code = 0; Done = 0; Note = '' }
+    $i = 0
+    foreach ($s in $Durations) {
+        if (-not (& $Alive)) { $res.Note = 'the probe stopped before outage ' + ($i + 1); break }
+        $i++
+        $r = Invoke-JlsOutage -Backend $Backend -App $App -Program $Program -Seconds $s -DeadManSeconds $DeadManSeconds
+        [void]$rows.Append(('{0},{1},{2},{3},{4},{5},{6}' -f $i, $s.ToString('F1', $inv), $r.TBlock, $r.TUnblock, $r.RulesAdded, $r.RulesLeft, $r.Note) + "`n")
+        Write-JlsFile $CsvPath $rows.ToString()
+        $res.Done = $i
+        & $Log ('outage {0} ({1} s): blocked {2} ms, rules added {3}, left {4} {5}' -f $i, $s.ToString($inv),
+            (($r.TUnblock - $r.TBlock) * 1000.0 / $freq).ToString('F0', $inv), $r.RulesAdded, $r.RulesLeft, $r.Note)
+        if ($r.RulesLeft -ne 0) { $res.Code = 2; $res.Note = 'firewall rules left after outage ' + $i + ': run jlsmooth-outage.ps1 -Cleanup'; break }
+        if ($r.TBlock -le 0) { $res.Code = 1; $res.Note = 'outage ' + $i + ': the block did not happen (' + $r.Note + ')'; break }
+        $gap = [System.Diagnostics.Stopwatch]::StartNew()
+        $stopped = $false
+        while ($gap.Elapsed.TotalSeconds -lt $GapSeconds) {
+            Start-Sleep -Milliseconds ([int][math]::Max(1, [math]::Min(500, ($GapSeconds - $gap.Elapsed.TotalSeconds) * 1000)))
+            if (-not (& $Alive)) { $stopped = $true; break }
+        }
+        if ($stopped) { $res.Note = 'the probe stopped after outage ' + $i; break }
+    }
+    return $res
+}
+
 # Run as a script (not dot-sourced).
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $b = New-JlsFirewallBackend
     if ($Cleanup) {
         $c = Invoke-JlsCleanup -Backend $b
-        Write-Output ('JLSMOOTH rules left: ' + $c.RulesLeft)
+        Write-Output ('JLSMOOTH rules left: ' + $c.RulesLeft + $(if ($c.TaskRemoved) { '; cleanup task removed' } else { '; ' + $c.Note }))
         exit $(if ($c.RulesLeft -eq 0) { 0 } else { 1 })
     }
     if ($List) { @(& $b.ListRules) | ForEach-Object { Write-Output $_ }; exit 0 }
