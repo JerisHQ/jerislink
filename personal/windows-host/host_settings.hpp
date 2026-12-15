@@ -224,7 +224,7 @@ inline std::string joined(const std::vector<std::string>& v, const char* sep) {
     return out;
 }
 inline Outcome whitelistSaved(size_t n) {
-    return done(n == 0 ? "白名單已清空：任何 IP 都要輸入密碼。" : "白名單已儲存（" + std::to_string(n) + " 個 IP）。");
+    return done(n == 0 ? "白名單已清空（任何 IP）。" : "白名單已儲存（" + std::to_string(n) + " 個 IP）。");
 }
 
 // The window's status line while no password is set: shown each time the

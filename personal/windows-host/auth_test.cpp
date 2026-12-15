@@ -2432,7 +2432,7 @@ static void testSettingsTexts() {
     CHECK(st::kNotTailnet + st::joined(l.invalid, ", ") ==
           "唔係 tailnet IPv4 地址（要喺 100.64.0.0/10 範圍內）：192.168.1.4, bogus, 100.128.0.1");
     CHECK(st::parseTailnetList(" \n").ips.empty() && st::parseTailnetList("").invalid.empty());
-    CHECK(st::whitelistSaved(0).text == "白名單已清空：任何 IP 都要輸入密碼。");
+    CHECK(st::whitelistSaved(0).text == "白名單已清空（任何 IP）。");
     CHECK(st::whitelistSaved(2).text == "白名單已儲存（2 個 IP）。");
     CHECK(st::trimmed("  100.64.0.1 \r\n") == "100.64.0.1" && st::trimmed(" \t").empty());
     CHECK(st::reasonText("manual") == "人手加入" && st::reasonText("20 wrong passwords") == "錯密碼 20 次");

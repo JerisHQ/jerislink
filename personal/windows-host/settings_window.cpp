@@ -252,7 +252,7 @@ private:
         setText(kPwLabel2, "再輸入一次");
         setText(kPwSet, "設定／更改密碼");
         setText(kSecWhite, "白名單");
-        setText(kWhiteLabel, "白名單：每行一個 tailnet IPv4（100.64.0.0/10）。空白 = 任何 IP 都要密碼。");
+        setText(kWhiteLabel, "白名單：每行一個 tailnet IPv4（100.64.0.0/10）。空白=任何 IP; 有填=只限名單上嘅 IP");
         setText(kWhiteSave, "儲存白名單");
         setText(kSecTheme, "主題");
         setText(kThemeGreen, "綠色");
