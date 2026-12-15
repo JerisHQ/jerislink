@@ -1475,6 +1475,10 @@ Section 'new folders and compile files get no write access for others from the f
     # The same in an admin-only root: run folders, probe output folders.
     $okr = Join-Path $Safe 'okroot'
     & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $okr
+    # A compile there: its files go to a folder of their own, removed after.
+    $r = [string](& $GuardMod { param($d) try { Add-JlsCompiledType -Dir $d -TypeDefinition 'public static class JlsCompiledInRoot { public static int N = 1; }'; 'compiled' } catch { 'refused: ' + $_.Exception.Message } } $okr)
+    Eq 'a compile in an admin-only root: compiled' $r 'compiled'
+    Eq 'a compile in an admin-only root: nothing left there' ((Get-ChildItem -LiteralPath $okr -Force -Name | Sort-Object) -join ',') ''
     $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'ok' -ProbeSid $b -ProbeElevated $false } $okr $u
     Eq 'filtered probe, run folders: no problem' (@($f.Problems) -join '; ') ''
     $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oke' -ProbeSid $b -ProbeElevated $true } $okr $me
