@@ -191,7 +191,7 @@ function Edge-Profile { return (Join-Path $OutDir 'calib-edge-profile') }
 function Assert-AdminOnly([string[]]$files) {
     if (-not $script:Elevated) { return }
     $bad = @(Get-JlsPathProblems -Files $files)
-    if ($bad.Count -gt 0) { throw ('this probe runs elevated and others can change what it would start: ' + ($bad -join '; ')) }
+    if ($bad.Count -gt 0) { throw ('this probe runs elevated and others can change what it would start (' + (@($files | Where-Object { $_ }) -join ', ') + '): ' + ($bad -join '; ')) }
 }
 
 # Windows drops keys a process sends to a window at a higher integrity level

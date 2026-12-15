@@ -175,8 +175,8 @@ change or swap. So, elevated:
   before it writes; it exits 4 otherwise, having written nothing. Then it
   checks every program or page before it starts it (Edge, the page, the
   viewer, parsecd); otherwise it stops with exit 2, and its log (in a folder
-  already checked) says `others can change what it would start` and names
-  the path.
+  already checked) says `others can change what it would start`, names the
+  program or page and lists what others can change.
 
 A layout that passes (Administrators own it; Administrators and SYSTEM full
 control, Users read):
