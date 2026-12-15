@@ -1,0 +1,80 @@
+name: smoothness-tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'personal/tools/smoothness/**'
+      - '.github/workflows/smoothness-tools.yml'
+  pull_request:
+    paths:
+      - 'personal/tools/smoothness/**'
+      - '.github/workflows/smoothness-tools.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Page unit tests (Node)
+        run: node --test personal/tools/smoothness/test/page.test.mjs
+      - name: Page in headless Chrome vs golden.json
+        run: node personal/tools/smoothness/test/browser-check.mjs "$(command -v google-chrome)"
+
+  windows:
+    runs-on: windows-latest
+    env:
+      T: personal\tools\smoothness
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Self-tests (Windows PowerShell 5.1, real firewall)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\test\run-tests.ps1" -Work "$env:RUNNER_TEMP\jlsmooth-test"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Page in headless Edge vs golden.json
+        shell: powershell
+        run: |
+          node "$env:T\test\browser-check.mjs" "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Probe selftest in the interactive session
+        shell: powershell
+        run: |
+          $root = "$env:RUNNER_TEMP\jlsmooth"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-run.ps1" -Mode selftest -Root $root -Run ci
+          if ($LASTEXITCODE -ne 0) { Write-Host "selftest exit $LASTEXITCODE"; exit 1 }
+          if (-not (Test-Path "$root\ci\selftest-screen.png")) { Write-Host 'no selftest-screen.png'; exit 1 }
+      - name: Probe selftest fails on a wrong screen size
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-run.ps1" -Mode selftest -Root "$env:RUNNER_TEMP\jlsmooth" -Run ci-neg -ExpectWidth 1
+          if ($LASTEXITCODE -ne 1) { Write-Host "expected exit 1, got $LASTEXITCODE"; exit 1 }
+          exit 0
+      - name: Probe calibration against a local Edge window
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-run.ps1" -Mode calib -Root "$env:RUNNER_TEMP\jlsmooth" -Run ci -Seconds 10 -Trials 20 -MinFps 5
+          if ($LASTEXITCODE -ne 0) { Write-Host "calib exit $LASTEXITCODE"; exit 1 }
+      - name: Analyze the calibration run
+        shell: powershell
+        run: |
+          $dir = "$env:RUNNER_TEMP\jlsmooth\ci"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-analyze.ps1" -Dir $dir
+          $code = $LASTEXITCODE
+          if ($code -gt 1) { Write-Host "analyze exit $code"; exit 1 }
+          foreach ($f in 'summary.md', 'summary.csv') {
+            if (-not (Test-Path "$dir\analysis\$f")) { Write-Host "no $f"; exit 1 }
+          }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoothness-ci-run
+          path: |
+            ${{ runner.temp }}/jlsmooth
+            ${{ runner.temp }}/jlsmooth-test
+            !${{ runner.temp }}/jlsmooth/**/calib-edge-profile/**
+          if-no-files-found: warn

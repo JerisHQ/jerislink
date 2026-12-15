@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jlsmooth test page</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #808080; cursor: none; }
+  canvas { display: block; position: fixed; left: 0; top: 0; }
+  pre { display: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<pre id="selftest"></pre>
+<script>
+// Smoothness test page. One canvas pixel is one device pixel. Every frame
+// (one requestAnimationFrame) draws, from a state that a probe can read back:
+// - four QR-style finders in the corners, so a probe finds the page in a
+//   remote viewer's picture and its scale;
+// - a barcode of five 20-bit words, each row followed by its inverse:
+//   w0 = Gray(frame id & 0xFFFF) << 4 | mode
+//   w1 = (missed vsyncs & 0xFFFF) << 4 | (J key count & 15)
+//   w2 = (mean keydown-to-frame lag in 0.1 ms, max 65535) << 4 | 0xA
+//   w3 = canvas width << 4 | round(devicePixelRatio * 4)
+//   w4 = canvas height << 4 | page version
+// - a latency patch that turns black/white on the frame after each J key;
+// - content: 0 flat gray, 1 heavy scrolling noise, 2 light moving box,
+//   3 still detail, 4 slowly scrolling detail (for quality).
+// Keys 0-4 pick the content. All pixels come from integer fillRect,
+// putImageData and 1:1 drawImage, so the probe and the analyzer can render
+// the same frame bit for bit (JlSmooth.cs, golden.json).
+// Nothing is loaded from elsewhere; no fonts.
+
+// BEGIN CORE
+var JLS = (function () {
+  'use strict';
+  var VERSION = 1;
+  var T = 512;
+  var SEED_HEAVY = 0x5EED0001, SEED_NOISE = 0x5EED0002, SEED_TEXT = 0x5EED0003;
+
+  // mulberry32: returns a function giving the next uint32.
+  function prng(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+  }
+
+  function gray(n) { n = n >>> 0; return (n ^ (n >>> 1)) >>> 0; }
+  function ungray(g) { var n = g >>> 0; for (var m = n >>> 1; m; m >>>= 1) n ^= m; return n >>> 0; }
+
+  // All sizes in device pixels, from integer math only.
+  function layout(W, H, dpr4) {
+    var k = 4 * dpr4;
+    var L = {
+      W: W, H: H, dpr4: dpr4, k: k,
+      B: 12 * k,                       // control band height
+      barX: 9 * k, barY: k,            // barcode: 20 x 10 cells of k
+      patchX: 31 * k, patchY: k, patchS: 10 * k,
+      s1: Math.floor((6 * dpr4 + 2) / 4),   // heavy: 6 CSS px per frame
+      s2: Math.floor((4 * dpr4 + 2) / 4),   // light box: 4 CSS px per frame
+      s4: Math.floor((2 * dpr4 + 2) / 4),   // quality scroll: 2 CSS px per frame
+      box: 30 * dpr4,                       // light box: 120 CSS px
+      fx: [k, W - 8 * k, k, W - 8 * k],     // finder top-left: TL, TR, BL, BR
+      fy: [k, k, H - 8 * k, H - 8 * k]
+    };
+    L.ok = dpr4 >= 1 && dpr4 <= 15 && W >= 50 * k && H >= 24 * k && W < 65536 && H < 65536;
+    return L;
+  }
+
+  function words(st) {
+    var lag = Math.min(65535, Math.max(0, st.lag10 | 0));
+    return [
+      ((gray(st.id & 0xFFFF) << 4) | (st.mode & 15)) >>> 0,
+      (((st.missed & 0xFFFF) << 4) | (st.keyCount & 15)) >>> 0,
+      ((lag << 4) | 0xA) >>> 0,
+      (((st.W & 0xFFFF) << 4) | (st.dpr4 & 15)) >>> 0,
+      (((st.H & 0xFFFF) << 4) | VERSION) >>> 0
+    ];
+  }
+
+  function newTile(makeCanvas) {
+    var c = makeCanvas(T, T);
+    var ctx = c.getContext('2d');
+    var img = ctx.createImageData(T, T);
+    return { canvas: c, ctx: ctx, img: img, d: img.data };
+  }
+
+  function px(d, x, y, r, g, b) {
+    var i = (y * T + x) * 4;
+    d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255;
+  }
+
+  // Heavy: 4x4 blocks of random colour.
+  function heavyPixels(d) {
+    var r = prng(SEED_HEAVY);
+    for (var by = 0; by < T / 4; by++) {
+      for (var bx = 0; bx < T / 4; bx++) {
+        var v = r();
+        var R = v & 255, G = (v >>> 8) & 255, Bc = (v >>> 16) & 255;
+        for (var y = 0; y < 4; y++) for (var x = 0; x < 4; x++) px(d, bx * 4 + x, by * 4 + y, R, G, Bc);
+      }
+    }
+  }
+
+  // Still detail: four zones of 128 columns: checkers, gradients, 2x2 noise,
+  // and small dark glyphs on white (the "fine text" zone, x >= 384).
+  function stillPixels(d) {
+    var x, y, v;
+    for (y = 0; y < T; y++) {
+      for (x = 0; x < 128; x++) {
+        var on = y < 256 ? ((x + y) & 1) : (((x >> 1) + (y >> 1)) & 1);
+        var c = on ? 0 : 255;
+        px(d, x, y, c, c, c);
+      }
+      for (x = 128; x < 256; x++) px(d, x, y, ((x - 128) * 2) & 255, (y >> 1) & 255, (x + y) & 255);
+      for (x = 384; x < 512; x++) px(d, x, y, 255, 255, 255);
+    }
+    var r2 = prng(SEED_NOISE);
+    for (var by = 0; by < T / 2; by++) {
+      for (var bx = 0; bx < 64; bx++) {
+        v = r2();
+        for (y = 0; y < 2; y++) for (x = 0; x < 2; x++) px(d, 256 + bx * 2 + x, by * 2 + y, v & 255, (v >>> 8) & 255, (v >>> 16) & 255);
+      }
+    }
+    var r3 = prng(SEED_TEXT);
+    for (var cy = 0; cy < 42; cy++) {
+      for (var cx = 0; cx < 16; cx++) {
+        v = r3();
+        if ((v >>> 30) === 0) continue;
+        for (var j = 0; j < 6; j++) {
+          for (var i = 0; i < 5; i++) {
+            if ((v >>> (j * 5 + i)) & 1) px(d, 384 + cx * 8 + 1 + i, cy * 12 + 3 + j, 32, 32, 32);
+          }
+        }
+      }
+    }
+  }
+
+  function makeTiles(makeCanvas) {
+    var h = newTile(makeCanvas), s = newTile(makeCanvas);
+    heavyPixels(h.d); h.ctx.putImageData(h.img, 0, 0);
+    stillPixels(s.d); s.ctx.putImageData(s.img, 0, 0);
+    return { heavy: h.canvas, still: s.canvas };
+  }
+
+  function fill(ctx, r, g, b, x, y, w, h) {
+    ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')';
+    ctx.fillRect(x, y, w, h);
+  }
+
+  function blitTiles(ctx, tile, off, y0, W, H) {
+    for (var y = y0; y < H; y += T) {
+      for (var x = -off; x < W; x += T) ctx.drawImage(tile, x, y);
+    }
+  }
+
+  function drawFrame(ctx, st, tiles) {
+    var W = st.W, H = st.H, L = layout(W, H, st.dpr4), k = L.k, B = L.B;
+    if (!L.ok) { fill(ctx, 200, 0, 0, 0, 0, W, H); return L; }
+    var id = st.id >>> 0;
+    switch (st.mode) {
+      case 1: blitTiles(ctx, tiles.heavy, ((id % T) * L.s1) % T, B, W, H); break;
+      case 2: {
+        fill(ctx, 128, 128, 128, 0, B, W, H - B);
+        var range = W - L.box, m2 = 2 * range;
+        var p = ((id % m2) * L.s2) % m2;
+        var bx = p <= range ? p : m2 - p;
+        var by = B + Math.floor((H - B - L.box) / 2);
+        fill(ctx, 240, 200, 40, bx, by, L.box, L.box);
+        break;
+      }
+      case 3: blitTiles(ctx, tiles.still, 0, B, W, H); break;
+      case 4: blitTiles(ctx, tiles.still, ((id % T) * L.s4) % T, B, W, H); break;
+      default: fill(ctx, 128, 128, 128, 0, B, W, H - B);
+    }
+    fill(ctx, 255, 255, 255, 0, 0, W, B);
+    for (var f = 0; f < 4; f++) {
+      var x = L.fx[f], y = L.fy[f];
+      fill(ctx, 255, 255, 255, x - k, y - k, 9 * k, 9 * k);
+      fill(ctx, 0, 0, 0, x, y, 7 * k, 7 * k);
+      fill(ctx, 255, 255, 255, x + k, y + k, 5 * k, 5 * k);
+      fill(ctx, 0, 0, 0, x + 2 * k, y + 2 * k, 3 * k, 3 * k);
+    }
+    var w = words(st);
+    for (var r = 0; r < 10; r++) {
+      var word = w[r >> 1], inv = r & 1;
+      for (var c = 0; c < 20; c++) {
+        var bit = (word >>> (19 - c)) & 1;
+        if (bit ^ inv) fill(ctx, 0, 0, 0, L.barX + c * k, L.barY + r * k, k, k);
+      }
+    }
+    if (st.patch & 1) fill(ctx, 0, 0, 0, L.patchX, L.patchY, L.patchS, L.patchS);
+    return L;
+  }
+
+
+  // SHA-256 of a byte array, synchronous, so ?selftest=1 is finished by the
+  // time the page has loaded (headless --dump-dom; no crypto.subtle needed).
+  var K256 = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+  function sha256hex(bytes) {
+    var n = bytes.length, total = ((n + 9 + 63) >> 6) << 6;
+    var m = new Uint8Array(total);
+    m.set(bytes); m[n] = 0x80;
+    var bits = n * 8;
+    for (var b = 0; b < 8; b++) m[total - 1 - b] = Math.floor(bits / Math.pow(2, 8 * b)) & 255;
+    var h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var w = new Array(64);
+    function ror(x, r) { return (x >>> r) | (x << (32 - r)); }
+    for (var o = 0; o < total; o += 64) {
+      for (var i = 0; i < 16; i++) w[i] = (m[o + 4 * i] << 24) | (m[o + 4 * i + 1] << 16) | (m[o + 4 * i + 2] << 8) | m[o + 4 * i + 3];
+      for (i = 16; i < 64; i++) {
+        var s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        var s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      var a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+      for (i = 0; i < 64; i++) {
+        var t1 = (hh + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i]) | 0;
+        var t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c))) | 0;
+        hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+      }
+      h[0] = (h[0] + a) | 0; h[1] = (h[1] + bb) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
+      h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + hh) | 0;
+    }
+    var out = '';
+    for (i = 0; i < 8; i++) out += ('00000000' + (h[i] >>> 0).toString(16)).slice(-8);
+    return out;
+  }
+
+  // The frames golden.json pins (also rendered by JlSmooth.cs and by a real
+  // browser in CI).
+  var GOLDEN_CASES = [
+    { name: 'latency-800x600', mode: 0, id: 0, W: 800, H: 600, dpr4: 4, patch: 0 },
+    { name: 'heavy-800x600', mode: 1, id: 123, W: 800, H: 600, dpr4: 4, patch: 1 },
+    { name: 'light-800x600', mode: 2, id: 777, W: 800, H: 600, dpr4: 4, patch: 0 },
+    { name: 'still-1000x640', mode: 3, id: 5, W: 1000, H: 640, dpr4: 4, patch: 1 },
+    { name: 'scroll-1000x640', mode: 4, id: 65537, W: 1000, H: 640, dpr4: 4, patch: 0 },
+    { name: 'heavy-1600x900-hidpi', mode: 1, id: 40000, W: 1600, H: 900, dpr4: 8, patch: 1 }
+  ];
+  function goldenState(c) {
+    return { mode: c.mode, id: c.id, W: c.W, H: c.H, dpr4: c.dpr4, patch: c.patch, missed: 0x1234, keyCount: 5, lag10: 0x0ABC };
+  }
+
+  return {
+    VERSION: VERSION, T: T, SEEDS: [SEED_HEAVY, SEED_NOISE, SEED_TEXT],
+    prng: prng, gray: gray, ungray: ungray, layout: layout, words: words,
+    makeTiles: makeTiles, drawFrame: drawFrame, sha256hex: sha256hex,
+    GOLDEN_CASES: GOLDEN_CASES, goldenState: goldenState
+  };
+})();
+if (typeof module !== 'undefined') module.exports = JLS;
+// END CORE
+
+(function () {
+  'use strict';
+  if (typeof document === 'undefined') return;
+  var params = new URLSearchParams(location.search);
+  function makeCanvas(w, h) { var c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+  if (params.get('selftest') === '1') {
+    var out = document.getElementById('selftest');
+    try {
+      var res = { version: JLS.VERSION, cases: [] };
+      var tiles0 = JLS.makeTiles(makeCanvas);
+      JLS.GOLDEN_CASES.forEach(function (c) {
+        var cv = makeCanvas(c.W, c.H);
+        var cx = cv.getContext('2d');
+        cx.imageSmoothingEnabled = false;
+        JLS.drawFrame(cx, JLS.goldenState(c), tiles0);
+        res.cases.push({ name: c.name, sha256: JLS.sha256hex(cx.getImageData(0, 0, c.W, c.H).data) });
+      });
+      out.textContent = JSON.stringify(res);
+    } catch (e) {
+      out.textContent = JSON.stringify({ error: String(e) });
+    }
+    return;
+  }
+
+  var canvas = document.getElementById('c');
+  var ctx = null, tiles = JLS.makeTiles(makeCanvas);
+  var st = { mode: 0, id: 0, W: 0, H: 0, dpr4: 4, patch: 0, missed: 0, keyCount: 0, lag10: 0 };
+  var m0 = parseInt(params.get('mode') || '0', 10);
+  if (m0 >= 0 && m0 <= 4) st.mode = m0;
+  var pendingMode = -1, pendingKeys = [], lagSum = 0, lagN = 0, last = 0;
+  var PERIOD = 1000 / 60;
+
+  function resize() {
+    var dpr = window.devicePixelRatio || 1;
+    st.dpr4 = Math.max(1, Math.min(15, Math.round(dpr * 4)));
+    st.W = Math.round(window.innerWidth * st.dpr4 / 4);
+    st.H = Math.round(window.innerHeight * st.dpr4 / 4);
+    canvas.width = st.W; canvas.height = st.H;
+    canvas.style.width = (st.W * 4 / st.dpr4) + 'px';
+    canvas.style.height = (st.H * 4 / st.dpr4) + 'px';
+    ctx = canvas.getContext('2d', { alpha: false });
+    ctx.imageSmoothingEnabled = false;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'KeyJ') { if (!e.repeat) pendingKeys.push(e.timeStamp); e.preventDefault(); return; }
+    var m = /^Digit([0-4])$/.exec(e.code);
+    if (m) { pendingMode = +m[1]; e.preventDefault(); }
+  });
+
+  function frame(ts) {
+    if (last && ts - last > 1.5 * PERIOD) st.missed = (st.missed + Math.round((ts - last) / PERIOD) - 1) & 0xFFFF;
+    last = ts;
+    if (pendingMode >= 0) { st.mode = pendingMode; pendingMode = -1; }
+    while (pendingKeys.length) {
+      var t = pendingKeys.shift();
+      st.patch ^= 1;
+      st.keyCount = (st.keyCount + 1) & 15;
+      lagSum += Math.max(0, ts - t); lagN++;
+    }
+    st.lag10 = lagN ? Math.round(lagSum / lagN * 10) : 0;
+    st.id = (st.id + 1) >>> 0;
+    JLS.drawFrame(ctx, st, tiles);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

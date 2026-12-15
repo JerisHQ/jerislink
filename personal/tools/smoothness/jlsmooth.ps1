@@ -1,0 +1,619 @@
+<#
+.SYNOPSIS
+  Smoothness probe for the viewer machine (Windows PowerShell 5.1).
+
+.DESCRIPTION
+  Watches the primary screen with DXGI Desktop Duplication, finds the test
+  page (jlsmooth-page.html, shown by a remote-desktop viewer or by a local
+  browser) by its corner marks, reads the page's barcode on every frame and
+  presses keys with SendInput. All times are QPC ticks (one clock).
+
+  It must run in the interactive session that shows the screen. Over ssh,
+  use jlsmooth-run.ps1, which starts this script as a scheduled task in that
+  session with the same parameters.
+
+  Modes
+    selftest  compile check, page frames vs golden.json, DDA opens; one PNG
+    calib     opens the page in a local Edge kiosk window, measures the
+              probe itself (fps, key-to-screen loop, 1:1 picture check)
+    launch    starts a viewer: -App jerislink -Viewer <exe> -HostIp <ip>
+              [-Bitrate 20], or -App parsec -PeerId <id>
+    find      finds the page in the app's window, saves map-<app>.txt
+    shot      saves one screen PNG
+    click     clicks at -X -Y
+    latency   -Set <name> [-Trials 100]          -> <set>-latency.csv
+    fps       -Set <name> -Content heavy|light   -> <set>-fps-<content>.csv
+    outage    [-Durations 1,1,1,1,1,3,3,3,3,3] [-GapSeconds 20]
+                                                 -> <A|B>-outage.csv, -frames.csv
+    quality   -Set <name> -Content still|motion [-Frames 30|60]
+                                                 -> <set>-quality-<content>.csv, png\
+    close     closes the viewer (Parsec: its disconnect hotkey; parsecd is
+              never stopped)
+
+  Output goes to <Root>\<Run>\ (Root defaults to the folder above this
+  script). Every CSV has a .meta.txt next to it. Exit code: 0 ok, 1 a check
+  failed (the set is not valid, see the log), 2 error.
+#>
+param(
+    [ValidateSet('selftest', 'calib', 'launch', 'find', 'shot', 'click', 'latency', 'fps', 'outage', 'quality', 'close')]
+    [string]$Mode = 'selftest',
+    [string]$Run = '',
+    [string]$Root = '',
+    [ValidateSet('', 'local', 'jerislink', 'parsec')]
+    [string]$App = '',
+    [string]$Set = '',
+    [ValidateSet('', 'heavy', 'light', 'still', 'motion')]
+    [string]$Content = '',
+    [double]$Seconds = 0,
+    [int]$Trials = 0,
+    [int]$Frames = 0,
+    [int]$Bitrate = 20,
+    [string]$PeerId = '',
+    [string]$Viewer = '',
+    [string]$HostIp = '',
+    [int]$X = -1,
+    [int]$Y = -1,
+    [string]$Durations = '1,1,1,1,1,3,3,3,3,3',
+    [double]$GapSeconds = 20,
+    [string]$Nic = '',
+    [double]$MinFps = 55,
+    [double]$MinSsim = 0.99,
+    [int]$ExpectWidth = 0,
+    [int]$ExpectHeight = 0,
+    [double]$ExpectHz = 0,
+    [string]$ExpectAdapter = '',
+    [string]$Page = '',
+    [string]$Edge = '',
+    [int]$HoldMs = 30,
+    [int]$TimeoutMs = 1000,
+    [string]$ArgsFile = '',
+    [string]$LogFile = '',
+    [string]$DoneFile = ''
+)
+
+# jlsmooth-run.ps1 passes the parameters as a JSON file.
+if ($ArgsFile) {
+    $j = Get-Content -Raw -LiteralPath $ArgsFile | ConvertFrom-Json
+    $h = @{}
+    foreach ($p in $j.PSObject.Properties) { $h[$p.Name] = $p.Value }
+    & $PSCommandPath @h
+    exit $LASTEXITCODE
+}
+
+$ErrorActionPreference = 'Stop'
+$Inv = [System.Globalization.CultureInfo]::InvariantCulture
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+$script:ExitCode = 0
+
+function Log([string]$m) {
+    $line = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff', $Inv) + ' ' + $m
+    Write-Host $line
+    if ($LogFile) { [System.IO.File]::AppendAllText($LogFile, $line + "`r`n", $Utf8) }
+}
+function Fail([string]$m) { Log ('CHECK FAILED: ' + $m); $script:ExitCode = [math]::Max($script:ExitCode, 1) }
+function Fmt([double]$v, [int]$dp) { return $v.ToString('F' + $dp, $Inv) }
+function Write-Text([string]$path, [string]$text) { [System.IO.File]::WriteAllText($path, $text, $Utf8) }
+
+function MetaPath([string]$csv) { return [System.IO.Path]::ChangeExtension($csv, $null).TrimEnd('.') + '.meta.txt' }
+function Write-Meta([string]$csv, $pairs, $map) {
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($k in $pairs.Keys) { [void]$sb.Append($k + '=' + [string]$pairs[$k] + "`n") }
+    if ($map) { foreach ($l in $map.Save().Split("`n")) { if ($l) { [void]$sb.Append('map.' + $l + "`n") } } }
+    Write-Text (MetaPath $csv) $sb.ToString()
+}
+
+function Load-Core {
+    if (-not ('JlSmooth.Page' -as [type])) {
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -Path (Join-Path $PSScriptRoot 'JlSmooth.cs') -ReferencedAssemblies System.Drawing
+    }
+}
+
+function Content-Mode([string]$c) { return [JlSmooth.Analyzer]::ContentMode($c) }
+
+function Open-Dda {
+    $d = New-Object JlSmooth.Dda
+    Log ($d.Open())
+    return $d
+}
+
+# Next whole new screen picture (the first acquire after open always has one).
+function Grab-Full($d, [int]$waitMs = 3000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $waitMs) {
+        $r = $d.Acquire(100)
+        if ($r -eq 1) { return $d.ReadFull() }
+    }
+    throw ('no new screen picture within ' + $waitMs + ' ms')
+}
+
+function Screen-Size {
+    return @([JlSmooth.Native]::GetSystemMetrics(0), [JlSmooth.Native]::GetSystemMetrics(1))
+}
+
+function Park-Cursor {
+    $s = Screen-Size
+    [JlSmooth.Ui]::Park($s[0] - 1, [int]($s[1] / 2))
+}
+
+function Edge-Profile { return (Join-Path $OutDir 'calib-edge-profile') }
+
+function App-Pids([string]$a) {
+    $mySession = (Get-Process -Id $PID).SessionId
+    switch ($a) {
+        'jerislink' { return @(Get-Process -Name Jerislink -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession } | ForEach-Object { $_.Id }) }
+        'parsec' { return @(Get-Process -Name parsecd -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession } | ForEach-Object { $_.Id }) }
+        'local' {
+            $prof = Edge-Profile
+            return @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($prof) } | ForEach-Object { [int]$_.ProcessId })
+        }
+    }
+    return @()
+}
+
+function App-Window([string]$a) {
+    $pids = [int[]](App-Pids $a)
+    if ($pids.Count -eq 0) { return [IntPtr]::Zero }
+    $desc = ''
+    $w = [JlSmooth.Ui]::MainWindow($pids, [ref]$desc)
+    if ($w -ne [IntPtr]::Zero) { Log ('window ' + $a + ': ' + $desc) }
+    return $w
+}
+
+function Find-Map($d, [int]$tries) {
+    for ($i = 1; $i -le $tries; $i++) {
+        $img = Grab-Full $d
+        $log = ''
+        $m = [JlSmooth.Locate]::Find($img, [ref]$log)
+        Log ('find ' + $i + ': ' + $log)
+        if ($m) { return @($m, $img) }
+        Start-Sleep -Milliseconds 700
+    }
+    return $null
+}
+
+function Save-Map([string]$a, $m) {
+    Write-Text (Join-Path $OutDir ('map-' + $a + '.txt')) ($m.Save() + 'app=' + $a + "`n")
+    Write-Text (Join-Path $OutDir 'current.txt') ('app=' + $a + "`n")
+}
+
+function Current-App {
+    if ($App) { return $App }
+    $kv = [JlSmooth.Csv]::ReadKv((Join-Path $OutDir 'current.txt'))
+    if (-not $kv.ContainsKey('app')) { throw 'no current.txt in the run folder: run -Mode find first (or give -App)' }
+    return $kv['app']
+}
+
+function Load-Map([string]$a) {
+    $p = Join-Path $OutDir ('map-' + $a + '.txt')
+    if (-not (Test-Path -LiteralPath $p)) { throw ('no ' + $p + ': run -Mode find -App ' + $a + ' first') }
+    return [JlSmooth.Map]::Load([JlSmooth.Csv]::ReadKv($p))
+}
+
+# A probe on the saved map, with the app window as the key target. Checks
+# that the page still reads through the map.
+function Open-Probe([string]$a) {
+    $m = Load-Map $a
+    $d = Open-Dda
+    $p = New-Object JlSmooth.Probe -ArgumentList $d, $m
+    $p.Target = App-Window $a
+    if ($p.Target -eq [IntPtr]::Zero) { Log ('warning: no window found for ' + $a + '; keys go to the foreground window') }
+    Park-Cursor
+    if ($p.Target -ne [IntPtr]::Zero) { [void][JlSmooth.Ui]::Focus($p.Target) }
+    $rows = $p.CaptureFor(2000)
+    Log ('through the saved map: ' + [JlSmooth.Probe]::Describe($rows))
+    if ($p.LastValid -eq $null) {
+        $p.D.Close()
+        throw 'the page does not read through the saved map (moved, covered or gone): run -Mode find again'
+    }
+    return $p
+}
+
+function Set-PageMode($p, [int]$mode) {
+    if (-not $p.SetMode($mode, 8000)) { throw ('the page did not switch to mode ' + $mode + ' (is the app window focused?)') }
+    Log ('page mode ' + $mode)
+}
+
+function Fps-Check($recs, [int]$mode, [string]$label) {
+    $fr = [JlSmooth.Analyzer]::Fps([JlSmooth.Analyzer]::Frames($recs), [JlSmooth.Probe]::Freq, $mode)
+    Log ('{0}: fps p50 {1} p5 {2}, interval p95 {3} ms, dropped {4}, uncertain frames {5}%, repeats {6}, garbled {7}, {8}' -f $label,
+        (Fmt $fr.FpsP50 1), (Fmt $fr.FpsP5 1), (Fmt $fr.IntP95 1), $fr.Dropped, (Fmt $fr.UncertainPct 2), $fr.Repeats, $fr.Garbled,
+        $(if ($fr.Ok) { 'valid' } else { 'INVALID: ' + $fr.Why }))
+    return $fr
+}
+
+function Run-Fps($p, [string]$a, [string]$set, [string]$content, [double]$secs) {
+    $mode = Content-Mode $content
+    Set-PageMode $p $mode
+    [void]$p.CaptureFor(2000)
+    Log ('capturing ' + $content + ' for ' + $secs + ' s')
+    $recs = $p.CaptureFor($secs * 1000)
+    $csv = Join-Path $OutDir ($set + '-fps-' + $content + '.csv')
+    [JlSmooth.Probe]::WriteFrames($csv, $recs)
+    Write-Meta $csv ([ordered]@{ app = $a; set = $set; content = $content; mode = $mode; qpc_freq = [JlSmooth.Probe]::Freq; seconds = $secs; dda = $p.D.W.ToString() + 'x' + $p.D.H + '@' + (Fmt $p.D.Hz 2) }) $p.M
+    Log ('wrote ' + $csv + ' (' + $recs.Count + ' frames)')
+    $fr = Fps-Check $recs $mode ($set + ' ' + $content)
+    if (-not $fr.Ok) { Fail ('fps set ' + $set + ' ' + $content + ' is not valid: ' + $fr.Why) }
+    return $fr
+}
+
+function Run-Latency($p, [string]$a, [string]$set, [int]$n) {
+    Set-PageMode $p 0
+    [void]$p.CaptureFor(1000)
+    $csv = Join-Path $OutDir ($set + '-latency.csv')
+    $w = New-Object System.IO.StreamWriter($csv, $false, $Utf8)
+    $rnd = New-Object System.Random
+    $valid = 0; $loops = New-Object System.Collections.Generic.List[double]
+    try {
+        $w.WriteLine([JlSmooth.Probe]::LatencyHeader)
+        for ($i = 1; $i -le $n; $i++) {
+            $row = $p.Trial($i, $rnd, $HoldMs, $TimeoutMs)
+            $w.WriteLine($row); $w.Flush()
+            $f = $row.Split(',')
+            if ($f[5] -eq '1') { $valid++; $loops.Add([double]::Parse($f[4], $Inv)) }
+            elseif ($i -le 3 -or $i % 20 -eq 0) { Log ('trial ' + $i + ' invalid: ' + $f[6]) }
+            if ($i % 25 -eq 0) { Log ('latency ' + $i + '/' + $n + ', valid ' + $valid) }
+        }
+    }
+    finally { $w.Close() }
+    $lag = $(if ($p.LastValid) { $p.LastValid.R.Lag10 / 10.0 } else { [double]::NaN })
+    Write-Meta $csv ([ordered]@{ app = $a; set = $set; mode = 0; qpc_freq = [JlSmooth.Probe]::Freq; trials = $n; hold_ms = $HoldMs; timeout_ms = $TimeoutMs; page_lag_ms = (Fmt $lag 1) }) $p.M
+    $s = [JlSmooth.Stats]::Sorted($loops)
+    $inval = $(if ($n -gt 0) { 100.0 * ($n - $valid) / $n } else { 100 })
+    Log ('{0} latency: valid {1}/{2} ({3}% invalid), loop p50 {4} p95 {5} p99 {6} ms, page lag {7} ms' -f $set, $valid, $n, (Fmt $inval 1),
+        (Fmt ([JlSmooth.Stats]::Pct($s, 0.5)) 1), (Fmt ([JlSmooth.Stats]::Pct($s, 0.95)) 1), (Fmt ([JlSmooth.Stats]::Pct($s, 0.99)) 1), (Fmt $lag 1))
+    if ($inval -gt [JlSmooth.Analyzer]::MaxInvalidPct) { Fail ('latency set ' + $set + ': ' + (Fmt $inval 1) + '% invalid trials (limit ' + [JlSmooth.Analyzer]::MaxInvalidPct + '%)') }
+}
+
+# NIC used for the byte count: -Nic, or the up adapter (not Tailscale,
+# Wintun or loopback) that has received the most bytes.
+function Pick-Nic {
+    if ($Nic) { return $Nic }
+    $best = $null; $bytes = -1
+    foreach ($a in @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.InterfaceDescription + ' ' + $_.Name) -notmatch 'Tailscale|Wintun|Loopback' })) {
+        $st = Get-NetAdapterStatistics -Name $a.Name
+        if ($st.ReceivedBytes -gt $bytes) { $bytes = $st.ReceivedBytes; $best = $a.Name }
+    }
+    return $best
+}
+function Nic-Rx([string]$name) {
+    if (-not $name) { return [double]::NaN }
+    return [double](Get-NetAdapterStatistics -Name $name).ReceivedBytes
+}
+
+function Run-Quality($p, [string]$a, [string]$set, [string]$content, [int]$shots, [double]$settleSec) {
+    $mode = Content-Mode $content
+    $drive = (Split-Path -Qualifier $OutDir).TrimEnd(':')
+    $free = (Get-PSDrive -Name $drive).Free
+    if ($free -lt 3GB) { throw ('only ' + [math]::Round($free / 1GB, 1) + ' GB free on ' + $drive + ': (need 3 GB for the PNGs)') }
+    Set-PageMode $p $mode
+    Log ('settling ' + $settleSec + ' s')
+    [void]$p.CaptureFor($settleSec * 1000)
+    $pngDir = Join-Path $OutDir 'png'
+    New-Item -ItemType Directory -Force -Path $pngDir | Out-Null
+    $nicName = Pick-Nic
+    Log ('NIC for the byte count: ' + $nicName)
+    $csv = Join-Path $OutDir ($set + '-quality-' + $content + '.csv')
+    $nicCsv = Join-Path $OutDir ($set + '-quality-' + $content + '-nic.csv')
+    $rows = New-Object System.Text.StringBuilder
+    [void]$rows.Append("shot,qpc,id16,mode,valid,png`n")
+    $nicRows = New-Object System.Text.StringBuilder
+    [void]$nicRows.Append("qpc,rx_bytes`n")
+    $q0 = [System.Diagnostics.Stopwatch]::GetTimestamp(); $rx0 = Nic-Rx $nicName
+    [void]$nicRows.Append($q0.ToString() + ',' + $rx0.ToString('R', $Inv) + "`n")
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $validShots = 0
+    for ($i = 1; $i -le $shots; $i++) {
+        while ($sw.ElapsedMilliseconds -lt ($i - 1) * 1000) { [void]$p.D.Acquire(20) }
+        $img = $null
+        $t = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($t.ElapsedMilliseconds -lt 1000) { if ($p.D.Acquire(50) -eq 1) { $img = $p.D.ReadFull(); break } }
+        if ($img -eq $null) { Log ('shot ' + $i + ': no new picture within 1 s'); [void]$rows.Append($i.ToString() + ",0,-1,-1,0,`n"); continue }
+        $qpc = $p.D.Fi.LastPresentTime
+        $fr = [JlSmooth.Locate]::Read($img, 0, 0, $p.M)
+        $rel = 'png\' + $set + '-' + $content + '-' + $i.ToString('000') + '.png'
+        [JlSmooth.Png]::Save($img, (Join-Path $OutDir $rel))
+        if ($fr.Valid) { $validShots++ } else { Log ('shot ' + $i + ': barcode not readable (' + $fr.Reason + ')') }
+        [void]$rows.Append(('{0},{1},{2},{3},{4},{5}' -f $i, $qpc, $(if ($fr.Valid) { [int]$fr.Id16 } else { -1 }), $(if ($fr.Valid) { $fr.Mode } else { -1 }), $(if ($fr.Valid) { 1 } else { 0 }), $rel) + "`n")
+        [void]$nicRows.Append($qpc.ToString() + ',' + (Nic-Rx $nicName).ToString('R', $Inv) + "`n")
+    }
+    $q1 = [System.Diagnostics.Stopwatch]::GetTimestamp(); $rx1 = Nic-Rx $nicName
+    [void]$nicRows.Append($q1.ToString() + ',' + $rx1.ToString('R', $Inv) + "`n")
+    Write-Text $csv $rows.ToString()
+    Write-Text $nicCsv $nicRows.ToString()
+    Write-Meta $csv ([ordered]@{ app = $a; set = $set; content = $content; mode = $mode; qpc_freq = [JlSmooth.Probe]::Freq; shots = $shots; bitrate_label = $Bitrate;
+            nic = $nicName; nic_rx_start = $rx0.ToString('R', $Inv); nic_rx_end = $rx1.ToString('R', $Inv); qpc_start = $q0; qpc_end = $q1 }) $p.M
+    $secs = ($q1 - $q0) / [JlSmooth.Probe]::Freq
+    Log ('{0} quality {1}: {2}/{3} shots readable, NIC {4} Mbps over {5} s' -f $set, $content, $validShots, $shots, (Fmt (($rx1 - $rx0) * 8 / $secs / 1e6) 2), (Fmt $secs 1))
+    if ($validShots -lt 0.9 * $shots) { Fail ('quality set ' + $set + ' ' + $content + ': only ' + $validShots + ' of ' + $shots + ' shots readable') }
+    return $csv
+}
+
+# ---------------------------------------------------------------- modes
+
+function Mode-Selftest {
+    $g = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'golden.json') | ConvertFrom-Json
+    $bad = 0
+    foreach ($c in $g.cases) {
+        $st = [JlSmooth.Page]::Golden([int]$c.mode, [uint32]$c.id, [int]$c.W, [int]$c.H, [int]$c.dpr4, [int]$c.patch)
+        $h = [JlSmooth.Page]::Render($st).Sha256Rgba()
+        if ($h -ne $c.sha256) { $bad++; Log ('golden ' + $c.name + ': got ' + $h + ' want ' + $c.sha256) }
+    }
+    if ($bad) { Fail ($bad.ToString() + ' page frames differ from golden.json') } else { Log ('page frames match golden.json (' + @($g.cases).Count + ' cases)') }
+    $d = Open-Dda
+    try {
+        if ($ExpectWidth -gt 0 -and $d.W -ne $ExpectWidth) { Fail ('screen width ' + $d.W + ', expected ' + $ExpectWidth) }
+        if ($ExpectHeight -gt 0 -and $d.H -ne $ExpectHeight) { Fail ('screen height ' + $d.H + ', expected ' + $ExpectHeight) }
+        if ($ExpectHz -gt 0 -and [math]::Abs($d.Hz - $ExpectHz) -gt 1) { Fail ('refresh ' + (Fmt $d.Hz 2) + ' Hz, expected ' + $ExpectHz) }
+        if ($ExpectAdapter -and $d.Adapter -notlike ('*' + $ExpectAdapter + '*')) { Fail ('adapter [' + $d.Adapter + '], expected *' + $ExpectAdapter + '*') }
+        $img = Grab-Full $d
+        $png = Join-Path $OutDir 'selftest-screen.png'
+        [JlSmooth.Png]::Save($img, $png)
+        Log ('saved ' + $png)
+        $n = 0; $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt 2000) { if ($d.Acquire(50) -eq 1) { $n++ } }
+        Log ('new pictures in 2 s: ' + $n + ' (a still desktop gives few), reopens ' + $d.Reopens)
+    }
+    finally { $d.Close() }
+}
+
+function Mode-Calib {
+    if (-not $Page) { $script:Page = Join-Path $PSScriptRoot 'jlsmooth-page.html' }
+    if (-not $Edge) {
+        foreach ($c in @((Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'), (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'))) {
+            if (Test-Path -LiteralPath $c) { $script:Edge = $c; break }
+        }
+    }
+    if (-not $Edge) { throw 'Edge not found; give -Edge <msedge.exe>' }
+    $secs = $(if ($Seconds -gt 0) { $Seconds } else { 60 })
+    $n = $(if ($Trials -gt 0) { $Trials } else { 100 })
+    $url = ([Uri](Resolve-Path -LiteralPath $Page).Path).AbsoluteUri + '?mode=1'
+    $prof = Edge-Profile
+    $edgeArgs = @('--user-data-dir="' + $prof + '"', '--no-first-run', '--no-default-browser-check', '--kiosk', $url, '--edge-kiosk-type=fullscreen')
+    Log ('starting Edge kiosk: ' + $url)
+    $proc = Start-Process -FilePath $Edge -ArgumentList $edgeArgs -PassThru
+    try {
+        Start-Sleep -Seconds 6
+        Park-Cursor
+        $win = App-Window 'local'
+        if ($win -ne [IntPtr]::Zero) { [void][JlSmooth.Ui]::Focus($win) }
+        $d = Open-Dda
+        $found = Find-Map $d 10
+        $d.Close()
+        if (-not $found) { throw 'the page was not found on the screen' }
+        $m = $found[0]
+        Log ('map ' + $m.ToString())
+        Save-Map 'local' $m
+        [JlSmooth.Png]::Save($found[1], (Join-Path $OutDir 'calib-find.png'))
+        $p = Open-Probe 'local'
+        try {
+            $fr = Run-Fps $p 'local' 'calib' 'heavy' $secs
+            if ($fr.FpsP50 -lt $MinFps) { Fail ('probe sees ' + (Fmt $fr.FpsP50 1) + ' fps on the local page, below ' + $MinFps) }
+            Run-Latency $p 'local' 'calib' $n
+            $csv = Run-Quality $p 'local' 'calib' 'still' 3 2
+            # Local page: the picture is the page 1:1, so it must match.
+            $rows = [JlSmooth.Csv]::Read($csv)
+            foreach ($r in $rows) {
+                if ($r['valid'] -ne '1') { continue }
+                $sc = [JlSmooth.Quality]::Compare([JlSmooth.Png]::Load((Join-Path $OutDir $r['png'])), $p.M, [int]$r['mode'], [uint32]$r['id16'])
+                Log ('calib shot ' + $r['shot'] + ': SSIM ' + (Fmt $sc.SsimAll 5) + ' PSNR ' + (Fmt $sc.PsnrAll 2) + ' dB ' + $sc.Note)
+                if (-not ($sc.SsimAll -ge $MinSsim)) { Fail ('calib picture check: SSIM ' + (Fmt $sc.SsimAll 5) + ' below ' + $MinSsim) }
+            }
+        }
+        finally { $p.D.Close() }
+    }
+    finally {
+        Close-Local $proc
+    }
+}
+
+function Close-Local($proc) {
+    $pids = App-Pids 'local'
+    if ($proc -and -not $proc.HasExited) { [void]$proc.CloseMainWindow() }
+    Start-Sleep -Seconds 3
+    foreach ($i in $pids) { Stop-Process -Id $i -ErrorAction SilentlyContinue }
+    if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue }
+    Log ('closed the calibration Edge (' + @($pids).Count + ' processes)')
+}
+
+function Mode-Launch {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($App -eq 'jerislink') {
+        if (-not $Viewer -or -not $HostIp) { throw 'launch jerislink needs -Viewer <path of Jerislink.exe> and -HostIp <host address>' }
+        $va = @('--source-ip', $HostIp, '--codec', 'h264', '--bitrate-mbps', $Bitrate, '--fps', '60', '--start-maximized')
+        Log ('starting ' + $Viewer + ' ' + ($va -join ' '))
+        $proc = Start-Process -FilePath $Viewer -ArgumentList $va -WorkingDirectory (Split-Path -Parent $Viewer) -PassThru
+        Write-Text (Join-Path $OutDir 'pid-jerislink.txt') ($proc.Id.ToString() + "`n")
+    }
+    elseif ($App -eq 'parsec') {
+        if (-not $PeerId) { throw 'launch parsec needs -PeerId <host peer id>' }
+        $mySession = (Get-Process -Id $PID).SessionId
+        $pp = @(Get-Process -Name parsecd -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession -and $_.Path })
+        $exe = $(if ($pp.Count -gt 0) { $pp[0].Path } else { Join-Path $env:ProgramFiles 'Parsec\parsecd.exe' })
+        if (-not (Test-Path -LiteralPath $exe)) { throw ('parsecd.exe not found (' + $exe + ')') }
+        Log ('starting ' + $exe + ' peer_id=<given>')
+        Start-Process -FilePath $exe -ArgumentList @('peer_id=' + $PeerId) | Out-Null
+    }
+    else { throw 'launch needs -App jerislink or -App parsec' }
+    while ($sw.Elapsed.TotalSeconds -lt 20) {
+        Start-Sleep -Seconds 2
+        if ((App-Window $App) -ne [IntPtr]::Zero) { break }
+    }
+    if ((App-Window $App) -eq [IntPtr]::Zero) { Fail ('no ' + $App + ' window after 20 s') }
+}
+
+function Mode-Find {
+    if (-not $App) { throw 'find needs -App local, jerislink or parsec' }
+    Park-Cursor
+    $win = App-Window $App
+    if ($win -ne [IntPtr]::Zero) { if (-not [JlSmooth.Ui]::Focus($win)) { Log 'warning: could not bring the window to the front' } }
+    else { Log ('warning: no window for ' + $App) }
+    Start-Sleep -Milliseconds 500
+    $d = Open-Dda
+    try { $found = Find-Map $d 10 } finally { $d.Close() }
+    if (-not $found) {
+        $png = Join-Path $OutDir ('find-' + $App + '-failed.png')
+        $d2 = Open-Dda; try { [JlSmooth.Png]::Save((Grab-Full $d2), $png) } finally { $d2.Close() }
+        Fail ('page not found on the screen; picture in ' + $png)
+        return
+    }
+    $m = $found[0]
+    Save-Map $App $m
+    $png = Join-Path $OutDir ('find-' + $App + '.png')
+    [JlSmooth.Png]::Save($found[1], $png)
+    Log ('map ' + $m.ToString())
+    Log ('shown at ' + (Fmt ($m.Sx * 100) 1) + '% of the page size; saved ' + $png)
+    $p = Open-Probe $App
+    try {
+        $rows = $p.CaptureFor(3000)
+        Log ('3 s: ' + [JlSmooth.Probe]::Describe($rows) + ', page mode ' + $p.LastValid.R.Mode + ', page ' + $p.LastValid.R.W + 'x' + $p.LastValid.R.H + ' dpr4 ' + $p.LastValid.R.Dpr4)
+    }
+    finally { $p.D.Close() }
+}
+
+function Mode-Shot {
+    $d = Open-Dda
+    try {
+        $png = Join-Path $OutDir ('shot-' + (Get-Date -Format 'HHmmss') + '.png')
+        [JlSmooth.Png]::Save((Grab-Full $d), $png)
+        Log ('saved ' + $png)
+    }
+    finally { $d.Close() }
+}
+
+function Mode-Click {
+    if ($X -lt 0 -or $Y -lt 0) { throw 'click needs -X and -Y (screen pixels)' }
+    [JlSmooth.Ui]::Click($X, $Y)
+    Log ('clicked ' + $X + ',' + $Y)
+}
+
+function Mode-Latency {
+    if (-not $Set) { throw 'latency needs -Set <name>' }
+    $a = Current-App
+    $p = Open-Probe $a
+    try { Run-Latency $p $a $Set $(if ($Trials -gt 0) { $Trials } else { 100 }) } finally { $p.D.Close() }
+}
+
+function Mode-Fps {
+    if (-not $Set) { throw 'fps needs -Set <name>' }
+    if ($Content -ne 'heavy' -and $Content -ne 'light') { throw 'fps needs -Content heavy or light' }
+    $a = Current-App
+    $p = Open-Probe $a
+    try { [void](Run-Fps $p $a $Set $Content $(if ($Seconds -gt 0) { $Seconds } else { 90 })) } finally { $p.D.Close() }
+}
+
+function Mode-Quality {
+    if (-not $Set) { throw 'quality needs -Set <name>' }
+    if ($Content -ne 'still' -and $Content -ne 'motion') { throw 'quality needs -Content still or motion' }
+    $a = Current-App
+    $n = $(if ($Frames -gt 0) { $Frames } elseif ($Content -eq 'still') { 30 } else { 60 })
+    $p = Open-Probe $a
+    try { [void](Run-Quality $p $a $Set $Content $n $(if ($Content -eq 'still') { 10 } else { 2 })) } finally { $p.D.Close() }
+}
+
+function App-Program([string]$a) {
+    $mySession = (Get-Process -Id $PID).SessionId
+    $name = $(if ($a -eq 'jerislink') { 'Jerislink' } elseif ($a -eq 'parsec') { 'parsecd' } else { $null })
+    if (-not $name) { throw 'outage needs app jerislink or parsec' }
+    $pp = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession -and $_.Path })
+    if ($pp.Count -eq 0) { throw ('no running ' + $name + ' in this session') }
+    return $pp[0].Path
+}
+
+function Mode-Outage {
+    $a = Current-App
+    $prog = App-Program $a
+    $letter = $(if ($a -eq 'jerislink') { 'A' } elseif ($a -eq 'parsec') { 'B' } else { 'L' })
+    $durs = @($Durations.Split(',') | Where-Object { $_.Trim() } | ForEach-Object { [double]::Parse($_.Trim(), $Inv) })
+    $mod = New-Module -Name jlsmooth-outage -ScriptBlock { param($path) . $path } -ArgumentList (Join-Path $PSScriptRoot 'jlsmooth-outage.ps1')
+    $backend = & $mod { New-JlsFirewallBackend }
+    $p = Open-Probe $a
+    $freq = [JlSmooth.Probe]::Freq
+    $events = New-Object System.Text.StringBuilder
+    [void]$events.Append([JlSmooth.Analyzer]::OutageHeader + "`n")
+    $csv = Join-Path $OutDir ($letter + '-outage.csv')
+    $framesCsv = Join-Path $OutDir ($letter + '-outage-frames.csv')
+    $recs = $null
+    try {
+        Set-PageMode $p 1
+        $p.StartBackground()
+        Start-Sleep -Seconds 6
+        Log ('program ' + $prog + '; frames before the first outage: ' + $p.BackgroundCount)
+        $i = 0
+        foreach ($s in $durs) {
+            $i++
+            $r = & $mod { param($b, $a, $prog, $s) Invoke-JlsOutage -Backend $b -App $a -Program $prog -Seconds $s } $backend $a $prog $s
+            [void]$events.Append(('{0},{1},{2},{3},{4},{5},{6}' -f $i, (Fmt $s 1), $r.TBlock, $r.TUnblock, $r.RulesAdded, $r.RulesLeft, $r.Note) + "`n")
+            Write-Text $csv $events.ToString()
+            Start-Sleep -Milliseconds ([int]($GapSeconds * 1000))
+            $fz = [JlSmooth.Analyzer]::FreezeFromRecs($p.Snapshot(), $r.TUnblock, $freq)
+            Log ('outage {0} ({1} s): blocked {2} ms, picture still for {3} ms, rules left {4} {5}' -f $i, $s, (Fmt (($r.TUnblock - $r.TBlock) * 1000.0 / $freq) 0), (Fmt $fz 0), $r.RulesLeft, $r.Note)
+            if ($r.RulesLeft -ne 0) { throw ('firewall rules left after outage ' + $i + ': run jlsmooth-outage.ps1 -Cleanup') }
+            if ($r.TBlock -le 0) { Fail ('outage ' + $i + ': the block did not happen (' + $r.Note + ')'); break }
+            if (-not ($fz -ge 0.8 * $s * 1000)) { Fail ('outage ' + $i + ': the picture did not stop (' + (Fmt $fz 0) + ' ms < 80% of ' + $s + ' s); the firewall rule does not cut this stream. Stop and report.'); break }
+        }
+    }
+    finally {
+        try { if ($p.BackgroundRunning) { $recs = $p.StopBackground() } }
+        catch { Log ('ERROR: ' + $_.Exception.Message); $script:ExitCode = 2 }
+        $p.D.Close()
+        if ($recs) { [JlSmooth.Probe]::WriteFrames($framesCsv, $recs) }
+        Write-Text $csv $events.ToString()
+        Write-Meta $csv ([ordered]@{ app = $a; qpc_freq = $freq; program = $prog; durations = $Durations; gap_seconds = $GapSeconds; mode = 1 }) $p.M
+        Remove-Module jlsmooth-outage -ErrorAction SilentlyContinue
+    }
+    Log ('wrote ' + $csv + ' and ' + $framesCsv)
+}
+
+function Mode-Close {
+    $a = $(if ($App) { $App } else { Current-App })
+    if ($a -eq 'jerislink') {
+        $pids = App-Pids 'jerislink'
+        foreach ($i in $pids) { $pr = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($pr) { [void]$pr.CloseMainWindow() } }
+        Start-Sleep -Seconds 5
+        foreach ($i in $pids) { if (Get-Process -Id $i -ErrorAction SilentlyContinue) { Stop-Process -Id $i; Log ('stopped Jerislink pid ' + $i) } }
+        Log ('closed ' + @($pids).Count + ' Jerislink process(es)')
+    }
+    elseif ($a -eq 'parsec') {
+        $win = App-Window 'parsec'
+        if ($win -eq [IntPtr]::Zero) { Fail 'no Parsec window in this session'; return }
+        if (-not [JlSmooth.Ui]::Focus($win)) { Log 'warning: could not bring the Parsec window to the front' }
+        [JlSmooth.Ui]::Chord([uint16[]]@([JlSmooth.Ui]::ScanCtrl, [JlSmooth.Ui]::ScanAlt, [JlSmooth.Ui]::ScanBacktick), 80)
+        Log 'sent the Parsec disconnect hotkey (Ctrl+Alt+`); parsecd keeps running'
+    }
+    elseif ($a -eq 'local') { Close-Local $null }
+}
+
+# ---------------------------------------------------------------- main
+
+if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+if (-not $Run) { $Run = 'run-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
+$OutDir = Join-Path $Root $Run
+try {
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    Log ('jlsmooth ' + $Mode + ' run=' + $Run + ' app=' + $App + ' set=' + $Set + ' content=' + $Content + ' user=' + [Environment]::UserName + ' session=' + (Get-Process -Id $PID).SessionId)
+    Load-Core
+    switch ($Mode) {
+        'selftest' { Mode-Selftest }
+        'calib' { Mode-Calib }
+        'launch' { Mode-Launch }
+        'find' { Mode-Find }
+        'shot' { Mode-Shot }
+        'click' { Mode-Click }
+        'latency' { Mode-Latency }
+        'fps' { Mode-Fps }
+        'outage' { Mode-Outage }
+        'quality' { Mode-Quality }
+        'close' { Mode-Close }
+    }
+}
+catch {
+    Log ('ERROR: ' + $_.Exception.Message)
+    if ($_.ScriptStackTrace) { Log $_.ScriptStackTrace }
+    $script:ExitCode = 2
+}
+finally {
+    Log ('exit ' + $script:ExitCode)
+    if ($DoneFile) { [System.IO.File]::WriteAllText($DoneFile, [string]$script:ExitCode) }
+}
+exit $script:ExitCode

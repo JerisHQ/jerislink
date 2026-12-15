@@ -1,0 +1,104 @@
+# Smoothness measurement tools
+
+Tools to compare the viewer's smoothness with another remote-desktop app on
+the same host, network and screen mode: key-to-screen latency, frame rate and
+dropped frames, recovery after a short network outage, and picture quality at
+a fixed bitrate. They are test tools only; nothing here is built into the
+product.
+
+Setup: the host shows `jlsmooth-page.html` full screen in a browser. The
+viewer machine (Windows) shows the host's screen in the app under test. The
+probe on the viewer machine watches its own screen, finds the page, reads the
+barcode the page draws on every frame and presses keys that the page reacts
+to. One clock (QPC on the viewer machine) times everything.
+
+## Files
+
+| File | What it is |
+| --- | --- |
+| `jlsmooth-page.html` | T1. Test page for the host. Draws corner finders, a 5-word barcode (frame id, mode, missed vsyncs, key count, key lag, canvas size, DPR), a latency patch that flips on each `J` key, and content: `0` flat, `1` heavy scroll, `2` light box, `3` still detail, `4` slow scroll. Keys `0`-`4` pick the content; `?mode=N` sets it at load. `?selftest=1` draws fixed frames and prints their hashes. |
+| `jlsmooth.ps1` | T2. Probe for the viewer machine (Windows PowerShell 5.1). DXGI Desktop Duplication + SendInput. Modes: `selftest`, `calib`, `launch`, `find`, `shot`, `click`, `latency`, `fps`, `outage`, `quality`, `close`. See the comment at the top of the file. |
+| `jlsmooth-run.ps1` | Runs `jlsmooth.ps1` in the interactive session through a scheduled task (`JLSmoothProbe`), for use over ssh. Same parameters, plus `-TaskTimeoutMin`. |
+| `jlsmooth-outage.ps1` | T3. Cuts one app's UDP for N seconds with two Windows Firewall rules (group `JLSMOOTH`) through the COM API, removes them in `finally`, and arms a SYSTEM task (`JLSmoothCleanup`) that removes them 60 s later in case of a crash. `-Cleanup` and `-List` for manual use. |
+| `jlsmooth-analyze.ps1` | T4. Turns one run folder into `analysis\summary.md`, `summary.csv` and `quality-scores.csv`. Runs on any Windows machine. |
+| `JlSmooth.cs` | Shared code (C# 5, compiled by `Add-Type`): page model, finder and barcode reader, DDA capture, SendInput, statistics, SSIM-Y/PSNR-Y, PNG, CSV, analyzer. |
+| `golden.json` | Hashes of the page's self-test frames. Both the HTML page and `JlSmooth.cs` are checked against it. |
+| `test/` | Self-tests (below). |
+
+## Self-tests
+
+Node (any OS, Node 20+):
+
+```
+node --test personal/tools/smoothness/test/page.test.mjs
+node personal/tools/smoothness/test/browser-check.mjs <chrome-or-edge-executable>
+```
+
+`page.test.mjs` runs the page script in Node and checks the frame words, the
+PRNG, the Gray code, the tiles and the drawn frames against `golden.json`.
+`browser-check.mjs` serves the page on 127.0.0.1, opens `?selftest=1` in a
+headless browser and checks the hashes the browser drew.
+`test/gen-golden.mjs` rewrites `golden.json` after a deliberate change to the
+page.
+
+Windows PowerShell 5.1:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File personal\tools\smoothness\test\run-tests.ps1 [-NoFirewall]
+```
+
+No screen or viewer needed. It checks `JlSmooth.cs` against `golden.json`,
+finding and reading the page in made-up screen pictures (scaled, offset,
+HiDPI, 1:1, brightness shift, noise), percentiles, PSNR-Y and SSIM-Y against
+hand-computed values and a naive SSIM, the analyzer on a made-up run folder
+with known answers, the outage script with a fake firewall and (elevated,
+without `-NoFirewall`) with the real firewall, and that every script parses.
+
+The `smoothness-tools` workflow runs all of the above, plus the probe's
+`selftest` and a short `calib` against a local Edge window on the CI runner,
+and `jlsmooth-analyze.ps1` on that calibration run.
+
+## Use
+
+On the viewer machine, from an elevated shell (over ssh: always through
+`jlsmooth-run.ps1`, because an ssh session has no screen):
+
+```
+$t = 'C:\path\to\smoothness'
+& "$t\jlsmooth-run.ps1" -Mode selftest -Run r1 -ExpectWidth 1920 -ExpectHeight 1080 -ExpectHz 60
+& "$t\jlsmooth-run.ps1" -Mode calib -Run r1
+& "$t\jlsmooth-run.ps1" -Mode launch -Run r1 -App jerislink -Viewer C:\path\Jerislink.exe -HostIp <host> -Bitrate 20
+& "$t\jlsmooth-run.ps1" -Mode find -Run r1 -App jerislink
+& "$t\jlsmooth-run.ps1" -Mode latency -Run r1 -Set A1
+& "$t\jlsmooth-run.ps1" -Mode fps -Run r1 -Set A1 -Content heavy
+& "$t\jlsmooth-run.ps1" -Mode outage -Run r1
+& "$t\jlsmooth-run.ps1" -Mode quality -Run r1 -Set A1 -Content still
+& "$t\jlsmooth-run.ps1" -Mode close -Run r1
+& "$t\jlsmooth-analyze.ps1" -Run r1 -RttJerislink 3.1 -RttParsec 3.4
+```
+
+Set names: `A*` for this viewer, `B*` for the other app, `calib` for the
+local calibration. `launch` / `find` / `close` take `-App jerislink`,
+`-App parsec` (`-PeerId <id>`) or `-App local`. Exit codes: `0` ok, `1` a
+check failed (the set is not valid; the log says why), `2` error, and from
+`jlsmooth-run.ps1` `3` when the task did not start or finish.
+
+Output, in `<Root>\<Run>\` (Root defaults to the folder above the scripts):
+
+| File | Columns / content |
+| --- | --- |
+| `<set>-latency.csv` | one row per key press: QPC times, frame ids, loop ms, reason when invalid |
+| `<set>-fps-<content>.csv` | one row per new desktop frame: QPC, accumulated frames, barcode fields |
+| `<A\|B\|L>-outage.csv`, `<A\|B\|L>-outage-frames.csv` | one row per outage (block/unblock QPC, rules) and the frames around them |
+| `<set>-quality-<content>.csv`, `-nic.csv`, `png\` | shots with their frame id and PNG, NIC byte counters |
+| `*.meta.txt` | key=value context next to each CSV (app, QPC frequency, screen, page map) |
+| `map-<app>.txt`, `current.txt` | where the page sits in the screen for each app |
+| `task\<time>-<mode>.json`, `.log`, `.done` | parameters, log and exit code of each `jlsmooth-run.ps1` run |
+| `analysis\summary.md`, `summary.csv`, `quality-scores.csv` | analyzer output |
+
+What each number means and how many samples make a set valid is in the
+measurement method document that goes with these tools. The tools make no
+changes outside the run folder except: the two firewall rules during an
+outage, and the two scheduled tasks `JLSmoothProbe` and `JLSmoothCleanup`,
+which stay registered (re-registered on each use, never started on their
+own). Remove them with `Unregister-ScheduledTask` when done.
