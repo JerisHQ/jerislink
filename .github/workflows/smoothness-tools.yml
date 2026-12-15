@@ -48,7 +48,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
       # Runs even when the self-tests failed: it checks the scheduled task
       # itself. The probe task must run with the user's normal rights
-      # (run level Limited); with UAC on, the probe must log elevated=False.
+      # (run level Limited); where Windows gives the account a filtered
+      # token (UAC on, and for the built-in Administrator, RID 500, only with
+      # FilterAdministratorToken 1) the probe must log elevated=False.
       # The runner gives the user Modify on the run folder so the probe can
       # write there without elevation.
       - name: Probe selftest in the interactive session (not elevated)
@@ -60,15 +62,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "selftest exit $LASTEXITCODE"; exit 1 }
           if (-not (Test-Path "$root\ci\selftest-screen.png")) { Write-Host 'no selftest-screen.png'; exit 1 }
           $level = [string](Get-ScheduledTask -TaskName JLSmoothProbe).Principal.RunLevel
-          $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+          $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          $lua = $pol.EnableLUA
+          $fat = $pol.FilterAdministratorToken
           $log = [IO.File]::ReadAllText(@(Get-ChildItem "$root\ci\task\*-selftest.log")[0].FullName)
           $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $rid500 = $me -like '*-500'
+          $split = ($lua -eq 1) -and ((-not $rid500) -or ($fat -eq 1))
           $grant = @((Get-Acl "$root\ci").GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
             $_.IdentityReference.Value -eq $me -and $_.AccessControlType -eq 'Allow' -and
             (($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -eq [Security.AccessControl.FileSystemRights]::Modify) })
-          Write-Host "JLSmoothProbe run level $level; EnableLUA $lua; probe log: $(($log -split "`n")[0])"
+          Write-Host "JLSmoothProbe run level $level; EnableLUA $lua; RID 500 $rid500; FilterAdministratorToken $fat; probe log: $(($log -split "`n")[0])"
           if ($level -ne 'Limited') { Write-Host 'the probe task must not run elevated'; exit 1 }
-          if ($lua -eq 1 -and $log -notmatch 'elevated=False') { Write-Host 'the probe ran elevated'; exit 1 }
+          if ($split -and $log -notmatch 'elevated=False') { Write-Host 'the probe ran elevated'; exit 1 }
+          if (-not $split) { Write-Host 'Windows gives this account no filtered token here; only the run level is checked' }
           if ($grant.Count -eq 0) { Write-Host 'no Modify grant for the user on the run folder'; exit 1 }
       - name: Probe selftest fails on a wrong screen size
         shell: powershell

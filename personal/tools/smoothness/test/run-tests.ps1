@@ -807,6 +807,18 @@ Section 'outage script: who can change what the cleanup task runs' {
     Set-Acl -LiteralPath $file -AclObject $acl
     $bad = @(& $OutageMod { param($p) Get-JlsWriteProblems $p } $file)
     Ok ('a file Users may modify is caught [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($file + ': S-1-5-32-545 *') }).Count -ge 1)
+
+    # What an elevated jlsmooth-run.ps1 -Mode outage relies on: the scripts
+    # it runs and the root folder it writes the run into, with every folder
+    # above them (a folder others may delete or rename can be swapped).
+    $sys = Join-Path $env:SystemRoot 'System32'
+    $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps) $sys)
+    Ok ('runner layout: System32 scripts and root, admins only [' + ($bad -join '; ') + ']') ($bad.Count -eq 0)
+    $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps, $file) $sys)
+    Ok ('runner layout: a script others may change is caught [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($file + ': S-1-5-32-545 *') }).Count -ge 1)
+    $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps) $Work)
+    Ok ('runner layout: a root others may write to is caught [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($Work + ': S-1-5-*') }).Count -ge 1)
+    Eq 'runner layout: one line per problem' (@($bad | Select-Object -Unique).Count) $bad.Count
 }
 
 Section 'outage script with the real Windows Firewall' {
@@ -925,6 +937,16 @@ Section 'probe outage mode only runs under the runner' {
     Eq 'outage without the runner: exit' $LASTEXITCODE 2
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
     Ok 'outage without the runner: says to use jlsmooth-run.ps1' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') $text
+
+    # The elevated runner refuses an outage when others could change or
+    # swap its scripts or the run root (here: the CI checkout and a temp
+    # folder Authenticated Users may modify), before it starts the probe.
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $admin) { Write-Host 'runner layout check skipped (not admin)'; return }
+    $o = @(& $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth-run.ps1') -Mode outage -Root $Work -Run outage-unsafe -TaskTimeoutMin 1)
+    Eq 'elevated runner, layout others can change: exit' $LASTEXITCODE 2
+    Ok 'elevated runner, layout others can change: says why' (($o -join ' ') -match 'only admins can change') ($o -join ' | ')
+    Ok 'elevated runner, layout others can change: probe not started' (-not (Test-Path -LiteralPath (Join-Path $Work 'outage-unsafe\task')))
 }
 
 Write-Host ''
