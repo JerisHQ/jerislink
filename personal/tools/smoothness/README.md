@@ -19,7 +19,7 @@ to. One clock (QPC on the viewer machine) times everything.
 | `jlsmooth-page.html` | T1. Test page for the host. Draws corner finders, a 5-word barcode (frame id, mode, missed vsyncs, key count, key lag, canvas size, DPR), a latency patch that flips on each `J` key, and content: `0` flat, `1` heavy scroll, `2` light box, `3` still detail, `4` slow scroll. Keys `0`-`4` pick the content; `?mode=N` sets it at load. `?selftest=1` draws fixed frames and prints their hashes. |
 | `jlsmooth.ps1` | T2. Probe for the viewer machine (Windows PowerShell 5.1). DXGI Desktop Duplication + SendInput. Modes: `selftest`, `calib`, `launch`, `find`, `shot`, `click`, `latency`, `fps`, `outage`, `quality`, `close`. See the comment at the top of the file. |
 | `jlsmooth-run.ps1` | Runs `jlsmooth.ps1` in the interactive session through a scheduled task (`JLSmoothProbe`), for use over ssh. Same parameters, plus `-TaskTimeoutMin`. |
-| `jlsmooth-outage.ps1` | T3. Cuts one app's UDP for N seconds with two Windows Firewall rules (group `JLSMOOTH`) through the COM API, removes them in `finally`, and arms a SYSTEM task (`JLSmoothCleanup`) that removes them 60 s later in case of a crash. `-Cleanup` and `-List` for manual use. |
+| `jlsmooth-outage.ps1` | T3. Cuts one app's UDP for N seconds with two Windows Firewall rules (group `JLSMOOTH`) through the COM API, removes them in `finally`, and arms a SYSTEM task (`JLSmoothCleanup`) that removes every `JLSMOOTH` rule 60 s later in case of a crash. That task runs only the signed `powershell.exe` from System32 with a fixed inline command (no file from this folder); the script checks the signature and that only SYSTEM, Administrators and TrustedInstaller can change `powershell.exe` or its folders, reads the task back after registering it, and adds no rule unless all of that holds. `-Cleanup` (rules and the task) and `-List` for manual use. |
 | `jlsmooth-analyze.ps1` | T4. Turns one run folder into `analysis\summary.md`, `summary.csv` and `quality-scores.csv`. Runs on any Windows machine. |
 | `JlSmooth.cs` | Shared code (C# 5, compiled by `Add-Type`): page model, finder and barcode reader, DDA capture, SendInput, statistics, SSIM-Y/PSNR-Y, PNG, CSV, analyzer. |
 | `golden.json` | Hashes of the page's self-test frames. Both the HTML page and `JlSmooth.cs` are checked against it. |
@@ -95,6 +95,24 @@ local calibration. `launch` / `find` / `close` take `-App jerislink`,
 check failed (the set is not valid; the log says why), `2` error, and from
 `jlsmooth-run.ps1` `3` when the task did not start or finish.
 
+Keys go only to the app's window: `latency`, `fps`, `outage` and
+`quality` stop with an error when the window is not found, and before each
+key the probe makes sure the window has the focus (a trial without it is
+invalid and no key is sent).
+
+What the analyzer does not count:
+
+- a latency trial with no target window, without focus (`focus lost; no key
+  sent`), whose flip frame's barcode does not read, or whose key count did not
+  go up by exactly one;
+- skipped frame ids as dropped when a frame between the two readable ones did
+  not read, or the newer one merged more than one present: those ids are
+  uncertain;
+- an outage set unless every planned outage (`durations` in the meta file) is
+  in the file in order, with the planned length, both rules added and none
+  left; a block that did not happen stays in the file and makes the set
+  invalid.
+
 Output, in `<Root>\<Run>\` (Root defaults to the folder above the scripts):
 
 | File | Columns / content |
@@ -111,6 +129,8 @@ Output, in `<Root>\<Run>\` (Root defaults to the folder above the scripts):
 What each number means and how many samples make a set valid is in the
 measurement method document that goes with these tools. The tools make no
 changes outside the run folder except: the two firewall rules during an
-outage, and the two scheduled tasks `JLSmoothProbe` and `JLSmoothCleanup`,
-which stay registered (re-registered on each use, never started on their
-own). Remove them with `Unregister-ScheduledTask` when done.
+outage, and the two scheduled tasks `JLSmoothProbe` (re-registered on each
+use, never started on its own) and `JLSmoothCleanup` (re-registered before
+each outage, runs once 60 s later). When done, run `jlsmooth-outage.ps1
+-Cleanup` (removes the rules and `JLSmoothCleanup`) and
+`Unregister-ScheduledTask -TaskName JLSmoothProbe -Confirm:$false`.

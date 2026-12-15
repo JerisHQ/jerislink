@@ -724,6 +724,7 @@ Section 'outage script with the real Windows Firewall' {
     $o = & $ps -NoProfile -ExecutionPolicy Bypass -File $OutageScript -Cleanup
     Eq '-Cleanup exit' $LASTEXITCODE 0
     Eq '-Cleanup removed the left rule' @(& $b.ListRules).Count 0
+    Ok '-Cleanup removed the cleanup task' (-not (Get-ScheduledTask -TaskName 'JLSmoothCleanup' -TaskPath '\' -ErrorAction SilentlyContinue))
     $o = & $ps -NoProfile -ExecutionPolicy Bypass -File $OutageScript -List
     Eq '-List prints nothing' (@($o) -join ' ') ''
 }

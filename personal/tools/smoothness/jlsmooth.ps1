@@ -194,15 +194,20 @@ function Load-Map([string]$a) {
 }
 
 # A probe on the saved map, with the app window as the key target. Checks
-# that the page still reads through the map.
+# that the page still reads through the map. Keys only ever go to that
+# window (the probe checks it has focus before each key), so no window is an
+# error.
 function Open-Probe([string]$a) {
     $m = Load-Map $a
     $d = Open-Dda
     $p = New-Object JlSmooth.Probe -ArgumentList $d, $m
     $p.Target = App-Window $a
-    if ($p.Target -eq [IntPtr]::Zero) { Log ('warning: no window found for ' + $a + '; keys go to the foreground window') }
+    if ($p.Target -eq [IntPtr]::Zero) {
+        $d.Close()
+        throw ('no window found for ' + $a + '; keys are only sent to the app window')
+    }
     Park-Cursor
-    if ($p.Target -ne [IntPtr]::Zero) { [void][JlSmooth.Ui]::Focus($p.Target) }
+    [void][JlSmooth.Ui]::Focus($p.Target)
     $rows = $p.CaptureFor(2000)
     Log ('through the saved map: ' + [JlSmooth.Probe]::Describe($rows))
     if ($p.LastValid -eq $null) {

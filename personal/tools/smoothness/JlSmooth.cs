@@ -1237,12 +1237,22 @@ namespace JlSmooth
                 if (LastValid != null && LastValid.R.Mode == mode && presses > 0) return true;
                 if (presses == 0 || Ms(Stopwatch.GetTimestamp() - start) > presses * 1500)
                 {
-                    if (Target != IntPtr.Zero && !IsForeground(Target)) Focus(Target);
+                    if (FocusFor() == "lost") return false; // never a key into another window
                     TapNow(Ui.ScanDigit(mode), 30); presses++;
                 }
                 Next(20);
             }
             return LastValid != null && LastValid.R.Mode == mode;
+        }
+
+        // "ok" or "refocused" when the target window has the focus (only
+        // then may a key be sent), "lost" when it is not there or cannot
+        // be brought to the front.
+        string FocusFor()
+        {
+            if (Target == IntPtr.Zero) return "lost";
+            if (IsForeground(Target)) return "ok";
+            return Focus(Target) && IsForeground(Target) ? "refocused" : "lost";
         }
 
         public const string LatencyHeader = "trial,wait_ms,t0_qpc,t1_qpc,loop_ms,valid,reason,frame_id,accum,patch_to,keys_before,keys_after,focus";
@@ -1253,8 +1263,9 @@ namespace JlSmooth
             int wait = 250 + rnd.Next(501);
             long ws = Stopwatch.GetTimestamp();
             while (Ms(Stopwatch.GetTimestamp() - ws) < wait) Next(5);
-            string focus = "ok";
-            if (Target != IntPtr.Zero && !IsForeground(Target)) focus = Focus(Target) ? "refocused" : "lost";
+            if (Target == IntPtr.Zero) return Row(n, wait, 0, 0, false, "no target window", null, -1, -1, "lost");
+            string focus = FocusFor();
+            if (focus == "lost") return Row(n, wait, 0, 0, false, "focus lost; no key sent", null, -1, -1, focus);
             if (LastValid == null || Last == null || !Last.R.Valid)
                 return Row(n, wait, 0, 0, false, "no valid frame before the key", null, -1, -1, focus);
             bool before = LastValid.R.PatchLuma < 128;
@@ -1270,8 +1281,11 @@ namespace JlSmooth
                 if (now == before) continue;
                 int keysAfter = r.R.Valid ? r.R.Keys : -1;
                 bool ok = true; string why = "";
+                // The answer counts only when the flip frame's barcode reads
+                // and shows exactly one more key than before.
                 if (r.Qpc < t0) { ok = false; why = "frame older than key"; }
-                else if (r.R.Valid && keysAfter != ((keysBefore + 1) & 15)) { ok = false; why = "key count " + keysBefore + "->" + keysAfter; }
+                else if (!r.R.Valid) { ok = false; why = "barcode unreadable on the flip frame"; }
+                else if (keysAfter != ((keysBefore + 1) & 15)) { ok = false; why = "key count " + keysBefore + "->" + keysAfter; }
                 return Row(n, wait, t0, r.Qpc, ok, why, r, keysBefore, keysAfter, focus);
             }
         }
@@ -1380,22 +1394,25 @@ namespace JlSmooth
 
         // A frame that shows a newer id than every frame before it. Idx is
         // the id unwrapped to a running count; Step is how far it moved.
-        public class NewFrame { public long Qpc, Idx; public int Step; public uint Accum; }
+        // UnreadBefore: a frame whose barcode did not read was captured
+        // since the previous new frame (it may have shown the skipped ids).
+        public class NewFrame { public long Qpc, Idx; public int Step; public uint Accum; public bool UnreadBefore; }
 
         public static List<NewFrame> NewFrames(List<Frame> fs, int mode, out int repeats, out int reorders)
         {
             var l = new List<NewFrame>(); repeats = 0; reorders = 0;
-            int prev = -1; long idx = 0;
+            int prev = -1; long idx = 0; bool unread = false;
             foreach (var f in fs)
             {
-                if (!f.Valid || (mode >= 0 && f.Mode != mode)) continue;
+                if (!f.Valid) { unread = true; continue; }
+                if (mode >= 0 && f.Mode != mode) continue;
                 int d = prev < 0 ? 0 : IdDelta(f.Id16, prev);
                 if (prev >= 0 && d == 0) { repeats++; continue; }
                 if (d < 0) { reorders++; continue; }
                 if (prev < 0) idx = f.Id16; else idx += d;
                 prev = f.Id16;
-                var n = new NewFrame(); n.Qpc = f.Qpc; n.Idx = idx; n.Step = d; n.Accum = f.Accum;
-                l.Add(n);
+                var n = new NewFrame(); n.Qpc = f.Qpc; n.Idx = idx; n.Step = d; n.Accum = f.Accum; n.UnreadBefore = unread;
+                l.Add(n); unread = false;
             }
             return l;
         }
@@ -1439,7 +1456,14 @@ namespace JlSmooth
                 if (iv > StutterMs) r.Stutters++;
                 if (iv > FreezeMs) r.Freezes++;
                 if (iv > r.FreezeMaxMs) r.FreezeMaxMs = iv;
-                if (nf[i].Step > 1) { if (nf[i].Accum <= 1) r.Dropped += nf[i].Step - 1; else r.UncertainIds += nf[i].Step - 1; }
+                // Skipped ids are dropped only when nothing between the two
+                // readable frames could have shown them: one present
+                // (AccumulatedFrames 1) and no unread frame in the gap.
+                if (nf[i].Step > 1)
+                {
+                    if (nf[i].Accum <= 1 && !nf[i].UnreadBefore) r.Dropped += nf[i].Step - 1;
+                    else r.UncertainIds += nf[i].Step - 1;
+                }
             }
             if (nf.Count >= 2)
             {
@@ -1541,6 +1565,8 @@ namespace JlSmooth
             public int N; public double Seconds; public long TBlock, TUnblock;
             public double FreezeMs = double.NaN, FirstMs = double.NaN, StableMs = double.NaN, CatchUpMs = double.NaN, BehindAtFirst = double.NaN;
             public int Garbled; public bool Blocked, Dropped; public string Note = "";
+            // From the outage file: whether the block happened, the rules.
+            public bool Failed; public long RulesAdded = -1, RulesLeft = -1; public string RowNote = "";
         }
 
         // Time from the last new frame up to tUnblock (how long the picture
@@ -1633,10 +1659,47 @@ namespace JlSmooth
             foreach (var ev in events)
             {
                 long tb = Csv.L(ev, "t_block_qpc"), tu = Csv.L(ev, "t_unblock_qpc");
-                if (tb <= 0 || tu <= 0) continue;
-                l.Add(OutageEvent(nf, all, (int)Csv.L(ev, "n"), Csv.D(ev, "seconds"), tb, tu, freq));
+                int n = (int)Csv.L(ev, "n"); double sec = Csv.D(ev, "seconds");
+                // A row whose block did not happen is kept (marked Failed),
+                // so the set check sees it.
+                OutEvent e;
+                if (tb <= 0 || tu <= 0) { e = new OutEvent(); e.N = n; e.Seconds = sec; e.TBlock = tb; e.TUnblock = tu; e.Failed = true; e.Note = "no block"; }
+                else e = OutageEvent(nf, all, n, sec, tb, tu, freq);
+                string v;
+                e.RulesAdded = ev.TryGetValue("rules_added", out v) && v.Length > 0 ? long.Parse(v, CultureInfo.InvariantCulture) : -1;
+                e.RulesLeft = ev.TryGetValue("rules_left", out v) && v.Length > 0 ? long.Parse(v, CultureInfo.InvariantCulture) : -1;
+                e.RowNote = ev.TryGetValue("note", out v) ? v : "";
+                l.Add(e);
             }
             return l;
+        }
+
+        // Why an outage set does not count, or "" when it does: every
+        // planned outage (meta durations) is in the file in order, with the
+        // planned length, its block done with both rules and no rule left.
+        public static string OutageSetCheck(List<OutEvent> evs, Dictionary<string, string> meta)
+        {
+            var bad = new List<string>();
+            List<double> plan = null;
+            string d;
+            if (meta.TryGetValue("durations", out d) && d.Trim().Length > 0)
+            {
+                plan = new List<double>();
+                foreach (var x in d.Split(',')) if (x.Trim().Length > 0) plan.Add(double.Parse(x.Trim(), CultureInfo.InvariantCulture));
+            }
+            if (plan == null) bad.Add("no planned durations in the meta file");
+            else if (evs.Count != plan.Count) bad.Add(evs.Count + " outages in the file, " + plan.Count + " planned");
+            for (int i = 0; i < evs.Count; i++)
+            {
+                var e = evs[i]; var p = new List<string>();
+                if (e.N != i + 1) p.Add("out of order (row " + (i + 1) + ")");
+                if (e.Failed) p.Add("no block");
+                if (e.RulesAdded != 2) p.Add(e.RulesAdded + " of 2 rules added");
+                if (e.RulesLeft != 0) p.Add(e.RulesLeft + " rules left");
+                if (plan != null && i < plan.Count && Math.Abs(e.Seconds - plan[i]) > 0.05) p.Add(Csv.F(e.Seconds, 1) + " s, planned " + Csv.F(plan[i], 1) + " s");
+                if (p.Count > 0) bad.Add("outage " + e.N + ": " + string.Join(", ", p.ToArray()) + (e.RowNote.Length > 0 ? " (" + e.RowNote + ")" : ""));
+            }
+            return string.Join("; ", bad.ToArray());
         }
 
         // ---- picture quality ----
@@ -1931,9 +1994,18 @@ namespace JlSmooth
                 if (!File.Exists(framesPath)) { S.Invalid.Add("outage " + set + ": no frames file"); continue; }
                 double freq = MetaD(meta, "qpc_freq", 1e7);
                 var evs = Outage(Csv.Read(f), Frames(Csv.Read(framesPath)), freq);
+                string setBad = OutageSetCheck(evs, meta);
+                if (setBad.Length > 0) S.Invalid.Add("outage " + set + ": " + setBad);
                 var byDur = new SortedDictionary<double, List<OutEvent>>();
                 foreach (var e in evs)
                 {
+                    S.Put("outage_event", set + "#" + e.N, app, Csv.F(e.Seconds, 1), "rules_added", e.RulesAdded, 0);
+                    S.Put("outage_event", set + "#" + e.N, app, Csv.F(e.Seconds, 1), "rules_left", e.RulesLeft, 0);
+                    if (e.Failed)
+                    {
+                        S.Md.AppendLine("| " + set + " | " + app + " | " + e.N + " | " + F(e.Seconds, 1) + " | - | - | - | - | - | - | no block" + (e.RowNote.Length > 0 ? " (" + e.RowNote + ")" : "") + " |");
+                        continue;
+                    }
                     S.Md.AppendLine("| " + set + " | " + app + " | " + e.N + " | " + F(e.Seconds, 1) + " | " + F(e.FreezeMs, 0) + " | " + F(e.FirstMs, 0) + " | " + F(e.StableMs, 0)
                         + " | " + F(e.CatchUpMs, 0) + " | " + F(e.BehindAtFirst, 1) + " | " + e.Garbled + " | " + (e.Note.Length == 0 ? "" : e.Note) + " |");
                     string ev = "outage_event";
