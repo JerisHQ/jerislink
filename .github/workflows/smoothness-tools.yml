@@ -128,6 +128,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $name = 'jlsci'
           $taskName = 'JLSmoothFiltered'
+          $diag = 'C:\jlsci-diag'
           $pw = 'Jl1!' + [guid]::NewGuid().ToString('N')
           $fail = ''
           try {
@@ -145,15 +146,44 @@ jobs:
             $j = [ordered]@{ Mode = 'selftest'; Run = 'ci-filtered'; Root = $env:JLS_ROOT; LogFile = $log; DoneFile = $done } | ConvertTo-Json
             [IO.File]::WriteAllText($argsPath, $j, (New-Object Text.UTF8Encoding($false)))
             Set-JlsAdminOwner -Path $argsPath
+            # The task also records its groups and integrity level and the probe's
+            # console output, in a folder of its own outside the run root.
+            New-Item -ItemType Directory -Force -Path $diag | Out-Null
+            & icacls $diag /grant ('*' + $sid + ':(OI)(CI)M') | Out-Null
+            $who = Join-Path $diag 'who.txt'
+            $out = Join-Path $diag 'out.txt'
+            $cmd = "whoami /groups /fo list | Out-File -Encoding ascii '$who'; & '$env:JLS_BIN\jlsmooth.ps1' -ArgsFile '$argsPath' *>&1 | Out-File -Encoding ascii '$out'; exit `$LASTEXITCODE"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
             $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            $a = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $env:JLS_BIN + '\jlsmooth.ps1" -ArgsFile "' + $argsPath + '"') -WorkingDirectory $env:JLS_BIN
+            $a = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $enc) -WorkingDirectory $env:JLS_BIN
             $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
             Register-ScheduledTask -TaskName $taskName -Action $a -Settings $s -User ($env:COMPUTERNAME + '\' + $name) -Password $pw -RunLevel Limited | Out-Null
             Start-ScheduledTask -TaskName $taskName
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            while (-not (Test-Path -LiteralPath $done) -and $sw.Elapsed.TotalSeconds -lt 180) { Start-Sleep -Seconds 2 }
+            while (-not (Test-Path -LiteralPath $done) -and $sw.Elapsed.TotalSeconds -lt 180) {
+              Start-Sleep -Seconds 2
+              if ($sw.Elapsed.TotalSeconds -gt 10 -and (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { break }
+            }
             $info = Get-ScheduledTaskInfo -TaskName $taskName
             Write-Host ('task last result 0x' + ('{0:X}' -f $info.LastTaskResult))
+            $groups = $(if (Test-Path -LiteralPath $who) { [IO.File]::ReadAllText($who) } else { '' })
+            $label = @($groups -split "`r?`n" | Where-Object { $_ -match 'Mandatory Level' }) -join ' '
+            Write-Host ('task integrity: ' + $label)
+            if (Test-Path -LiteralPath $out) { Write-Host 'probe console:'; Write-Host ([IO.File]::ReadAllText($out)) }
+            if ($label -notmatch 'Medium Mandatory Level') {
+              # What an S4U logon of the same account gets, for the record.
+              $who2 = Join-Path $diag 'who-s4u.txt'
+              $enc2 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("whoami /groups /fo list | Out-File -Encoding ascii '$who2'"))
+              $a2 = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -EncodedCommand ' + $enc2)
+              $p2 = New-ScheduledTaskPrincipal -UserId ($env:COMPUTERNAME + '\' + $name) -LogonType S4U -RunLevel Limited
+              Register-ScheduledTask -TaskName 'JLSmoothS4U' -Action $a2 -Principal $p2 | Out-Null
+              Start-ScheduledTask -TaskName 'JLSmoothS4U'
+              Start-Sleep -Seconds 15
+              $g2 = $(if (Test-Path -LiteralPath $who2) { [IO.File]::ReadAllText($who2) } else { '' })
+              Write-Host ('S4U task integrity: ' + (@($g2 -split "`r?`n" | Where-Object { $_ -match 'Mandatory Level' }) -join ' '))
+              Unregister-ScheduledTask -TaskName 'JLSmoothS4U' -Confirm:$false
+              throw ('the task did not get a filtered token (integrity: ' + $label + ')')
+            }
             $text = $(if (Test-Path -LiteralPath $log) { [IO.File]::ReadAllText($log) } else { '' })
             Write-Host $text
             if (-not (Test-Path -LiteralPath $done)) { throw 'no done file within 180 s' }
@@ -172,6 +202,7 @@ jobs:
           catch { $fail = $_.Exception.Message }
           finally {
             if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
+            if (Test-Path -LiteralPath $diag) { Remove-Item -LiteralPath $diag -Recurse -Force }
             if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $name }
           }
           if ($fail) { Write-Host ('FAIL ' + $fail); exit 1 }
