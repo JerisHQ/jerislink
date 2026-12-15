@@ -189,7 +189,22 @@ function New-JlsFirewallBackend {
         Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
         return (& $testTask -Arguments $cleanupArgs -NotAfter ((Get-Date).AddSeconds($AfterSeconds + 120)))
     }.GetNewClosure()
+    $b.UnregisterDeadMan = {
+        if (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+        }
+    }.GetNewClosure()
     return $b
+}
+
+# -Cleanup: removes every JLSMOOTH rule and the cleanup task. Returns
+# RulesLeft, TaskRemoved and a Note.
+function Invoke-JlsCleanup {
+    param([Parameter(Mandatory = $true)][hashtable]$Backend)
+    foreach ($n in @(& $Backend.ListRules)) { & $Backend.RemoveRule $n }
+    $left = @(& $Backend.ListRules)
+    & $Backend.UnregisterDeadMan
+    return (New-Object psobject -Property @{ RulesLeft = $left.Count; TaskRemoved = $true; Note = '' })
 }
 
 # One outage. Returns TBlock / TUnblock (QPC ticks, same clock as the probe),
@@ -251,13 +266,9 @@ if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $b = New-JlsFirewallBackend
     if ($Cleanup) {
-        foreach ($n in @(& $b.ListRules)) { & $b.RemoveRule $n }
-        $left = @(& $b.ListRules)
-        if (Get-ScheduledTask -TaskName $JlsCleanupTaskName -TaskPath '\' -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $JlsCleanupTaskName -TaskPath '\' -Confirm:$false
-        }
-        Write-Output ('JLSMOOTH rules left: ' + $left.Count)
-        exit $(if ($left.Count -eq 0) { 0 } else { 1 })
+        $c = Invoke-JlsCleanup -Backend $b
+        Write-Output ('JLSMOOTH rules left: ' + $c.RulesLeft)
+        exit $(if ($c.RulesLeft -eq 0) { 0 } else { 1 })
     }
     if ($List) { @(& $b.ListRules) | ForEach-Object { Write-Output $_ }; exit 0 }
     if (-not $Program) { Write-Error 'give -Program <path of the app exe>, or -Cleanup / -List'; exit 2 }

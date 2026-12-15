@@ -295,6 +295,36 @@ Section 'an id gap with an unread frame in it is uncertain' {
     Eq 'garbled' $a.Garbled 1
 }
 
+Section 'an id gap with a merged frame in it is uncertain' {
+    # A frame between two new ids that merged presents (AccumulatedFrames
+    # > 1) may have hidden the skipped ids, even when it reads as a repeat,
+    # an older id or another page mode; the next new frame alone (merging
+    # nothing) does not make the gap a proven drop.
+    function Fps-Of($rows) {
+        $recs = New-Object 'System.Collections.Generic.List[JlSmooth.FrameRec]'
+        $q = 10000000
+        foreach ($x in $rows) { $recs.Add((New-Rec $q $x[1] $x[0] $x[2] $true)); $q += 166667 }
+        return [JlSmooth.Analyzer]::Fps([JlSmooth.Analyzer]::Frames($recs), 10000000, 1, 100)
+    }
+    # 100, 100 again merging 2, 102, 103, 105: 100 -> 102 uncertain,
+    # 103 -> 105 dropped (the merge before 102 does not carry over).
+    $a = Fps-Of @(@(100, 1, 1), @(100, 2, 1), @(102, 1, 1), @(103, 1, 1), @(105, 1, 1))
+    Eq 'merged repeat: dropped' $a.Dropped 1
+    Eq 'merged repeat: uncertain' $a.UncertainIds 1
+    Eq 'merged repeat: repeats' $a.Repeats 1
+    $a = Fps-Of @(@(100, 1, 1), @(99, 2, 1), @(102, 1, 1))
+    Eq 'merged reorder: dropped' $a.Dropped 0
+    Eq 'merged reorder: uncertain' $a.UncertainIds 1
+    Eq 'merged reorder: reorders' $a.Reorders 1
+    $a = Fps-Of @(@(100, 1, 1), @(50, 2, 2), @(102, 1, 1))
+    Eq 'merged frame in another mode: dropped' $a.Dropped 0
+    Eq 'merged frame in another mode: uncertain' $a.UncertainIds 1
+    # A repeat that merged nothing changes nothing: 101 is dropped.
+    $a = Fps-Of @(@(100, 1, 1), @(100, 1, 1), @(102, 1, 1))
+    Eq 'unmerged repeat: dropped' $a.Dropped 1
+    Eq 'unmerged repeat: uncertain' $a.UncertainIds 0
+}
+
 function Make-Run([string]$dir, [bool]$withInvalid) {
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'png') | Out-Null
     $hdr = [JlSmooth.Probe]::LatencyHeader
@@ -629,6 +659,43 @@ Section 'outage script with a fake firewall' {
     $cfg.DeadMan = 'ok'
 }
 
+Section 'outage -Cleanup with a fake firewall' {
+    $calls = New-Object 'System.Collections.Generic.List[string]'
+    $present = New-Object 'System.Collections.Generic.List[string]'
+    $cfg = @{ Keep = ''; Throw = '' }
+    $fake = @{}
+    $fake.AddRule = { throw 'not used' }
+    $fake.RemoveRule = { param($Name) $calls.Add('remove ' + $Name); if ($Name -eq $cfg.Throw) { throw 'fake remove failure' }; if ($Name -ne $cfg.Keep) { [void]$present.Remove($Name) } }.GetNewClosure()
+    $fake.ListRules = { $calls.Add('list'); foreach ($n in $present) { $n } }.GetNewClosure()
+    $fake.DeadMan = { param($s) $calls.Add('deadman ' + $s); 'ok' }.GetNewClosure()
+    $fake.UnregisterDeadMan = { $calls.Add('unregister') }.GetNewClosure()
+    $two = [string[]]@('JLSMOOTH-a-in', 'JLSMOOTH-a-out')
+
+    # Every rule removed: the cleanup task is no longer needed.
+    $present.AddRange($two)
+    $c = & $OutageMod { param($b) Invoke-JlsCleanup -Backend $b } $fake
+    Eq 'all removed: calls' ($calls -join ' | ') 'list | remove JLSMOOTH-a-in | remove JLSMOOTH-a-out | list | unregister'
+    Eq 'all removed: rules left, task removed' ('{0} {1}' -f $c.RulesLeft, $c.TaskRemoved) '0 True'
+
+    # A rule stays: the cleanup task is kept and set to run again, so
+    # SYSTEM removes the rule even if nobody looks again.
+    $calls.Clear(); $present.Clear(); $present.AddRange($two); $cfg.Keep = 'JLSMOOTH-a-in'
+    $c = & $OutageMod { param($b) Invoke-JlsCleanup -Backend $b } $fake
+    Ok 'rule left: cleanup task not removed' (-not $calls.Contains('unregister')) ($calls -join ' | ')
+    Eq 'rule left: calls' ($calls -join ' | ') 'list | remove JLSMOOTH-a-in | remove JLSMOOTH-a-out | list | deadman 60'
+    Eq 'rule left: rules left, task removed' ('{0} {1}' -f $c.RulesLeft, $c.TaskRemoved) '1 False'
+    Ok 'rule left: noted' ($c.Note -like '*JLSMOOTH-a-in*cleanup task kept*') $c.Note
+
+    # Removing one rule throws: the other is still removed, the task stays.
+    $calls.Clear(); $present.Clear(); $present.AddRange($two); $cfg.Keep = 'JLSMOOTH-a-in'; $cfg.Throw = 'JLSMOOTH-a-in'
+    $c = $null
+    try { $c = & $OutageMod { param($b) Invoke-JlsCleanup -Backend $b } $fake } catch { Write-Host ('threw: ' + $_.Exception.Message) }
+    Ok 'remove throws: no exception' ($c -ne $null)
+    Eq 'remove throws: calls' ($calls -join ' | ') 'list | remove JLSMOOTH-a-in | remove JLSMOOTH-a-out | list | deadman 60'
+    Eq 'remove throws: rules left, task removed' ('{0} {1}' -f $c.RulesLeft, $c.TaskRemoved) '1 False'
+    Ok 'remove throws: noted' ($c.Note -like '*fake remove failure*') $c.Note
+}
+
 Section 'outage script: who can change what the cleanup task runs' {
     function Ace($sid, [int]$rights, $kind, [bool]$allow = $true, [bool]$io = $false) {
         & $OutageMod { param($s, $r, $k, $a, $i) Test-JlsAce -Sid $s -Rights $r -Allow $a -InheritOnly $i -Kind $k } $sid $rights $kind $allow $io
@@ -749,9 +816,34 @@ Section 'scripts parse; runner matches probe parameters' {
         }
         return $o
     }
-    $pp = Params $asts['jlsmooth.ps1'] @('ArgsFile', 'LogFile', 'DoneFile')
+    $pp = Params $asts['jlsmooth.ps1'] @('ArgsFile', 'LogFile', 'DoneFile', 'ReadyFile', 'EndFile')
     $rp = Params $asts['jlsmooth-run.ps1'] @('TaskTimeoutMin')
     Eq 'runner parameters = probe parameters (names, types, defaults, order)' ($rp -join "`n") ($pp -join "`n")
+
+    # The probe task runs with the user's normal (not elevated) rights; the
+    # firewall work stays in the elevated runner and the SYSTEM cleanup task.
+    $prin = @($asts['jlsmooth-run.ps1'].FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-ScheduledTaskPrincipal' }, $true))
+    Eq 'runner registers one task principal' $prin.Count 1
+    $level = ''
+    if ($prin.Count -eq 1) {
+        $el = $prin[0].CommandElements
+        for ($i = 0; $i -lt $el.Count - 1; $i++) {
+            if ($el[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $el[$i].ParameterName -eq 'RunLevel') { $level = $el[$i + 1].Extent.Text }
+        }
+    }
+    Eq 'probe task run level' $level 'Limited'
+    $probeText = [System.IO.File]::ReadAllText((Join-Path $Here 'jlsmooth.ps1'))
+    Ok 'the probe does not load the outage script' (-not $probeText.Contains('jlsmooth-outage.ps1'))
+    Ok 'the probe has no firewall backend' (-not $probeText.Contains('New-JlsFirewallBackend'))
+}
+
+Section 'probe outage mode only runs under the runner' {
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $log = Join-Path $Work 'outage-direct.log'
+    $o = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth.ps1') -Mode outage -App jerislink -Root $Work -Run outage-direct -LogFile $log
+    Eq 'outage without the runner: exit' $LASTEXITCODE 2
+    $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+    Ok 'outage without the runner: says to use jlsmooth-run.ps1' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') $text
 }
 
 Write-Host ''
