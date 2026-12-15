@@ -1392,6 +1392,102 @@ Section 'an old run folder is used again only when nobody else could have change
     Eq 'a new folder: owner Administrators from the start' $r 'made S-1-5-32-544'
 }
 
+Section 'new folders and compile files get no write access for others from the folder above' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    # A folder only admins can change, with a rule that applies only to what
+    # is made in it (inherit only) and lets Users change that: every new
+    # file or folder there would get it. Such a -Root or compile folder is
+    # refused with nothing made, and every folder the tools make has its own
+    # protected rules: nothing from the folder above applies to it.
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $u = 'S-1-5-21-1-2-3-1001'
+    $inh = Join-Path $Safe 'inh'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $inh
+    & icacls $inh /grant '*S-1-5-32-545:(OI)(CI)(IO)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('icacls on ' + $inh + ' failed') }
+    # Rules that apply to a file or folder and let someone other than
+    # SYSTEM, Administrators or the probe account ($u) change it.
+    function Others-Write([string]$p) {
+        $l = @((Get-Acl -LiteralPath $p).GetAccessRules($true, $true, $sidType) | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and (([int]$_.PropagationFlags -band 2) -eq 0) -and
+                @('S-1-5-18', 'S-1-5-32-544', $u) -notcontains $_.IdentityReference.Value -and
+                (([int]$_.FileSystemRights -band 0x500D0156) -ne 0) } | ForEach-Object { $_.IdentityReference.Value + ' ' + $_.FileSystemRights })
+        return ($l -join ', ')
+    }
+    function Inh-Kids { return ((Get-ChildItem -LiteralPath $inh -Force -Name | Sort-Object) -join ',') }
+    Eq 'set-up: Users may not change the folder itself' (Others-Write $inh) ''
+
+    # The check every -Root and compile folder goes through.
+    $r = (@(& $GuardMod { param($p) Get-JlsPathProblems -Dirs @($p) } $inh) -join '; ')
+    Ok ('a folder whose new files and folders Users may change: a problem [' + $r + ']') ($r -like ('*' + $inh + ': S-1-5-32-545 *'))
+    $r = (@(& $GuardMod { param($b, $p) Get-JlsBelowProblems -Base $b -Path $p -Kind file } $Safe (Join-Path $inh 'x.txt')) -join '; ')
+    Ok ('a file the probe would make in it: a problem [' + $r + ']') ($r -like ('*' + $inh + ': S-1-5-32-545 *'))
+    $co = Join-Path $Safe 'co'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $co
+    & icacls $co /grant '*S-1-3-0:(OI)(CI)(IO)F' | Out-Null
+    $r = (@(& $GuardMod { param($p) Get-JlsPathProblems -Dirs @($p) } $co) -join '; ')
+    Ok ('a CREATOR OWNER rule for what is made in it: a problem [' + $r + ']') ($r -like ('*' + $co + ': S-1-3-0 *'))
+
+    # The runner's run folders there (filtered and elevated probe), the
+    # probe's output folders and a compile: refused, nothing made.
+    foreach ($e in @($false, $true)) {
+        $s = $(if ($e) { $me } else { $u })
+        $r = ''
+        try { $f = & $GuardMod { param($a, $b, $c) New-JlsRunFolders -Root $a -Run 'ih' -ProbeSid $b -ProbeElevated $c } $inh $s $e; $r = 'problems: ' + (@($f.Problems) -join '; ') }
+        catch { $r = 'threw: ' + $_.Exception.Message }
+        Ok ('run folders there, elevated probe ' + $e + ': refused [' + $r + ']') ($r -like ('problems: *' + $inh + ': S-1-5-32-545 *'))
+        Eq ('run folders there, elevated probe ' + $e + ': nothing made') (Inh-Kids) ''
+    }
+    $r = (@(& $GuardMod { param($a) Initialize-JlsAdminOutput -Root $a -Dirs @((Join-Path $a 'png')) } $inh) -join '; ')
+    Ok ('probe output folders there: refused [' + $r + ']') ($r -like ('*' + $inh + ': S-1-5-32-545 *'))
+    Eq 'probe output folders there: nothing made' (Inh-Kids) ''
+    $r = [string](& $GuardMod { param($d) try { Add-JlsCompiledType -Dir $d -TypeDefinition 'public static class JlsNeverCompiledC { }'; 'compiled' } catch { 'refused: ' + $_.Exception.Message } } $inh)
+    Ok ('a compile there: refused [' + $r + ']') ($r -like ('refused: others can change ' + $inh + '*S-1-5-32-545*'))
+    Ok 'a compile there: nothing compiled' (-not ('JlsNeverCompiledC' -as [type]))
+    Eq 'a compile there: nothing left' (Inh-Kids) ''
+
+    # Folders the tools make get their own protected rules, so nothing from
+    # the folder above applies, also where nothing was checked first.
+    $nd = Join-Path $inh 'made'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $nd
+    $acl = Get-Acl -LiteralPath $nd
+    Ok ('a new admin folder there: protected rules [' + $acl.Sddl + ']') $acl.AreAccessRulesProtected
+    Eq 'a new admin folder there: nobody else may change it' (Others-Write $nd) ''
+    $nf = Join-Path $nd 'f.txt'
+    & $GuardMod { param($p, $b) Write-JlsFile -Path $p -Text 'x' -Base $b } $nf $nd
+    Eq 'a file written in it: nobody else may change it' (Others-Write $nf) ''
+    $b = ''
+    $why = ''
+    try { $b = [string](& $GuardMod { param($d) New-JlsBuildFolder -Dir $d } $inh) } catch { $why = $_.Exception.Message }
+    Ok ('the compile folder there: made [' + $why + ']') ($b -and (Test-Path -LiteralPath $b -PathType Container))
+    if ($b -and (Test-Path -LiteralPath $b)) {
+        $acl = Get-Acl -LiteralPath $b
+        Eq 'the compile folder: owner Administrators' $acl.GetOwner($sidType).Value 'S-1-5-32-544'
+        Ok ('the compile folder: protected rules [' + $acl.Sddl + ']') $acl.AreAccessRulesProtected
+        Eq 'the compile folder: nobody else may change it' (Others-Write $b) ''
+        $bf = Join-Path $b 'x.cs'
+        [System.IO.File]::WriteAllText($bf, 'x')
+        Eq 'a compile file in it: nobody else may change it' (Others-Write $bf) ''
+    }
+
+    # The same in an admin-only root: run folders, probe output folders.
+    $okr = Join-Path $Safe 'okroot'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $okr
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'ok' -ProbeSid $b -ProbeElevated $false } $okr $u
+    Eq 'filtered probe, run folders: no problem' (@($f.Problems) -join '; ') ''
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oke' -ProbeSid $b -ProbeElevated $true } $okr $me
+    Eq 'elevated probe, run folders: no problem' (@($f.Problems) -join '; ') ''
+    $png = Join-Path $okr 'oke\png'
+    Eq 'elevated probe, output folder: no problem' (@(& $GuardMod { param($a, $d) Initialize-JlsAdminOutput -Root $a -Dirs @($d) } $okr $png) -join '; ') ''
+    foreach ($d in @('ok-runner', 'ok', 'oke-runner', 'oke', 'oke\png')) {
+        $p = Join-Path $okr $d
+        $acl = Get-Acl -LiteralPath $p
+        Ok ($d + ': protected rules [' + $acl.Sddl + ']') $acl.AreAccessRulesProtected
+        Eq ($d + ': nobody else may change it') (Others-Write $p) ''
+    }
+}
+
 Section 'the elevated runner reads a probe file through one checked handle' {
     if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
     # Read-JlsDataFile: every folder below -Base and the file are opened by
