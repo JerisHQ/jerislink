@@ -184,7 +184,8 @@ change or swap. So, elevated:
   is made, so nothing from the folder above applies to it. A `-Root` with a
   permission that would let others change what is made in it (an
   inheritable rule, also one that does not apply to `-Root` itself) is
-  refused the same way.
+  refused the same way. CREATOR OWNER counts as others here, so a folder
+  such as System32 or one under Program Files cannot be `-Root`.
   Before it makes a folder or changes a permission it checks what is there
   already, and stops with nothing changed for a junction, link, file or
   folder in place of a run folder that Administrators (or SYSTEM) do not

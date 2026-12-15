@@ -890,8 +890,14 @@ Section 'outage script: who can change what the cleanup task runs' {
     # it runs and the root folder it writes the run into, with every folder
     # above them (a folder others may delete or rename can be swapped).
     $sys = Join-Path $env:SystemRoot 'System32'
+    if ($Safe) {
+        $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps) $Safe)
+        Ok ('runner layout: System32 scripts and an admin-only root [' + ($bad -join '; ') + ']') ($bad.Count -eq 0)
+    }
+    # System32 gives CREATOR OWNER full control of what is made in it, so it
+    # is not a root the runner accepts.
     $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps) $sys)
-    Ok ('runner layout: System32 scripts and root, admins only [' + ($bad -join '; ') + ']') ($bad.Count -eq 0)
+    Ok ('runner layout: System32 as the root is refused [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($sys + ': S-1-3-0 * on what is made in it') }).Count -ge 1)
     $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps, $file) $sys)
     Ok ('runner layout: a script others may change is caught [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($file + ': S-1-5-32-545 *') }).Count -ge 1)
     $bad = @(& $OutageMod { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($ps) $Work)
