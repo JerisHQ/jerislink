@@ -80,10 +80,10 @@ function Get-JlsWriteProblems {
     param([Parameter(Mandatory = $true)][string]$Path, [ValidateSet('file', 'dir')][string]$Kind = 'file')
     $sidType = [System.Security.Principal.SecurityIdentifier]
     $p = [System.IO.Path]::GetFullPath($Path)
-    $kind = $Kind
+    $level = $Kind
     while ($p) {
         $up = [System.IO.Path]::GetDirectoryName($p)
-        $k = $(if (-not $up) { 'root' } else { $kind })
+        $k = $(if (-not $up) { 'root' } else { $level })
         $acl = Get-Acl -LiteralPath $p
         $owner = $acl.GetOwner($sidType).Value
         if ($JlsTrustedSids -notcontains $owner) { $p + ': owner ' + $owner }
@@ -93,7 +93,7 @@ function Get-JlsWriteProblems {
                 $p + ': ' + $r.IdentityReference.Value + ' ' + $r.FileSystemRights
             }
         }
-        $kind = $(if ($kind -eq 'file') { 'dir' } else { 'parent' })
+        $level = $(if ($level -eq 'file') { 'dir' } else { 'parent' })
         $p = $up
     }
 }
