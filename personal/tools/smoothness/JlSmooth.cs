@@ -1816,7 +1816,7 @@ namespace JlSmooth
             Array.Sort(files, StringComparer.OrdinalIgnoreCase);
             S.Md.AppendLine("# Smoothness run " + Path.GetFileName(dir.TrimEnd('\\', '/')));
             S.Md.AppendLine();
-            S.Md.AppendLine("Loop = key press on the viewer to the page's answer on the viewer screen (one clock). g2g est = loop - RTT/2 - page lag - " + VsyncMs + " ms (reference only).");
+            S.Md.AppendLine("Loop = key press on the viewer to the page's answer on the viewer screen (one clock). g2g est = loop - RTT/2 - page lag - " + VsyncMs + " ms (reference only; none for the local calib run).");
             S.Md.AppendLine();
 
             // Latency.
@@ -1831,7 +1831,8 @@ namespace JlSmooth
                 if (!name.EndsWith("-latency")) continue;
                 string set = name.Substring(0, name.Length - "-latency".Length);
                 var meta = MetaOf(f); string app = AppOf(set, meta);
-                double rtt = app == "jerislink" ? rttJerislink : app == "parsec" ? rttParsec : app == "local" ? 0 : double.NaN;
+                // No g2g estimate for the local calib run: nothing crosses a network.
+                double rtt = app == "jerislink" ? rttJerislink : app == "parsec" ? rttParsec : double.NaN;
                 var r = Latency(Csv.Read(f), MetaD(meta, "page_lag_ms", double.NaN), rtt);
                 PutLat(S, set, app, r);
                 if (!r.Ok) S.Invalid.Add("latency " + set + ": " + r.Why);

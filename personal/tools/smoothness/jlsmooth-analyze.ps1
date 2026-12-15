@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   Reads every <set>-latency.csv, <set>-fps-<content>.csv, <A|B>-outage.csv
-  (+ -frames.csv) and <set>-quality-<content>.csv in the run folder with
+  (+ -outage-frames.csv) and <set>-quality-<content>.csv in the run folder with
   their .meta.txt files, and writes the results to <run>\analysis\ (or -Out).
 
   -RttJerislink / -RttParsec: the median network round trip in ms for each

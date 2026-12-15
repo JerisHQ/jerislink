@@ -282,6 +282,11 @@ function Make-Run([string]$dir, [bool]$withInvalid) {
     for ($i = 1; $i -le 3; $i++) { $l += ('{0},500,1000,0,,0,no flip within 1000 ms,-1,-1,,1,-1,ok' -f (100 + $i)) }
     Write-Lines (Join-Path $dir 'A1-latency.csv') $l
     Write-Lines (Join-Path $dir 'A1-latency.meta.txt') @('app=jerislink', 'page_lag_ms=2.0', 'qpc_freq=10000000')
+    # calib: the local loop (1..20 ms). No g2g estimate, never pooled.
+    $l = @($hdr)
+    for ($i = 1; $i -le 20; $i++) { $l += ('{0},500,1000,2000,{1}.000,1,,7,1,black,1,2,ok' -f $i, $i) }
+    Write-Lines (Join-Path $dir 'calib-latency.csv') $l
+    Write-Lines (Join-Path $dir 'calib-latency.meta.txt') @('app=local', 'page_lag_ms=2.0', 'qpc_freq=10000000')
     if ($withInvalid) {
         # B1: loops 31..120 + 10 lost (10% invalid: the set does not count).
         $l = @($hdr)
@@ -374,6 +379,8 @@ Section 'analyzer on a made-up run' {
         'latency|B1|parsec|latency|g2g_est_p50_ms'          = '50.80'
         'latency|B1|parsec|latency|valid_set'               = '0'
         'latency|pooled|jerislink|latency|trials'           = '103'
+        'latency|calib|local|latency|loop_p50_ms'          = '10.50'
+        'latency|calib|local|latency|valid_set'            = '1'
         'latency_reason|A1|jerislink|latency|no flip within 1000 ms' = '3'
         'fps|A1|jerislink|heavy|frames'                     = '602'
         'fps|A1|jerislink|heavy|new_ids'                    = '600'
@@ -417,6 +424,8 @@ Section 'analyzer on a made-up run' {
     }
     foreach ($k in $want.Keys) { Eq $k $v[$k] $want[$k] }
     Ok 'no event for the row where the block failed' (-not $v.ContainsKey('outage_event|A#3|jerislink|1.0|freeze_ms'))
+    Ok 'no g2g estimate for the local calib run' ([string]::IsNullOrEmpty($v['latency|calib|local|latency|g2g_est_p50_ms']))
+    Ok 'calib is not pooled' (-not $v.ContainsKey('latency|pooled|local|latency|trials'))
     Ok 'no pooled latency for the invalid Parsec set' (-not $v.ContainsKey('latency|pooled|parsec|latency|trials'))
     Ok 'the -nic.csv file is not read as a quality set' (-not $v.ContainsKey('quality|A1|jerislink|still-nic|shots'))
     $ssim = [double]::Parse($v['quality|A1|jerislink|still|ssim_p50'], $Inv)

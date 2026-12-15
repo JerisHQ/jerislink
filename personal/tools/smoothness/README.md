@@ -63,6 +63,8 @@ its screen merges about every second frame, so CI runs `calib` with
 on the best one; shots the local browser painted badly are only a warning.
 Every `fps` capture logs the probe's own work per frame (p50 / p95 / max ms);
 if p95 nears one refresh (16.7 ms), the probe is too slow for that screen.
+On the CI runner (software rendering, 1024x768) it is about 16-17 ms, so a
+viewer machine without a GPU may also be too slow: `calib` there tells.
 
 ## Use
 
