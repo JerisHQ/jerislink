@@ -1466,6 +1466,7 @@ Section 'new folders and compile files get no write access for others from the f
         Eq 'the compile folder: owner Administrators' $acl.GetOwner($sidType).Value 'S-1-5-32-544'
         Ok ('the compile folder: protected rules [' + $acl.Sddl + ']') $acl.AreAccessRulesProtected
         Eq 'the compile folder: nobody else may change it' (Others-Write $b) ''
+        Eq 'the compile folder: the same rules as a folder CreateAdminDir makes' $acl.GetSecurityDescriptorSddlForm('Access') ((Get-Acl -LiteralPath $nd).GetSecurityDescriptorSddlForm('Access'))
         $bf = Join-Path $b 'x.cs'
         [System.IO.File]::WriteAllText($bf, 'x')
         Eq 'a compile file in it: nobody else may change it' (Others-Write $bf) ''
@@ -1740,6 +1741,11 @@ Section 'every place the elevated runner and probe read, write or load code is o
         # New folders: Assert-JlsNoReparse first; owner Administrators from
         # the start, never one that is there already.
         'jlsmooth-guard.ps1 New-JlsAdminFolder [JlsGuard.Native]::CreateAdminDir',
+        # The compile folder: a new name in -Dir (checked by the caller),
+        # owner Administrators and protected rules from the start, checked
+        # after; removed after the compile (a link in it is not followed).
+        'jlsmooth-guard.ps1 New-JlsBuildFolder [System.IO.Directory]::CreateDirectory',
+        'jlsmooth-guard.ps1 Add-JlsCompiledType [System.IO.Directory]::Delete',
         # Writes: a new tmp name, CreateNew; with -Base, Assert-JlsBelow
         # before the tmp file is made and before each Replace or Move.
         'jlsmooth-guard.ps1 Write-JlsFile New-Object System.IO.FileStream',

@@ -178,7 +178,13 @@ change or swap. So, elevated:
   probe the user gets Modify on `<Run>` and read on `<Run>-runner`; with an
   elevated probe `<Run>` stays admin-only and the probe's files (and
   `-Viewer`, `-Page`, `-Edge` when given) must be admin-only too.
-  A new folder is owned by Administrators from the moment it is made.
+  A new folder (also the one `Add-Type` compiles in, removed afterwards)
+  is owned by Administrators and has its own protected permissions
+  (Administrators and SYSTEM full control, Users read) from the moment it
+  is made, so nothing from the folder above applies to it. A `-Root` with a
+  permission that would let others change what is made in it (an
+  inheritable rule, also one that does not apply to `-Root` itself) is
+  refused the same way.
   Before it makes a folder or changes a permission it checks what is there
   already, and stops with nothing changed for a junction, link, file or
   folder in place of a run folder that Administrators (or SYSTEM) do not

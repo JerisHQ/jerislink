@@ -23,6 +23,8 @@
                             admin-only base folder and a path in it, and a
                             junction or link anywhere on the way (also at
                             the base or above it)
+    Get-JlsInheritProblems  rules on a folder that would let others change
+                            what is made in it later (inherit only)
     Write-JlsFile           a whole file at once, through a new tmp file of
                             its own; with -Base, the file and its tmp file
                             are checked (Get-JlsBelowProblems) before each
@@ -35,8 +37,10 @@
                             bytes read from the handle that was checked, up
                             to a size limit
     Add-JlsCompiledType     Add-Type; elevated, only in a folder only admins
-                            can change (%TMP%, %TEMP%, %LIB% and the current
-                            folder point there while it compiles)
+                            can change, in a new folder there with its own
+                            protected rules (New-JlsBuildFolder; %TMP%,
+                            %TEMP%, %LIB% and the current folder point there
+                            while it compiles)
     Initialize-JlsNative    compiles the C# behind Read-JlsDataFile and
                             New-JlsAdminFolder (Add-JlsCompiledType)
     Get-JlsRunNameProblems  whether -Run names one plain folder right under
@@ -59,7 +63,14 @@
   every folder New-JlsAdminFolder makes first refuses a junction or link
   at the path or in any folder above it, up to the drive root: Windows
   follows them, so the change would land somewhere nobody checked. A new
-  folder is owned by Administrators from the moment it is made.
+  folder (New-JlsAdminFolder, New-JlsBuildFolder) is owned by
+  Administrators and has its own protected rules ($JlsAdminDirSddl) from
+  the moment it is made: no rule of the folder above applies to it or to
+  what is made in it. A folder these scripts write into is also a problem
+  when one of its rules would give others write access to what is made in
+  it, also a rule that does not apply to the folder itself (inherit only;
+  Get-JlsInheritProblems, from Get-JlsPathProblems -Dirs and
+  Get-JlsBelowProblems).
 
   Paths come from the arguments, $PSScriptRoot and $PSHOME, never from an
   environment variable: an elevated process may inherit the user's
@@ -78,6 +89,13 @@ $JlsAdminsSid = 'S-1-5-32-544'
 # (read and change permissions), so owning a file is not enough to change
 # who may write it.
 $JlsOwnerRightsSid = 'S-1-3-4'
+# The rules of every folder the elevated scripts make (New-JlsAdminFolder,
+# New-JlsBuildFolder): owner Administrators; protected, so no rule of the
+# folder above is inherited; SYSTEM and Administrators full control, Users
+# read (as the README layout gives them) and the OWNER RIGHTS read rule,
+# each for the folder, its subfolders and files. JlsGuard.Native
+# CreateAdminDir uses the same string (a test compares the two).
+$JlsAdminDirSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;S-1-3-4)'
 
 # What an elevated probe reads besides its arguments (next to jlsmooth.ps1).
 $JlsProbeFiles = @('jlsmooth.ps1', 'jlsmooth-guard.ps1', 'JlSmooth.cs', 'golden.json', 'jlsmooth-page.html')
@@ -128,6 +146,24 @@ function Get-JlsAclProblems {
     }
 }
 
+# Rules on a folder that would give someone outside $JlsTrustedSids write
+# access to what is made in it later: inheritable rules that apply only to
+# what is made in it (inherit only), which Test-JlsAce skips since they do
+# not apply to the folder itself; one line per problem. (An inheritable
+# rule that applies to the folder too is found by Get-JlsAclProblems.)
+# CREATOR OWNER counts: it becomes a rule for whoever makes something
+# there.
+function Get-JlsInheritProblems {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    foreach ($r in @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, $sidType))) {
+        if ([int]$r.InheritanceFlags -eq 0 -or ([int]$r.PropagationFlags -band 2) -eq 0) { continue }
+        if (Test-JlsAce -Sid $r.IdentityReference.Value -Rights ([int]$r.FileSystemRights) -Allow ($r.AccessControlType -eq 'Allow') -InheritOnly $false -Kind dir) {
+            $Path + ': ' + $r.IdentityReference.Value + ' ' + $r.FileSystemRights + ' on what is made in it'
+        }
+    }
+}
+
 # Owners and access rules on a file (or, with -Kind dir, a folder) and
 # every folder above it that let someone outside $JlsTrustedSids change it,
 # and a junction or link at the path or above it (Get-JlsReparseOnPath: the
@@ -146,8 +182,10 @@ function Get-JlsWriteProblems {
     }
 }
 
-# Get-JlsWriteProblems for files and folders, one line per problem, no
-# repeats; a path that does not exist is a problem too.
+# Get-JlsWriteProblems for files and folders, and for each folder
+# Get-JlsInheritProblems (these are folders the scripts write into), one
+# line per problem, no repeats; a path that does not exist is a problem
+# too.
 function Get-JlsPathProblems {
     param([string[]]$Files = @(), [string[]]$Dirs = @())
     $all = New-Object System.Collections.Generic.List[string]
@@ -156,6 +194,7 @@ function Get-JlsPathProblems {
             if (-not $f) { continue }
             if (-not (Test-Path -LiteralPath $f -PathType $pair[2])) { $l = $f + ': missing'; if (-not $all.Contains($l)) { $all.Add($l) }; continue }
             foreach ($l in @(Get-JlsWriteProblems -Path $f -Kind $pair[1])) { if (-not $all.Contains($l)) { $all.Add($l) } }
+            if ($pair[1] -eq 'dir') { foreach ($l in @(Get-JlsInheritProblems -Path ([System.IO.Path]::GetFullPath($f)))) { if (-not $all.Contains($l)) { $all.Add($l) } } }
         }
     }
     return $all.ToArray()
@@ -387,10 +426,13 @@ namespace JlsGuard
             finally { foreach (SafeFileHandle h in held) h.Dispose(); }
         }
 
+        // Owner Administrators and the protected rules of $JlsAdminDirSddl
+        // (jlsmooth-guard.ps1) from the moment the folder is made; fails
+        // when something is there already.
         public static void CreateAdminDir(string path)
         {
             IntPtr sd;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BA", 1, out sd, IntPtr.Zero)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;S-1-3-4)", 1, out sd, IntPtr.Zero)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
             try
             {
                 SecurityAttributes sa = new SecurityAttributes();
@@ -405,13 +447,37 @@ namespace JlsGuard
 }
 '@
 
+# A new folder in -Dir for one Add-JlsCompiledType run
+# (jlsmooth-build-<guid>), with owner Administrators and the protected rules
+# of $JlsAdminDirSddl from the moment it is made: what the compiler writes
+# there gets no rule of -Dir. Checked after it is made (a plain folder,
+# owner Administrators, protected, no rule that lets others change it or
+# what is made in it); returns its path. Works before Initialize-JlsNative
+# (it compiles in one).
+function New-JlsBuildFolder {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    $p = Join-Path $Dir ('jlsmooth-build-' + [guid]::NewGuid().ToString('N'))
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm($JlsAdminDirSddl)
+    [void][System.IO.Directory]::CreateDirectory($p, $sec)
+    $acl = Get-Acl -LiteralPath $p
+    $bad = @(@(Get-JlsAclProblems -Path $p -Kind dir) + @(Get-JlsInheritProblems -Path $p))
+    if ((Test-JlsReparse $p) -or -not $acl.AreAccessRulesProtected -or $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $JlsAdminsSid -or $bad.Count -gt 0) {
+        throw ('the compile folder ' + $p + ' was not made admin-only: ' + $acl.Sddl)
+    }
+    return $p
+}
+
 # Add-Type with -TypeDefinition or -Path. Add-Type writes the C# source and
 # the DLL to %TMP% and loads that DLL, and the compiler looks for references
 # in the current folder and in %LIB%; all of them are open to every program
 # of the user. Elevated, it compiles only in -Dir, a folder only admins can
-# change (checked first, with -Path): %TMP%, %TEMP%, %LIB% and the current
-# folder point there while it compiles and are set back afterwards. Not
-# elevated and without -Dir: a plain Add-Type.
+# change (checked first, with -Path; also no rule that would give others
+# write access to what is made in it), in a new folder there with its own
+# protected rules (New-JlsBuildFolder): %TMP%, %TEMP% and the current
+# folder point there and %LIB% is cleared while it compiles; they are set
+# back and the folder removed afterwards. Not elevated and without -Dir: a
+# plain Add-Type.
 function Add-JlsCompiledType {
     param([string]$Dir = '', [string]$Path = '', [string]$TypeDefinition = '', [string[]]$ReferencedAssemblies = @())
     if (-not $Dir -and (Test-JlsElevated)) { throw 'elevated, Add-Type compiles only in a folder only admins can change (-Dir / -TempDir)' }
@@ -425,12 +491,13 @@ function Add-JlsCompiledType {
         $bad = @(Get-JlsPathProblems -Files @($Path))
         if ($bad.Count -gt 0) { throw ('others can change ' + $Path + ', which Add-Type would compile: ' + ($bad -join '; ')) }
     }
+    $build = New-JlsBuildFolder -Dir $Dir
     $saved = @($env:TMP, $env:TEMP, $env:LIB, [Environment]::CurrentDirectory)
     try {
-        $env:TMP = $Dir
-        $env:TEMP = $Dir
+        $env:TMP = $build
+        $env:TEMP = $build
         $env:LIB = $null
-        [Environment]::CurrentDirectory = $Dir
+        [Environment]::CurrentDirectory = $build
         Add-Type @a
     }
     finally {
@@ -438,6 +505,10 @@ function Add-JlsCompiledType {
         $env:TEMP = $saved[1]
         $env:LIB = $saved[2]
         [Environment]::CurrentDirectory = $saved[3]
+        # Only the compiler wrote there (admins only); left in place when it
+        # cannot be removed (a link in it would be removed, not followed).
+        try { [System.IO.Directory]::Delete($build, $true) }
+        catch { Write-Verbose ('compile folder left: ' + $build + ': ' + $_.Exception.Message) }
     }
 }
 
@@ -492,7 +563,9 @@ function Read-JlsDataFile {
 # someone outside $JlsTrustedSids change one (Get-JlsAclProblems; -Owner as
 # there). A junction or link at -Base or above it is a problem too; the
 # owners and rules of -Base and the folders above it are not checked here
-# (see Get-JlsPathProblems). A path outside -Base is a problem. Nothing is
+# (see Get-JlsPathProblems). Each folder on the way is also a problem when
+# a rule would give others write access to what is made in it
+# (Get-JlsInheritProblems). A path outside -Base is a problem. Nothing is
 # followed or changed.
 function Get-JlsBelowProblems {
     param([Parameter(Mandatory = $true)][string]$Base, [Parameter(Mandatory = $true)][string]$Path,
@@ -517,6 +590,7 @@ function Get-JlsBelowProblems {
         if ($k -eq 'dir' -and -not $isDir) { return ($p + ': not a folder') }
         if ($k -eq 'file' -and $isDir) { return ($p + ': a folder, not a file') }
         Get-JlsAclProblems -Path $p -Kind $k -Owner $Owner
+        if ($k -eq 'dir') { Get-JlsInheritProblems -Path $p }
     }
 }
 
@@ -648,8 +722,10 @@ function Add-JlsAce {
 }
 
 # A folder under an admin-only parent: made if missing (owner Administrators
-# from the start, JlsGuard.Native CreateAdminDir, so the user never owns it,
-# not even for a moment; Initialize-JlsNative must have run), a junction or
+# and the protected rules of $JlsAdminDirSddl from the start,
+# JlsGuard.Native CreateAdminDir, so the user never owns it, not even for a
+# moment, and no rule of the folder above applies to it or to what is made
+# in it; Initialize-JlsNative must have run), a junction or
 # link at it or above it refused, owner Administrators, and an OWNER RIGHTS
 # read rule so that whoever owns something in it cannot change its
 # permissions.
@@ -681,9 +757,10 @@ function New-JlsAdminFolder {
 # function gives (owner Administrators, SYSTEM or TrustedInstaller, and the
 # OWNER RIGHTS read rule): such a folder may have been changed by others, so
 # nothing in it is looked at. It returns Problems, with nothing changed, for
-# what others may change: -Root (with every folder above, and a junction or
-# link at -Root or above it, up to the drive root; then nothing under -Root
-# is looked at), an old run folder with a rule that lets others change it
+# what others may change: -Root (with every folder above, a rule on -Root
+# that would give others write access to what is made in it, and a junction
+# or link at -Root or above it, up to the drive root; then nothing under
+# -Root is looked at), an old run folder with a rule that lets others change it
 # (the probe's Modify rule on the run folder of a filtered probe aside;
 # then nothing in it is looked at), the task folder of an elevated probe, a
 # junction or link anywhere inside the runner folder (the runner writes
@@ -723,7 +800,7 @@ function New-JlsRunFolders {
         if (-not (Test-JlsHasAce -Path $d -Sid $JlsOwnerRightsSid -Rights 0x1200A9)) { $stop.Add($d + ' has no OWNER RIGHTS read rule: not made by this script; use a new -Run'); continue }
         $grant = [System.IO.Path]::GetFullPath($d) + ': ' + $ProbeSid + ' ' + [string][System.Security.AccessControl.FileSystemRights]0x1301BF
         $keep = ($d -eq $runDir -and -not $ProbeElevated -and (Test-JlsHasAce -Path $d -Sid $ProbeSid -Rights 0x1301BF))
-        $acl = @(Get-JlsWriteProblems -Path $d -Kind dir | Where-Object { -not ($keep -and $_ -eq $grant) })
+        $acl = @(@(Get-JlsWriteProblems -Path $d -Kind dir) + @(Get-JlsInheritProblems -Path ([System.IO.Path]::GetFullPath($d))) | Where-Object { -not ($keep -and $_ -eq $grant) })
         if ($acl.Count -gt 0) { foreach ($l in $acl) { if (-not $bad.Contains($l)) { $bad.Add($l) } }; continue }
         # The rules the folder gets below; a new one spreads into what the
         # folder holds, so no junction or link may be in it then. The
@@ -742,8 +819,8 @@ function New-JlsRunFolders {
     }
     if ($bad.Count -gt 0) { return New-Object psobject -Property @{ RunDir = $runDir; RunnerDir = $runnerDir; Problems = $bad.ToArray() } }
 
-    # New folders are made with owner Administrators (New-JlsAdminFolder);
-    # that helper compiles in -Root, checked above.
+    # New folders are made with owner Administrators and protected rules
+    # (New-JlsAdminFolder); that helper compiles in -Root, checked above.
     Initialize-JlsNative -TempDir $Root
 
     New-JlsAdminFolder -Path $runnerDir
@@ -768,8 +845,8 @@ function New-JlsRunFolders {
 # folders from before; each of its entries is checked the same way, so a
 # junction, a link or a file others may change is refused before the probe
 # writes. Returns the problems; nothing is made when there is any. Missing
-# folders are made with owner Administrators from the start and an OWNER
-# RIGHTS read rule (New-JlsAdminFolder); folders there already only get owner Administrators
+# folders are made with owner Administrators and protected rules with an
+# OWNER RIGHTS read rule from the start (New-JlsAdminFolder); folders there already only get owner Administrators
 # (no new rule spreads into what they hold).
 function Initialize-JlsAdminOutput {
     param([Parameter(Mandatory = $true)][string]$Root, [string[]]$Dirs = @(), [string[]]$Files = @(), [string]$RunDir = '', [string]$Owner = '')
