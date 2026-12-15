@@ -178,12 +178,18 @@ change or swap. So, elevated:
   probe the user gets Modify on `<Run>` and read on `<Run>-runner`; with an
   elevated probe `<Run>` stays admin-only and the probe's files (and
   `-Viewer`, `-Page`, `-Edge` when given) must be admin-only too.
+  A new folder is owned by Administrators from the moment it is made.
   Before it makes a folder or changes a permission it checks what is there
   already, and stops with nothing changed for a junction, link, file or
-  folder of another owner in place of a run folder, a `<Run>-runner` others
-  may change (or, with an elevated probe, a `<Run>` or `<Run>\task`), and
-  a junction or link inside a run folder whose permissions it would change
-  (new rules spread into what the folder holds).
+  folder in place of a run folder that Administrators (or SYSTEM) do not
+  own or that lacks the OWNER RIGHTS rule the tools set, a `<Run>-runner`
+  others may change (or, with an elevated probe, a `<Run>` or
+  `<Run>\task`), a filtered `<Run>` with any rule others could use beyond
+  the probe's own Modify, and a junction or link inside a run folder whose
+  permissions it would change (new rules spread into what the folder
+  holds). An old run folder is searched for junctions and links only after
+  its owner and rules passed, so nobody else can change it during the
+  search.
 - Junctions and links: every check walks from the path up to the drive
   root, `-Root` itself included, and follows none. A junction or link at
   `-Root` or in any folder above it stops the runner before it makes or
@@ -195,15 +201,23 @@ change or swap. So, elevated:
   there, then put in place; the file and the tmp file are checked on the way
   under `-Root` before the tmp file is made and again before it is put in
   place. What it reads from the probe (log, done file, ready file, the copy
-  of the outage CSV) must be a plain file with no junction or link at it or
-  above it.
-- The runner (and `jlsmooth-outage.ps1` run as a script) loads modules only
-  from `$PSHOME\Modules`, never from a folder on `PSModulePath` the user
-  may change (`Documents\WindowsPowerShell\Modules` comes first there). The
-  console-session helper compiles with Add-Type in `-Root`, not in `%TMP%`.
-  Not covered: a PowerShell profile (start the elevated shell with
-  `-NoProfile`) and modules an older session loaded already (start a new
-  one).
+  of the outage CSV) it reads through one handle: opened folder by folder
+  below `-Root` without following a junction or link, checked to be a
+  plain file with one name at the path asked for and within a size cap
+  (log 16 MB, CSV 1 MB, ready file 64 KB, done file 1 KB), then read
+  through that same handle, so a file swapped after the check is not
+  read.
+- The runner, the probe (and `jlsmooth-outage.ps1` run as a script) load
+  modules only from `$PSHOME\Modules`, never from a folder on
+  `PSModulePath` the user may change (`Documents\WindowsPowerShell\Modules`
+  comes first there). Elevated, every Add-Type compile (the console-session
+  helper, the handle reader, `JlSmooth.cs` in the probe) runs in `-Root`,
+  not in `%TMP%`. Paths never come from environment variables the caller
+  sets (`SystemRoot`, `ProgramFiles`, `USERNAME`, ...): the system folder,
+  Program Files and the account name come from Windows. Not covered: a
+  PowerShell profile (start the elevated shell with `-NoProfile`), modules
+  an older session loaded already (start a new one), and environment
+  variables the .NET runtime reads before the script starts.
 - `jlsmooth.ps1` checks its own files and the arguments file before it reads
   the arguments. Before it writes it checks every output folder (only under
   an admin-only `-Root`), the files the runner named (log, done, ready, end

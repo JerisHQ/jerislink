@@ -27,9 +27,18 @@
                             its own; with -Base, the file and its tmp file
                             are checked (Get-JlsBelowProblems) before each
                             step
-    Get-JlsDataFileProblem  whether a file the runner reads as data is a
-                            plain file with no junction or link at it or
-                            above it
+    Read-JlsDataFile        the bytes of a file an elevated process reads
+                            only as data from a folder others may change
+                            (the probe's run folder): every name below an
+                            admin-only base opened relative to the folder
+                            above it, no junction or link followed, the
+                            bytes read from the handle that was checked, up
+                            to a size limit
+    Add-JlsCompiledType     Add-Type; elevated, only in a folder only admins
+                            can change (%TMP%, %TEMP%, %LIB% and the current
+                            folder point there while it compiles)
+    Initialize-JlsNative    compiles the C# behind Read-JlsDataFile and
+                            New-JlsAdminFolder (Add-JlsCompiledType)
     Get-JlsRunNameProblems  whether -Run names one plain folder right under
                             -Root that is not a runner folder
     Test-JlsFullToken       whether Windows runs an account elevated even at
@@ -49,7 +58,12 @@
   Every change of an owner or rule (Set-JlsAdminOwner, Add-JlsAce) and
   every folder New-JlsAdminFolder makes first refuses a junction or link
   at the path or in any folder above it, up to the drive root: Windows
-  follows them, so the change would land somewhere nobody checked.
+  follows them, so the change would land somewhere nobody checked. A new
+  folder is owned by Administrators from the moment it is made.
+
+  Paths come from the arguments, $PSScriptRoot and $PSHOME, never from an
+  environment variable: an elevated process may inherit the user's
+  environment (SystemRoot, TEMP, PSModulePath ...), which the user can set.
 
   Rights are FileSystemRights bits: 0x2 write / create files, 0x4 append /
   create folders, 0x40 delete child, 0x10000 delete, 0x40000 change
@@ -193,18 +207,283 @@ function Assert-JlsNoReparse {
     if ($l.Count -gt 0) { throw ($l -join '; ') }
 }
 
-# '' when a file the runner reads as data (from the probe's run folder) is a
-# plain file with no junction or link at it or in any folder above it;
-# otherwise why not.
-function Get-JlsDataFileProblem {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $l = @(Get-JlsReparseOnPath -Path $Path)
-    if ($l.Count -gt 0) { return ($l -join '; ') }
-    $a = $null
-    try { $a = Get-JlsItemAttributes $Path } catch { return ($Path + ': ' + $_.Exception.Message) }
-    if ($null -eq $a) { return ($Path + ': missing') }
-    if (([int]$a -band [int][System.IO.FileAttributes]::Directory) -ne 0) { return ($Path + ': a folder, not a file') }
-    return ''
+# The C# behind Read-JlsDataFile and New-JlsAdminFolder (Initialize-JlsNative
+# compiles it).
+#   Read: the base folder is opened as itself (a junction or link there is
+#     refused, not followed); each name below it is opened relative to the
+#     handle of the folder above it (NtCreateFile with a root directory and
+#     FILE_OPEN_REPARSE_POINT: nothing is looked up by full path again, and
+#     a junction or link is opened as itself and refused). The folders stay
+#     open without delete sharing until the read is done (they cannot be
+#     renamed or deleted meanwhile). The file must be a plain file with one
+#     name (no hard link), at most maxBytes long, and its final path must be
+#     the base's final path plus the names; then it is read from that same
+#     handle, at most maxBytes (more is refused).
+#   CreateAdminDir: a new folder (never one that is there already) with
+#     owner Administrators from the start; its rules come from the folder
+#     above it as usual.
+$JlsNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace JlsGuard
+{
+    public static class Native
+    {
+        const uint ReadData = 0x1, ReadAttributes = 0x80, Synchronize = 0x100000;
+        const uint ShareRead = 1, ShareWrite = 2;
+        const uint FileOpen = 1, OpenReparsePoint = 0x00200000, SynchronousIoNonAlert = 0x20, ObjCaseInsensitive = 0x40;
+        const uint OpenExisting = 3, FlagBackupSemantics = 0x02000000, FlagOpenReparsePoint = 0x00200000;
+        const uint AttrDirectory = 0x10, AttrReparse = 0x400;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct UnicodeString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ObjectAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct IoStatusBlock { public IntPtr Status; public IntPtr Information; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct HandleInfo
+        {
+            public uint Attributes;
+            public uint CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct SecurityAttributes { public int Length; public IntPtr Descriptor; public int Inherit; }
+
+        [DllImport("ntdll.dll")]
+        static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatusBlock status,
+            IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr ea, uint eaLength);
+        [DllImport("ntdll.dll")]
+        static extern int RtlNtStatusToDosError(int status);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInfo info);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateDirectoryW(string path, ref SecurityAttributes security);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, IntPtr size);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr p);
+
+        static string Text(int win32) { return new Win32Exception(win32).Message; }
+
+        static HandleInfo Info(SafeFileHandle h, string path)
+        {
+            HandleInfo i;
+            if (!GetFileInformationByHandle(h, out i)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
+            return i;
+        }
+
+        static string FinalPath(SafeFileHandle h, string path)
+        {
+            StringBuilder sb = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0); }
+            if (n == 0 || n >= sb.Capacity) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
+            return sb.ToString(0, (int)n);
+        }
+
+        // One name below an open folder, relative to its handle; a junction
+        // or link is opened as itself.
+        static SafeFileHandle OpenBelow(SafeFileHandle parent, string name, string path)
+        {
+            IntPtr text = Marshal.StringToHGlobalUni(name);
+            IntPtr us = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+            bool added = false;
+            try
+            {
+                parent.DangerousAddRef(ref added);
+                UnicodeString u = new UnicodeString();
+                u.Length = (ushort)(name.Length * 2);
+                u.MaximumLength = (ushort)(name.Length * 2 + 2);
+                u.Buffer = text;
+                Marshal.StructureToPtr(u, us, false);
+                ObjectAttributes oa = new ObjectAttributes();
+                oa.Length = Marshal.SizeOf(typeof(ObjectAttributes));
+                oa.RootDirectory = parent.DangerousGetHandle();
+                oa.ObjectName = us;
+                oa.Attributes = ObjCaseInsensitive;
+                SafeFileHandle h;
+                IoStatusBlock io;
+                int st = NtCreateFile(out h, ReadData | ReadAttributes | Synchronize, ref oa, out io, IntPtr.Zero, 0,
+                    ShareRead | ShareWrite, FileOpen, OpenReparsePoint | SynchronousIoNonAlert, IntPtr.Zero, 0);
+                if (st < 0)
+                {
+                    if (h != null) h.Dispose();
+                    uint s = unchecked((uint)st);
+                    if (s == 0xC0000034 || s == 0xC000003A) throw new FileNotFoundException(path + ": missing");
+                    throw new IOException(path + ": " + Text(RtlNtStatusToDosError(st)));
+                }
+                return h;
+            }
+            finally
+            {
+                if (added) parent.DangerousRelease();
+                Marshal.FreeHGlobal(us);
+                Marshal.FreeHGlobal(text);
+            }
+        }
+
+        public static byte[] Read(string basePath, string[] names, int maxBytes)
+        {
+            if (names == null || names.Length == 0) throw new IOException(basePath + ": no file named below it");
+            List<SafeFileHandle> held = new List<SafeFileHandle>();
+            try
+            {
+                string p = basePath.TrimEnd('\\');
+                SafeFileHandle cur = CreateFileW(basePath, ReadData | ReadAttributes | Synchronize, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting,
+                    FlagBackupSemantics | FlagOpenReparsePoint, IntPtr.Zero);
+                if (cur.IsInvalid)
+                {
+                    int e = Marshal.GetLastWin32Error();
+                    cur.Dispose();
+                    if (e == 2 || e == 3) throw new FileNotFoundException(p + ": missing");
+                    throw new IOException(p + ": " + Text(e));
+                }
+                held.Add(cur);
+                HandleInfo fi = Info(cur, p);
+                if ((fi.Attributes & AttrReparse) != 0) throw new IOException(p + ": junction or link");
+                if ((fi.Attributes & AttrDirectory) == 0) throw new IOException(p + ": not a folder");
+                string want = FinalPath(cur, p).TrimEnd('\\') + "\\" + string.Join("\\", names);
+                for (int i = 0; i < names.Length; i++)
+                {
+                    p = p + "\\" + names[i];
+                    cur = OpenBelow(cur, names[i], p);
+                    held.Add(cur);
+                    fi = Info(cur, p);
+                    if ((fi.Attributes & AttrReparse) != 0) throw new IOException(p + ": junction or link");
+                    bool dir = (fi.Attributes & AttrDirectory) != 0;
+                    if (i < names.Length - 1) { if (!dir) throw new IOException(p + ": not a folder"); continue; }
+                    if (dir) throw new IOException(p + ": a folder, not a file");
+                }
+                if (fi.Links != 1) throw new IOException(p + ": has another name (a hard link)");
+                long size = ((long)fi.SizeHigh << 32) | fi.SizeLow;
+                if (size > maxBytes) throw new IOException(p + ": over " + maxBytes + " bytes");
+                string got = FinalPath(cur, p);
+                if (!string.Equals(got, want, StringComparison.OrdinalIgnoreCase)) throw new IOException(p + ": opened as " + got);
+                MemoryStream ms = new MemoryStream();
+                using (FileStream fs = new FileStream(cur, FileAccess.Read, 1, false))
+                {
+                    byte[] chunk = new byte[65536];
+                    int r;
+                    while ((r = fs.Read(chunk, 0, chunk.Length)) > 0)
+                    {
+                        if (ms.Length + r > maxBytes) throw new IOException(p + ": over " + maxBytes + " bytes");
+                        ms.Write(chunk, 0, r);
+                    }
+                }
+                return ms.ToArray();
+            }
+            finally { foreach (SafeFileHandle h in held) h.Dispose(); }
+        }
+
+        public static void CreateAdminDir(string path)
+        {
+            IntPtr sd;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BA", 1, out sd, IntPtr.Zero)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
+            try
+            {
+                SecurityAttributes sa = new SecurityAttributes();
+                sa.Length = Marshal.SizeOf(typeof(SecurityAttributes));
+                sa.Descriptor = sd;
+                sa.Inherit = 0;
+                if (!CreateDirectoryW(path, ref sa)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
+            }
+            finally { LocalFree(sd); }
+        }
+    }
+}
+'@
+
+# Add-Type with -TypeDefinition or -Path. Add-Type writes the C# source and
+# the DLL to %TMP% and loads that DLL, and the compiler looks for references
+# in the current folder and in %LIB%; all of them are open to every program
+# of the user. Elevated, it compiles only in -Dir, a folder only admins can
+# change (checked first, with -Path): %TMP%, %TEMP%, %LIB% and the current
+# folder point there while it compiles and are set back afterwards. Not
+# elevated and without -Dir: a plain Add-Type.
+function Add-JlsCompiledType {
+    param([string]$Dir = '', [string]$Path = '', [string]$TypeDefinition = '', [string[]]$ReferencedAssemblies = @())
+    if (-not $Dir -and (Test-JlsElevated)) { throw 'elevated, Add-Type compiles only in a folder only admins can change (-Dir / -TempDir)' }
+    $a = @{}
+    if ($Path) { $a['Path'] = $Path } else { $a['TypeDefinition'] = $TypeDefinition }
+    if ($ReferencedAssemblies.Count -gt 0) { $a['ReferencedAssemblies'] = $ReferencedAssemblies }
+    if (-not $Dir) { Add-Type @a; return }
+    $bad = @(Get-JlsPathProblems -Dirs @($Dir))
+    if ($bad.Count -gt 0) { throw ('others can change ' + $Dir + ', where Add-Type would compile: ' + ($bad -join '; ')) }
+    if ($Path) {
+        $bad = @(Get-JlsPathProblems -Files @($Path))
+        if ($bad.Count -gt 0) { throw ('others can change ' + $Path + ', which Add-Type would compile: ' + ($bad -join '; ')) }
+    }
+    $saved = @($env:TMP, $env:TEMP, $env:LIB, [Environment]::CurrentDirectory)
+    try {
+        $env:TMP = $Dir
+        $env:TEMP = $Dir
+        $env:LIB = $null
+        [Environment]::CurrentDirectory = $Dir
+        Add-Type @a
+    }
+    finally {
+        $env:TMP = $saved[0]
+        $env:TEMP = $saved[1]
+        $env:LIB = $saved[2]
+        [Environment]::CurrentDirectory = $saved[3]
+    }
+}
+
+# Compiles $JlsNativeSource once per process (Add-JlsCompiledType: elevated,
+# only in -TempDir, a folder only admins can change).
+function Initialize-JlsNative {
+    param([string]$TempDir = '')
+    if ('JlsGuard.Native' -as [type]) { return }
+    Add-JlsCompiledType -Dir $TempDir -TypeDefinition $JlsNativeSource
+}
+
+function Get-JlsInnerException($e) {
+    while ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+    return $e
+}
+
+# The bytes of a file an elevated process reads only as data from a folder
+# others may change (the probe's run folder). -Base is a folder the caller
+# trusts (the elevated runner: its admin-only -Root; by default the file's
+# own folder): a junction or link at it or above it is refused
+# (Get-JlsReparseOnPath). Below it, every folder and the file are opened by
+# name relative to the folder above (JlsGuard.Native Read): a junction or
+# link is refused, never followed, a file with another name (a hard link)
+# or of more than -MaxBytes is refused, and the bytes come from the handle
+# that was checked. Throws why not; a missing file throws
+# FileNotFoundException. Elevated, Initialize-JlsNative must have run.
+function Read-JlsDataFile {
+    param([Parameter(Mandatory = $true)][string]$Path, [string]$Base = '', [Parameter(Mandatory = $true)][int]$MaxBytes)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if (-not $Base) { $Base = [System.IO.Path]::GetDirectoryName($full) }
+    $b = [System.IO.Path]::GetFullPath($Base)
+    if ($b.Length -gt 3) { $b = $b.TrimEnd('\') }
+    $pre = $(if ($b.EndsWith('\')) { $b } else { $b + '\' })
+    if ($full.Length -le $pre.Length -or -not $full.StartsWith($pre, [System.StringComparison]::OrdinalIgnoreCase)) { throw ($Path + ': not under ' + $Base) }
+    $names = $full.Substring($pre.Length).Split('\')
+    foreach ($n in $names) {
+        if ($n -notmatch '^[^\x00-\x1f<>:"/\\|?*]+\z' -or $n -eq '.' -or $n -eq '..') { throw ($Path + ': [' + $n + '] is not a plain name') }
+    }
+    $up = @(Get-JlsReparseOnPath -Path $b)
+    if ($up.Count -gt 0) { throw ($up -join '; ') }
+    if (-not ('JlsGuard.Native' -as [type])) {
+        if (Test-JlsElevated) { throw 'elevated, Read-JlsDataFile needs Initialize-JlsNative -TempDir <a folder only admins can change> first' }
+        Initialize-JlsNative
+    }
+    try { return , ([JlsGuard.Native]::Read($b, [string[]]$names, $MaxBytes)) }
+    catch { throw (Get-JlsInnerException $_.Exception) }
 }
 
 # Each file or folder from below -Base down to -Path (a file, or with
@@ -368,13 +647,20 @@ function Add-JlsAce {
     $dir.SetAccessControl($acl)
 }
 
-# A folder under an admin-only parent: made if missing, a junction or link
-# at it or above it refused, owner Administrators, and an OWNER RIGHTS read
-# rule so that whoever owns something in it cannot change its permissions.
+# A folder under an admin-only parent: made if missing (owner Administrators
+# from the start, JlsGuard.Native CreateAdminDir, so the user never owns it,
+# not even for a moment; Initialize-JlsNative must have run), a junction or
+# link at it or above it refused, owner Administrators, and an OWNER RIGHTS
+# read rule so that whoever owns something in it cannot change its
+# permissions.
 function New-JlsAdminFolder {
     param([Parameter(Mandatory = $true)][string]$Path)
     Assert-JlsNoReparse -Path $Path
-    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path | Out-Null }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if (-not ('JlsGuard.Native' -as [type])) { throw ('New-JlsAdminFolder ' + $Path + ': needs Initialize-JlsNative first') }
+        try { [JlsGuard.Native]::CreateAdminDir([System.IO.Path]::GetFullPath($Path)) }
+        catch { throw (Get-JlsInnerException $_.Exception) }
+    }
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw ($Path + ' is not a folder') }
     if (Test-JlsReparse $Path) { throw ($Path + ' is a junction or link; use a plain folder') }
     Set-JlsAdminOwner -Path $Path
@@ -390,17 +676,22 @@ function New-JlsAdminFolder {
 #              so the folder must stay admin-only).
 # Before it makes anything or changes any permission it checks -Run
 # (Get-JlsRunNameProblems), -Root and what is there already. It throws, with
-# nothing changed, for a bad name or a junction, link, file or folder of
-# another owner in place of a run folder. It returns Problems, with nothing
-# changed, for what others may change: -Root (with every folder above, and
-# a junction or link at -Root or above it, up to the drive root; then
-# nothing under -Root is looked at), the runner folder, the run folder of an
-# elevated probe and its task folder, a junction or link anywhere inside the
-# runner folder (the runner writes there; also when it has the expected
-# rules already), and a junction or link inside a run folder whose
-# permissions are about to change (new rules spread into what it holds).
-# After the change it checks the folders again. The caller stops when there
-# is any problem.
+# nothing changed, for a bad name or a junction, link or file in place of a
+# run folder, and for an old run folder whose permissions are not those this
+# function gives (owner Administrators, SYSTEM or TrustedInstaller, and the
+# OWNER RIGHTS read rule): such a folder may have been changed by others, so
+# nothing in it is looked at. It returns Problems, with nothing changed, for
+# what others may change: -Root (with every folder above, and a junction or
+# link at -Root or above it, up to the drive root; then nothing under -Root
+# is looked at), an old run folder with a rule that lets others change it
+# (the probe's Modify rule on the run folder of a filtered probe aside;
+# then nothing in it is looked at), the task folder of an elevated probe, a
+# junction or link anywhere inside the runner folder (the runner writes
+# there; also when it has the expected rules already), and a junction or
+# link inside a run folder whose permissions are about to change (new rules
+# spread into what it holds). Those scans run only on folders nobody else
+# can change, so what they find cannot change behind them. After the change
+# it checks the folders again. The caller stops when there is any problem.
 function New-JlsRunFolders {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Run,
         [Parameter(Mandatory = $true)][string]$ProbeSid, [Parameter(Mandatory = $true)][bool]$ProbeElevated)
@@ -420,15 +711,20 @@ function New-JlsRunFolders {
         if ($null -eq $a) { continue }
         if (([int]$a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) { $stop.Add($d + ' is a junction or link; use a plain folder'); continue }
         if (([int]$a -band [int][System.IO.FileAttributes]::Directory) -eq 0) { $stop.Add($d + ' is not a folder'); continue }
+        # Used again only when nobody else could have changed it since this
+        # function made it: owner Administrators (or SYSTEM,
+        # TrustedInstaller), the OWNER RIGHTS read rule (what the probe made
+        # in it cannot get other rules either), and no rule that lets others
+        # change it, the probe's own Modify rule on the run folder of a
+        # filtered probe aside. Checked before anything in it is looked at:
+        # a folder others may change could change while it is scanned.
         $owner = (Get-Acl -LiteralPath $d).GetOwner($sidType).Value
-        if ($JlsTrustedSids -notcontains $owner -and $owner -ne $me) { $stop.Add($d + ' is owned by ' + $owner); continue }
-        # Admins only (the runner folder; the run folder of an elevated
-        # probe). The owner may still be this user: it becomes
-        # Administrators below.
-        if ($d -eq $runnerDir -or $ProbeElevated) {
-            $mine = [System.IO.Path]::GetFullPath($d) + ': owner ' + $me
-            foreach ($l in @(Get-JlsWriteProblems -Path $d -Kind dir)) { if ($l -ne $mine -and -not $bad.Contains($l)) { $bad.Add($l) } }
-        }
+        if ($JlsTrustedSids -notcontains $owner) { $stop.Add($d + ' is owned by ' + $owner + ', not by Administrators: not made by this script, or changed since; use a new -Run'); continue }
+        if (-not (Test-JlsHasAce -Path $d -Sid $JlsOwnerRightsSid -Rights 0x1200A9)) { $stop.Add($d + ' has no OWNER RIGHTS read rule: not made by this script; use a new -Run'); continue }
+        $grant = [System.IO.Path]::GetFullPath($d) + ': ' + $ProbeSid + ' ' + [string][System.Security.AccessControl.FileSystemRights]0x1301BF
+        $keep = ($d -eq $runDir -and -not $ProbeElevated -and (Test-JlsHasAce -Path $d -Sid $ProbeSid -Rights 0x1301BF))
+        $acl = @(Get-JlsWriteProblems -Path $d -Kind dir | Where-Object { -not ($keep -and $_ -eq $grant) })
+        if ($acl.Count -gt 0) { foreach ($l in $acl) { if (-not $bad.Contains($l)) { $bad.Add($l) } }; continue }
         # The rules the folder gets below; a new one spreads into what the
         # folder holds, so no junction or link may be in it then. The
         # runner writes into its folder: never a junction or link in it.
@@ -439,12 +735,16 @@ function New-JlsRunFolders {
         foreach ($x in $rules) { if (-not (Test-JlsHasAce -Path $d -Sid $x[0] -Rights $x[1])) { $change = $true } }
         if ($change -or $d -eq $runnerDir) { foreach ($l in @(Get-JlsReparseInside -Path $d)) { if (-not $bad.Contains($l)) { $bad.Add($l) } } }
     }
-    if ($ProbeElevated -and $stop.Count -eq 0) {
+    if ($stop.Count -gt 0) { throw ($stop -join '; ') }
+    if ($ProbeElevated -and $bad.Count -eq 0) {
         # A grant left from an earlier run with a filtered token.
         foreach ($l in @(Get-JlsBelowProblems -Base $runDir -Path (Join-Path $runDir 'task') -Kind dir -Owner $me)) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
     }
-    if ($stop.Count -gt 0) { throw ($stop -join '; ') }
     if ($bad.Count -gt 0) { return New-Object psobject -Property @{ RunDir = $runDir; RunnerDir = $runnerDir; Problems = $bad.ToArray() } }
+
+    # New folders are made with owner Administrators (New-JlsAdminFolder);
+    # that helper compiles in -Root, checked above.
+    Initialize-JlsNative -TempDir $Root
 
     New-JlsAdminFolder -Path $runnerDir
     Add-JlsAce -Path $runnerDir -Sid $ProbeSid -Rights 0x1200A9
@@ -468,8 +768,8 @@ function New-JlsRunFolders {
 # folders from before; each of its entries is checked the same way, so a
 # junction, a link or a file others may change is refused before the probe
 # writes. Returns the problems; nothing is made when there is any. Missing
-# folders are made with owner Administrators and an OWNER RIGHTS read rule
-# (New-JlsAdminFolder); folders there already only get owner Administrators
+# folders are made with owner Administrators from the start and an OWNER
+# RIGHTS read rule (New-JlsAdminFolder); folders there already only get owner Administrators
 # (no new rule spreads into what they hold).
 function Initialize-JlsAdminOutput {
     param([Parameter(Mandatory = $true)][string]$Root, [string[]]$Dirs = @(), [string[]]$Files = @(), [string]$RunDir = '', [string]$Owner = '')
@@ -494,6 +794,9 @@ function Initialize-JlsAdminOutput {
         foreach ($l in @(Get-JlsBelowProblems -Base $Root -Path $c[0] -Kind $c[1] -Owner $Owner)) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
     }
     if ($bad.Count -gt 0) { return $bad.ToArray() }
+    # New folders: owner Administrators from the start (New-JlsAdminFolder);
+    # the helper compiles in -Root, checked above.
+    Initialize-JlsNative -TempDir $Root
     $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
     foreach ($d in $Dirs) {
         if (-not $d) { continue }

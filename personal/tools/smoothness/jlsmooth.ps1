@@ -108,6 +108,13 @@ param(
     [string]$OutageFile = ''
 )
 
+# Modules load only from the system module folder: elevated, a module from
+# a folder on PSModulePath the user may change (Documents\WindowsPowerShell\
+# Modules comes first there) would run as admin the first time a command it
+# exports is used (Get-Acl in the checks below is the first). Before
+# anything else.
+$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
+
 # An elevated probe reads nothing that others could change: its own files
 # and the arguments file, checked before the arguments are read. (This
 # catches a wrong layout; code someone else already changed has run by now,
@@ -184,10 +191,15 @@ function Write-Meta([string]$csv, $pairs, $map) {
     Write-Text (MetaPath $csv) $sb.ToString()
 }
 
+# JlSmooth.cs, compiled. Elevated, in -Root (checked admin-only by now), not
+# in %TMP%, where the user could swap the compiler's files
+# (Add-JlsCompiledType, jlsmooth-guard.ps1).
 function Load-Core {
     if (-not ('JlSmooth.Page' -as [type])) {
         Add-Type -AssemblyName System.Drawing
-        Add-Type -Path (Join-Path $PSScriptRoot 'JlSmooth.cs') -ReferencedAssemblies System.Drawing
+        $src = Join-Path $PSScriptRoot 'JlSmooth.cs'
+        if ($script:Elevated) { Add-JlsCompiledType -Dir $Root -Path $src -ReferencedAssemblies System.Drawing }
+        else { Add-JlsCompiledType -Path $src -ReferencedAssemblies System.Drawing }
     }
 }
 
@@ -467,7 +479,8 @@ function Mode-Selftest {
 function Mode-Calib {
     if (-not $Page) { $script:Page = Join-Path $PSScriptRoot 'jlsmooth-page.html' }
     if (-not $Edge) {
-        foreach ($c in @((Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'), (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'))) {
+        # The Program Files folders Windows reports, not the environment.
+        foreach ($c in @((Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft\Edge\Application\msedge.exe'), (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Microsoft\Edge\Application\msedge.exe'))) {
             if (Test-Path -LiteralPath $c) { $script:Edge = $c; break }
         }
     }
@@ -550,7 +563,7 @@ function Mode-Launch {
         if (-not $PeerId) { throw 'launch parsec needs -PeerId <host peer id>' }
         $mySession = (Get-Process -Id $PID).SessionId
         $pp = @(Get-Process -Name parsecd -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession -and $_.Path })
-        $exe = $(if ($pp.Count -gt 0) { $pp[0].Path } else { Join-Path $env:ProgramFiles 'Parsec\parsecd.exe' })
+        $exe = $(if ($pp.Count -gt 0) { $pp[0].Path } else { Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Parsec\parsecd.exe' })
         if (-not (Test-Path -LiteralPath $exe)) { throw ('parsecd.exe not found (' + $exe + ')') }
         Assert-AdminOnly @($exe)
         Log ('starting ' + $exe + ' peer_id=<given>')

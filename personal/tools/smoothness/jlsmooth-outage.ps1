@@ -59,7 +59,9 @@ if ($MyInvocation.InvocationName -ne '.') { $env:PSModulePath = [System.IO.Path]
 
 $JlsOutageGroup = 'JLSMOOTH'
 $JlsCleanupTaskName = 'JLSmoothCleanup'
-$JlsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# From the system folder Windows reports, not from %SystemRoot%: an elevated
+# process may have the user's environment.
+$JlsPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 
 # Test-JlsAce, Get-JlsWriteProblems, Get-JlsRunnerProblems, Test-JlsElevated
 # and the run-folder helpers: who may change what runs or is written.
@@ -318,23 +320,13 @@ function Invoke-JlsOutageSchedule {
 # The console session (the one at the screen): Id (-1 when there is none),
 # User, Domain and Active. The runner binds the outage set to this session;
 # the probe task must run there too. The first call compiles a small helper
-# with Add-Type, which writes the C# source and the DLL to %TMP% and then
-# loads that DLL; %TMP% is open to every program of the user, so elevated
-# it compiles only in -TempDir, a folder only admins can change (checked
-# first; %TMP% and %TEMP% are set back afterwards).
+# (Add-JlsCompiledType: elevated, only in -TempDir, a folder only admins can
+# change).
 function Get-JlsConsoleSession {
     param([string]$TempDir = '')
     if (-not ('JlsWts' -as [type])) {
         if (-not $TempDir -and (Test-JlsElevated)) { throw 'elevated, Get-JlsConsoleSession needs -TempDir (a folder only admins can change) to compile in' }
-        $saved = @($env:TMP, $env:TEMP)
-        if ($TempDir) {
-            $bad = @(Get-JlsPathProblems -Dirs @($TempDir))
-            if ($bad.Count -gt 0) { throw ('others can change ' + $TempDir + ', where Add-Type would compile: ' + ($bad -join '; ')) }
-            $env:TMP = $TempDir
-            $env:TEMP = $TempDir
-        }
-        try {
-            Add-Type -TypeDefinition @'
+        Add-JlsCompiledType -Dir $TempDir -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class JlsWts
@@ -358,8 +350,6 @@ public static class JlsWts
     }
 }
 '@
-        }
-        finally { if ($TempDir) { $env:TMP = $saved[0]; $env:TEMP = $saved[1] } }
     }
     $raw = [JlsWts]::WTSGetActiveConsoleSessionId()
     if ($raw -eq [uint32]::MaxValue) { return New-Object psobject -Property @{ Id = -1; User = ''; Domain = ''; Active = $false } }
@@ -385,15 +375,19 @@ function Get-JlsConsoleProblem {
 
 # The probe's ready file only says that the probe is ready. '' when it
 # names exactly the app and session the runner bound itself; otherwise why
-# not (then the runner stops). Read only from a plain file with no junction
-# or link at it or above it (Get-JlsDataFileProblem).
+# not (then the runner stops). Read with Read-JlsDataFile below -Base (the
+# runner's admin-only -Root; by default the file's folder): one handle, no
+# junction or link followed, at most 64 KB.
 function Test-JlsReady {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$App, [Parameter(Mandatory = $true)][int]$SessionId)
-    if (-not [System.IO.File]::Exists($Path)) { return 'no ready file' }
-    $why = Get-JlsDataFileProblem -Path $Path
-    if ($why) { return ('ready file: ' + $why) }
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$App, [Parameter(Mandatory = $true)][int]$SessionId, [string]$Base = '')
+    $bytes = $null
+    try { $bytes = Read-JlsDataFile -Path $Path -Base $Base -MaxBytes 65536 }
+    catch {
+        if ($_.Exception -is [System.IO.FileNotFoundException]) { return 'no ready file' }
+        return ('ready file: ' + $_.Exception.Message)
+    }
     $j = $null
-    try { $j = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { return ('ready file unreadable: ' + $_.Exception.Message) }
+    try { $j = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { return ('ready file unreadable: ' + $_.Exception.Message) }
     if (-not $j) { return 'ready file empty' }
     $a = [string]$j.app
     if ($a -cne $App) { return ('ready file names app ' + $a + ', this runner was given ' + $App) }
@@ -409,8 +403,8 @@ function Test-JlsReady {
 # else nothing is blocked. The program is that app's process in that
 # session. Always ends with the end file (code, program, note), which the
 # probe waits for. Returns Code, Done, Note and Program. With -Base (the
-# runner's admin-only -Root) the end file and the outage CSV are checked on
-# the way first, and it throws before anything is done when one is a
+# runner's admin-only -Root) the ready file is read below it (Test-JlsReady)
+# and the end file and the outage CSV are checked on the way first, and it throws before anything is done when one is a
 # junction or link or under one; every write is checked again
 # (Write-JlsFile).
 function Invoke-JlsRunnerOutages {
@@ -432,7 +426,7 @@ function Invoke-JlsRunnerOutages {
     if ($Base) { Assert-JlsBelow -Base $Base -Paths @($EndPath, $CsvPath) -Owner $Owner }
     $res = New-Object psobject -Property @{ Code = 2; Done = 0; Note = ''; Program = '' }
     try {
-        $why = Test-JlsReady -Path $ReadyPath -App $App -SessionId $SessionId
+        $why = Test-JlsReady -Path $ReadyPath -App $App -SessionId $SessionId -Base $Base
         if ($why) { throw ('the probe is not where this runner expects it (ready file): ' + $why) }
         $res.Program = [string](& $GetProgram $App $SessionId)
         & $Log ($Durations.Count.ToString() + ' outages for ' + $res.Program + ' (' + $App + ', session ' + $SessionId + '), gap ' + $GapSeconds + ' s -> ' + $CsvPath)
@@ -448,18 +442,22 @@ function Invoke-JlsRunnerOutages {
 
 # The probe keeps a copy of the runner's outage CSV in the run folder (the
 # analyzer reads that one). '' when it has the same bytes as the runner's;
-# otherwise why not. Both are read only from plain files with no junction
-# or link at them or above them (Get-JlsDataFileProblem).
+# otherwise why not. Both are read with Read-JlsDataFile below -Base (the
+# runner's admin-only -Root; by default each file's folder): one handle, no
+# junction or link followed, at most 1 MB.
 function Test-JlsOutageCopy {
-    param([Parameter(Mandatory = $true)][string]$RunnerCsv, [Parameter(Mandatory = $true)][string]$ProbeCsv)
-    if (-not [System.IO.File]::Exists($RunnerCsv)) { return ('no outage CSV from the runner (' + $RunnerCsv + ')') }
-    if (-not [System.IO.File]::Exists($ProbeCsv)) { return ('no copy of the outage CSV in the run folder (' + $ProbeCsv + ')') }
-    foreach ($p in @($RunnerCsv, $ProbeCsv)) {
-        $why = Get-JlsDataFileProblem -Path $p
-        if ($why) { return ('outage CSV: ' + $why) }
+    param([Parameter(Mandatory = $true)][string]$RunnerCsv, [Parameter(Mandatory = $true)][string]$ProbeCsv, [string]$Base = '')
+    $x = $null; $y = $null
+    try { $x = Read-JlsDataFile -Path $RunnerCsv -Base $Base -MaxBytes 1048576 }
+    catch {
+        if ($_.Exception -is [System.IO.FileNotFoundException]) { return ('no outage CSV from the runner (' + $RunnerCsv + ')') }
+        return ('outage CSV: ' + $_.Exception.Message)
     }
-    $x = [System.IO.File]::ReadAllBytes($RunnerCsv)
-    $y = [System.IO.File]::ReadAllBytes($ProbeCsv)
+    try { $y = Read-JlsDataFile -Path $ProbeCsv -Base $Base -MaxBytes 1048576 }
+    catch {
+        if ($_.Exception -is [System.IO.FileNotFoundException]) { return ('no copy of the outage CSV in the run folder (' + $ProbeCsv + ')') }
+        return ('outage CSV: ' + $_.Exception.Message)
+    }
     if ($x.Length -ne $y.Length) { return ($ProbeCsv + ' differs from ' + $RunnerCsv) }
     for ($i = 0; $i -lt $x.Length; $i++) { if ($x[$i] -ne $y[$i]) { return ($ProbeCsv + ' differs from ' + $RunnerCsv) } }
     return ''

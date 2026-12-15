@@ -50,12 +50,14 @@
   file, the outage CSV) is written whole through a new tmp file of its own
   and checked on the way, under -Root, before each step (Write-JlsFile in
   jlsmooth-guard.ps1); it reads the probe's log, done file, ready file and
-  copy of the outage CSV only from plain files with no junction or link at
-  them or above them. Modules load only from the system module folder
-  ($PSHOME\Modules), never from a folder on PSModulePath the user may change,
-  and the helper that reads the console session compiles in -Root, not in
-  %TMP%. Start the elevated PowerShell with -NoProfile (a profile runs
-  before this script; see the README).
+  copy of the outage CSV through Read-JlsDataFile: one handle, opened below
+  -Root without following a junction or link, checked and read with a size
+  cap. Modules load only from the system module folder ($PSHOME\Modules),
+  never from a folder on PSModulePath the user may change, and every
+  Add-Type compile runs in -Root, not in %TMP%. The system folder and the
+  account name come from Windows, not from the environment. Start the
+  elevated PowerShell with -NoProfile (a profile runs before this script;
+  see the README).
 
   -Mode outage needs -App jerislink or parsec: this script binds the outage
   set to that app and to the console session, which it checks itself (an
@@ -191,6 +193,13 @@ if ($elev) {
     }
 }
 
+# This account, from its token (not from USERNAME / USERDOMAIN, which the
+# caller sets).
+$meName = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$cut = $meName.IndexOf('\')
+$meDomain = $(if ($cut -ge 0) { $meName.Substring(0, $cut) } else { '' })
+$meUser = $meName.Substring($cut + 1)
+
 # Outage: the session is bound here too, the console session of this user.
 $om = $null
 $consoleId = -1
@@ -200,8 +209,8 @@ if ($outage) {
     $c = $null
     try { $c = & $om { param($t) Get-JlsConsoleSession -TempDir $t } $Root }
     catch { Write-Host ('refused: ' + $_.Exception.Message); exit 2 }
-    $why = [string](& $om { param($s, $u, $d) Get-JlsConsoleProblem -Session $s -User $u -Domain $d } $c $env:USERNAME $env:USERDOMAIN)
-    if ($why) { Write-Host ('outage: ' + $why + '. The probe must run at the screen as ' + $env:USERDOMAIN + '\' + $env:USERNAME + ': log on at the console, or attach this session to the console (README, Use), then run again'); exit 2 }
+    $why = [string](& $om { param($s, $u, $d) Get-JlsConsoleProblem -Session $s -User $u -Domain $d } $c $meUser $meDomain)
+    if ($why) { Write-Host ('outage: ' + $why + '. The probe must run at the screen as ' + $meName + ': log on at the console, or attach this session to the console (README, Use), then run again'); exit 2 }
     $consoleId = [int]$c.Id
     Write-Host ('console session ' + $consoleId + ' (' + $c.Domain + '\' + $c.User + '), app ' + $App)
 }
@@ -253,9 +262,11 @@ try { Write-JlsFile -Path $argsPath -Text ($h | ConvertTo-Json) -Base $base -Own
 catch { Write-Host ('refused: ' + $_.Exception.Message); exit 2 }
 if ($elev) { Set-JlsAdminOwner -Path $argsPath }
 
-$ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# From the system folder Windows reports, not from SystemRoot (the caller
+# sets that).
+$ps = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $probe + '" -ArgsFile "' + $argsPath + '"'
-$user = $env:USERDOMAIN + '\' + $env:USERNAME
+$user = $meName
 $action = New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $PSScriptRoot
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
@@ -267,16 +278,31 @@ Start-ScheduledTask -TaskName $TaskName
 
 $shown = 0
 $logRefused = $false
-# Elevated, the probe's files are read only from plain files with no
-# junction or link at them or above them.
-function Get-DataProblem([string]$p) { if ($elev) { return (Get-JlsDataFileProblem -Path $p) }; return '' }
+# Elevated, a file the probe may change is read only through
+# Read-JlsDataFile: one handle, opened step by step below -Root without
+# following a junction or link, checked (a plain file with one name, the
+# path asked for, at most -MaxBytes) and read through that same handle, so
+# a swap after the check reads nothing else.
+function Read-ProbeFile([string]$p, [int]$max) {
+    if ($elev) { return , (Read-JlsDataFile -Path $p -Base $Root -MaxBytes $max) }
+    try { return , ([System.IO.File]::ReadAllBytes($p)) }
+    catch { throw (Get-JlsInnerException $_.Exception) }
+}
+# The probe log, complete lines only (at most 16 MB).
 function Show-NewLog {
     if ($script:logRefused -or -not (Test-Path -LiteralPath $logPath)) { return }
-    $why = Get-DataProblem $logPath
-    if ($why) { Write-Host ('runner: not showing the probe log: ' + $why); $script:logRefused = $true; return }
-    $lines = @(Get-Content -LiteralPath $logPath)
-    for ($i = $script:shown; $i -lt $lines.Count; $i++) { Write-Host $lines[$i] }
-    $script:shown = $lines.Count
+    $bytes = $null
+    try { $bytes = Read-ProbeFile $logPath 16777216 }
+    catch {
+        if ($_.Exception -is [System.IO.FileNotFoundException]) { return }
+        Write-Host ('runner: not showing the probe log: ' + $_.Exception.Message); $script:logRefused = $true; return
+    }
+    $text = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes)
+    $end = $text.LastIndexOf("`n")
+    if ($end -lt 0) { return }
+    $lines = $text.Substring(0, $end).Split("`n")
+    for ($i = $script:shown; $i -lt $lines.Length; $i++) { Write-Host $lines[$i].TrimEnd("`r").TrimStart([char]0xFEFF) }
+    $script:shown = $lines.Length
 }
 
 # The outage set, once the probe says it is ready: for the app and console
@@ -318,14 +344,15 @@ while ($true) {
         Start-Sleep -Milliseconds 300
         Show-NewLog
         # The done file is only data: 0 to 4, anything else counts as 2.
-        $why = Get-DataProblem $donePath
-        if ($why) { Write-Host ('runner: done file refused: ' + $why); $code = 2; break }
-        $code = Read-JlsExitCode -Text ([System.IO.File]::ReadAllText($donePath))
+        $doneBytes = $null
+        try { $doneBytes = Read-ProbeFile $donePath 1024 }
+        catch { Write-Host ('runner: done file refused: ' + $_.Exception.Message); $code = 2; break }
+        $code = Read-JlsExitCode -Text ((New-Object System.Text.UTF8Encoding($false)).GetString($doneBytes))
         if ($outage) {
             if (-not $sched) { Write-Host 'runner: the probe ended before it was ready; no outage was run'; $code = [math]::Max($code, 2) }
             else {
                 $code = [math]::Max($code, [int]$sched.Code)
-                $why = [string](& $om { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } $outageCsv (Join-Path $runDir ($letter + '-outage.csv')))
+                $why = [string](& $om { param($a, $b, $x) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b -Base $x } $outageCsv (Join-Path $runDir ($letter + '-outage.csv')) $base)
                 if ($why) { Write-Host ('runner: ' + $why + '; this script''s copy is the record'); $code = [math]::Max($code, 1) }
             }
         }
