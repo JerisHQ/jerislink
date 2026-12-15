@@ -123,9 +123,11 @@ jobs:
       # admin gets its full token (High) even at run level Limited, and an
       # S4U task may not be registered. To the probe a filtered admin token
       # and a standard user's token are the same: not in the Administrators
-      # role, Medium. A password logon has no screen, so the selftest ends
-      # at the screen after the golden check; the interactive step covers
-      # that.
+      # role, Medium. By default Windows Server lets only Administrators,
+      # Backup Operators and Performance Log Users log on as a batch job (a
+      # task with a stored password), so the step grants that one right to
+      # the account and takes it back at the end. A password logon has no screen, so the selftest ends at the
+      # screen after the golden check; the interactive step covers that.
       - name: Probe selftest without admin rights (filtered or standard token)
         if: ${{ !cancelled() }}
         shell: powershell
@@ -136,10 +138,45 @@ jobs:
           $diag = 'C:\jlsci-diag'
           $pw = 'Jl1!' + [guid]::NewGuid().ToString('N')
           $fail = ''
+          $sidBytes = $null
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          public static class JlsLsa {
+              [StructLayout(LayoutKind.Sequential)] struct LsaString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+              [StructLayout(LayoutKind.Sequential)] struct LsaAttr { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public int Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+              [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LsaAttr attr, int access, out IntPtr handle);
+              [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr handle, byte[] sid, LsaString[] rights, int count);
+              [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr handle, byte[] sid, [MarshalAs(UnmanagedType.U1)] bool all, LsaString[] rights, int count);
+              [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr handle);
+              [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+              public static void Set(byte[] sid, string right, bool add) {
+                  LsaAttr a = new LsaAttr();
+                  a.Length = Marshal.SizeOf(typeof(LsaAttr));
+                  IntPtr h;
+                  uint st = LsaOpenPolicy(IntPtr.Zero, ref a, 0x000F0FFF, out h);
+                  if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+                  LsaString[] r = new LsaString[1];
+                  r[0].Buffer = Marshal.StringToHGlobalUni(right);
+                  r[0].Length = (ushort)(right.Length * 2);
+                  r[0].MaximumLength = (ushort)(right.Length * 2 + 2);
+                  try {
+                      st = add ? LsaAddAccountRights(h, sid, r, 1) : LsaRemoveAccountRights(h, sid, false, r, 1);
+                      if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+                  }
+                  finally { Marshal.FreeHGlobal(r[0].Buffer); LsaClose(h); }
+              }
+          }
+          '@
           try {
             . "$env:JLS_BIN\jlsmooth-guard.ps1"
             $u = New-LocalUser -Name $name -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -AccountNeverExpires -PasswordNeverExpires
             $sid = $u.SID.Value
+            $b = New-Object byte[] $u.SID.BinaryLength
+            $u.SID.GetBinaryForm($b, 0)
+            [JlsLsa]::Set($b, 'SeBatchLogonRight', $true)
+            $sidBytes = $b
             $f = New-JlsRunFolders -Root $env:JLS_ROOT -Run 'ci-filtered' -ProbeSid $sid -ProbeElevated $false
             if (@($f.Problems).Count -gt 0) { throw ('run folders: ' + (@($f.Problems) -join '; ')) }
             $log = Join-Path $f.RunDir 'task\filtered.log'
@@ -165,7 +202,8 @@ jobs:
             $sw = [Diagnostics.Stopwatch]::StartNew()
             while (-not (Test-Path -LiteralPath $done) -and $sw.Elapsed.TotalSeconds -lt 180) {
               Start-Sleep -Seconds 2
-              if ($sw.Elapsed.TotalSeconds -gt 10 -and (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { break }
+              # 0x41303: the task has not run yet.
+              if ($sw.Elapsed.TotalSeconds -gt 10 -and (Get-ScheduledTask -TaskName $taskName).State -ne 'Running' -and (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult -ne 0x41303) { break }
             }
             $info = Get-ScheduledTaskInfo -TaskName $taskName
             Write-Host ('task last result 0x' + ('{0:X}' -f $info.LastTaskResult))
@@ -194,6 +232,7 @@ jobs:
           finally {
             if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
             if (Test-Path -LiteralPath $diag) { Remove-Item -LiteralPath $diag -Recurse -Force }
+            if ($sidBytes) { [JlsLsa]::Set($sidBytes, 'SeBatchLogonRight', $false) }
             if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $name }
           }
           if ($fail) { Write-Host ('FAIL ' + $fail); exit 1 }
