@@ -179,7 +179,7 @@ Section 'percentiles, PSNR-Y, SSIM-Y' {
     Near 'PSNR identical = 100 (cap)' ([JlSmooth.Quality]::Psnr($x, $x, $null)) 100 0
     Near 'SSIM identical = 1' ([JlSmooth.Quality]::Ssim($x, $x, 32, 32, $null)) 1 1e-12
     $flat = New-Object double[] $n; for ($i = 0; $i -lt $n; $i++) { $flat[$i] = 128 }
-    Near 'PSNR +/-4 checker = 36.0886 dB' ([JlSmooth.Quality]::Psnr($flat, $z, $null)) 36.0886 1e-4
+    Near 'PSNR +/-4 checker = 10 log10(255^2/16) = 36.0896 dB' ([JlSmooth.Quality]::Psnr($flat, $z, $null)) 36.0896 1e-4
 
     # Naive SSIM: every 11x11 window weighted directly (no separable filter).
     $w = 24; $h = 20
