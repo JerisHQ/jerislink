@@ -180,8 +180,11 @@ change or swap. So, elevated:
   `-Viewer`, `-Page`, `-Edge` when given) must be admin-only too.
   A new folder (also the one `Add-Type` compiles in, removed afterwards)
   is owned by Administrators and has its own protected permissions
-  (Administrators and SYSTEM full control, Users read) from the moment it
-  is made, so nothing from the folder above applies to it. A `-Root` with a
+  (Administrators and SYSTEM full control; nobody else may read it) from
+  the moment it is made, so nothing from the folder above applies to it.
+  The probe account gets only the rules above (Modify on `<Run>` when
+  filtered, read on `<Run>-runner`); screenshots, logs and arguments are
+  not readable by other users, also where `-Root` lets them read. A `-Root` with a
   permission that would let others change what is made in it (an
   inheritable rule, also one that does not apply to `-Root` itself) is
   refused the same way. CREATOR OWNER counts as others here, so a folder
@@ -192,7 +195,9 @@ change or swap. So, elevated:
   own or that lacks the OWNER RIGHTS rule the tools set, a `<Run>-runner`
   others may change (or, with an elevated probe, a `<Run>` or
   `<Run>\task`), a filtered `<Run>` with any rule others could use beyond
-  the probe's own Modify, and a junction or link inside a run folder whose
+  the probe's own Modify, a run folder anyone but admins and the probe
+  account may read (made by an older version, which gave Users read: use
+  a new `-Run`), and a junction or link inside a run folder whose
   permissions it would change (new rules spread into what the folder
   holds). An old run folder is searched for junctions and links only after
   its owner and rules passed, so nobody else can change it during the
@@ -245,7 +250,8 @@ change or swap. So, elevated:
   start`, names the program or page and lists what others can change.
 
 A layout that passes (Administrators own it; Administrators and SYSTEM full
-control, Users read):
+control, Users read; Users read lets a filtered probe read the scripts in
+`bin`, and does not reach the run folders the runner makes in `runs`):
 
 ```
 $base = 'C:\ProgramData\jlsmooth'

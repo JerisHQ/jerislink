@@ -91,11 +91,12 @@ $JlsAdminsSid = 'S-1-5-32-544'
 $JlsOwnerRightsSid = 'S-1-3-4'
 # The rules of every folder the elevated scripts make (New-JlsAdminFolder,
 # New-JlsBuildFolder): owner Administrators; protected, so no rule of the
-# folder above is inherited; SYSTEM and Administrators full control, Users
-# read (as the README layout gives them) and the OWNER RIGHTS read rule,
-# each for the folder, its subfolders and files. JlsGuard.Native
-# CreateAdminDir uses the same string (a test compares the two).
-$JlsAdminDirSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;S-1-3-4)'
+# folder above is inherited; SYSTEM and Administrators full control and the
+# OWNER RIGHTS read rule, each for the folder, its subfolders and files.
+# Nobody else may read: the probe account gets its own rules where it needs
+# them (New-JlsRunFolders). JlsGuard.Native CreateAdminDir uses the same
+# string (a test compares the two).
+$JlsAdminDirSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;S-1-3-4)'
 
 # What an elevated probe reads besides its arguments (next to jlsmooth.ps1).
 $JlsProbeFiles = @('jlsmooth.ps1', 'jlsmooth-guard.ps1', 'JlSmooth.cs', 'golden.json', 'jlsmooth-page.html')
@@ -162,6 +163,24 @@ function Get-JlsInheritProblems {
             $Path + ': ' + $r.IdentityReference.Value + ' ' + $r.FileSystemRights + ' on what is made in it'
         }
     }
+}
+
+# Rules that let someone other than SYSTEM, Administrators,
+# TrustedInstaller, OWNER RIGHTS or the SIDs in -Allow read a file or folder
+# or list what is in it (ReadData/ListDirectory, GENERIC_READ, GENERIC_ALL),
+# inherit-only rules aside, as '<path>: <sid> <rights>'.
+function Get-JlsReadProblems {
+    param([Parameter(Mandatory = $true)][string]$Path, [string[]]$Allow = @())
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $ok = @($JlsTrustedSids) + @($JlsOwnerRightsSid) + @($Allow)
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($r in (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, $sidType)) {
+        if ($r.AccessControlType -ne 'Allow' -or ([int]$r.PropagationFlags -band 2) -ne 0) { continue }
+        if ($ok -contains $r.IdentityReference.Value) { continue }
+        if (([int]$r.FileSystemRights -band 0x90000001) -eq 0) { continue }
+        $out.Add($Path + ': ' + $r.IdentityReference.Value + ' ' + [string]$r.FileSystemRights)
+    }
+    return $out.ToArray()
 }
 
 # Owners and access rules on a file (or, with -Kind dir, a folder) and
@@ -432,7 +451,7 @@ namespace JlsGuard
         public static void CreateAdminDir(string path)
         {
             IntPtr sd;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;S-1-3-4)", 1, out sd, IntPtr.Zero)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;S-1-3-4)", 1, out sd, IntPtr.Zero)) throw new IOException(path + ": " + Text(Marshal.GetLastWin32Error()));
             try
             {
                 SecurityAttributes sa = new SecurityAttributes();
@@ -762,11 +781,12 @@ function New-JlsAdminFolder {
 # or link at -Root or above it, up to the drive root; then nothing under
 # -Root is looked at), an old run folder with a rule that lets others change it
 # (the probe's Modify rule on the run folder of a filtered probe aside;
-# then nothing in it is looked at), the task folder of an elevated probe, a
-# junction or link anywhere inside the runner folder (the runner writes
-# there; also when it has the expected rules already), and a junction or
-# link inside a run folder whose permissions are about to change (new rules
-# spread into what it holds). Those scans run only on folders nobody else
+# then nothing in it is looked at) or read it (Get-JlsReadProblems, the
+# probe account aside: an older version gave Users read), the task folder
+# of an elevated probe, a junction or link anywhere inside the runner
+# folder (the runner writes there; also when it has the expected rules
+# already), and a junction or link inside a run folder whose permissions
+# are about to change (new rules spread into what it holds). Those scans run only on folders nobody else
 # can change, so what they find cannot change behind them. After the change
 # it checks the folders again. The caller stops when there is any problem.
 function New-JlsRunFolders {
@@ -802,6 +822,8 @@ function New-JlsRunFolders {
         $keep = ($d -eq $runDir -and -not $ProbeElevated -and (Test-JlsHasAce -Path $d -Sid $ProbeSid -Rights 0x1301BF))
         $acl = @(@(Get-JlsWriteProblems -Path $d -Kind dir) + @(Get-JlsInheritProblems -Path ([System.IO.Path]::GetFullPath($d))) | Where-Object { -not ($keep -and $_ -eq $grant) })
         if ($acl.Count -gt 0) { foreach ($l in $acl) { if (-not $bad.Contains($l)) { $bad.Add($l) } }; continue }
+        $rd = @(Get-JlsReadProblems -Path ([System.IO.Path]::GetFullPath($d)) -Allow @($ProbeSid))
+        if ($rd.Count -gt 0) { foreach ($l in $rd) { if (-not $bad.Contains($l)) { $bad.Add($l) } }; continue }
         # The rules the folder gets below; a new one spreads into what the
         # folder holds, so no junction or link may be in it then. The
         # runner writes into its folder: never a junction or link in it.
