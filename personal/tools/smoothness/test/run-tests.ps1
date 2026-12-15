@@ -1244,7 +1244,11 @@ Section 'an old runner folder: links in it are refused, writes never go through 
     try { $r = & $OutageMod { param($b, $c, $r, $o) Invoke-JlsOutageSchedule -Backend $b -App 'jerislink' -Program 'C:\x\viewer.exe' -Durations @(0.05) -GapSeconds 0.1 -CsvPath $c -Base $r -Owner $o } $fake $csvD $Safe $me } catch { Write-Host ('threw: ' + $_.Exception.Message) }
     Eq 'outage set, a plain CSV under the admin-only root: code / done' $(if ($r) { '{0} {1}' -f $r.Code, $r.Done } else { 'threw' }) '0 1'
     Eq 'outage set, a plain CSV under the admin-only root: header and one row' $(if (Test-Path -LiteralPath $csvD) { @([System.IO.File]::ReadAllLines($csvD) | Where-Object { $_ }).Count } else { 0 }) 2
-    $ready = Join-Path $vt 'x.ready'
+    # The ready file is the probe's: a plain file in a folder of its own
+    # (not where the links point, which must stay as it was).
+    $rdy = Join-Path ([System.IO.Path]::GetTempPath()) ('jlsmooth-ready-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $rdy | Out-Null
+    $ready = Join-Path $rdy 'x.ready'
     [System.IO.File]::WriteAllText($ready, '{"app":"jerislink","session":3}')
     $threw = ''
     try { & $OutageMod { param($b, $rp, $e, $c, $r, $o) Invoke-JlsRunnerOutages -Backend $b -App 'jerislink' -SessionId 3 -ReadyPath $rp -EndPath $e -CsvPath $c -Durations @(0.05) -GapSeconds 0.1 -GetProgram { 'C:\x\viewer.exe' } -Base $r -Owner $o } $fake $ready (Join-Path $rd 'x.end') (Join-Path $rd 'E-outage.csv') $Safe $me | Out-Null } catch { $threw = $_.Exception.Message }
