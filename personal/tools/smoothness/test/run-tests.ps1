@@ -34,10 +34,17 @@
   - run folders the elevated runner makes (needs admin): Administrators own
     them, the runner keeps its own files in <Run>-runner (the probe may only
     read it), a probe with a filtered token may modify <Run> and an
-    elevated probe gets no grant at all; a junction is refused
+    elevated probe gets no grant at all; a junction is refused; -Run must
+    name one plain folder right under -Root that is not a runner folder
+    (no path, device name, trailing dot or space, 8.3 short name or
+    -runner), and a bad name or a junction, file or open permission already
+    there is refused before anything is made or any permission changes
   - an elevated probe refuses to read arguments, scripts or folders anyone
     but admins may change (needs admin; uses an admin-only copy of the tools
-    under ProgramData, removed at the end)
+    under ProgramData, removed at the end); reusing an old run, it refuses
+    a junction, link or open permission among the run's entries (png
+    folder, Edge profile, map and current files) before it writes, and
+    checks each file or folder below the root just before it uses it
   - all scripts parse; jlsmooth-run.ps1 has the same parameters as
     jlsmooth.ps1 and registers the probe task with run level Limited; the probe
     never loads the outage script and refuses outage mode without the runner;
@@ -1019,6 +1026,54 @@ Section 'run folders the elevated runner makes' {
     Ok ('junction as runner folder: refused [' + $threw + ']') ($threw -like '*junction or link*')
     Eq 'junction as runner folder: target not changed' @(Grants $target $u).Count 0
 
+    # -Run must name one plain folder right under -Root that is not a
+    # runner folder: a name that leaves the root, a device name, a name
+    # Windows changes (trailing dot or space, 8.3 short name) or another
+    # run's runner folder is refused before anything is made or any
+    # permission changes.
+    $nest = Join-Path $Safe 'nest'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $nest
+    function Snap([string[]]$acls) {
+        $l = @(@($Safe, $nest) | ForEach-Object { $_ + ' has ' + ((Get-ChildItem -LiteralPath $_ -Force -Name | Sort-Object) -join ',') })
+        $l += @($acls | ForEach-Object { $_ + ' ' + (Get-Acl -LiteralPath $_).Sddl })
+        return ($l -join "`n")
+    }
+    function Refused([string]$root, [string]$run) {
+        $r = $null; $threw = ''
+        try { $r = & $GuardMod { param($r, $n, $s) New-JlsRunFolders -Root $r -Run $n -ProbeSid $s -ProbeElevated $false } $root $run $u } catch { $threw = $_.Exception.Message }
+        $why = ($threw + (@($r.Problems) -join '; '))
+        Ok ('run [' + $run + '] under ' + $root + ': refused [' + $why + ']') ([bool]$why)
+    }
+    $acls = @($Safe, $nest, $s.RunDir, $s.RunnerDir, $f.RunDir, $f.RunnerDir)
+    $before = Snap $acls
+    foreach ($n in @('..\esc', 'a\b', 'C:\abs', 'CON', 'nul.txt', 'Com1', 'x.', 'x ')) { Refused $nest $n }
+    # Another run's runner folder (any case), also by its short name.
+    foreach ($n in @('split-runner', 'SPLIT-Runner', 'full-runner')) { Refused $Safe $n }
+    $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($s.RunnerDir).ShortName
+    if ($short -and $short -ne (Split-Path -Leaf $s.RunnerDir)) { Refused $Safe $short } else { Write-Host 'no 8.3 short names here: short-name case skipped' }
+    Eq 'bad run names: nothing made, no permission changed' (Snap $acls) $before
+    Eq 'bad run names: the runner folder of run split still only readable by the user' @(Grants $s.RunnerDir $u | Where-Object { ($_ -band $write) -ne 0 }).Count 0
+
+    # What is there already is checked before anything changes too: a
+    # junction or a file in place of the run folder, a runner folder others
+    # may change, a junction inside an old run folder (new permissions would
+    # spread into it).
+    $jt = Join-Path $Work 'run-junction-target'
+    New-Item -ItemType Directory -Force -Path $jt | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $nest 'jrun') -Target $jt | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $nest 'frun'), 'x')
+    $wr = Join-Path $nest 'wr-runner'
+    New-Item -ItemType Directory -Path $wr | Out-Null
+    & icacls $wr /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    $inner = Join-Path $nest 'inner'
+    New-Item -ItemType Directory -Path $inner | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $inner 'png') -Target $jt | Out-Null
+    $acls = @($Safe, $nest, $jt, $wr, $inner)
+    $before = Snap $acls
+    foreach ($n in @('jrun', 'frun', 'wr', 'inner')) { Refused $nest $n }
+    Eq 'run folders with something wrong there already: nothing made, no permission changed' (Snap $acls) $before
+    Eq 'junction as run folder: target not changed' @(Grants $jt $u).Count 0
+
     # Output folders of an elevated probe.
     $bad = @(& $GuardMod { param($r, $d) Initialize-JlsAdminOutput -Root $r -Dirs $d } $Safe @((Join-Path $Safe 'out'), (Join-Path $Safe 'out\task')))
     Eq 'elevated probe output in the admin-only root: made' (($bad -join '; ') + ' ' + (Test-Path -LiteralPath (Join-Path $Safe 'out\task'))) ' True'
@@ -1104,6 +1159,101 @@ Section 'an elevated probe reads only what admins alone can change' {
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
     Ok 'page others may change: log says why and names it' ($text.Contains('others can change what it would start') -and $text.Contains($page)) ($text + ($o -join ' | '))
     Ok 'page others may change: Edge not started' (-not ($text -match 'starting Edge')) $text
+}
+
+Section 'an elevated probe reusing an old run checks what is in it' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    $bin = Join-Path $Safe 'bin'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # An old run as the elevated runner makes it (admin-only), with the
+    # leftovers each case puts in it.
+    function Old-Run([string]$name) { return (& $GuardMod { param($r, $n, $s) New-JlsRunFolders -Root $r -Run $n -ProbeSid $s -ProbeElevated $true } $Safe $name $me).RunDir }
+    function Target([string]$name) { $t = Join-Path $Work $name; New-Item -ItemType Directory -Force -Path $t | Out-Null; return $t }
+    function Probe([string]$run, [string[]]$more) {
+        $script:ProbeLog = Join-Path $Safe ($run + '.log')
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $bin 'jlsmooth.ps1'), '-Root', $Safe, '-Run', $run, '-LogFile', $script:ProbeLog) + $more
+        return @(& $Ps @a | ForEach-Object { [string]$_ })
+    }
+    function Refused-Before-Writing([string]$what, $o, [string]$path, [string]$target) {
+        Eq ($what + ': exit') $LASTEXITCODE 4
+        Ok ($what + ': names it [' + ($o -join ' | ') + ']') (($o -join ' ').Contains($path))
+        Ok ($what + ': no log written') (-not (Test-Path -LiteralPath $script:ProbeLog))
+        if ($target) { Eq ($what + ': nothing written where it points') @(Get-ChildItem -LiteralPath $target -Force).Count 0 }
+    }
+
+    # The png folder of the old run is a junction.
+    $t = Target 'reuse-png-target'
+    $d = Old-Run 'reuse-png'
+    New-Item -ItemType Junction -Path (Join-Path $d 'png') -Target $t | Out-Null
+    $o = Probe 'reuse-png' @('-Mode', 'selftest')
+    Refused-Before-Writing 'old run, png folder a junction' $o (Join-Path $d 'png') $t
+
+    # The old calibration Edge profile is a junction.
+    $t = Target 'reuse-edge-target'
+    $d = Old-Run 'reuse-edge'
+    New-Item -ItemType Junction -Path (Join-Path $d 'calib-edge-profile') -Target $t | Out-Null
+    $o = Probe 'reuse-edge' @('-Mode', 'calib', '-Seconds', '1', '-Trials', '1')
+    Refused-Before-Writing 'old run, Edge profile a junction' $o (Join-Path $d 'calib-edge-profile') $t
+
+    # An old file the probe reads (current.txt) that others may change.
+    $d = Old-Run 'reuse-file'
+    $cur = Join-Path $d 'current.txt'
+    [System.IO.File]::WriteAllText($cur, "app=jerislink`n")
+    & icacls $cur /grant '*S-1-5-32-545:M' | Out-Null
+    $o = Probe 'reuse-file' @('-Mode', 'latency', '-Set', 'x')
+    Refused-Before-Writing 'old run, current.txt others may change' $o $cur ''
+
+    # An old map file that is a link to a file others may change.
+    $t = Target 'reuse-link-target'
+    $mapTarget = Join-Path $t 'map.txt'
+    [System.IO.File]::WriteAllText($mapTarget, "app=jerislink`n")
+    $d = Old-Run 'reuse-link'
+    $map = Join-Path $d 'map-jerislink.txt'
+    New-Item -ItemType SymbolicLink -Path $map -Target $mapTarget | Out-Null
+    $o = Probe 'reuse-link' @('-Mode', 'latency', '-App', 'jerislink', '-Set', 'x')
+    Refused-Before-Writing 'old run, map file a link' $o $map ''
+
+    # An old run with only what an elevated probe leaves there still runs.
+    $d = Old-Run 'reuse-ok'
+    [System.IO.File]::WriteAllText((Join-Path $d 'current.txt'), "app=local`n")
+    New-Item -ItemType Directory -Path (Join-Path $d 'png') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $d 'png\calib-still-001.png'), 'x')
+    $o = Probe 'reuse-ok' @('-Mode', 'close', '-App', 'local')
+    $text = $(if (Test-Path -LiteralPath $script:ProbeLog) { [System.IO.File]::ReadAllText($script:ProbeLog) } else { '' })
+    Eq ('old run with the probe''s own files: exit [' + ($o -join ' | ') + ']') $LASTEXITCODE 0
+    Ok 'old run with the probe''s own files: logged elevated=True' ($text -match 'elevated=True') $text
+
+    # Each file or folder the probe uses below the root, checked just before
+    # it uses it (deeper than the run folder: png\ and what is in it).
+    $d = Old-Run 'reuse-deep'
+    $png = Join-Path $d 'png'
+    New-Item -ItemType Directory -Path $png | Out-Null
+    $old = Join-Path $png 'A1-still-001.png'
+    [System.IO.File]::WriteAllText($old, 'x')
+    & icacls $old /grant '*S-1-5-32-545:M' | Out-Null
+    function Below([string]$p, [string]$k) { return @(& $GuardMod { param($b, $p, $k, $o) Get-JlsBelowProblems -Base $b -Path $p -Kind $k -Owner $o } $Safe $p $k $me) }
+    $bad = Below $old 'file'
+    Ok ('an old PNG others may change: refused [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($old + ': *') }).Count -ge 1)
+    Eq 'a new PNG in the old png folder: no problem' ((Below (Join-Path $png 'A1-still-002.png') 'file') -join '; ') ''
+    Eq 'the old png folder: no problem' ((Below $png 'dir') -join '; ') ''
+    $t = Target 'reuse-deep-target'
+    $j = Join-Path $d 'png2'
+    New-Item -ItemType Junction -Path $j -Target $t | Out-Null
+    $bad = Below (Join-Path $j 'A1-still-001.png') 'file'
+    Ok ('a PNG in a junction: refused at the junction [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like ($j + ': *') }).Count -ge 1)
+    $bad = Below (Join-Path $Work 'x.png') 'file'
+    Ok ('a file outside the root: refused [' + ($bad -join '; ') + ']') ($bad.Count -ge 1)
+
+    # The probe checks -Run too: a runner folder name is refused before it
+    # writes anything.
+    $o = Probe 'p-runner' @('-Mode', 'selftest')
+    Refused-Before-Writing 'probe, run name of a runner folder' $o 'p-runner' ''
+    Ok 'probe, run name of a runner folder: no folder made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'p-runner')))
+
+    # Run names: the ones the tools and the runbook use pass.
+    foreach ($n in @('r1', 'ci', 'ci-filtered', 'run-20261215-1030', 'A1.b_c')) {
+        Eq ('run name ' + $n + ': no problem') (@(& $GuardMod { param($r, $n) Get-JlsRunNameProblems -Root $r -Run $n } $Safe $n) -join '; ') ''
+    }
 }
 
 Section 'outage script with the real Windows Firewall' {
@@ -1253,6 +1403,13 @@ Section 'the runner: outage only through it; elevated, only from an admin-only l
     Eq 'outage without -App: exit' $LASTEXITCODE 2
     Ok ('outage without -App: says so [' + ($o -join ' | ') + ']') (($o -join ' ') -match 'outage needs -App jerislink or parsec')
     Ok 'outage without -App: nothing made' (Nothing-Made $Safe 'out-noapp')
+
+    # -Run must name one plain folder that is not a runner folder: refused
+    # before anything is made.
+    $o = Runner $binRunner @('-Mode', 'selftest', '-Root', $Safe, '-Run', 'x-runner', '-TaskTimeoutMin', '1')
+    Eq 'run name of a runner folder: exit' $LASTEXITCODE 2
+    Ok ('run name of a runner folder: says why [' + ($o -join ' | ') + ']') (($o -join ' ') -cmatch 'refused: -Run')
+    Ok 'run name of a runner folder: nothing made' (Nothing-Made $Safe 'x-runner')
 }
 
 if ($Safe) {
