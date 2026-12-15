@@ -46,21 +46,48 @@ jobs:
         run: |
           node "$env:T\test\browser-check.mjs" "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      # The tools as the runbook lays them out: an admin-only copy (owner
+      # Administrators; Users may only read) and an admin-only run root. An
+      # elevated runner or probe refuses scripts, arguments or folders that
+      # anyone else could change or swap.
+      - name: Admin-only tools and run root
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $base = "$env:ProgramData\jlsmooth-ci"
+          $bin = "$base\bin"
+          $root = "$base\runs"
+          New-Item -ItemType Directory -Force -Path $bin, $root | Out-Null
+          & icacls $base /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Host 'icacls grant failed'; exit 1 }
+          Get-ChildItem -LiteralPath $env:T -File | Where-Object { @('.ps1', '.cs', '.json', '.html') -contains $_.Extension } | Copy-Item -Destination $bin
+          & icacls $base /setowner '*S-1-5-32-544' /T /C | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Host 'icacls setowner failed'; exit 1 }
+          Add-Content -Path $env:GITHUB_ENV -Value "JLS_BIN=$bin" -Encoding ascii
+          Add-Content -Path $env:GITHUB_ENV -Value "JLS_ROOT=$root" -Encoding ascii
+          . "$bin\jlsmooth-guard.ps1"
+          $bad = @(Get-JlsPathProblems -Files @(Get-ChildItem -LiteralPath $bin -File | ForEach-Object { $_.FullName }) -Dirs @($root))
+          foreach ($l in $bad) { Write-Host $l }
+          if ($bad.Count -gt 0) { Write-Host 'the admin-only layout is not admin-only'; exit 1 }
       # Runs even when the self-tests failed: it checks the scheduled task
-      # itself. The probe task must run with the user's normal rights
-      # (run level Limited); where Windows gives the account a filtered
-      # token (UAC on, and for the built-in Administrator, RID 500, only with
-      # FilterAdministratorToken 1) the probe must log elevated=False.
-      # The runner gives the user Modify on the run folder so the probe can
-      # write there without elevation.
+      # itself. The probe task has run level Limited. Where Windows gives
+      # the account a filtered token (UAC on, and for the built-in
+      # Administrator, RID 500, only with FilterAdministratorToken 1) the
+      # probe logs elevated=False and the runner gives it Modify on <Run>.
+      # Where it does not (this runner: RID 500, filter off) the probe runs
+      # elevated, gets no grant, and reads and writes only admin-only paths.
+      # Either way the runner keeps its own files in <Run>-runner, which the
+      # probe may only read.
       - name: Probe selftest in the interactive session (run level Limited)
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
-          $root = "$env:RUNNER_TEMP\jlsmooth"
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-run.ps1" -Mode selftest -Root $root -Run ci
+          $root = $env:JLS_ROOT
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:JLS_BIN\jlsmooth-run.ps1" -Mode selftest -Root $root -Run ci
           if ($LASTEXITCODE -ne 0) { Write-Host "selftest exit $LASTEXITCODE"; exit 1 }
           if (-not (Test-Path "$root\ci\selftest-screen.png")) { Write-Host 'no selftest-screen.png'; exit 1 }
+          if (@(Get-ChildItem "$root\ci-runner\*-selftest.json" -ErrorAction SilentlyContinue).Count -ne 1) { Write-Host 'no arguments file in the runner folder'; exit 1 }
+          if (@(Get-ChildItem "$root\ci\task\*.json" -ErrorAction SilentlyContinue).Count -ne 0) { Write-Host 'an arguments file in the run folder the probe may change'; exit 1 }
           $level = [string](Get-ScheduledTask -TaskName JLSmoothProbe).Principal.RunLevel
           $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
           $lua = $pol.EnableLUA
@@ -68,34 +95,109 @@ jobs:
           $log = [IO.File]::ReadAllText(@(Get-ChildItem "$root\ci\task\*-selftest.log")[0].FullName)
           $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           $rid500 = $me -like '*-500'
-          $split = ($lua -eq 1) -and ((-not $rid500) -or ($fat -eq 1))
+          $split = ($lua -ne 0) -and ((-not $rid500) -or ($fat -eq 1))
           $grant = @((Get-Acl "$root\ci").GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
             $_.IdentityReference.Value -eq $me -and $_.AccessControlType -eq 'Allow' -and
             (($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -eq [Security.AccessControl.FileSystemRights]::Modify) })
           Write-Host "JLSmoothProbe run level $level; EnableLUA $lua; RID 500 $rid500; FilterAdministratorToken $fat; probe log: $(($log -split "`n")[0])"
           if ($level -ne 'Limited') { Write-Host 'the probe task must not run elevated'; exit 1 }
-          if ($split -and $log -notmatch 'elevated=False') { Write-Host 'the probe ran elevated'; exit 1 }
-          if (-not $split) { Write-Host 'Windows gives this account no filtered token here; only the run level is checked' }
-          if ($grant.Count -eq 0) { Write-Host 'no Modify grant for the user on the run folder'; exit 1 }
+          . "$env:JLS_BIN\jlsmooth-guard.ps1"
+          $runner = @(Get-JlsWriteProblems -Path "$root\ci-runner" -Kind dir)
+          if ($runner.Count -gt 0) { $runner; Write-Host 'others may change the runner folder'; exit 1 }
+          if ($split) {
+            if ($log -notmatch 'elevated=False') { Write-Host 'the probe ran elevated'; exit 1 }
+            if ($grant.Count -eq 0) { Write-Host 'no Modify grant for the user on the run folder'; exit 1 }
+          }
+          else {
+            Write-Host 'Windows gives this account no filtered token: the probe runs elevated from admin-only paths'
+            if ($log -notmatch 'elevated=True') { Write-Host 'expected elevated=True here'; exit 1 }
+            if ($grant.Count -ne 0) { Write-Host 'an elevated probe got a grant on the run folder'; exit 1 }
+            $run = @(Get-JlsWriteProblems -Path "$root\ci" -Kind dir)
+            if ($run.Count -gt 0) { $run; Write-Host 'others may change the run folder of an elevated probe'; exit 1 }
+          }
+      # The probe under an account Windows gives a filtered token at run
+      # level Limited (a member of Administrators that is not RID 500, UAC
+      # on): it must log elevated=False, read its arguments from the runner
+      # folder (read only for it) and write its log in the run folder it got
+      # Modify on. A password logon has no screen, so the selftest ends at
+      # the screen after the golden check; the interactive step covers that.
+      - name: Probe selftest under an account with a filtered token
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'jlsci'
+          $taskName = 'JLSmoothFiltered'
+          $pw = 'Jl1!' + [guid]::NewGuid().ToString('N')
+          $fail = ''
+          try {
+            . "$env:JLS_BIN\jlsmooth-guard.ps1"
+            $u = New-LocalUser -Name $name -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -AccountNeverExpires -PasswordNeverExpires
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $name
+            $sid = $u.SID.Value
+            $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+            if (Test-JlsFullToken -Admin $true -Lua $lua -Fat $null -Rid500 $false) { throw 'UAC is off here: no account gets a filtered token, so this step proves nothing' }
+            $f = New-JlsRunFolders -Root $env:JLS_ROOT -Run 'ci-filtered' -ProbeSid $sid -ProbeElevated $false
+            if (@($f.Problems).Count -gt 0) { throw ('run folders: ' + (@($f.Problems) -join '; ')) }
+            $log = Join-Path $f.RunDir 'task\filtered.log'
+            $done = Join-Path $f.RunDir 'task\filtered.done'
+            $argsPath = Join-Path $f.RunnerDir 'filtered.json'
+            $j = [ordered]@{ Mode = 'selftest'; Run = 'ci-filtered'; Root = $env:JLS_ROOT; LogFile = $log; DoneFile = $done } | ConvertTo-Json
+            [IO.File]::WriteAllText($argsPath, $j, (New-Object Text.UTF8Encoding($false)))
+            Set-JlsAdminOwner -Path $argsPath
+            $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $a = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $env:JLS_BIN + '\jlsmooth.ps1" -ArgsFile "' + $argsPath + '"') -WorkingDirectory $env:JLS_BIN
+            $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+            Register-ScheduledTask -TaskName $taskName -Action $a -Settings $s -User ($env:COMPUTERNAME + '\' + $name) -Password $pw -RunLevel Limited | Out-Null
+            Start-ScheduledTask -TaskName $taskName
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $done) -and $sw.Elapsed.TotalSeconds -lt 180) { Start-Sleep -Seconds 2 }
+            $info = Get-ScheduledTaskInfo -TaskName $taskName
+            Write-Host ('task last result 0x' + ('{0:X}' -f $info.LastTaskResult))
+            $text = $(if (Test-Path -LiteralPath $log) { [IO.File]::ReadAllText($log) } else { '' })
+            Write-Host $text
+            if (-not (Test-Path -LiteralPath $done)) { throw 'no done file within 180 s' }
+            Write-Host ('probe exit ' + [IO.File]::ReadAllText($done).Trim())
+            foreach ($want in @('run=ci-filtered', ('user=' + $name + ' '), 'elevated=False', 'page frames match golden.json')) {
+              if (-not $text.Contains($want)) { throw ('the probe log has no ' + $want) }
+            }
+            if ($text.Contains('CHECK FAILED')) { throw 'a check failed in the probe' }
+            $owner = (Get-Acl -LiteralPath $log).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -ne $sid) { throw ('the log is owned by ' + $owner + ', not by the probe account') }
+            $extra = @(Get-ChildItem -LiteralPath $f.RunnerDir -Force | Where-Object { $_.Name -ne 'filtered.json' })
+            if ($extra.Count -gt 0) { throw ('new files in the runner folder: ' + (($extra | ForEach-Object { $_.Name }) -join ' ')) }
+            $bad = @(Get-JlsWriteProblems -Path $f.RunnerDir -Kind dir)
+            if ($bad.Count -gt 0) { throw ('others may change the runner folder: ' + ($bad -join '; ')) }
+          }
+          catch { $fail = $_.Exception.Message }
+          finally {
+            if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
+            if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $name }
+          }
+          if ($fail) { Write-Host ('FAIL ' + $fail); exit 1 }
+          Write-Host 'filtered-token probe: ok'
       - name: Probe selftest fails on a wrong screen size
         shell: powershell
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-run.ps1" -Mode selftest -Root "$env:RUNNER_TEMP\jlsmooth" -Run ci-neg -ExpectWidth 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:JLS_BIN\jlsmooth-run.ps1" -Mode selftest -Root $env:JLS_ROOT -Run ci-neg -ExpectWidth 1
           if ($LASTEXITCODE -ne 1) { Write-Host "expected exit 1, got $LASTEXITCODE"; exit 1 }
           exit 0
       # The runner has no GPU: its screen merges about every second frame
       # (AccumulatedFrames 2), so the fps and merged-frame limits are loosened
       # here. Latency trials and the 1:1 picture check keep their real limits.
+      # The probe logs its integrity level and the window's before any key.
       - name: Probe calibration against a local Edge window
         shell: powershell
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-run.ps1" -Mode calib -Root "$env:RUNNER_TEMP\jlsmooth" -Run ci -Seconds 10 -Trials 20 -MinFps 5 -MaxUncertainPct 100
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:JLS_BIN\jlsmooth-run.ps1" -Mode calib -Root $env:JLS_ROOT -Run ci -Seconds 10 -Trials 20 -MinFps 5 -MaxUncertainPct 100
           if ($LASTEXITCODE -ne 0) { Write-Host "calib exit $LASTEXITCODE"; exit 1 }
+          $log = [IO.File]::ReadAllText(@(Get-ChildItem "$env:JLS_ROOT\ci\task\*-calib.log")[0].FullName)
+          if ($log -notmatch 'integrity: probe') { Write-Host 'no integrity line in the calib log'; exit 1 }
       - name: Analyze the calibration run
         shell: powershell
         run: |
-          $dir = "$env:RUNNER_TEMP\jlsmooth\ci"
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:T\jlsmooth-analyze.ps1" -Dir $dir
+          $dir = "$env:JLS_ROOT\ci"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:JLS_BIN\jlsmooth-analyze.ps1" -Dir $dir
           $code = $LASTEXITCODE
           if ($code -gt 1) { Write-Host "analyze exit $code"; exit 1 }
           foreach ($f in 'summary.md', 'summary.csv') {
@@ -107,7 +209,12 @@ jobs:
         with:
           name: smoothness-ci-run
           path: |
-            ${{ runner.temp }}/jlsmooth
-            ${{ runner.temp }}/jlsmooth-test
-            !${{ runner.temp }}/jlsmooth/**/calib-edge-profile/**
+            C:/ProgramData/jlsmooth-ci/runs
+            !C:/ProgramData/jlsmooth-ci/runs/**/calib-edge-profile/**
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: smoothness-ci-test
+          path: ${{ runner.temp }}/jlsmooth-test
           if-no-files-found: warn

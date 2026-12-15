@@ -22,9 +22,27 @@
     CSV rows, stop on a failed block, a rule left or a stopped probe), the
     write-access check for what the cleanup task runs and, unless
     -NoFirewall, the real Windows Firewall and cleanup task (needs admin)
+  - the outage set binds the app (from -App) and the session (the console
+    session the runner checked itself); the ready file only says ready and
+    a value in it that differs stops the set; the probe keeps its own copy
+    of the outage CSV and the runner compares it with its own
+  - which accounts get an elevated token at run level Limited (UAC off, or
+    the built-in Administrator without FilterAdministratorToken); exit codes
+    the runner reads from the probe
+  - integrity levels: a key from the probe only reaches a window at the same
+    or a lower level
+  - run folders the elevated runner makes (needs admin): Administrators own
+    them, the runner keeps its own files in <Run>-runner (the probe may only
+    read it), a probe with a filtered token may modify <Run> and an
+    elevated probe gets no grant at all; a junction is refused
+  - an elevated probe refuses to read arguments, scripts or folders anyone
+    but admins may change (needs admin; uses an admin-only copy of the tools
+    under ProgramData, removed at the end)
   - all scripts parse; jlsmooth-run.ps1 has the same parameters as
     jlsmooth.ps1 and registers the probe task with run level Limited; the probe
-    never loads the outage script and refuses outage mode without the runner
+    never loads the outage script and refuses outage mode without the runner;
+    the elevated runner refuses scripts or a run root others may change and
+    an outage set without -App
 
   Exit code 0 when every check passes, 1 otherwise.
 #>
@@ -620,6 +638,28 @@ Section 'page mode switch: no key without focus' {
 # ---------------------------------------------------------------- outage
 $OutageScript = Join-Path $Here 'jlsmooth-outage.ps1'
 $OutageMod = New-Module -Name jlsmooth-outage-test -ScriptBlock { param($p) . $p } -ArgumentList $OutageScript
+# What the elevated runner and an elevated probe check before they read or
+# write anything (a missing file fails the sections that use it).
+$GuardMod = $null
+try { $GuardMod = New-Module -Name jlsmooth-guard-test -ScriptBlock { param($p) . $p } -ArgumentList (Join-Path $Here 'jlsmooth-guard.ps1') }
+catch { Write-Host ('could not load jlsmooth-guard.ps1: ' + $_.Exception.Message) }
+$Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# Elevated: a layout only admins can change, as runbook step R0b makes it
+# (owner Administrators; Administrators and SYSTEM full control, Users read),
+# with a copy of the tools in bin. Removed at the end.
+$Safe = ''
+if ($IsAdmin) {
+    $Safe = Join-Path $env:ProgramData ('jlsmooth-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path (Join-Path $Safe 'bin') | Out-Null
+    & icacls $Safe /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('icacls on ' + $Safe + ' failed') }
+    Get-ChildItem -LiteralPath $Here -File | Where-Object { @('.ps1', '.cs', '.json', '.html') -contains $_.Extension } | Copy-Item -Destination (Join-Path $Safe 'bin')
+    & icacls $Safe /setowner '*S-1-5-32-544' /T /C | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner on ' + $Safe + ' failed') }
+    Write-Host ('admin-only layout ' + $Safe)
+}
 
 Section 'outage script with a fake firewall' {
     $calls = New-Object 'System.Collections.Generic.List[string]'
@@ -821,6 +861,227 @@ Section 'outage script: who can change what the cleanup task runs' {
     Eq 'runner layout: one line per problem' (@($bad | Select-Object -Unique).Count) $bad.Count
 }
 
+Section 'outage set: the runner binds app and session; the ready file only says ready' {
+    $dir = Join-Path $Work 'bind'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $ready = Join-Path $dir 'x.ready'
+    function Ready($text) {
+        if ($null -eq $text) { if (Test-Path -LiteralPath $ready) { Remove-Item -LiteralPath $ready } }
+        else { [System.IO.File]::WriteAllText($ready, $text) }
+    }
+    function Why([string]$a, [int]$s) { return [string](& $OutageMod { param($p, $a, $s) Test-JlsReady -Path $p -App $a -SessionId $s } $ready $a $s) }
+    Ready '{"app":"jerislink","session":3}'
+    Eq 'ready file as expected: go' (Why 'jerislink' 3) ''
+    Ok 'ready file names another app: stop' ((Why 'parsec' 3) -ne '')
+    Ok 'ready file names another session: stop' ((Why 'jerislink' 4) -ne '')
+    Ready '{"app":"JerisLink","session":3}'
+    Ok 'ready file app differs in case: stop' ((Why 'jerislink' 3) -ne '')
+    Ready 'not json'
+    Ok 'unreadable ready file: stop' ((Why 'jerislink' 3) -ne '')
+    Ready $null
+    Ok 'no ready file: stop' ((Why 'jerislink' 3) -ne '')
+
+    # The program comes from the runner's own app and console session, never
+    # from the ready file; a ready file that disagrees stops the set before
+    # any firewall call.
+    $calls = New-Object 'System.Collections.Generic.List[string]'
+    $present = New-Object 'System.Collections.Generic.List[string]'
+    $asked = New-Object 'System.Collections.Generic.List[string]'
+    $fake = @{}
+    $fake.AddRule = { param($Name, $Program, $Direction) $calls.Add('add ' + $Name + ' ' + $Program); $present.Add($Name) }.GetNewClosure()
+    $fake.RemoveRule = { param($Name) $calls.Add('remove ' + $Name); [void]$present.Remove($Name) }.GetNewClosure()
+    $fake.ListRules = { foreach ($n in $present) { $n } }.GetNewClosure()
+    $fake.DeadMan = { param($s) $calls.Add('deadman ' + $s); 'ok' }.GetNewClosure()
+    $fake.UnregisterDeadMan = { $calls.Add('unregister') }.GetNewClosure()
+    $getProgram = { param($a, $s) $asked.Add($a + ' ' + $s); 'C:\x\viewer.exe' }.GetNewClosure()
+    $end = Join-Path $dir 'x.end'
+    $csv = Join-Path $dir 'A-outage.csv'
+    function Run-Bound {
+        foreach ($f in @($end, $csv)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } }
+        $calls.Clear(); $present.Clear(); $asked.Clear()
+        return (& $OutageMod { param($b, $r, $e, $c, $g) Invoke-JlsRunnerOutages -Backend $b -App 'jerislink' -SessionId 3 -ReadyPath $r -EndPath $e -CsvPath $c -Durations @(0.05) -GapSeconds 0.1 -GetProgram $g } $fake $ready $end $csv $getProgram)
+    }
+    Ready '{"app":"parsec","session":3}'
+    $r = Run-Bound
+    Eq 'ready file disagrees: code' $r.Code 2
+    Ok ('ready file disagrees: says why [' + $r.Note + ']') ($r.Note -like '*ready*')
+    Eq 'ready file disagrees: no firewall call' ($calls -join ' | ') ''
+    Eq 'ready file disagrees: no program looked up' $asked.Count 0
+    Ok 'ready file disagrees: end file code=2' ((Test-Path -LiteralPath $end) -and [System.IO.File]::ReadAllText($end).StartsWith("code=2`n"))
+    Ready '{"app":"jerislink","session":4}'
+    $r = Run-Bound
+    Eq 'ready file names another session: code / no firewall call' ('{0} [{1}]' -f $r.Code, ($calls -join ' | ')) '2 []'
+
+    Ready '{"app":"jerislink","session":3}'
+    $r = Run-Bound
+    Eq 'ready file agrees: program asked for the runner''s app and session' ($asked -join ',') 'jerislink 3'
+    Eq 'ready file agrees: code / done' ('{0} {1}' -f $r.Code, $r.Done) '0 1'
+    Eq 'ready file agrees: rules for that program' ($calls -join ' | ') 'deadman 60 | add JLSMOOTH-jerislink-in C:\x\viewer.exe | add JLSMOOTH-jerislink-out C:\x\viewer.exe | remove JLSMOOTH-jerislink-out | remove JLSMOOTH-jerislink-in'
+    Eq 'ready file agrees: end file' ([System.IO.File]::ReadAllText($end)) "code=0`nprogram=C:\x\viewer.exe`nnote=`n"
+    Eq 'ready file agrees: csv lines' @([System.IO.File]::ReadAllLines($csv) | Where-Object { $_ }).Count 2
+
+    # The console session the runner checks before it starts the probe.
+    function Console-Why($s) { return [string](& $OutageMod { param($s) Get-JlsConsoleProblem -Session $s -User 'tester' -Domain 'PC1' } $s) }
+    Eq 'console: the user, active' (Console-Why @{ Id = 2; User = 'tester'; Domain = 'PC1'; Active = $true }) ''
+    Eq 'console: names compare without case' (Console-Why @{ Id = 2; User = 'TESTER'; Domain = 'pc1'; Active = $true }) ''
+    Ok 'console: nobody at the screen' ((Console-Why @{ Id = -1; User = ''; Domain = ''; Active = $false }) -ne '')
+    Ok 'console: session 0' ((Console-Why @{ Id = 0; User = 'tester'; Domain = 'PC1'; Active = $true }) -ne '')
+    Ok 'console: another user' ((Console-Why @{ Id = 2; User = 'other'; Domain = 'PC1'; Active = $true }) -ne '')
+    Ok 'console: disconnected' ((Console-Why @{ Id = 2; User = 'tester'; Domain = 'PC1'; Active = $false }) -ne '')
+    $c = & $OutageMod { Get-JlsConsoleSession }
+    Ok ('console session read: ' + $c.Id + ' ' + $c.Domain + '\' + $c.User + ' active ' + $c.Active) ($c -and $c.Id -ge -1)
+
+    # The outage CSV the probe copies into the run folder must be the one
+    # the runner wrote.
+    $mine = Join-Path $dir 'runner.csv'
+    $copy = Join-Path $dir 'probe.csv'
+    [System.IO.File]::WriteAllText($mine, "n,seconds`n1,1.0`n")
+    [System.IO.File]::WriteAllText($copy, "n,seconds`n1,1.0`n")
+    Eq 'outage csv copy: same bytes' ([string](& $OutageMod { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } $mine $copy)) ''
+    [System.IO.File]::WriteAllText($copy, "n,seconds`n1,9.0`n")
+    Ok 'outage csv copy: changed' (([string](& $OutageMod { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } $mine $copy)) -ne '')
+    Remove-Item -LiteralPath $copy
+    Ok 'outage csv copy: missing' (([string](& $OutageMod { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } $mine $copy)) -ne '')
+}
+
+Section 'which accounts Windows runs elevated at run level Limited' {
+    Ok 'jlsmooth-guard.ps1 loads' ($null -ne $GuardMod)
+    function Full($admin, $lua, $fat, $rid) { return (& $GuardMod { param($a, $l, $f, $r) Test-JlsFullToken -Admin $a -Lua $l -Fat $f -Rid500 $r } $admin $lua $fat $rid) }
+    Eq 'not an admin: filtered' (Full $false 0 $null $true) $false
+    Eq 'UAC off (EnableLUA 0): full token' (Full $true 0 $null $false) $true
+    Eq 'UAC on, an admin account: filtered' (Full $true 1 $null $false) $false
+    Eq 'UAC on, built-in Administrator (RID 500): full token' (Full $true 1 $null $true) $true
+    Eq 'UAC on, RID 500, FilterAdministratorToken 1: filtered' (Full $true 1 1 $true) $false
+    Eq 'EnableLUA missing (UAC on), an admin account: filtered' (Full $true $null $null $false) $false
+    Eq 'EnableLUA missing, RID 500, FilterAdministratorToken 0: full token' (Full $true $null 0 $true) $true
+    $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $rid500 = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -like '*-500'
+    $want = $IsAdmin -and (($pol.EnableLUA -eq 0) -or ($rid500 -and $pol.FilterAdministratorToken -ne 1))
+    Eq ('this account (admin ' + $IsAdmin + ', EnableLUA ' + $pol.EnableLUA + ', RID 500 ' + $rid500 + ', FilterAdministratorToken ' + $pol.FilterAdministratorToken + ')') (& $GuardMod { Test-JlsFullTokenAccount }) $want
+    Eq 'exit code from the done file' ((@('0', "1`r`n", ' 2 ', 'x', '') | ForEach-Object { & $GuardMod { param($t) Read-JlsExitCode -Text $t } $_ }) -join ' ') '0 1 2 2 2'
+}
+
+Section 'integrity levels: keys only reach a window at the same or a lower level' {
+    $mine = [JlSmooth.Ui]::IntegrityLevel($PID)
+    Ok ('this process: 0x' + $mine.ToString('X') + ' ' + [JlSmooth.Ui]::LevelName($mine)) ($mine -ge 0x2000)
+    if ($IsAdmin) { Eq 'elevated: high' ([JlSmooth.Ui]::LevelName($mine)) 'high' }
+    Eq 'no such process: unknown' ([JlSmooth.Ui]::IntegrityLevel(0)) -1
+    Eq 'level names' ((@(0x1000, 0x2000, 0x2100, 0x3000, 0x4000, -1) | ForEach-Object { [JlSmooth.Ui]::LevelName($_) }) -join ' ') 'low medium medium+ high system unknown'
+    Eq 'probe medium, app high: keys blocked' ([JlSmooth.Ui]::KeysBlocked(0x2000, 0x3000)) $true
+    Eq 'probe high, app medium: keys reach it' ([JlSmooth.Ui]::KeysBlocked(0x3000, 0x2000)) $false
+    Eq 'same level: keys reach it' ([JlSmooth.Ui]::KeysBlocked(0x2000, 0x2000)) $false
+    Eq 'app level unknown: not blocked here (the page mode switch checks keys)' ([JlSmooth.Ui]::KeysBlocked(0x2000, -1)) $false
+}
+
+Section 'run folders the elevated runner makes' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    function Owner($p) { return (Get-Acl -LiteralPath $p).GetOwner($sidType).Value }
+    function Grants($p, $sid) { return @((Get-Acl -LiteralPath $p).GetAccessRules($true, $false, $sidType) | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' } | ForEach-Object { [int]$_.FileSystemRights }) }
+    function Problems($p) { return (@(& $GuardMod { param($p) Get-JlsWriteProblems -Path $p -Kind dir } $p) -join '; ') }
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $write = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000
+
+    # The probe runs elevated too: both folders admins only.
+    $f = & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'full' -ProbeSid $s -ProbeElevated $true } $Safe $me
+    Eq 'probe elevated: folders' ($f.RunDir + ' ' + $f.RunnerDir) ((Join-Path $Safe 'full') + ' ' + (Join-Path $Safe 'full-runner'))
+    Eq 'probe elevated: no problems' (@($f.Problems) -join '; ') ''
+    Eq 'probe elevated: run folder admins only' (Problems $f.RunDir) ''
+    Eq 'probe elevated: runner folder admins only' (Problems $f.RunnerDir) ''
+    Eq 'probe elevated: owners Administrators' ((Owner $f.RunDir) + ' ' + (Owner $f.RunnerDir)) 'S-1-5-32-544 S-1-5-32-544'
+    Eq 'probe elevated: the user gets no write grant on the run folder' @(Grants $f.RunDir $me | Where-Object { ($_ -band $write) -ne 0 }).Count 0
+    $ownerRights = @(Grants $f.RunnerDir 'S-1-3-4')
+    Ok 'runner folder: OWNER RIGHTS may only read' ($ownerRights.Count -ge 1 -and @($ownerRights | Where-Object { ($_ -band $write) -ne 0 }).Count -eq 0)
+
+    # The probe runs with a filtered token: it may modify its run folder and
+    # only read the runner folder.
+    $u = 'S-1-5-21-1-2-3-1001'
+    $s = & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'split' -ProbeSid $s -ProbeElevated $false } $Safe $u
+    Eq 'probe filtered: no problems' (@($s.Problems) -join '; ') ''
+    Eq 'probe filtered: the user may modify the run folder' @(Grants $s.RunDir $u | Where-Object { ($_ -band 0x1301BF) -eq 0x1301BF }).Count 1
+    $rg = @(Grants $s.RunnerDir $u)
+    Ok 'probe filtered: the user may only read the runner folder' ($rg.Count -ge 1 -and @($rg | Where-Object { ($_ -band $write) -ne 0 }).Count -eq 0)
+    Eq 'probe filtered: runner folder admins only' (Problems $s.RunnerDir) ''
+    $s = & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'split' -ProbeSid $s -ProbeElevated $false } $Safe $u
+    Eq 'probe filtered, folders again: still one grant' @(Grants $s.RunDir $u).Count 1
+
+    # A run folder a user may change is no place for an elevated probe.
+    $x = & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'split' -ProbeSid $s -ProbeElevated $true } $Safe $me
+    Ok ('probe elevated, run folder a user may modify: refused [' + (@($x.Problems) -join '; ') + ']') (@($x.Problems | Where-Object { $_ -like ($s.RunDir + ': ' + $u + ' *') }).Count -ge 1)
+
+    # A junction in place of the runner folder: refused, nothing changed
+    # where it points.
+    $target = Join-Path $Work 'junction-target'
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $Safe 'junc-runner') -Target $target | Out-Null
+    $threw = ''
+    try { & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'junc' -ProbeSid $s -ProbeElevated $false } $Safe $u | Out-Null } catch { $threw = $_.Exception.Message }
+    Ok ('junction as runner folder: refused [' + $threw + ']') ($threw -like '*junction or link*')
+    Eq 'junction as runner folder: target not changed' @(Grants $target $u).Count 0
+
+    # Output folders of an elevated probe.
+    $bad = @(& $GuardMod { param($r, $d) Initialize-JlsAdminOutput -Root $r -Dirs $d } $Safe @((Join-Path $Safe 'out'), (Join-Path $Safe 'out\task')))
+    Eq 'elevated probe output in the admin-only root: made' (($bad -join '; ') + ' ' + (Test-Path -LiteralPath (Join-Path $Safe 'out\task'))) ' True'
+    Eq 'elevated probe output: owner Administrators' (Owner (Join-Path $Safe 'out\task')) 'S-1-5-32-544'
+    $bad = @(& $GuardMod { param($r, $d) Initialize-JlsAdminOutput -Root $r -Dirs $d } $Work @((Join-Path $Work 'elev-out')))
+    Ok ('elevated probe output where others may write: refused [' + ($bad -join '; ') + ']') ($bad.Count -ge 1)
+    Ok 'elevated probe output where others may write: nothing made' (-not (Test-Path -LiteralPath (Join-Path $Work 'elev-out')))
+    $bad = @(& $GuardMod { param($r, $d) Initialize-JlsAdminOutput -Root $r -Dirs $d } $Safe @($s.RunDir, (Join-Path $s.RunDir 'task')))
+    Ok ('elevated probe output in a run folder a user may modify: refused [' + ($bad -join '; ') + ']') ($bad.Count -ge 1)
+    Ok 'elevated probe output in a run folder a user may modify: nothing made' (-not (Test-Path -LiteralPath (Join-Path $s.RunDir 'task')))
+
+    # The probe's own files.
+    $bin = Join-Path $Safe 'bin'
+    $files = @(& $GuardMod { $JlsProbeFiles } | ForEach-Object { Join-Path $bin $_ })
+    Ok ('probe files: ' + ((& $GuardMod { $JlsProbeFiles }) -join ' ')) ($files.Count -ge 5)
+    Eq 'probe files in the admin-only bin: no problems' (@(& $GuardMod { param($f) Get-JlsPathProblems -Files $f } $files) -join '; ') ''
+    $bad = @(& $GuardMod { param($f) Get-JlsPathProblems -Files $f } @($files + (Join-Path $bin 'none.json')))
+    Ok ('a missing file is a problem [' + ($bad -join '; ') + ']') (@($bad | Where-Object { $_ -like '*none.json*' }).Count -eq 1)
+    $file = Join-Path $Safe 'owned.txt'
+    [System.IO.File]::WriteAllText($file, 'x')
+    & $GuardMod { param($p) Set-JlsAdminOwner -Path $p } $file
+    Eq 'a file the runner writes: owner Administrators' (Owner $file) 'S-1-5-32-544'
+}
+
+Section 'an elevated probe reads only what admins alone can change' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    $bin = Join-Path $Safe 'bin'
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    function Args-Json([string]$path, $h) { [System.IO.File]::WriteAllText($path, ($h | ConvertTo-Json), $utf8) }
+
+    # From the checkout (others may change it), with parameters others may
+    # change: refused before the parameters are read.
+    $a = Join-Path $Work 'elev-args.json'
+    [System.IO.File]::WriteAllText($a, '{ not json')
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth.ps1') -ArgsFile $a | ForEach-Object { [string]$_ })
+    Eq 'checkout copy, parameters others may change: exit' $LASTEXITCODE 4
+    Ok ('checkout copy: says why [' + ($o -join ' | ') + ']') (($o -join ' ') -match 'refused')
+
+    # Admin-only scripts, parameters others may change: refused.
+    $logB = Join-Path $Safe 'elev-b.log'
+    Args-Json $a ([ordered]@{ Mode = 'selftest'; Root = $Safe; Run = 'elev-b'; LogFile = $logB })
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -ArgsFile $a | ForEach-Object { [string]$_ })
+    Eq 'admin-only scripts, parameters others may change: exit' $LASTEXITCODE 4
+    Ok ('admin-only scripts, parameters others may change: names the file [' + ($o -join ' | ') + ']') (($o -join ' ') -like ('*' + $a + '*'))
+    Ok 'admin-only scripts, parameters others may change: nothing written' (-not (Test-Path -LiteralPath $logB) -and -not (Test-Path -LiteralPath (Join-Path $Safe 'elev-b')))
+
+    # Admin-only scripts and parameters, output where others may write: refused.
+    $a = Join-Path $Safe 'elev-c.json'
+    $logC = Join-Path $Work 'elev-c.log'
+    Args-Json $a ([ordered]@{ Mode = 'selftest'; Root = $Work; Run = 'elev-c'; LogFile = $logC })
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -ArgsFile $a | ForEach-Object { [string]$_ })
+    Eq 'admin-only scripts and parameters, output others may change: exit' $LASTEXITCODE 4
+    Ok ('admin-only scripts and parameters, output others may change: nothing written [' + ($o -join ' | ') + ']') (-not (Test-Path -LiteralPath $logC) -and -not (Test-Path -LiteralPath (Join-Path $Work 'elev-c')))
+
+    # All admin-only: the probe runs; outage mode still only through the runner.
+    $log = Join-Path $Safe 'outage-direct.log'
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Mode outage -App jerislink -Root $Safe -Run outage-direct -LogFile $log | ForEach-Object { [string]$_ })
+    Eq 'outage without the runner: exit' $LASTEXITCODE 2
+    $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+    Ok 'outage without the runner: says to use jlsmooth-run.ps1' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') ($text + ($o -join ' | '))
+    Ok 'outage without the runner: logged elevated=True' ($text -match 'elevated=True') $text
+}
+
 Section 'outage script with the real Windows Firewall' {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if ($NoFirewall -or -not $admin) { Write-Host ('skipped (NoFirewall ' + $NoFirewall + ', admin ' + $admin + ')'); return }
@@ -891,9 +1152,10 @@ Section 'outage script with the real Windows Firewall' {
 
 # --------------------------------------------------------------- scripts
 Section 'scripts parse; runner matches probe parameters' {
-    $files = @('jlsmooth.ps1', 'jlsmooth-run.ps1', 'jlsmooth-analyze.ps1', 'jlsmooth-outage.ps1', 'test\run-tests.ps1')
+    $files = @('jlsmooth.ps1', 'jlsmooth-run.ps1', 'jlsmooth-analyze.ps1', 'jlsmooth-outage.ps1', 'jlsmooth-guard.ps1', 'test\run-tests.ps1')
     $asts = @{}
     foreach ($f in $files) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Here $f))) { Ok ('exists: ' + $f) $false; continue }
         $tokens = $null; $errs = $null
         $asts[$f] = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Here $f), [ref]$tokens, [ref]$errs)
         Ok ('parses: ' + $f) ($errs.Count -eq 0) (($errs | ForEach-Object { $_.Message + ' line ' + $_.Extent.StartLineNumber }) -join '; ')
@@ -909,7 +1171,7 @@ Section 'scripts parse; runner matches probe parameters' {
         }
         return $o
     }
-    $pp = Params $asts['jlsmooth.ps1'] @('ArgsFile', 'LogFile', 'DoneFile', 'ReadyFile', 'EndFile')
+    $pp = Params $asts['jlsmooth.ps1'] @('ArgsFile', 'LogFile', 'DoneFile', 'ReadyFile', 'EndFile', 'OutageFile')
     $rp = Params $asts['jlsmooth-run.ps1'] @('TaskTimeoutMin')
     Eq 'runner parameters = probe parameters (names, types, defaults, order)' ($rp -join "`n") ($pp -join "`n")
 
@@ -930,23 +1192,48 @@ Section 'scripts parse; runner matches probe parameters' {
     Ok 'the probe has no firewall backend' (-not $probeText.Contains('New-JlsFirewallBackend'))
 }
 
-Section 'probe outage mode only runs under the runner' {
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $log = Join-Path $Work 'outage-direct.log'
-    $o = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth.ps1') -Mode outage -App jerislink -Root $Work -Run outage-direct -LogFile $log
-    Eq 'outage without the runner: exit' $LASTEXITCODE 2
-    $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
-    Ok 'outage without the runner: says to use jlsmooth-run.ps1' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') $text
+Section 'the runner: outage only through it; elevated, only from an admin-only layout' {
+    if (-not $IsAdmin) {
+        # Not elevated, the probe runs from anywhere; outage mode still
+        # needs the runner.
+        $log = Join-Path $Work 'outage-direct.log'
+        $o = & $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth.ps1') -Mode outage -App jerislink -Root $Work -Run outage-direct -LogFile $log
+        Eq 'outage without the runner: exit' $LASTEXITCODE 2
+        $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
+        Ok 'outage without the runner: says to use jlsmooth-run.ps1' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') $text
+        Write-Host 'elevated runner checks skipped (not admin)'
+        return
+    }
+    function Runner([string]$script, [string[]]$a) { return @(& $Ps -NoProfile -ExecutionPolicy Bypass -File $script @a | ForEach-Object { [string]$_ }) }
+    function Nothing-Made([string]$root, [string]$run) { return (-not (Test-Path -LiteralPath (Join-Path $root $run)) -and -not (Test-Path -LiteralPath (Join-Path $root ($run + '-runner')))) }
+    $binRunner = Join-Path $Safe 'bin\jlsmooth-run.ps1'
 
-    # The elevated runner refuses an outage when others could change or
-    # swap its scripts or the run root (here: the CI checkout and a temp
-    # folder Authenticated Users may modify), before it starts the probe.
-    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $admin) { Write-Host 'runner layout check skipped (not admin)'; return }
-    $o = @(& $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth-run.ps1') -Mode outage -Root $Work -Run outage-unsafe -TaskTimeoutMin 1)
-    Eq 'elevated runner, layout others can change: exit' $LASTEXITCODE 2
-    Ok 'elevated runner, layout others can change: says why' (($o -join ' ') -match 'only admins can change') ($o -join ' | ')
-    Ok 'elevated runner, layout others can change: probe not started' (-not (Test-Path -LiteralPath (Join-Path $Work 'outage-unsafe\task')))
+    # Elevated, every mode: the runner refuses scripts or a run root others
+    # could change or swap (here: the CI checkout and a temp folder Users
+    # may write to) before it makes a folder or starts the probe.
+    $o = Runner (Join-Path $Here 'jlsmooth-run.ps1') @('-Mode', 'selftest', '-Root', $Work, '-Run', 'sel-unsafe', '-TaskTimeoutMin', '1')
+    Eq 'elevated runner from the checkout, selftest: exit' $LASTEXITCODE 2
+    Ok ('elevated runner from the checkout, selftest: says why [' + ($o -join ' | ') + ']') (($o -join ' ') -match 'only admins can change')
+    Ok 'elevated runner from the checkout, selftest: nothing made' (Nothing-Made $Work 'sel-unsafe')
+    $o = Runner $binRunner @('-Mode', 'selftest', '-Root', $Work, '-Run', 'sel-root', '-TaskTimeoutMin', '1')
+    Eq 'elevated runner, admin-only scripts, root others may write: exit' $LASTEXITCODE 2
+    Ok ('elevated runner, admin-only scripts, root others may write: names the root [' + ($o -join ' | ') + ']') (($o -join ' ') -match 'only admins can change' -and ($o -join ' ').Contains($Work + ':'))
+    Ok 'elevated runner, admin-only scripts, root others may write: nothing made' (Nothing-Made $Work 'sel-root')
+    $o = Runner (Join-Path $Here 'jlsmooth-run.ps1') @('-Mode', 'outage', '-App', 'jerislink', '-Root', $Work, '-Run', 'outage-unsafe', '-TaskTimeoutMin', '1')
+    Eq 'elevated runner from the checkout, outage: exit' $LASTEXITCODE 2
+    Ok ('elevated runner from the checkout, outage: says why [' + ($o -join ' | ') + ']') (($o -join ' ') -match 'only admins can change')
+    Ok 'elevated runner from the checkout, outage: nothing made' (Nothing-Made $Work 'outage-unsafe')
+
+    # Outage: the runner binds the app from its own -App, so it needs one.
+    $o = Runner $binRunner @('-Mode', 'outage', '-Root', $Safe, '-Run', 'out-noapp', '-TaskTimeoutMin', '1')
+    Eq 'outage without -App: exit' $LASTEXITCODE 2
+    Ok ('outage without -App: says so [' + ($o -join ' | ') + ']') (($o -join ' ') -match 'outage needs -App jerislink or parsec')
+    Ok 'outage without -App: nothing made' (Nothing-Made $Safe 'out-noapp')
+}
+
+if ($Safe) {
+    & cmd /c rmdir /s /q $Safe
+    Ok ('admin-only test layout removed: ' + $Safe) (-not (Test-Path -LiteralPath $Safe))
 }
 
 Write-Host ''
