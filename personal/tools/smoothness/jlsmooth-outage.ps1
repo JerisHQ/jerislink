@@ -29,8 +29,8 @@
     jlsmooth-outage.ps1 -List                                  list them
   Dot-source it (or load it with New-Module, as jlsmooth-run.ps1 does, so
   its parameters do not overwrite the caller's variables) to get
-  New-JlsFirewallBackend, Invoke-JlsOutage, Invoke-JlsOutageSchedule and
-  Invoke-JlsCleanup. A backend is a hashtable of script blocks: AddRule,
+  New-JlsFirewallBackend, Invoke-JlsOutage, Invoke-JlsOutageSchedule,
+  Invoke-JlsCleanup and Get-JlsRunnerProblems. A backend is a hashtable of script blocks: AddRule,
   RemoveRule, ListRules, DeadMan, UnregisterDeadMan (tests use a fake).
   Needs an elevated session (rules and the SYSTEM task).
 #>
@@ -73,13 +73,14 @@ function Test-JlsAce {
     return (($Rights -band $mask) -ne 0)
 }
 
-# Owners and access rules on a file and every folder above it that let
-# someone outside $JlsTrustedSids change it; one line per problem.
+# Owners and access rules on a file (or, with -Kind dir, a folder) and
+# every folder above it that let someone outside $JlsTrustedSids change it;
+# one line per problem.
 function Get-JlsWriteProblems {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param([Parameter(Mandatory = $true)][string]$Path, [ValidateSet('file', 'dir')][string]$Kind = 'file')
     $sidType = [System.Security.Principal.SecurityIdentifier]
     $p = [System.IO.Path]::GetFullPath($Path)
-    $kind = 'file'
+    $kind = $Kind
     while ($p) {
         $up = [System.IO.Path]::GetDirectoryName($p)
         $k = $(if (-not $up) { 'root' } else { $kind })
@@ -95,6 +96,18 @@ function Get-JlsWriteProblems {
         $kind = $(if ($kind -eq 'file') { 'dir' } else { 'parent' })
         $p = $up
     }
+}
+
+# What an elevated jlsmooth-run.ps1 -Mode outage relies on: the scripts it
+# runs and the root folder it writes the run into, with every folder above
+# them (one that others may delete or rename can be swapped). One line per
+# problem, no repeats.
+function Get-JlsRunnerProblems {
+    param([Parameter(Mandatory = $true)][string[]]$Scripts, [Parameter(Mandatory = $true)][string]$Root)
+    $all = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $Scripts) { foreach ($l in @(Get-JlsWriteProblems -Path $s)) { if (-not $all.Contains($l)) { $all.Add($l) } } }
+    foreach ($l in @(Get-JlsWriteProblems -Path $Root -Kind dir)) { if (-not $all.Contains($l)) { $all.Add($l) } }
+    return $all.ToArray()
 }
 
 # The cleanup task's arguments: a fixed inline command that removes every

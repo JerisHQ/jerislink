@@ -18,7 +18,10 @@
 
   -Mode outage needs this script elevated, because the firewall work stays
   here and in the SYSTEM cleanup task (jlsmooth-outage.ps1); the probe only
-  watches the picture. Once the probe writes <stamp>.ready (its app and
+  watches the picture. Before anything else it checks that only SYSTEM,
+  Administrators and TrustedInstaller can change or swap this script,
+  jlsmooth-outage.ps1 and -Root (and every folder above them), and stops
+  otherwise; -Root must exist. Once the probe writes <stamp>.ready (its app and
   session), this script runs the outages for that app's program in that
   session, rewrites <A|B>-outage.csv after each one and writes <stamp>.end
   (code, program, note) when done. It runs no further outage once the probe
@@ -87,6 +90,18 @@ if ($Mode -eq 'outage') {
     $durs = @($Durations.Split(',') | Where-Object { $_.Trim() } | ForEach-Object { [double]::Parse($_.Trim(), $Inv) })
     if ($durs.Count -eq 0) { Write-Host 'outage needs -Durations'; exit 2 }
     if ($GapSeconds -lt 3) { Write-Host '-GapSeconds must be at least 3 (the probe checks each outage 1 s after it ends)'; exit 2 }
+    # Elevated, this script must not run or write anything others could
+    # change or swap: its scripts and the run root, and every folder above.
+    # This catches a wrong layout before the run starts; it cannot undo a
+    # script someone else already changed (that code has run by now), so the
+    # layout itself is what keeps the scripts safe.
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { Write-Host ('-Root ' + $Root + ' does not exist'); exit 2 }
+    $bad = @(& $outage { param($s, $r) Get-JlsRunnerProblems -Scripts $s -Root $r } @($PSCommandPath, (Join-Path $PSScriptRoot 'jlsmooth-outage.ps1')) $Root)
+    if ($bad.Count -gt 0) {
+        Write-Host ('outage: others can change or swap what this elevated script runs or writes to; put the tools and -Root in folders only admins can change (and no folder above them that others may delete or rename):')
+        foreach ($l in $bad) { Write-Host ('  ' + $l) }
+        exit 2
+    }
 }
 
 function Test-Reparse([string]$p) { return (([int](Get-Item -LiteralPath $p -Force).Attributes -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) }
