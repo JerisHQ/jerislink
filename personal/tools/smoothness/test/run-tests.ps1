@@ -435,7 +435,7 @@ Section 'analyzer on a made-up run' {
     $scores = @(Get-Content -LiteralPath (Join-Path $out 'quality-scores.csv'))
     Eq 'quality-scores.csv rows' ($scores.Count - 1) 10
 
-    # The script, as Mio runs it: exit 1 with an invalid set, 0 without.
+    # The script, as the operator runs it: exit 1 with an invalid set, 0 without.
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $o = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth-analyze.ps1') -Dir $dir -RttJerislink 10 -RttParsec 12 -Out (Join-Path $Work 'analysis-cli')
     Eq 'jlsmooth-analyze.ps1 exit with an invalid set' $LASTEXITCODE 1
