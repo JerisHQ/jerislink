@@ -1406,30 +1406,30 @@ Section 'the elevated runner reads a probe file through one checked handle' {
     [System.IO.File]::WriteAllText((Join-Path $vt 'secret.txt'), 'secret')
     [System.IO.File]::WriteAllText((Join-Path $hr 'plain.txt'), 'plain text')
     [System.IO.File]::WriteAllText((Join-Path $hr 'task\deep.txt'), 'deep')
-    function R([string]$p, [string]$b, [int]$m = 1024) {
+    function Read-Probe([string]$p, [string]$b, [int]$m = 1024) {
         return [string](& $OutageMod { param($p, $b, $m) try { $x = Read-JlsDataFile -Path $p -Base $b -MaxBytes $m; 'read ' + [System.Text.Encoding]::UTF8.GetString([byte[]]$x) } catch { 'threw ' + $_.Exception.GetType().Name + ': ' + $_.Exception.Message } } $p $b $m)
     }
-    Eq 'a plain file' (R (Join-Path $hr 'plain.txt') $hr) 'read plain text'
-    Eq 'a plain file two folders down' (R (Join-Path $hr 'task\deep.txt') $hr) 'read deep'
-    $r = R (Join-Path $hr 'plain.txt') $hr 4
+    Eq 'a plain file' (Read-Probe (Join-Path $hr 'plain.txt') $hr) 'read plain text'
+    Eq 'a plain file two folders down' (Read-Probe (Join-Path $hr 'task\deep.txt') $hr) 'read deep'
+    $r = Read-Probe (Join-Path $hr 'plain.txt') $hr 4
     Ok ('over the size cap: refused [' + $r + ']') ($r -like 'threw *over 4 bytes*')
-    $r = R (Join-Path $hr 'none.txt') $hr
+    $r = Read-Probe (Join-Path $hr 'none.txt') $hr
     Ok ('missing: FileNotFoundException [' + $r + ']') ($r -like 'threw FileNotFoundException:*missing*')
     New-Item -ItemType SymbolicLink -Path (Join-Path $hr 'link.txt') -Target (Join-Path $vt 'secret.txt') | Out-Null
-    $r = R (Join-Path $hr 'link.txt') $hr
+    $r = Read-Probe (Join-Path $hr 'link.txt') $hr
     Ok ('a file link: refused, not followed [' + $r + ']') ($r -like 'threw *junction or link*')
     New-Item -ItemType Junction -Path (Join-Path $hr 'j') -Target $vt | Out-Null
-    $r = R (Join-Path $hr 'j\secret.txt') $hr
+    $r = Read-Probe (Join-Path $hr 'j\secret.txt') $hr
     Ok ('a junction below the base: refused, not followed [' + $r + ']') ($r -like 'threw *junction or link*')
-    $r = R (Join-Path $hr 'j\secret.txt') (Join-Path $hr 'j')
+    $r = Read-Probe (Join-Path $hr 'j\secret.txt') (Join-Path $hr 'j')
     Ok ('the base a junction: refused [' + $r + ']') ($r -like 'threw *junction or link*')
     [System.IO.File]::WriteAllText((Join-Path $hr 'two.txt'), 'two')
     New-Item -ItemType HardLink -Path (Join-Path $hr 'two-b.txt') -Target (Join-Path $hr 'two.txt') | Out-Null
-    $r = R (Join-Path $hr 'two.txt') $hr
+    $r = Read-Probe (Join-Path $hr 'two.txt') $hr
     Ok ('a file with another name (hard link): refused [' + $r + ']') ($r -like 'threw *hard link*')
-    $r = R (Join-Path $hr 'task') $hr
+    $r = Read-Probe (Join-Path $hr 'task') $hr
     Ok ('a folder: refused [' + $r + ']') ($r -like 'threw *a folder, not a file*')
-    $r = R (Join-Path $vt 'secret.txt') $hr
+    $r = Read-Probe (Join-Path $vt 'secret.txt') $hr
     Ok ('outside the base: refused [' + $r + ']') ($r -like 'threw *not under*')
     # The probe may still be writing its log: read what is there.
     $open = Join-Path $hr 'open.log'
@@ -1437,7 +1437,7 @@ Section 'the elevated runner reads a probe file through one checked handle' {
     try {
         $t = [System.Text.Encoding]::ASCII.GetBytes('line 1')
         $w.Write($t, 0, $t.Length); $w.Flush()
-        Eq 'a file the probe still writes' (R $open $hr) 'read line 1'
+        Eq 'a file the probe still writes' (Read-Probe $open $hr) 'read line 1'
     }
     finally { $w.Dispose() }
 
@@ -1493,7 +1493,7 @@ Section 'the elevated runner reads a probe file through one checked handle' {
         [System.IO.File]::WriteAllText((Join-Path $rbs 'f.txt'), 'secret')
         $swap = { Rename-Item -LiteralPath (Join-Path $rb 'sub') -NewName 'sub-old'; New-Item -ItemType Junction -Path (Join-Path $rb 'sub') -Target $rbs | Out-Null }.GetNewClosure()
         & $OutageMod { param($s, $w) $script:JlsSwap = $s; $script:JlsSwapWhen = $w } $swap '*'
-        $r = R (Join-Path $rb 'sub\f.txt') $rb
+        $r = Read-Probe (Join-Path $rb 'sub\f.txt') $rb
         Ok ('-Base given, a folder below it swapped for a junction after the check: refused [' + $r + ']') ($r -like 'threw *junction or link*')
     }
     finally {
@@ -1518,7 +1518,7 @@ Section 'an elevated probe loads modules and compiles only from admin-only folde
     New-Item -ItemType Directory -Force -Path (Join-Path $mods 'JlsPlantedProbe') | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $mods 'JlsPlantedProbe\JlsPlantedProbe.psm1'), ("function Get-Acl { [System.IO.File]::WriteAllText('" + $canary + "', 'loaded'); throw 'planted module' }`r`nExport-ModuleMember -Function Get-Acl`r`n"))
     $cmd = "`$env:PSModulePath = '" + $mods + ";' + `$env:PSModulePath; & '" + (Join-Path $bin 'jlsmooth.ps1') + "' -Mode selftest -Root '" + $Work + "' -Run planted-probe; exit `$LASTEXITCODE"
-    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+    $o = @(& { $ErrorActionPreference = 'Continue'; & $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 } | ForEach-Object { [string]$_ })
     Eq 'probe, a module put on PSModulePath: exit (the root others may change)' $LASTEXITCODE 4
     Ok ('probe, a module put on PSModulePath: not loaded [' + ($o -join ' | ') + ']') (-not (Test-Path -LiteralPath $canary))
 
@@ -1528,7 +1528,7 @@ Section 'an elevated probe loads modules and compiles only from admin-only folde
     $nowhere = Join-Path $Work 'no-such-tmp-probe'
     $log = Join-Path $Safe 'compile-probe.log'
     $cmd = "`$env:TMP = '" + $nowhere + "'; `$env:TEMP = `$env:TMP; & '" + (Join-Path $bin 'jlsmooth.ps1') + "' -Mode outage -App jerislink -Root '" + $Safe + "' -Run compile-probe -LogFile '" + $log + "'; exit `$LASTEXITCODE"
-    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+    $o = @(& { $ErrorActionPreference = 'Continue'; & $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 } | ForEach-Object { [string]$_ })
     Eq 'probe, %TMP% nowhere: exit' $LASTEXITCODE 2
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
     Ok 'probe, %TMP% nowhere: compiled in -Root, then outage mode refused' ($text -match 'ERROR: outage runs through jlsmooth-run\.ps1') ($text + ($o -join ' | '))
