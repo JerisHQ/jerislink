@@ -1481,6 +1481,27 @@ Section 'new folders and compile files get no write access for others from the f
     # The same in an admin-only root: run folders, probe output folders.
     $okr = Join-Path $Safe 'okroot'
     & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $okr
+    # Only admins may read it (an admin may restrict -Root so): nothing made
+    # in it may let others read it, the probe account aside, which gets only
+    # its own rules.
+    & icacls $okr /remove:g '*S-1-5-32-545' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('icacls on ' + $okr + ' failed') }
+    # Rules that apply to a file or folder and let someone other than
+    # SYSTEM, Administrators, OWNER RIGHTS or the SIDs in $ok read it.
+    function Others-Read([string]$p, [string[]]$ok = @()) {
+        $l = @((Get-Acl -LiteralPath $p).GetAccessRules($true, $true, $sidType) | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and (([int]$_.PropagationFlags -band 2) -eq 0) -and
+                (@('S-1-5-18', 'S-1-5-32-544', 'S-1-3-4') + $ok) -notcontains $_.IdentityReference.Value -and
+                (([int]$_.FileSystemRights -band 0x90000001) -ne 0) } | ForEach-Object { $_.IdentityReference.Value + ' ' + $_.FileSystemRights })
+        return ($l -join ', ')
+    }
+    # The rights one SID gets on a file or folder, as hex.
+    function Rights([string]$p, [string]$sid) {
+        return ((@((Get-Acl -LiteralPath $p).GetAccessRules($true, $true, $sidType) | Where-Object {
+                        $_.AccessControlType -eq 'Allow' -and (([int]$_.PropagationFlags -band 2) -eq 0) -and $_.IdentityReference.Value -eq $sid } |
+                    ForEach-Object { '0x' + ([int]$_.FileSystemRights).ToString('X') }) | Sort-Object -Unique) -join ',')
+    }
+    Eq 'set-up: only admins may read the admin-only root' (Others-Read $okr) ''
     # A compile there: its files go to a folder of their own, removed after.
     $r = [string](& $GuardMod { param($d) try { Add-JlsCompiledType -Dir $d -TypeDefinition 'public static class JlsCompiledInRoot { public static int N = 1; }'; 'compiled' } catch { 'refused: ' + $_.Exception.Message } } $okr)
     Eq 'a compile in an admin-only root: compiled' $r 'compiled'
@@ -1497,6 +1518,54 @@ Section 'new folders and compile files get no write access for others from the f
         Ok ($d + ': protected rules [' + $acl.Sddl + ']') $acl.AreAccessRulesProtected
         Eq ($d + ': nobody else may change it') (Others-Write $p) ''
     }
+
+    # Nobody but admins and the probe account may read what is made in the
+    # admin-only root: the run and runner folders, the probe's output
+    # folders (calib-edge as the elevated probe makes it, and as a filtered
+    # probe makes it: a plain folder in its run folder), a file Write-JlsFile
+    # writes and a new file next to it (its tmp file is one), a compile
+    # folder and a file in it.
+    $edge = Join-Path $okr 'oke\calib-edge'
+    Eq 'elevated probe, calib-edge folder: no problem' (@(& $GuardMod { param($a, $d) Initialize-JlsAdminOutput -Root $a -Dirs @($d) } $okr $edge) -join '; ') ''
+    New-Item -ItemType Directory -Path (Join-Path $okr 'ok\calib-edge') | Out-Null
+    & $GuardMod { param($p, $b) Write-JlsFile -Path $p -Text 'x' -Base $b } (Join-Path $png 'w.txt') $png
+    $tf = Join-Path $png ('w.txt.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    [System.IO.File]::Open($tf, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+    $probe = @{ 'ok-runner' = $u; 'ok' = $u; 'ok\calib-edge' = $u; 'oke-runner' = $me }
+    foreach ($d in @('ok-runner', 'ok', 'ok\calib-edge', 'oke-runner', 'oke', 'oke\png', 'oke\calib-edge', 'oke\png\w.txt')) {
+        $ok = @()
+        if ($probe.ContainsKey($d)) { $ok = @($probe[$d]) }
+        Eq ($d + ': nobody else may read it') (Others-Read (Join-Path $okr $d) $ok) ''
+    }
+    Eq 'a new file next to it (as the tmp file of Write-JlsFile): nobody else may read it' (Others-Read $tf) ''
+    $b = [string](& $GuardMod { param($d) New-JlsBuildFolder -Dir $d } $okr)
+    $bf = Join-Path $b 'x.cs'
+    [System.IO.File]::WriteAllText($bf, 'x')
+    Eq 'a compile folder there: nobody else may read it' (Others-Read $b) ''
+    Eq 'a compile file in it: nobody else may read it' (Others-Read $bf) ''
+    Remove-Item -LiteralPath $b -Recurse -Force
+    # The probe account: exactly the rules it needs.
+    Eq 'filtered probe: Modify on its run folder' (Rights (Join-Path $okr 'ok') $u) '0x1301BF'
+    Eq 'filtered probe: Modify on calib-edge in it' (Rights (Join-Path $okr 'ok\calib-edge') $u) '0x1301BF'
+    Eq 'filtered probe: read on its runner folder' (Rights (Join-Path $okr 'ok-runner') $u) '0x1200A9'
+    Eq 'elevated probe: read on its runner folder' (Rights (Join-Path $okr 'oke-runner') $me) '0x1200A9'
+    Eq 'elevated probe: no rule on its run folder' (Rights (Join-Path $okr 'oke') $me) ''
+    Eq 'elevated probe: no rule on its output folder' (Rights $png $me) ''
+
+    # An old run whose folders others may read (an older version gave Users
+    # read): a problem, nothing changed.
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'old' -ProbeSid $b -ProbeElevated $false } $okr $u
+    Eq 'old run: folders made' (@($f.Problems) -join '; ') ''
+    $od = [System.IO.Path]::GetFullPath((Join-Path $okr 'old'))
+    $odr = [System.IO.Path]::GetFullPath((Join-Path $okr 'old-runner'))
+    & icacls $od /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    & icacls $odr /grant '*S-1-5-11:(OI)(CI)RX' | Out-Null
+    $before = (Get-Acl -LiteralPath $od).Sddl + ' ' + (Get-Acl -LiteralPath $odr).Sddl
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'old' -ProbeSid $b -ProbeElevated $false } $okr $u
+    $r = @($f.Problems) -join '; '
+    Ok ('old run folder Users may read: a problem [' + $r + ']') ($r -like ('*' + $od + ': S-1-5-32-545 *'))
+    Ok ('old runner folder Authenticated Users may read: a problem [' + $r + ']') ($r -like ('*' + $odr + ': S-1-5-11 *'))
+    Eq 'old run folders others may read: nothing changed' ((Get-Acl -LiteralPath $od).Sddl + ' ' + (Get-Acl -LiteralPath $odr).Sddl) $before
 }
 
 Section 'the elevated runner reads a probe file through one checked handle' {
