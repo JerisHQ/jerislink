@@ -115,13 +115,18 @@ jobs:
             $run = @(Get-JlsWriteProblems -Path "$root\ci" -Kind dir)
             if ($run.Count -gt 0) { $run; Write-Host 'others may change the run folder of an elevated probe'; exit 1 }
           }
-      # The probe under an account Windows gives a filtered token at run
-      # level Limited (a member of Administrators that is not RID 500, UAC
-      # on): it must log elevated=False, read its arguments from the runner
-      # folder (read only for it) and write its log in the run folder it got
-      # Modify on. A password logon has no screen, so the selftest ends at
-      # the screen after the golden check; the interactive step covers that.
-      - name: Probe selftest under an account with a filtered token
+      # The probe without admin rights, as with a filtered token: Medium
+      # integrity, Administrators not enabled. It must log elevated=False,
+      # read its arguments from the runner folder (read only for it) and
+      # write its log in the run folder it got Modify on. The account is a
+      # standard user: on this runner a password-logon task of a second
+      # admin gets its full token (High) even at run level Limited, and an
+      # S4U task may not be registered. To the probe a filtered admin token
+      # and a standard user's token are the same: not in the Administrators
+      # role, Medium. A password logon has no screen, so the selftest ends
+      # at the screen after the golden check; the interactive step covers
+      # that.
+      - name: Probe selftest without admin rights (filtered or standard token)
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
@@ -134,10 +139,7 @@ jobs:
           try {
             . "$env:JLS_BIN\jlsmooth-guard.ps1"
             $u = New-LocalUser -Name $name -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -AccountNeverExpires -PasswordNeverExpires
-            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $name
             $sid = $u.SID.Value
-            $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
-            if (Test-JlsFullToken -Admin $true -Lua $lua -Fat $null -Rid500 $false) { throw 'UAC is off here: no account gets a filtered token, so this step proves nothing' }
             $f = New-JlsRunFolders -Root $env:JLS_ROOT -Run 'ci-filtered' -ProbeSid $sid -ProbeElevated $false
             if (@($f.Problems).Count -gt 0) { throw ('run folders: ' + (@($f.Problems) -join '; ')) }
             $log = Join-Path $f.RunDir 'task\filtered.log'
@@ -146,8 +148,9 @@ jobs:
             $j = [ordered]@{ Mode = 'selftest'; Run = 'ci-filtered'; Root = $env:JLS_ROOT; LogFile = $log; DoneFile = $done } | ConvertTo-Json
             [IO.File]::WriteAllText($argsPath, $j, (New-Object Text.UTF8Encoding($false)))
             Set-JlsAdminOwner -Path $argsPath
-            # The task also records its groups and integrity level and the probe's
-            # console output, in a folder of its own outside the run root.
+            # The task also records its groups and integrity level and the
+            # probe's console output, in a folder of its own outside the run
+            # root.
             New-Item -ItemType Directory -Force -Path $diag | Out-Null
             & icacls $diag /grant ('*' + $sid + ':(OI)(CI)M') | Out-Null
             $who = Join-Path $diag 'who.txt'
@@ -170,20 +173,8 @@ jobs:
             $label = @($groups -split "`r?`n" | Where-Object { $_ -match 'Mandatory Level' }) -join ' '
             Write-Host ('task integrity: ' + $label)
             if (Test-Path -LiteralPath $out) { Write-Host 'probe console:'; Write-Host ([IO.File]::ReadAllText($out)) }
-            if ($label -notmatch 'Medium Mandatory Level') {
-              # What an S4U logon of the same account gets, for the record.
-              $who2 = Join-Path $diag 'who-s4u.txt'
-              $enc2 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("whoami /groups /fo list | Out-File -Encoding ascii '$who2'"))
-              $a2 = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -EncodedCommand ' + $enc2)
-              $p2 = New-ScheduledTaskPrincipal -UserId ($env:COMPUTERNAME + '\' + $name) -LogonType S4U -RunLevel Limited
-              Register-ScheduledTask -TaskName 'JLSmoothS4U' -Action $a2 -Principal $p2 | Out-Null
-              Start-ScheduledTask -TaskName 'JLSmoothS4U'
-              Start-Sleep -Seconds 15
-              $g2 = $(if (Test-Path -LiteralPath $who2) { [IO.File]::ReadAllText($who2) } else { '' })
-              Write-Host ('S4U task integrity: ' + (@($g2 -split "`r?`n" | Where-Object { $_ -match 'Mandatory Level' }) -join ' '))
-              Unregister-ScheduledTask -TaskName 'JLSmoothS4U' -Confirm:$false
-              throw ('the task did not get a filtered token (integrity: ' + $label + ')')
-            }
+            if ($label -notmatch 'Medium Mandatory Level') { throw ('the task does not run at Medium integrity: ' + $label) }
+            if ($groups -match 'S-1-5-32-544') { throw 'the task token has the Administrators group' }
             $text = $(if (Test-Path -LiteralPath $log) { [IO.File]::ReadAllText($log) } else { '' })
             Write-Host $text
             if (-not (Test-Path -LiteralPath $done)) { throw 'no done file within 180 s' }
@@ -206,8 +197,9 @@ jobs:
             if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $name }
           }
           if ($fail) { Write-Host ('FAIL ' + $fail); exit 1 }
-          Write-Host 'filtered-token probe: ok'
+          Write-Host 'probe without admin rights: ok'
       - name: Probe selftest fails on a wrong screen size
+        if: ${{ !cancelled() }}
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File "$env:JLS_BIN\jlsmooth-run.ps1" -Mode selftest -Root $env:JLS_ROOT -Run ci-neg -ExpectWidth 1
@@ -218,6 +210,7 @@ jobs:
       # here. Latency trials and the 1:1 picture check keep their real limits.
       # The probe logs its integrity level and the window's before any key.
       - name: Probe calibration against a local Edge window
+        if: ${{ !cancelled() }}
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File "$env:JLS_BIN\jlsmooth-run.ps1" -Mode calib -Root $env:JLS_ROOT -Run ci -Seconds 10 -Trials 20 -MinFps 5 -MaxUncertainPct 100
@@ -225,6 +218,7 @@ jobs:
           $log = [IO.File]::ReadAllText(@(Get-ChildItem "$env:JLS_ROOT\ci\task\*-calib.log")[0].FullName)
           if ($log -notmatch 'integrity: probe') { Write-Host 'no integrity line in the calib log'; exit 1 }
       - name: Analyze the calibration run
+        if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $dir = "$env:JLS_ROOT\ci"

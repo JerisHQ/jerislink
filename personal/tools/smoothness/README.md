@@ -70,10 +70,14 @@ into an admin-only folder as [Elevation](#elevation) describes and runs from
 there: the probe's `selftest` through the runner (the GitHub runner's
 account is the built-in Administrator with no filtered token, so the probe
 runs elevated and both run folders must stay admin-only), the probe's
-`selftest` under a new member of Administrators that gets a filtered token
-(it must log `elevated=False`, read its arguments from the runner folder and
-write its log as itself; a password logon has no screen, so only the part
-before the screen is checked there), a short `calib` against a local Edge
+`selftest` under a new standard account, which has no admin rights and
+Medium integrity, as a filtered token would give (its task must run at
+Medium without the Administrators group, and the probe must log
+`elevated=False`, read its arguments from the runner folder and write its
+log as itself; a password logon has no screen, so only the part before the
+screen is checked there; on this runner a password-logon task of a second
+member of Administrators got its full token even at run level Limited), a
+short `calib` against a local Edge
 window (its log must have the integrity line), and `jlsmooth-analyze.ps1` on
 that calibration run. The runner has no GPU:
 its desktop updates only about 31 times a second, each update merging two
@@ -150,7 +154,10 @@ The probe task has run level Limited. Windows then gives the probe the
 user's filtered token, which is not elevated, as long as it makes one: with
 UAC off (EnableLUA 0), or for the built-in Administrator (RID 500) unless
 FilterAdministratorToken is 1, there is none and the probe runs elevated.
-The probe's log says which (`elevated=` on its first line).
+The probe's log says which (`elevated=` on its first line). The runner
+guesses which before it makes the run folders; a wrong guess fails closed:
+an elevated probe refuses a `<Run>` the user may modify (exit 4), and a
+probe with a filtered token cannot write to an admin-only `<Run>`.
 
 An elevated process must not read, run or write anything that others could
 change or swap. So, elevated:
