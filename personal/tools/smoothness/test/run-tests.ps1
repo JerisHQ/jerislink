@@ -258,6 +258,21 @@ function New-Rec([long]$qpc, [uint32]$accum, [int]$id, [int]$mode, [bool]$valid)
 }
 function Write-Lines([string]$path, [string[]]$lines) { [System.IO.File]::WriteAllText($path, ($lines -join "`n") + "`n") }
 
+Section 'fps check limit for merged frames' {
+    # 60 frames at 30 Hz, each merging two page frames (a screen without a
+    # GPU does this): 59 ids skipped, none provably dropped.
+    $recs = New-Object 'System.Collections.Generic.List[JlSmooth.FrameRec]'
+    for ($k = 0; $k -lt 60; $k++) { $recs.Add((New-Rec (10000000 + $k * 333333) 2 (2 * $k) 1 $true)) }
+    $fs = [JlSmooth.Analyzer]::Frames($recs)
+    $a = [JlSmooth.Analyzer]::Fps($fs, 10000000, 1)
+    Ok 'default limit: invalid' (-not $a.Ok) $a.Why
+    Eq 'default limit: reason' $a.Why 'probe uncertain 100.00% > 1.00%'
+    $b = [JlSmooth.Analyzer]::Fps($fs, 10000000, 1, 100)
+    Ok 'limit 100%: valid' $b.Ok $b.Why
+    Eq 'merged ids are not drops' $b.Dropped 0
+    Eq 'merged ids counted as uncertain' $b.UncertainIds 59
+}
+
 function Make-Run([string]$dir, [bool]$withInvalid) {
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'png') | Out-Null
     $hdr = [JlSmooth.Probe]::LatencyHeader

@@ -42,6 +42,7 @@ param(
     [string]$Nic = '',
     [double]$MinFps = 55,
     [double]$MinSsim = 0.99,
+    [double]$MaxUncertainPct = 1,
     [int]$ExpectWidth = 0,
     [int]$ExpectHeight = 0,
     [double]$ExpectHz = 0,

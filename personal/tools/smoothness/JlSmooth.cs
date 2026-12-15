@@ -1154,13 +1154,19 @@ namespace JlSmooth
             Band = new Img(Box[2] - Box[0], Box[3] - Box[1]);
         }
 
+        // Time from a new picture to its barcode read, per frame (ms). If it
+        // nears one refresh, the probe itself makes the screen merge frames.
+        public List<double> Busy = new List<double>();
+
         public FrameRec Next(int timeoutMs)
         {
             int r = D.Acquire(timeoutMs);
             if (r != 1) return null;
+            long b0 = Stopwatch.GetTimestamp();
             D.ReadBox(Box[0], Box[1], Box[2], Box[3], Band);
             var rec = new FrameRec(); rec.Qpc = D.Fi.LastPresentTime; rec.Accum = D.Fi.AccumulatedFrames;
             rec.R = Locate.Read(Band, Box[0], Box[1], M);
+            if (Busy.Count < 100000) Busy.Add(Ms(Stopwatch.GetTimestamp() - b0));
             Last = rec; Frames++;
             if (rec.R.Valid) { LastValid = rec; ValidFrames++; }
             return rec;
@@ -1270,6 +1276,14 @@ namespace JlSmooth
         }
 
         // Ids per second, frames per second and valid share over a capture.
+        public string BusyText()
+        {
+            if (Busy.Count == 0) return "probe work per frame: no frames";
+            double[] s = Stats.Sorted(Busy);
+            return string.Format(CultureInfo.InvariantCulture, "probe work per frame p50 {0:F2} p95 {1:F2} max {2:F2} ms ({3} frames)",
+                Stats.Pct(s, 0.5), Stats.Pct(s, 0.95), s[s.Length - 1], s.Length);
+        }
+
         public static string Describe(List<FrameRec> rows)
         {
             if (rows.Count < 2) return "frames=" + rows.Count;
@@ -1354,7 +1368,12 @@ namespace JlSmooth
             public bool Ok; public string Why = "";
         }
 
-        public static FpsResult Fps(List<Frame> fs, double freq, int mode)
+        public static FpsResult Fps(List<Frame> fs, double freq, int mode) { return Fps(fs, freq, mode, MaxUncertainPct); }
+
+        // maxUncertainPct: the probe's own check may use a looser limit on a
+        // test machine whose screen merges frames (CI); the summary always
+        // uses MaxUncertainPct.
+        public static FpsResult Fps(List<Frame> fs, double freq, int mode, double maxUncertainPct)
         {
             var r = new FpsResult();
             int firstMissed = -1, lastMissed = -1;
@@ -1407,7 +1426,7 @@ namespace JlSmooth
             r.GarbledPct = r.Rows > 0 ? 100.0 * r.Garbled / r.Rows : double.NaN;
             var why = new List<string>();
             if (r.NewIds < 2) why.Add("fewer than 2 frames");
-            if (r.UncertainPct > MaxUncertainPct) why.Add("probe uncertain " + Csv.F(r.UncertainPct, 2) + "% > " + MaxUncertainPct + "%");
+            if (r.UncertainPct > maxUncertainPct) why.Add("probe uncertain " + Csv.F(r.UncertainPct, 2) + "% > " + Csv.F(maxUncertainPct, 2) + "%");
             if (r.WrongMode > 0) why.Add(r.WrongMode + " frames in another content mode");
             r.Ok = why.Count == 0; r.Why = string.Join("; ", why.ToArray());
             return r;

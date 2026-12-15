@@ -56,7 +56,13 @@ without `-NoFirewall`) with the real firewall, and that every script parses.
 
 The `smoothness-tools` workflow runs all of the above, plus the probe's
 `selftest` and a short `calib` against a local Edge window on the CI runner,
-and `jlsmooth-analyze.ps1` on that calibration run.
+and `jlsmooth-analyze.ps1` on that calibration run. The runner has no GPU and
+its screen merges about every second frame, so CI runs `calib` with
+`-MinFps 5 -MaxUncertainPct 100`; on the viewer machine keep the defaults
+(55 fps, 1 %). `calib` takes 5 still shots and passes the 1:1 picture check
+on the best one; shots the local browser painted badly are only a warning.
+Every `fps` capture logs the probe's own work per frame (p50 / p95 / max ms);
+if p95 nears one refresh (16.7 ms), the probe is too slow for that screen.
 
 ## Use
 
