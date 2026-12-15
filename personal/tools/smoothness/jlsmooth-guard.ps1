@@ -12,12 +12,24 @@
   admins can change:
 
     Get-JlsWriteProblems    owners and access rules on a path and every
-                            folder above it that let others change it
+                            folder above it that let others change it, and
+                            a junction or link at the path or above it
+    Get-JlsReparseOnPath    a junction or link at a path or in any folder
+                            above it, up to the drive root
+    Assert-JlsNoReparse     throws for one (before an owner or rule change)
     Get-JlsPathProblems     the same for many files and folders, no repeats;
                             a missing path is a problem
     Get-JlsBelowProblems    the same for each file or folder between an
                             admin-only base folder and a path in it, and a
-                            junction or link anywhere on the way
+                            junction or link anywhere on the way (also at
+                            the base or above it)
+    Write-JlsFile           a whole file at once, through a new tmp file of
+                            its own; with -Base, the file and its tmp file
+                            are checked (Get-JlsBelowProblems) before each
+                            step
+    Get-JlsDataFileProblem  whether a file the runner reads as data is a
+                            plain file with no junction or link at it or
+                            above it
     Get-JlsRunNameProblems  whether -Run names one plain folder right under
                             -Root that is not a runner folder
     Test-JlsFullToken       whether Windows runs an account elevated even at
@@ -33,6 +45,11 @@
                             probe, only under an admin-only root, and what an
                             old run folder holds already
     Set-JlsAdminOwner       owner Administrators instead of the current user
+
+  Every change of an owner or rule (Set-JlsAdminOwner, Add-JlsAce) and
+  every folder New-JlsAdminFolder makes first refuses a junction or link
+  at the path or in any folder above it, up to the drive root: Windows
+  follows them, so the change would land somewhere nobody checked.
 
   Rights are FileSystemRights bits: 0x2 write / create files, 0x4 append /
   create folders, 0x40 delete child, 0x10000 delete, 0x40000 change
@@ -98,10 +115,12 @@ function Get-JlsAclProblems {
 }
 
 # Owners and access rules on a file (or, with -Kind dir, a folder) and
-# every folder above it that let someone outside $JlsTrustedSids change it;
-# one line per problem.
+# every folder above it that let someone outside $JlsTrustedSids change it,
+# and a junction or link at the path or above it (Get-JlsReparseOnPath: the
+# rules read would be those of wherever it points); one line per problem.
 function Get-JlsWriteProblems {
     param([Parameter(Mandatory = $true)][string]$Path, [ValidateSet('file', 'dir')][string]$Kind = 'file')
+    Get-JlsReparseOnPath -Path $Path
     $p = [System.IO.Path]::GetFullPath($Path)
     $level = $Kind
     while ($p) {
@@ -151,12 +170,50 @@ function Get-JlsItemAttributes([string]$Path) {
     }
 }
 
+# A junction or link at a path or in any folder above it, up to the drive
+# root (C:\ itself included), as far as they exist; one line each. Nothing is
+# followed.
+function Get-JlsReparseOnPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $p = [System.IO.Path]::GetFullPath($Path)
+    if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
+    while ($p) {
+        $a = $null
+        try { $a = Get-JlsItemAttributes $p } catch { $p + ': ' + $_.Exception.Message }
+        if ($null -ne $a -and ([int]$a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) { $p + ': junction or link' }
+        $p = [System.IO.Path]::GetDirectoryName($p)
+    }
+}
+
+# Throws when there is a junction or link at a path or above it (before an
+# owner or rule change, or a new folder: Windows would follow it).
+function Assert-JlsNoReparse {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $l = @(Get-JlsReparseOnPath -Path $Path)
+    if ($l.Count -gt 0) { throw ($l -join '; ') }
+}
+
+# '' when a file the runner reads as data (from the probe's run folder) is a
+# plain file with no junction or link at it or in any folder above it;
+# otherwise why not.
+function Get-JlsDataFileProblem {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $l = @(Get-JlsReparseOnPath -Path $Path)
+    if ($l.Count -gt 0) { return ($l -join '; ') }
+    $a = $null
+    try { $a = Get-JlsItemAttributes $Path } catch { return ($Path + ': ' + $_.Exception.Message) }
+    if ($null -eq $a) { return ($Path + ': missing') }
+    if (([int]$a -band [int][System.IO.FileAttributes]::Directory) -ne 0) { return ($Path + ': a folder, not a file') }
+    return ''
+}
+
 # Each file or folder from below -Base down to -Path (a file, or with
 # -Kind dir a folder), as far as they exist: a junction or link on the way
 # (which could send the path anywhere), or an owner or access rule that lets
 # someone outside $JlsTrustedSids change one (Get-JlsAclProblems; -Owner as
-# there). -Base itself and the folders above it are not checked here (see
-# Get-JlsPathProblems). A path outside -Base is a problem. Nothing is
+# there). A junction or link at -Base or above it is a problem too; the
+# owners and rules of -Base and the folders above it are not checked here
+# (see Get-JlsPathProblems). A path outside -Base is a problem. Nothing is
 # followed or changed.
 function Get-JlsBelowProblems {
     param([Parameter(Mandatory = $true)][string]$Base, [Parameter(Mandatory = $true)][string]$Path,
@@ -164,6 +221,8 @@ function Get-JlsBelowProblems {
     $ci = [System.StringComparison]::OrdinalIgnoreCase
     $b = [System.IO.Path]::GetFullPath($Base).TrimEnd('\')
     $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $up = @(Get-JlsReparseOnPath -Path $b)
+    if ($up.Count -gt 0) { return $up }
     if ([string]::Equals($full, $b, $ci)) { return }
     if (-not $full.StartsWith($b + '\', $ci)) { return ($Path + ': not under ' + $Base) }
     $parts = $full.Substring($b.Length + 1).Split('\')
@@ -270,6 +329,7 @@ function Read-JlsExitCode {
 # permissions. Makes Administrators the owner of such a path.
 function Set-JlsAdminOwner {
     param([Parameter(Mandatory = $true)][string]$Path)
+    Assert-JlsNoReparse -Path $Path
     $sidType = [System.Security.Principal.SecurityIdentifier]
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $item = Get-Item -LiteralPath $Path -Force
@@ -298,6 +358,7 @@ function Test-JlsHasAce {
 # explicit rule is there already.
 function Add-JlsAce {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Sid, [Parameter(Mandatory = $true)][int]$Rights)
+    Assert-JlsNoReparse -Path $Path
     if (Test-JlsHasAce -Path $Path -Sid $Sid -Rights $Rights) { return }
     $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     $dir = Get-Item -LiteralPath $Path -Force
@@ -308,10 +369,11 @@ function Add-JlsAce {
 }
 
 # A folder under an admin-only parent: made if missing, a junction or link
-# refused, owner Administrators, and an OWNER RIGHTS read rule so that
-# whoever owns something in it cannot change its permissions.
+# at it or above it refused, owner Administrators, and an OWNER RIGHTS read
+# rule so that whoever owns something in it cannot change its permissions.
 function New-JlsAdminFolder {
     param([Parameter(Mandatory = $true)][string]$Path)
+    Assert-JlsNoReparse -Path $Path
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path | Out-Null }
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw ($Path + ' is not a folder') }
     if (Test-JlsReparse $Path) { throw ($Path + ' is a junction or link; use a plain folder') }
@@ -330,11 +392,15 @@ function New-JlsAdminFolder {
 # (Get-JlsRunNameProblems), -Root and what is there already. It throws, with
 # nothing changed, for a bad name or a junction, link, file or folder of
 # another owner in place of a run folder. It returns Problems, with nothing
-# changed, for what others may change: -Root (with every folder above), the
-# runner folder, the run folder of an elevated probe and its task folder,
-# and a junction or link inside a run folder whose permissions are about to
-# change (new rules spread into what it holds). After the change it checks
-# the folders again. The caller stops when there is any problem.
+# changed, for what others may change: -Root (with every folder above, and
+# a junction or link at -Root or above it, up to the drive root; then
+# nothing under -Root is looked at), the runner folder, the run folder of an
+# elevated probe and its task folder, a junction or link anywhere inside the
+# runner folder (the runner writes there; also when it has the expected
+# rules already), and a junction or link inside a run folder whose
+# permissions are about to change (new rules spread into what it holds).
+# After the change it checks the folders again. The caller stops when there
+# is any problem.
 function New-JlsRunFolders {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Run,
         [Parameter(Mandatory = $true)][string]$ProbeSid, [Parameter(Mandatory = $true)][bool]$ProbeElevated)
@@ -347,6 +413,7 @@ function New-JlsRunFolders {
     $stop = New-Object System.Collections.Generic.List[string]
     $bad = New-Object System.Collections.Generic.List[string]
     foreach ($l in @(Get-JlsPathProblems -Dirs @($Root))) { $bad.Add($l) }
+    if ($bad.Count -gt 0) { return New-Object psobject -Property @{ RunDir = $runDir; RunnerDir = $runnerDir; Problems = $bad.ToArray() } }
     foreach ($d in @($runnerDir, $runDir)) {
         $a = $null
         try { $a = Get-JlsItemAttributes $d } catch { $stop.Add($d + ': ' + $_.Exception.Message); continue }
@@ -363,13 +430,14 @@ function New-JlsRunFolders {
             foreach ($l in @(Get-JlsWriteProblems -Path $d -Kind dir)) { if ($l -ne $mine -and -not $bad.Contains($l)) { $bad.Add($l) } }
         }
         # The rules the folder gets below; a new one spreads into what the
-        # folder holds, so no junction or link may be in it then.
+        # folder holds, so no junction or link may be in it then. The
+        # runner writes into its folder: never a junction or link in it.
         $rules = New-Object System.Collections.Generic.List[object]
         $rules.Add(@($JlsOwnerRightsSid, 0x1200A9))
         if ($d -eq $runnerDir) { $rules.Add(@($ProbeSid, 0x1200A9)) } elseif (-not $ProbeElevated) { $rules.Add(@($ProbeSid, 0x1301BF)) }
         $change = $false
         foreach ($x in $rules) { if (-not (Test-JlsHasAce -Path $d -Sid $x[0] -Rights $x[1])) { $change = $true } }
-        if ($change) { foreach ($l in @(Get-JlsReparseInside -Path $d)) { if (-not $bad.Contains($l)) { $bad.Add($l) } } }
+        if ($change -or $d -eq $runnerDir) { foreach ($l in @(Get-JlsReparseInside -Path $d)) { if (-not $bad.Contains($l)) { $bad.Add($l) } } }
     }
     if ($ProbeElevated -and $stop.Count -eq 0) {
         # A grant left from an earlier run with a filtered token.
@@ -390,7 +458,9 @@ function New-JlsRunFolders {
     return New-Object psobject -Property @{ RunDir = $runDir; RunnerDir = $runnerDir; Problems = $bad.ToArray() }
 }
 
-# Where an elevated probe writes: only under an admin-only -Root, and only
+# Where an elevated probe writes: only under an admin-only -Root (no
+# junction or link at it or above it; else nothing under it is looked at),
+# and only
 # where no one else may change or swap a folder or file on the way
 # (Get-JlsBelowProblems; -Owner as there). -Dirs are the output folders,
 # -Files the files it writes or reads there besides the run folder's own
@@ -405,6 +475,7 @@ function Initialize-JlsAdminOutput {
     param([Parameter(Mandatory = $true)][string]$Root, [string[]]$Dirs = @(), [string[]]$Files = @(), [string]$RunDir = '', [string]$Owner = '')
     $bad = New-Object System.Collections.Generic.List[string]
     foreach ($l in @(Get-JlsPathProblems -Dirs @($Root))) { $bad.Add($l) }
+    if ($bad.Count -gt 0) { return $bad.ToArray() }
     $checks = New-Object System.Collections.Generic.List[object]
     foreach ($d in $Dirs) { if ($d) { $checks.Add(@($d, 'dir')) } }
     foreach ($f in $Files) { if ($f) { $checks.Add(@($f, 'file')) } }
@@ -436,4 +507,50 @@ function Initialize-JlsAdminOutput {
         Set-JlsAdminOwner -Path $full
     }
     return @()
+}
+
+# Throws when Get-JlsBelowProblems finds anything for one of -Paths (a
+# junction or link on the way, or a file or folder others may change).
+function Assert-JlsBelow {
+    param([Parameter(Mandatory = $true)][string]$Base, [Parameter(Mandatory = $true)][string[]]$Paths, [string]$Owner = '')
+    $bad = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $Paths) {
+        foreach ($l in @(Get-JlsBelowProblems -Base $Base -Path $p -Kind file -Owner $Owner)) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
+    }
+    if ($bad.Count -gt 0) { throw ('others can change or swap ' + ($Paths -join ', ') + ': ' + ($bad -join '; ')) }
+}
+
+# Writes a whole file at once (a reader sees the old or the new content,
+# never a part): into a new tmp file of its own (a new name each time, made
+# only where nothing is there, so never through a link or hard link left in
+# its place), then put in place of the file (a hard link in place of the
+# file loses that name; what it links to is not written). With -Base (the
+# elevated runner: its admin-only -Root) the file and the tmp file are
+# checked before the tmp file is made and again before it is put in place
+# (Get-JlsBelowProblems; -Owner as there): a junction or link on the way
+# or a file others may change stops the write. A tmp file left by a failed
+# write is deleted.
+function Write-JlsFile {
+    param([Parameter(Mandatory = $true)][string]$Path, [string]$Text = '', [string]$Base = '', [string]$Owner = '')
+    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    if ($Base) { Assert-JlsBelow -Base $Base -Paths @($Path, $tmp) -Owner $Owner }
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)
+    $left = $false
+    try {
+        $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $left = $true
+        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+        # A reader may hold the file open for a moment: retry (up to 1 s).
+        for ($i = 1; ; $i++) {
+            if ($Base) { Assert-JlsBelow -Base $Base -Paths @($Path, $tmp) -Owner $Owner }
+            try {
+                if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
+                else { [System.IO.File]::Move($tmp, $Path) }
+                $left = $false
+                return
+            }
+            catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 50 }
+        }
+    }
+    finally { if ($left) { try { [System.IO.File]::Delete($tmp) } catch { } } }
 }

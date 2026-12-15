@@ -95,9 +95,10 @@ that screen; if p95 is small but frames still merge, the screen itself is slow.
 
 ## Use
 
-On the viewer machine, from an elevated shell (over ssh: always through
-`jlsmooth-run.ps1`, because an ssh session has no screen), with the tools
-and the run root laid out as [Elevation](#elevation) shows. The user must be
+On the viewer machine, from a new elevated PowerShell started with
+`-NoProfile` (over ssh: always through `jlsmooth-run.ps1`, because an ssh
+session has no screen), with the tools and the run root laid out as
+[Elevation](#elevation) shows. The user must be
 logged on at the screen (for `outage`: the console session, which the runner
 checks; a session started over remote desktop can be moved there with
 `tscon <session id> /dest:console`):
@@ -183,6 +184,26 @@ change or swap. So, elevated:
   may change (or, with an elevated probe, a `<Run>` or `<Run>\task`), and
   a junction or link inside a run folder whose permissions it would change
   (new rules spread into what the folder holds).
+- Junctions and links: every check walks from the path up to the drive
+  root, `-Root` itself included, and follows none. A junction or link at
+  `-Root` or in any folder above it stops the runner before it makes or
+  changes anything; every owner or rule change and every new folder refuses
+  one too. `<Run>-runner` is searched for junctions and links every time,
+  also when it has the expected rules from an earlier run.
+- Each file the runner writes (arguments file, outage CSV, end file) goes
+  through a new tmp file with a name of its own, made only where nothing is
+  there, then put in place; the file and the tmp file are checked on the way
+  under `-Root` before the tmp file is made and again before it is put in
+  place. What it reads from the probe (log, done file, ready file, the copy
+  of the outage CSV) must be a plain file with no junction or link at it or
+  above it.
+- The runner (and `jlsmooth-outage.ps1` run as a script) loads modules only
+  from `$PSHOME\Modules`, never from a folder on `PSModulePath` the user
+  may change (`Documents\WindowsPowerShell\Modules` comes first there). The
+  console-session helper compiles with Add-Type in `-Root`, not in `%TMP%`.
+  Not covered: a PowerShell profile (start the elevated shell with
+  `-NoProfile`) and modules an older session loaded already (start a new
+  one).
 - `jlsmooth.ps1` checks its own files and the arguments file before it reads
   the arguments. Before it writes it checks every output folder (only under
   an admin-only `-Root`), the files the runner named (log, done, ready, end

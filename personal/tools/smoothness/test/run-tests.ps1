@@ -62,6 +62,10 @@
   - elevated, the console-session helper compiles only in an admin-only
     folder, and the runner loads modules only from the system module folder
     (a module put on PSModulePath is not loaded)
+  - every place the runner, the outage script and the guard read a file,
+    write, make or list a folder, change an owner or rule, delete, load or
+    parse code or register a task (found in their code, nothing runs) is on
+    a list with the check it goes through; a new one fails until added
 
   Exit code 0 when every check passes, 1 otherwise.
 #>
@@ -947,7 +951,10 @@ Section 'outage set: the runner binds app and session; the ready file only says 
     Ok 'console: session 0' ((Console-Why @{ Id = 0; User = 'tester'; Domain = 'PC1'; Active = $true }) -ne '')
     Ok 'console: another user' ((Console-Why @{ Id = 2; User = 'other'; Domain = 'PC1'; Active = $true }) -ne '')
     Ok 'console: disconnected' ((Console-Why @{ Id = 2; User = 'tester'; Domain = 'PC1'; Active = $false }) -ne '')
-    $c = & $OutageMod { Get-JlsConsoleSession }
+    # Elevated, it compiles only in a folder only admins can change.
+    $ct = ''
+    if ($Safe) { $ct = Join-Path $Safe 'console-tmp'; & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $ct }
+    $c = & $OutageMod { param($t) Get-JlsConsoleSession -TempDir $t } $ct
     Ok ('console session read: ' + $c.Id + ' ' + $c.Domain + '\' + $c.User + ' active ' + $c.Active) ($c -and $c.Id -ge -1)
 
     # The outage CSV the probe copies into the run folder must be the one
@@ -1279,6 +1286,114 @@ Section 'the console-session helper compiles only in an admin-only folder' {
     $t = $o -join ' | '
     Ok ('a folder others may change: refused, nothing compiled [' + $t + ']') (@($o | Where-Object { $_ -like ('user-writable: refused: *' + $Work + '*compiled=False') }).Count -eq 1)
     Ok ('the admin-only folder: compiled, %TMP% and %TEMP% restored [' + $t + ']') (@($o | Where-Object { $_ -like 'admin-only: id=* restored=True' }).Count -eq 1)
+}
+
+Section 'every place the elevated runner reads, writes or loads code is on the list' {
+    # The runner and the scripts it loads (jlsmooth-run.ps1,
+    # jlsmooth-outage.ps1, jlsmooth-guard.ps1), read as code (nothing runs):
+    # every place that reads a file's content, writes, makes or lists a
+    # folder, changes an owner or a rule, deletes, loads or parses code or
+    # registers a task, by file, function and operation. Each is on this
+    # list with the check it goes through; a new one fails here until it is
+    # checked and added. Comments say where each one is checked.
+    $cmdOps = @('New-Item', 'Remove-Item', 'Set-Content', 'Add-Content', 'Out-File', 'Copy-Item', 'Move-Item', 'Rename-Item', 'Set-Acl', 'Export-Csv',
+        'Get-Content', 'Import-Csv', 'Get-ChildItem', 'Import-Module', 'New-Module', 'Add-Type', 'Get-Command', 'Start-Process', 'Invoke-Expression',
+        'Register-ScheduledTask', 'Start-ScheduledTask', 'Stop-ScheduledTask', 'Unregister-ScheduledTask', 'Get-AuthenticodeSignature', 'icacls', 'takeown', 'cmd')
+    $ioOps = @('ReadAllText', 'ReadAllBytes', 'ReadAllLines', 'ReadLines', 'WriteAllText', 'WriteAllBytes', 'WriteAllLines', 'AppendAllText', 'AppendAllLines',
+        'Replace', 'Move', 'Delete', 'Copy', 'Create', 'CreateText', 'Open', 'OpenRead', 'OpenWrite', 'OpenText', 'CreateDirectory', 'SetAttributes', 'Exists')
+    $memberOps = @('SetAccessControl', 'GetFileSystemInfos', 'Delete', 'MoveTo', 'CopyTo', 'CreateSubdirectory', 'Encrypt', 'Decrypt')
+    $want = @(
+        # Loaded before the checks (they are in it); checked with this
+        # script before anything is made.
+        'jlsmooth-run.ps1 (script) dot-source',
+        # jlsmooth-outage.ps1, outage only: checked with the scripts first.
+        'jlsmooth-run.ps1 (script) New-Module',
+        'jlsmooth-run.ps1 (script) dot-source',
+        # Not elevated only (elevated: New-JlsRunFolders).
+        'jlsmooth-run.ps1 (script) New-Item',
+        # Parses jlsmooth.ps1 for its parameters: checked with the scripts.
+        'jlsmooth-run.ps1 (script) Get-Command',
+        # The probe task, run level Limited; the probe checks itself.
+        'jlsmooth-run.ps1 (script) Register-ScheduledTask',
+        'jlsmooth-run.ps1 (script) Start-ScheduledTask',
+        'jlsmooth-run.ps1 (script) Stop-ScheduledTask',
+        'jlsmooth-run.ps1 (script) Stop-ScheduledTask',
+        # The done file: Get-JlsDataFileProblem first.
+        'jlsmooth-run.ps1 (script) [System.IO.File]::ReadAllText',
+        # The probe log: Get-JlsDataFileProblem first.
+        'jlsmooth-run.ps1 Show-NewLog Get-Content',
+        # jlsmooth-guard.ps1, next to it.
+        'jlsmooth-outage.ps1 (script) dot-source',
+        # powershell.exe for the SYSTEM cleanup task: signature and
+        # Get-JlsWriteProblems before the task is registered.
+        'jlsmooth-outage.ps1 New-JlsFirewallBackend Get-AuthenticodeSignature',
+        'jlsmooth-outage.ps1 New-JlsFirewallBackend Register-ScheduledTask',
+        'jlsmooth-outage.ps1 New-JlsFirewallBackend Unregister-ScheduledTask',
+        # Compiles only in -TempDir after Get-JlsPathProblems.
+        'jlsmooth-outage.ps1 Get-JlsConsoleSession Add-Type',
+        # Data reads: Get-JlsDataFileProblem before each read.
+        'jlsmooth-outage.ps1 Test-JlsReady [System.IO.File]::Exists',
+        'jlsmooth-outage.ps1 Test-JlsReady [System.IO.File]::ReadAllText',
+        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::Exists',
+        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::Exists',
+        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::ReadAllBytes',
+        'jlsmooth-outage.ps1 Test-JlsOutageCopy [System.IO.File]::ReadAllBytes',
+        # Lists without following; a junction or link is reported.
+        'jlsmooth-guard.ps1 Get-JlsReparseInside .GetFileSystemInfos',
+        'jlsmooth-guard.ps1 Initialize-JlsAdminOutput .GetFileSystemInfos',
+        # Owner and rule changes, new folders: Assert-JlsNoReparse first.
+        'jlsmooth-guard.ps1 Set-JlsAdminOwner .SetAccessControl',
+        'jlsmooth-guard.ps1 Add-JlsAce .SetAccessControl',
+        'jlsmooth-guard.ps1 New-JlsAdminFolder New-Item',
+        # Writes: a new tmp name, CreateNew; with -Base, Assert-JlsBelow
+        # before the tmp file is made and before each Replace or Move.
+        'jlsmooth-guard.ps1 Write-JlsFile New-Object System.IO.FileStream',
+        'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Exists',
+        'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Replace',
+        'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Move',
+        'jlsmooth-guard.ps1 Write-JlsFile [System.IO.File]::Delete'
+    )
+    $got = New-Object System.Collections.Generic.List[string]
+    $where = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @('jlsmooth-run.ps1', 'jlsmooth-outage.ps1', 'jlsmooth-guard.ps1')) {
+        $tk = $null
+        $pe = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Here $name), [ref]$tk, [ref]$pe)
+        Eq ($name + ': parses') @($pe).Count 0
+        $nodes = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)
+        foreach ($x in $nodes) {
+            $op = ''
+            if ($x -is [System.Management.Automation.Language.CommandAst]) {
+                $c = [string]$x.GetCommandName()
+                if ([string]$x.InvocationOperator -eq 'Dot') { $op = 'dot-source' }
+                elseif ($c -eq 'New-Object') {
+                    if ($x.CommandElements.Count -gt 1 -and [string]$x.CommandElements[1].Extent.Text -match '^System\.IO\.(FileStream|StreamWriter|StreamReader)$') { $op = 'New-Object ' + $x.CommandElements[1].Extent.Text }
+                }
+                elseif ($c) {
+                    $hit = @($cmdOps | Where-Object { $_ -eq $c })
+                    if ($hit.Count -gt 0) { $op = $hit[0] }
+                }
+            }
+            else {
+                $mn = ''
+                if ($x.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $mn = $x.Member.Value }
+                if ($x.Static -and $x.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
+                    $t = $x.Expression.TypeName.FullName
+                    if (@('System.IO.File', 'System.IO.Directory') -contains $t -and $ioOps -contains $mn) { $op = '[' + $t + ']::' + $mn }
+                }
+                elseif ($memberOps -contains $mn) { $op = '.' + $mn }
+            }
+            if (-not $op) { continue }
+            $f = '(script)'
+            for ($p = $x.Parent; $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $f = $p.Name; break } }
+            $got.Add($name + ' ' + $f + ' ' + $op)
+            $where.Add($name + ':' + $x.Extent.StartLineNumber + ' ' + $f + ' ' + $op)
+        }
+    }
+    foreach ($w in $where) { Write-Host ('     ' + $w) }
+    $g = (@($got | Sort-Object) -join '; ')
+    $e = (@($want | Sort-Object) -join '; ')
+    Ok ('the places found are the places on the list (' + $got.Count + ')') ($g -ceq $e) ('found [' + $g + '] list [' + $e + ']')
 }
 
 Section 'an elevated probe reads only what admins alone can change' {
