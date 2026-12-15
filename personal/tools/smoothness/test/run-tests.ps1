@@ -50,6 +50,18 @@
     never loads the outage script and refuses outage mode without the runner;
     the elevated runner refuses scripts or a run root others may change and
     an outage set without -App
+  - junctions and links on the way (needs admin): -Root a junction or under
+    one is refused by the guard and the runner before anything is made or
+    any permission changes (SDDL and listing compared), and no owner or rule
+    change goes through one; an old runner folder that already has the
+    expected rules is still checked for links in it; whole-file writes make
+    a new tmp file of their own each time and never write through a link
+    or hard link; with -Base a write checks the file and its tmp file on the
+    way; the ready file and the probe's copy of the outage CSV are read only
+    from plain files
+  - elevated, the console-session helper compiles only in an admin-only
+    folder, and the runner loads modules only from the system module folder
+    (a module put on PSModulePath is not loaded)
 
   Exit code 0 when every check passes, 1 otherwise.
 #>
@@ -820,7 +832,7 @@ Section 'outage set run by the runner, with a fake firewall' {
     & $OutageMod { param($p) Write-JlsFile $p "code=1`n" } $f
     & $OutageMod { param($p) Write-JlsFile $p "code=0`nnote=done`n" } $f
     Eq 'whole-file write: new content' ([System.IO.File]::ReadAllText($f)) "code=0`nnote=done`n"
-    Ok 'whole-file write: no tmp file left' (-not (Test-Path -LiteralPath ($f + '.tmp')))
+    Eq 'whole-file write: no tmp file left' @(Get-ChildItem -LiteralPath (Split-Path -Parent $f) -Force -Name | Where-Object { $_ -like 'x.end*.tmp' }).Count 0
 }
 
 Section 'outage script: who can change what the cleanup task runs' {
@@ -1026,6 +1038,45 @@ Section 'run folders the elevated runner makes' {
     Ok ('junction as runner folder: refused [' + $threw + ']') ($threw -like '*junction or link*')
     Eq 'junction as runner folder: target not changed' @(Grants $target $u).Count 0
 
+    # -Root itself, or a folder above it, a junction to an admin-only
+    # folder: refused before anything is made or any permission changes,
+    # also for an elevated probe's own output folders; no permission change
+    # goes through such a junction either.
+    $jRootT = Join-Path $Safe 'jroot-target'
+    $jUpT = Join-Path $Safe 'jup-target'
+    $jUpRootT = Join-Path $jUpT 'root'
+    foreach ($d in @($jRootT, $jUpT, $jUpRootT)) { & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $d }
+    $jRoot = Join-Path $Safe 'jroot'
+    $jUp = Join-Path $Safe 'jup'
+    New-Item -ItemType Junction -Path $jRoot -Target $jRootT | Out-Null
+    New-Item -ItemType Junction -Path $jUp -Target $jUpT | Out-Null
+    function JSnap {
+        $l = @(@($jRootT, $jUpT, $jUpRootT) | ForEach-Object { $_ + ' has ' + ((Get-ChildItem -LiteralPath $_ -Force -Name | Sort-Object) -join ',') })
+        $l += @(@($jRootT, $jUpT, $jUpRootT, $jRoot, $jUp) | ForEach-Object { $_ + ' ' + (Get-Acl -LiteralPath $_).Sddl })
+        return ($l -join "`n")
+    }
+    $jBefore = JSnap
+    $script:JunctionRootRefused = $true
+    foreach ($r in @($jRoot, (Join-Path $jUp 'root'))) {
+        foreach ($pe in @($false, $true)) {
+            $x = $null; $threw = ''
+            try { $x = & $GuardMod { param($r, $s, $e) New-JlsRunFolders -Root $r -Run 'jr' -ProbeSid $s -ProbeElevated $e } $r $u $pe } catch { $threw = $_.Exception.Message }
+            $why = $threw + (@($x.Problems) -join '; ')
+            if ($why -notlike '*junction or link*') { $script:JunctionRootRefused = $false }
+            Ok ('root ' + $r + ' (a junction at or above it), probe elevated ' + $pe + ': refused [' + $why + ']') ($why -like '*junction or link*')
+        }
+        $bad = @(& $GuardMod { param($r, $d) Initialize-JlsAdminOutput -Root $r -Dirs $d } $r @((Join-Path $r 'jo'), (Join-Path $r 'jo\task')))
+        Ok ('elevated probe output under root ' + $r + ': refused [' + ($bad -join '; ') + ']') (($bad -join '; ') -like '*junction or link*')
+    }
+    $threw = ''
+    try { & $GuardMod { param($p, $s) Add-JlsAce -Path $p -Sid $s -Rights 0x1200A9 } (Join-Path $jUp 'root') $u } catch { $threw = $_.Exception.Message }
+    Ok ('new rule on a folder under a junction: refused [' + $threw + ']') ($threw -like '*junction or link*')
+    $threw = ''
+    try { & $GuardMod { param($p) Set-JlsAdminOwner -Path $p } $jRoot } catch { $threw = $_.Exception.Message }
+    Ok ('owner change on a junction: refused [' + $threw + ']') ($threw -like '*junction or link*')
+    Eq 'junction at or above -Root: nothing made where it points, no permission changed' (JSnap) $jBefore
+    Eq 'junction at or above -Root: the user got no grant there' ((@($jRootT, $jUpT, $jUpRootT) | ForEach-Object { @(Grants $_ $u).Count }) -join ',') '0,0,0'
+
     # -Run must name one plain folder right under -Root that is not a
     # runner folder: a name that leaves the root, a device name, a name
     # Windows changes (trailing dot or space, 8.3 short name) or another
@@ -1096,6 +1147,138 @@ Section 'run folders the elevated runner makes' {
     [System.IO.File]::WriteAllText($file, 'x')
     & $GuardMod { param($p) Set-JlsAdminOwner -Path $p } $file
     Eq 'a file the runner writes: owner Administrators' (Owner $file) 'S-1-5-32-544'
+}
+
+Section 'an old runner folder: links in it are refused, writes never go through one' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    $u = 'S-1-5-21-1-2-3-1001'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # Where the links point: a folder elsewhere on the same volume as the
+    # admin-only layout (a hard link cannot cross volumes).
+    $vt = Join-Path ([System.IO.Path]::GetTempPath()) ('jlsmooth-victim-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $vt | Out-Null
+    $victim = Join-Path $vt 'victim.txt'
+    [System.IO.File]::WriteAllText($victim, 'original')
+    $sameVolume = [string]::Equals([System.IO.Path]::GetPathRoot($vt), [System.IO.Path]::GetPathRoot($Safe), [System.StringComparison]::OrdinalIgnoreCase)
+    function Victim { return (((Get-ChildItem -LiteralPath $vt -Force -Name | Sort-Object) -join ',') + ' | ' + [System.IO.File]::ReadAllText($victim) + ' | ' + (Get-Acl -LiteralPath $vt).Sddl + ' | ' + (Get-Acl -LiteralPath $victim).Sddl) }
+
+    # An old run; its runner folder keeps the rules it should have. Links
+    # put there later: in place of the old fixed tmp file of the outage CSV
+    # (a symbolic link and a hard link), of an end file, and a junction for
+    # a subfolder.
+    $f = & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'reuse' -ProbeSid $s -ProbeElevated $false } $Safe $u
+    Eq 'old run: folders made' (@($f.Problems) -join '; ') ''
+    $rd = $f.RunnerDir
+    New-Item -ItemType SymbolicLink -Path (Join-Path $rd 'A-outage.csv.tmp') -Target $victim | Out-Null
+    if ($sameVolume) { New-Item -ItemType HardLink -Path (Join-Path $rd 'B-outage.csv.tmp') -Target $victim | Out-Null }
+    else { Write-Host ('no hard link: ' + $vt + ' is on another volume') }
+    New-Item -ItemType SymbolicLink -Path (Join-Path $rd 'x.end') -Target $victim | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $rd 'sub') -Target $vt | Out-Null
+    $before = Victim
+    $rdAcl = (Get-Acl -LiteralPath $rd).Sddl
+
+    # Run folders again: the runner folder is checked for links even though
+    # its rules are as expected.
+    $again = & $GuardMod { param($r, $s) New-JlsRunFolders -Root $r -Run 'reuse' -ProbeSid $s -ProbeElevated $false } $Safe $u
+    $p = @($again.Problems) -join '; '
+    $hits = @(@('A-outage.csv.tmp', 'x.end', 'sub') | Where-Object { $p -like ('*' + (Join-Path $rd $_) + ': junction or link*') })
+    $script:ReuseRefused = ($hits.Count -eq 3)
+    foreach ($n in @('A-outage.csv.tmp', 'x.end', 'sub')) { Ok ('old runner folder with its rules, ' + $n + ' a link: refused [' + $p + ']') ($hits -contains $n) }
+    Eq 'old runner folder with links: its permissions not changed' (Get-Acl -LiteralPath $rd).Sddl $rdAcl
+
+    # Whole-file writes never go through a link: each write makes a new tmp
+    # file of its own, only where nothing is there yet.
+    $csvA = Join-Path $rd 'A-outage.csv'
+    & $OutageMod { param($p) Write-JlsFile -Path $p -Text "n`n" } $csvA
+    $csvB = Join-Path $rd 'B-outage.csv'
+    & $OutageMod { param($p) Write-JlsFile -Path $p -Text "m`n" } $csvB
+    Eq 'write where a link or hard link has the old tmp name: where it points not changed' (Victim) $before
+    Eq 'write where a link has the old tmp name: the files written' ([System.IO.File]::ReadAllText($csvA) + [System.IO.File]::ReadAllText($csvB)) "n`nm`n"
+    Ok 'write where a link has the old tmp name: plain files' (-not (& $GuardMod { param($p) Test-JlsReparse $p } $csvA) -and -not (& $GuardMod { param($p) Test-JlsReparse $p } $csvB))
+    Eq 'write where a link has the old tmp name: no tmp file of its own left' @(Get-ChildItem -LiteralPath $rd -Force -Name | Where-Object { $_ -like '*.tmp' -and @('A-outage.csv.tmp', 'B-outage.csv.tmp') -notcontains $_ }).Count 0
+    if ($sameVolume) {
+        # A hard link in place of the file itself: the file is replaced,
+        # its other name keeps the old content.
+        $h = Join-Path $rd 'h.end'
+        New-Item -ItemType HardLink -Path $h -Target $victim | Out-Null
+        $hb = Victim
+        & $OutageMod { param($p) Write-JlsFile -Path $p -Text 'new' } $h
+        Eq 'write over a hard link: its other name not changed' (Victim) $hb
+        Eq 'write over a hard link: the new content' ([System.IO.File]::ReadAllText($h)) 'new'
+    }
+
+    # With -Base (as the elevated runner writes): the file and its tmp file
+    # are checked before each step; a link on the way is refused.
+    function WriteRefused([string]$p) {
+        $threw = ''
+        try { & $OutageMod { param($p, $b, $o) Write-JlsFile -Path $p -Text 'code=0' -Base $b -Owner $o } $p $Safe $me } catch { $threw = $_.Exception.Message }
+        Ok ('write to ' + $p + ' (a link, or under one): refused [' + $threw + ']') ($threw -like '*junction or link*')
+    }
+    WriteRefused (Join-Path $rd 'x.end')
+    WriteRefused (Join-Path $rd 'sub\y.end')
+    Eq 'refused writes: where the links point not changed' (Victim) $before
+
+    # The outage set and the runner's end file, with -Base.
+    $calls = New-Object 'System.Collections.Generic.List[string]'
+    $fake = @{}
+    $fake.AddRule = { param($Name, $Program, $Direction) $calls.Add('add ' + $Name) }.GetNewClosure()
+    $fake.RemoveRule = { param($Name) $calls.Add('remove ' + $Name) }.GetNewClosure()
+    $fake.ListRules = { }.GetNewClosure()
+    $fake.DeadMan = { param($s) $calls.Add('deadman ' + $s); 'ok' }.GetNewClosure()
+    $fake.UnregisterDeadMan = { }.GetNewClosure()
+    New-Item -ItemType SymbolicLink -Path (Join-Path $rd 'C-outage.csv') -Target $victim | Out-Null
+    $threw = ''
+    try { & $OutageMod { param($b, $c, $r, $o) Invoke-JlsOutageSchedule -Backend $b -App 'jerislink' -Program 'C:\x\viewer.exe' -Durations @(0.05) -GapSeconds 0.1 -CsvPath $c -Base $r -Owner $o } $fake (Join-Path $rd 'C-outage.csv') $Safe $me | Out-Null } catch { $threw = $_.Exception.Message }
+    Ok ('outage set, its CSV a link: refused [' + $threw + ']') ($threw -like '*junction or link*')
+    Eq 'outage set, its CSV a link: no firewall call' ($calls -join ' | ') ''
+    $calls.Clear()
+    $csvD = Join-Path $rd 'D-outage.csv'
+    $r = $null
+    try { $r = & $OutageMod { param($b, $c, $r, $o) Invoke-JlsOutageSchedule -Backend $b -App 'jerislink' -Program 'C:\x\viewer.exe' -Durations @(0.05) -GapSeconds 0.1 -CsvPath $c -Base $r -Owner $o } $fake $csvD $Safe $me } catch { Write-Host ('threw: ' + $_.Exception.Message) }
+    Eq 'outage set, a plain CSV under the admin-only root: code / done' $(if ($r) { '{0} {1}' -f $r.Code, $r.Done } else { 'threw' }) '0 1'
+    Eq 'outage set, a plain CSV under the admin-only root: header and one row' $(if (Test-Path -LiteralPath $csvD) { @([System.IO.File]::ReadAllLines($csvD) | Where-Object { $_ }).Count } else { 0 }) 2
+    $ready = Join-Path $vt 'x.ready'
+    [System.IO.File]::WriteAllText($ready, '{"app":"jerislink","session":3}')
+    $threw = ''
+    try { & $OutageMod { param($b, $rp, $e, $c, $r, $o) Invoke-JlsRunnerOutages -Backend $b -App 'jerislink' -SessionId 3 -ReadyPath $rp -EndPath $e -CsvPath $c -Durations @(0.05) -GapSeconds 0.1 -GetProgram { 'C:\x\viewer.exe' } -Base $r -Owner $o } $fake $ready (Join-Path $rd 'x.end') (Join-Path $rd 'E-outage.csv') $Safe $me | Out-Null } catch { $threw = $_.Exception.Message }
+    Ok ('runner outage set, its end file a link: refused [' + $threw + ']') ($threw -like '*junction or link*')
+    Eq 'refused outage writes: where the links point not changed' (Victim) $before
+
+    # What the runner reads from the probe's run folder is data, and only
+    # from a plain file: a ready file or a copy of the outage CSV that is a
+    # link is refused, not read.
+    $okReady = Join-Path $vt 'ok.ready'
+    [System.IO.File]::WriteAllText($okReady, '{"app":"jerislink","session":3}')
+    $lr = Join-Path $rd 'link.ready'
+    New-Item -ItemType SymbolicLink -Path $lr -Target $okReady | Out-Null
+    $why = [string](& $OutageMod { param($p) Test-JlsReady -Path $p -App 'jerislink' -SessionId 3 } $lr)
+    Ok ('ready file a link: refused [' + $why + ']') ($why -like '*junction or link*')
+    $why = [string](& $OutageMod { param($p) Test-JlsReady -Path $p -App 'jerislink' -SessionId 3 } (Join-Path $rd 'sub\ok.ready'))
+    Ok ('ready file under a junction: refused [' + $why + ']') ($why -like '*junction or link*')
+    $lc = Join-Path $rd 'copy-link.csv'
+    New-Item -ItemType SymbolicLink -Path $lc -Target $csvD | Out-Null
+    $why = [string](& $OutageMod { param($a, $b) Test-JlsOutageCopy -RunnerCsv $a -ProbeCsv $b } $csvD $lc)
+    Ok ('copy of the outage CSV a link (same bytes): refused [' + $why + ']') ($why -like '*junction or link*')
+}
+
+Section 'the console-session helper compiles only in an admin-only folder' {
+    if (-not $Safe) { Write-Host 'skipped (not admin)'; return }
+    # Add-Type writes the C# source and the compiled DLL to %TMP% and loads
+    # that DLL; the user's %TMP% is open to every program of the user. In a
+    # new process (the type compiles once per process) with %TMP% pointing
+    # nowhere: refused for a folder others may change, compiled in the
+    # admin-only one, %TMP% and %TEMP% back as they were.
+    $ok = Join-Path $Safe 'compile-tmp'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $ok
+    $nowhere = Join-Path $Work 'no-such-tmp'
+    $cmd = "`$ErrorActionPreference = 'Stop'; . '" + (Join-Path $Here 'jlsmooth-outage.ps1') + "'; `$env:TMP = '" + $nowhere + "'; `$env:TEMP = `$env:TMP; " +
+        "`$r = ''; try { Get-JlsConsoleSession -TempDir '" + $Work + "' | Out-Null; `$r = 'ran' } catch { `$r = 'refused: ' + `$_.Exception.Message }; " +
+        "'user-writable: ' + `$r + ' compiled=' + [bool]('JlsWts' -as [type]); " +
+        "`$s = Get-JlsConsoleSession -TempDir '" + $ok + "'; 'admin-only: id=' + `$s.Id + ' restored=' + (`$env:TMP -eq '" + $nowhere + "' -and `$env:TEMP -eq '" + $nowhere + "')"
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+    $t = $o -join ' | '
+    Ok ('a folder others may change: refused, nothing compiled [' + $t + ']') (@($o | Where-Object { $_ -like ('user-writable: refused: *' + $Work + '*compiled=False') }).Count -eq 1)
+    Ok ('the admin-only folder: compiled, %TMP% and %TEMP% restored [' + $t + ']') (@($o | Where-Object { $_ -like 'admin-only: id=* restored=True' }).Count -eq 1)
 }
 
 Section 'an elevated probe reads only what admins alone can change' {
@@ -1410,6 +1593,57 @@ Section 'the runner: outage only through it; elevated, only from an admin-only l
     Eq 'run name of a runner folder: exit' $LASTEXITCODE 2
     Ok ('run name of a runner folder: says why [' + ($o -join ' | ') + ']') (($o -join ' ') -cmatch 'refused: -Run')
     Ok 'run name of a runner folder: nothing made' (Nothing-Made $Safe 'x-runner')
+
+    # -Root a junction, or under one, to an admin-only folder: refused before
+    # anything is made or any permission changes. Run only once the guard
+    # refuses it (else the runner would start the probe task).
+    if ($script:JunctionRootRefused) {
+        foreach ($pair in @(@((Join-Path $Safe 'jroot'), (Join-Path $Safe 'jroot-target')), @((Join-Path $Safe 'jup\root'), (Join-Path $Safe 'jup-target\root')))) {
+            $r = $pair[0]; $t = $pair[1]
+            $before = ((Get-ChildItem -LiteralPath $t -Force -Name | Sort-Object) -join ',') + ' ' + (Get-Acl -LiteralPath $t).Sddl
+            $o = Runner $binRunner @('-Mode', 'selftest', '-Root', $r, '-Run', 'jre', '-TaskTimeoutMin', '1')
+            Eq ('runner, root ' + $r + ' (a junction at or above it): exit') $LASTEXITCODE 2
+            Ok ('runner, root ' + $r + ': names the junction [' + ($o -join ' | ') + ']') (($o -join ' ') -like '*junction or link*')
+            Eq ('runner, root ' + $r + ': nothing made, no permission changed') (((Get-ChildItem -LiteralPath $t -Force -Name | Sort-Object) -join ',') + ' ' + (Get-Acl -LiteralPath $t).Sddl) $before
+        }
+    }
+    else { Ok 'runner with a junction at or above -Root: not run, the guard did not refuse it' $false }
+
+    # An old run whose runner folder has the rules it should have and links
+    # in it: refused before the runner writes anything there. Run only once
+    # the guard refuses it.
+    if ($script:ReuseRefused) {
+        $vt = Join-Path $Work 'reuse2-target'
+        New-Item -ItemType Directory -Force -Path $vt | Out-Null
+        $victim = Join-Path $vt 'victim.txt'
+        [System.IO.File]::WriteAllText($victim, 'original')
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $pe = [bool](& $GuardMod { Test-JlsFullTokenAccount })
+        $f = & $GuardMod { param($r, $s, $e) New-JlsRunFolders -Root $r -Run 'reuse2' -ProbeSid $s -ProbeElevated $e } $Safe $me $pe
+        Eq 'old run for the runner: folders made' (@($f.Problems) -join '; ') ''
+        New-Item -ItemType Junction -Path (Join-Path $f.RunnerDir 'sub') -Target $vt | Out-Null
+        New-Item -ItemType SymbolicLink -Path (Join-Path $f.RunnerDir 'A-outage.csv.tmp') -Target $victim | Out-Null
+        function Seen { return (((Get-ChildItem -LiteralPath $f.RunnerDir -Force -Name | Sort-Object) -join ',') + ' | ' + ((Get-ChildItem -LiteralPath $f.RunDir -Force -Name | Sort-Object) -join ',') + ' | ' + ((Get-ChildItem -LiteralPath $vt -Force -Name | Sort-Object) -join ',') + ' | ' + [System.IO.File]::ReadAllText($victim)) }
+        $before = Seen
+        $o = Runner $binRunner @('-Mode', 'selftest', '-Root', $Safe, '-Run', 'reuse2', '-TaskTimeoutMin', '1')
+        Eq 'runner, old runner folder with links in it: exit' $LASTEXITCODE 2
+        Ok ('runner, old runner folder with links in it: names them [' + ($o -join ' | ') + ']') (($o -join ' ') -like ('*' + (Join-Path $f.RunnerDir 'sub') + ': junction or link*'))
+        Eq 'runner, old runner folder with links in it: nothing written' (Seen) $before
+    }
+    else { Ok 'runner reusing a runner folder with links in it: not run, the guard did not refuse it' $false }
+
+    # Elevated, modules load only from the system module folder: a module
+    # put in a folder on $env:PSModulePath (the user's own Documents folder
+    # is one) is not loaded, here for Get-Acl, which the root check uses.
+    $mods = Join-Path $Work 'planted-modules'
+    $canary = Join-Path $Work 'planted-canary.txt'
+    New-Item -ItemType Directory -Force -Path (Join-Path $mods 'JlsPlanted') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $mods 'JlsPlanted\JlsPlanted.psm1'), ("function Get-Acl { [System.IO.File]::WriteAllText('" + $canary + "', 'loaded'); throw 'planted module' }`r`nExport-ModuleMember -Function Get-Acl`r`n"))
+    $cmd = "`$env:PSModulePath = '" + $mods + ";' + `$env:PSModulePath; & '" + $binRunner + "' -Mode selftest -Root '" + $Work + "' -Run planted -TaskTimeoutMin 1; exit `$LASTEXITCODE"
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+    Eq 'a module put on PSModulePath: exit' $LASTEXITCODE 2
+    Ok ('a module put on PSModulePath: not loaded [' + ($o -join ' | ') + ']') (-not (Test-Path -LiteralPath $canary))
+    Ok 'a module put on PSModulePath: the root still refused' (($o -join ' ') -match 'only admins can change')
 }
 
 if ($Safe) {
