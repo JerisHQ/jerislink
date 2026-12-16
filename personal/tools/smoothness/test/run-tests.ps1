@@ -1653,6 +1653,25 @@ Section 'new folders and compile files get no write access for others from the f
     $r = (@(& $GuardMod { param($a, $l) Initialize-JlsAdminOutput -Root $a -Dirs @($a) -Files @($l) } $Safe (Join-Path $Safe 'pe3.log')) -join '; ')
     Ok ('elevated probe, log in a root that lets Users read what is made in it: a problem [' + $r + ']') ($r -like ('*' + [System.IO.Path]::GetFullPath($Safe) + ': S-1-5-32-545 *'))
     Ok 'elevated probe, log in a root Users may read: no log made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'pe3.log')))
+
+    # Old Edge profiles (calib-edge\<time>-<hex>): the probe never writes
+    # there again (each calibration starts a new one) and Edge sets the rules
+    # of what it writes there, so what is in them does not stop a run;
+    # calib-edge itself (what a new profile folder gets from it) does.
+    $en = [string](& $GuardMod { $JlsEdgeProfiles })
+    Ok ('the Edge profile folder is the one jlsmooth.ps1 uses [' + $en + ']') ([System.IO.File]::ReadAllText((Join-Path $Here 'jlsmooth.ps1')).Contains("(Join-Path `$OutDir '" + $en + "')"))
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oed' -ProbeSid $b -ProbeElevated $false } $okr $u
+    $ce = [System.IO.Path]::GetFullPath((Join-Path $okr ('oed\' + $en)))
+    $prof = Join-Path $ce '20261216-000000-abcdef\Network'
+    New-Item -ItemType Directory -Path $prof | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $prof 'Cookies'), 'x')
+    & icacls (Join-Path $prof 'Cookies') /grant '*S-1-15-2-1:R' | Out-Null
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oed' -ProbeSid $b -ProbeElevated $false } $okr $u
+    Eq 'old run, what Edge left in an old profile: no problem' (@($f.Problems) -join '; ') ''
+    & icacls $ce /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' | Out-Null
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oed' -ProbeSid $b -ProbeElevated $false } $okr $u
+    $r = @($f.Problems) -join '; '
+    Ok ('old run, calib-edge with Users read on what is made in it: a problem [' + $r + ']') ($r -like ('*' + $ce + ': S-1-5-32-545 * on what is made in it*'))
 }
 
 Section 'the elevated runner reads a probe file through one checked handle' {
@@ -1900,6 +1919,8 @@ Section 'every place the elevated runner and probe read, write or load code is o
         'jlsmooth-guard.ps1 Read-JlsDataFile [JlsGuard.Native]::Read',
         # Lists without following; a junction or link is reported.
         'jlsmooth-guard.ps1 Get-JlsReparseInside .GetFileSystemInfos',
+        # Lists without following; only rules are read (Get-JlsReadProblems).
+        'jlsmooth-guard.ps1 Get-JlsReadInside .GetFileSystemInfos',
         'jlsmooth-guard.ps1 Initialize-JlsAdminOutput .GetFileSystemInfos',
         # Owner and rule changes: Assert-JlsNoReparse first.
         'jlsmooth-guard.ps1 Set-JlsAdminOwner .SetAccessControl',

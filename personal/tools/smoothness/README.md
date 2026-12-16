@@ -195,13 +195,16 @@ change or swap. So, elevated:
   own or that lacks the OWNER RIGHTS rule the tools set, a `<Run>-runner`
   others may change (or, with an elevated probe, a `<Run>` or
   `<Run>\task`), a filtered `<Run>` with any rule others could use beyond
-  the probe's own Modify, a run folder anyone but admins and the probe
-  account may read (made by an older version, which gave Users read: use
-  a new `-Run`), and a junction or link inside a run folder whose
-  permissions it would change (new rules spread into what the folder
-  holds). An old run folder is searched for junctions and links only after
-  its owner and rules passed, so nobody else can change it during the
-  search.
+  the probe's own Modify, a run or runner folder that anyone but admins and
+  the probe account may read, or with anything in it they may read, or
+  with a rule that would let them read what is made in it later (an
+  inheritable rule, also one that does not apply to the folder itself;
+  an older version gave Users read: use a new `-Run`; what Edge left in
+  an old profile in `calib-edge` aside, which is never used again), and
+  a junction or link inside a run folder whose permissions it would change
+  (new rules spread into what the folder holds). An old run folder is searched for
+  junctions and links, and for what others may read, only after its owner
+  and rules passed, so nobody else can change it during the search.
 - Junctions and links: every check walks from the path up to the drive
   root, `-Root` itself included, and follows none. A junction or link at
   `-Root` or in any folder above it stops the runner before it makes or
@@ -237,8 +240,13 @@ change or swap. So, elevated:
   none may be a junction or link, and none may be changeable by others; a
   file or folder owned by the user (an elevated admin's new files may be)
   passes only where an OWNER RIGHTS rule takes away the owner's right to
-  change its permissions, as in the folders the tools make. It exits 4
-  otherwise, having written nothing; use a new `-Run` then. Each file or
+  change its permissions, as in the folders the tools make. Nobody but
+  admins and the probe's own account may read an old `<Run>` or anything
+  in it (old Edge profiles aside), an output folder or file there already,
+  or what an output folder would pass on to a new file (an inheritable
+  rule, also one that does not apply to the folder itself): a log right in
+  a `-Root` that lets Users read is refused too. It exits 4 otherwise, having written nothing; use a
+  new `-Run` (or a log folder only admins may read) then. Each file or
   folder below `-Root` is checked again, with every folder on the way, just
   before the probe reads, writes or makes it (`png\` and the PNGs in it,
   the map and CSV files, the runner's end file and outage CSV); a problem

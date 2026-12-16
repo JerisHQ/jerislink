@@ -25,6 +25,9 @@
                             the base or above it)
     Get-JlsInheritProblems  rules on a folder that would let others change
                             what is made in it later (inherit only)
+    Get-JlsReadProblems     rules that let others read a file or folder, or
+                            what is made in a folder later (inherit only)
+    Get-JlsReadInside       the same for a folder and everything in it
     Write-JlsFile           a whole file at once, through a new tmp file of
                             its own; with -Base, the file and its tmp file
                             are checked (Get-JlsBelowProblems) before each
@@ -70,7 +73,12 @@
   when one of its rules would give others write access to what is made in
   it, also a rule that does not apply to the folder itself (inherit only;
   Get-JlsInheritProblems, from Get-JlsPathProblems -Dirs and
-  Get-JlsBelowProblems).
+  Get-JlsBelowProblems). Read is checked the same way where the runner
+  and an elevated probe write: an old run or runner folder, everything in
+  it, and each output folder and file there already, with the rules each
+  folder would pass on to what is made in it (Get-JlsReadInside,
+  Get-JlsReadProblems): screenshots, logs and arguments stay unreadable to
+  others, also in a folder made by an older version or changed since.
 
   Paths come from the arguments, $PSScriptRoot and $PSHOME, never from an
   environment variable: an elevated process may inherit the user's
@@ -97,6 +105,13 @@ $JlsOwnerRightsSid = 'S-1-3-4'
 # them (New-JlsRunFolders). JlsGuard.Native CreateAdminDir uses the same
 # string (a test compares the two).
 $JlsAdminDirSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;S-1-3-4)'
+
+# Where calibration puts Edge's profiles in a run folder, a new folder each
+# time (<Run>\calib-edge\<time>-<hex>). The probe never writes into an old
+# one, and Edge sets the rules of what it writes there itself (in a new run
+# too), so read checks look at calib-edge itself (what a new profile folder
+# gets from it), not into old profiles.
+$JlsEdgeProfiles = 'calib-edge'
 
 # What an elevated probe reads besides its arguments (next to jlsmooth.ps1).
 $JlsProbeFiles = @('jlsmooth.ps1', 'jlsmooth-guard.ps1', 'JlSmooth.cs', 'golden.json', 'jlsmooth-page.html')
@@ -168,17 +183,23 @@ function Get-JlsInheritProblems {
 # Rules that let someone other than SYSTEM, Administrators,
 # TrustedInstaller, OWNER RIGHTS or the SIDs in -Allow read a file or folder
 # or list what is in it (ReadData/ListDirectory, GENERIC_READ, GENERIC_ALL),
-# inherit-only rules aside, as '<path>: <sid> <rights>'.
+# as '<path>: <sid> <rights>'. On a folder that includes what is made in it
+# later: an inheritable rule counts also when it applies only to what is
+# made there (inherit only; the line then ends in 'on what is made in it'),
+# so a new file or folder there cannot get such a rule. CREATOR OWNER
+# counts as others (it becomes a rule for whoever makes something there).
 function Get-JlsReadProblems {
     param([Parameter(Mandatory = $true)][string]$Path, [string[]]$Allow = @())
     $sidType = [System.Security.Principal.SecurityIdentifier]
     $ok = @($JlsTrustedSids) + @($JlsOwnerRightsSid) + @($Allow)
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($r in (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, $sidType)) {
-        if ($r.AccessControlType -ne 'Allow' -or ([int]$r.PropagationFlags -band 2) -ne 0) { continue }
+        if ($r.AccessControlType -ne 'Allow') { continue }
+        $io = (([int]$r.PropagationFlags -band 2) -ne 0)
+        if ($io -and [int]$r.InheritanceFlags -eq 0) { continue }
         if ($ok -contains $r.IdentityReference.Value) { continue }
         if (([int]$r.FileSystemRights -band 0x90000001) -eq 0) { continue }
-        $out.Add($Path + ': ' + $r.IdentityReference.Value + ' ' + [string]$r.FileSystemRights)
+        $out.Add($Path + ': ' + $r.IdentityReference.Value + ' ' + [string]$r.FileSystemRights + $(if ($io) { ' on what is made in it' } else { '' }))
     }
     return $out.ToArray()
 }
@@ -630,6 +651,35 @@ function Get-JlsReparseInside([string]$Path) {
     }
 }
 
+# Get-JlsReadProblems (-Allow as there) for a folder and everything in it,
+# at any depth: who may read it, and what each folder would pass on to
+# what is made in it later. A junction or link is not followed and not
+# checked here (Get-JlsReparseInside and Get-JlsBelowProblems report
+# those). A folder that cannot be listed, or a file or folder whose rules
+# cannot be read, is a problem too. -Shallow: folders whose own rules are
+# checked, but not what is in them. One line per problem.
+function Get-JlsReadInside {
+    param([Parameter(Mandatory = $true)][string]$Path, [string[]]$Allow = @(), [string[]]$Shallow = @())
+    $top = [System.IO.Path]::GetFullPath($Path)
+    $skip = @($Shallow | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') })
+    try { Get-JlsReadProblems -Path $top -Allow $Allow } catch { $top + ': cannot read its rules (' + $_.Exception.Message + ')'; return }
+    $todo = New-Object System.Collections.Generic.Stack[string]
+    $todo.Push($top)
+    while ($todo.Count -gt 0) {
+        $d = $todo.Pop()
+        $items = $null
+        try { $items = (New-Object System.IO.DirectoryInfo($d)).GetFileSystemInfos() }
+        catch { $d + ': cannot list (' + $_.Exception.Message + ')'; continue }
+        foreach ($e in $items) {
+            if (([int]$e.Attributes -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            try { Get-JlsReadProblems -Path $e.FullName -Allow $Allow } catch { $e.FullName + ': cannot read its rules (' + $_.Exception.Message + ')'; continue }
+            if (([int]$e.Attributes -band [int][System.IO.FileAttributes]::Directory) -eq 0) { continue }
+            $n = $e.FullName.TrimEnd('\')
+            if (@($skip | Where-Object { [string]::Equals($_, $n, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { $todo.Push($e.FullName) }
+        }
+    }
+}
+
 # Whether -Run names one plain folder right under -Root, as is, that is not
 # a runner folder: 1 to 64 letters, digits, dots, dashes and underscores,
 # starting with a letter or digit, not ending in a dot or in -runner (any
@@ -779,16 +829,20 @@ function New-JlsAdminFolder {
 # what others may change: -Root (with every folder above, a rule on -Root
 # that would give others write access to what is made in it, and a junction
 # or link at -Root or above it, up to the drive root; then nothing under
-# -Root is looked at), an old run folder with a rule that lets others change it
-# (the probe's Modify rule on the run folder of a filtered probe aside;
-# then nothing in it is looked at) or read it (Get-JlsReadProblems, the
-# probe account aside: an older version gave Users read), the task folder
-# of an elevated probe, a junction or link anywhere inside the runner
-# folder (the runner writes there; also when it has the expected rules
-# already), and a junction or link inside a run folder whose permissions
-# are about to change (new rules spread into what it holds). Those scans run only on folders nobody else
-# can change, so what they find cannot change behind them. After the change
-# it checks the folders again. The caller stops when there is any problem.
+# -Root is looked at), an old run folder with a rule that lets others
+# change it (the probe's Modify rule on the run folder of a filtered probe
+# aside; then nothing in it is looked at), an old run folder or anything in
+# it that others may read, or whose rules would let others read what the
+# runner or the probe makes there later (Get-JlsReadInside, the probe
+# account aside: an older version gave Users read; what is in old Edge
+# profiles aside, $JlsEdgeProfiles), the task folder of an elevated probe,
+# a junction or link anywhere inside the runner folder (the runner writes
+# there; also when it has the expected rules already), and a junction or
+# link inside a run folder whose permissions are about to change (new
+# rules spread into what it holds). Those scans run only on folders nobody
+# else can change, so what they find cannot change behind them. After the
+# change it checks the folders again. The caller stops when there is any
+# problem.
 function New-JlsRunFolders {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$Run,
         [Parameter(Mandatory = $true)][string]$ProbeSid, [Parameter(Mandatory = $true)][bool]$ProbeElevated)
@@ -822,8 +876,12 @@ function New-JlsRunFolders {
         $keep = ($d -eq $runDir -and -not $ProbeElevated -and (Test-JlsHasAce -Path $d -Sid $ProbeSid -Rights 0x1301BF))
         $acl = @(@(Get-JlsWriteProblems -Path $d -Kind dir) + @(Get-JlsInheritProblems -Path ([System.IO.Path]::GetFullPath($d))) | Where-Object { -not ($keep -and $_ -eq $grant) })
         if ($acl.Count -gt 0) { foreach ($l in $acl) { if (-not $bad.Contains($l)) { $bad.Add($l) } }; continue }
-        $rd = @(Get-JlsReadProblems -Path ([System.IO.Path]::GetFullPath($d)) -Allow @($ProbeSid))
-        if ($rd.Count -gt 0) { foreach ($l in $rd) { if (-not $bad.Contains($l)) { $bad.Add($l) } }; continue }
+        # Nobody else may read the folder, anything in it, or what the
+        # runner or the probe makes there later (rules that spread into
+        # new files and folders count), the probe account aside. Scanned
+        # only now that nobody else can change the folder; a problem here
+        # does not stop the junction scan below.
+        foreach ($l in @(Get-JlsReadInside -Path $d -Allow @($ProbeSid) -Shallow @((Join-Path $d $JlsEdgeProfiles)))) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
         # The rules the folder gets below; a new one spreads into what the
         # folder holds, so no junction or link may be in it then. The
         # runner writes into its folder: never a junction or link in it.
@@ -866,10 +924,16 @@ function New-JlsRunFolders {
 # (log, done file, ...). -RunDir: an old run folder may hold files and
 # folders from before; each of its entries is checked the same way, so a
 # junction, a link or a file others may change is refused before the probe
-# writes. Returns the problems; nothing is made when there is any. Missing
-# folders are made with owner Administrators and protected rules with an
-# OWNER RIGHTS read rule from the start (New-JlsAdminFolder); folders there already only get owner Administrators
-# (no new rule spreads into what they hold).
+# writes. Then nobody else (-Owner aside) may read an old run folder or
+# anything in it (what is in old Edge profiles aside, $JlsEdgeProfiles),
+# an output folder or file there already, or what an output folder would
+# pass on to a new file (Get-JlsReadInside, Get-JlsReadProblems; a log in
+# a -Root that lets Users read is refused).
+# Returns the problems; nothing is made when there is any. Missing folders
+# are made with owner Administrators and protected rules with an OWNER
+# RIGHTS read rule from the start (New-JlsAdminFolder); folders there
+# already only get owner Administrators (no new rule spreads into what
+# they hold).
 function Initialize-JlsAdminOutput {
     param([Parameter(Mandatory = $true)][string]$Root, [string[]]$Dirs = @(), [string[]]$Files = @(), [string]$RunDir = '', [string]$Owner = '')
     $bad = New-Object System.Collections.Generic.List[string]
@@ -891,6 +955,20 @@ function Initialize-JlsAdminOutput {
     }
     foreach ($c in $checks) {
         foreach ($l in @(Get-JlsBelowProblems -Base $Root -Path $c[0] -Kind $c[1] -Owner $Owner)) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
+    }
+    if ($bad.Count -gt 0) { return $bad.ToArray() }
+    # Nobody else may read what the probe writes (-Owner, its own account,
+    # aside): an old run folder and everything in it (the probe writes into
+    # folders and files there), each output folder there already with what
+    # it would pass on to a new file, and each file there already. Checked
+    # only now that nobody else can change them.
+    $allow = @($Owner)
+    if ($RunDir -and (Test-Path -LiteralPath $RunDir -PathType Container)) {
+        foreach ($l in @(Get-JlsReadInside -Path $RunDir -Allow $allow -Shallow @((Join-Path $RunDir $JlsEdgeProfiles)))) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
+    }
+    foreach ($c in $checks) {
+        if (-not (Test-Path -LiteralPath $c[0])) { continue }
+        foreach ($l in @(Get-JlsReadProblems -Path ([System.IO.Path]::GetFullPath($c[0])) -Allow $allow)) { if (-not $bad.Contains($l)) { $bad.Add($l) } }
     }
     if ($bad.Count -gt 0) { return $bad.ToArray() }
     # New folders: owner Administrators from the start (New-JlsAdminFolder);
