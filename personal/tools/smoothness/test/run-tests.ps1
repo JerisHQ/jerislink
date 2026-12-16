@@ -1486,11 +1486,12 @@ Section 'new folders and compile files get no write access for others from the f
     # its own rules.
     & icacls $okr /remove:g '*S-1-5-32-545' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw ('icacls on ' + $okr + ' failed') }
-    # Rules that apply to a file or folder and let someone other than
-    # SYSTEM, Administrators, OWNER RIGHTS or the SIDs in $ok read it.
-    function Others-Read([string]$p, [string[]]$ok = @()) {
+    # Rules that let someone other than SYSTEM, Administrators, OWNER RIGHTS
+    # or the SIDs in $ok read a file or folder, or what is made in it later
+    # (inherit only); with -Here only the rules that apply to it.
+    function Others-Read([string]$p, [string[]]$ok = @(), [switch]$Here) {
         $l = @((Get-Acl -LiteralPath $p).GetAccessRules($true, $true, $sidType) | Where-Object {
-                $_.AccessControlType -eq 'Allow' -and (([int]$_.PropagationFlags -band 2) -eq 0) -and
+                $_.AccessControlType -eq 'Allow' -and (-not $Here -or (([int]$_.PropagationFlags -band 2) -eq 0)) -and
                 (@('S-1-5-18', 'S-1-5-32-544', 'S-1-3-4') + $ok) -notcontains $_.IdentityReference.Value -and
                 (([int]$_.FileSystemRights -band 0x90000001) -ne 0) } | ForEach-Object { $_.IdentityReference.Value + ' ' + $_.FileSystemRights })
         return ($l -join ', ')
@@ -1566,6 +1567,92 @@ Section 'new folders and compile files get no write access for others from the f
     Ok ('old run folder Users may read: a problem [' + $r + ']') ($r -like ('*' + $od + ': S-1-5-32-545 *'))
     Ok ('old runner folder Authenticated Users may read: a problem [' + $r + ']') ($r -like ('*' + $odr + ': S-1-5-11 *'))
     Eq 'old run folders others may read: nothing changed' ((Get-Acl -LiteralPath $od).Sddl + ' ' + (Get-Acl -LiteralPath $odr).Sddl) $before
+
+    # Rules that spread into what is made in a folder count as read too
+    # (inherit only, also CREATOR OWNER): a folder can pass a check of its
+    # own rules while every new file in it would get one.
+    $ur = Join-Path $okr 'ur'
+    & $GuardMod { param($p) New-JlsAdminFolder -Path $p } $ur
+    & icacls $ur /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' '*S-1-3-0:(OI)(IO)R' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('icacls on ' + $ur + ' failed') }
+    $r = (@(& $GuardMod { param($p) Get-JlsReadProblems -Path $p } ([System.IO.Path]::GetFullPath($ur))) -join '; ')
+    Ok ('Users read on what is made in a folder: a problem [' + $r + ']') ($r -like '*: S-1-5-32-545 * on what is made in it*')
+    Ok ('CREATOR OWNER read on what is made in a folder: a problem [' + $r + ']') ($r -like '*: S-1-3-0 * on what is made in it*')
+    $r = (@(& $GuardMod { param($p, $s) Get-JlsReadProblems -Path $p -Allow @($s) } ([System.IO.Path]::GetFullPath((Join-Path $okr 'ok'))) $u) -join '; ')
+    Eq 'run folder as made, the probe account allowed: no problem' $r ''
+
+    # An old run whose folders pass a check of their own rules, but whose
+    # inherit-only rules would let Users read every new file the runner or
+    # the probe makes there: a problem, nothing changed.
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oio' -ProbeSid $b -ProbeElevated $false } $okr $u
+    Eq 'old run (inherit only): folders made' (@($f.Problems) -join '; ') ''
+    $io = [System.IO.Path]::GetFullPath((Join-Path $okr 'oio'))
+    $ior = [System.IO.Path]::GetFullPath((Join-Path $okr 'oio-runner'))
+    & icacls $io /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' | Out-Null
+    & icacls $ior /grant '*S-1-5-32-545:(OI)(IO)R' | Out-Null
+    Eq 'set-up: the old folders themselves give Users no read' ((Others-Read $io @($u) -Here) + (Others-Read $ior @($u) -Here)) ''
+    $before = (Get-Acl -LiteralPath $io).Sddl + ' ' + (Get-Acl -LiteralPath $ior).Sddl
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oio' -ProbeSid $b -ProbeElevated $false } $okr $u
+    $r = @($f.Problems) -join '; '
+    Ok ('old run folder, Users read on what is made in it: a problem [' + $r + ']') ($r -like ('*' + $io + ': S-1-5-32-545 * on what is made in it*'))
+    Ok ('old runner folder, Users read on what is made in it: a problem [' + $r + ']') ($r -like ('*' + $ior + ': S-1-5-32-545 * on what is made in it*'))
+    Eq 'old run folders, Users read on what is made in them: nothing changed' ((Get-Acl -LiteralPath $io).Sddl + ' ' + (Get-Acl -LiteralPath $ior).Sddl) $before
+
+    # An old run whose folders are as made, but with things in them others
+    # may read: a folder whose rules spread read to what is made in it, a
+    # file, and a file in the runner folder. Each is a problem.
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oin' -ProbeSid $b -ProbeElevated $false } $okr $u
+    Eq 'old run (inside): folders made' (@($f.Problems) -join '; ') ''
+    $in = [System.IO.Path]::GetFullPath((Join-Path $okr 'oin'))
+    $inr = [System.IO.Path]::GetFullPath((Join-Path $okr 'oin-runner'))
+    $ipng = Join-Path $in 'png'
+    New-Item -ItemType Directory -Path $ipng | Out-Null
+    & icacls $ipng /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' | Out-Null
+    $icsv = Join-Path $in 'sub\A-x.csv'
+    New-Item -ItemType Directory -Path (Join-Path $in 'sub') | Out-Null
+    [System.IO.File]::WriteAllText($icsv, 'x')
+    & icacls $icsv /grant '*S-1-5-32-545:R' | Out-Null
+    $ijs = Join-Path $inr 'old.json'
+    [System.IO.File]::WriteAllText($ijs, 'x')
+    & icacls $ijs /grant '*S-1-5-11:R' | Out-Null
+    $before = (@($in, $inr, $ipng, $icsv, $ijs) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }) -join ' '
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'oin' -ProbeSid $b -ProbeElevated $false } $okr $u
+    $r = @($f.Problems) -join '; '
+    Ok ('old run, a folder in it with Users read on what is made in it: a problem [' + $r + ']') ($r -like ('*' + $ipng + ': S-1-5-32-545 * on what is made in it*'))
+    Ok ('old run, a file in a folder in it Users may read: a problem [' + $r + ']') ($r -like ('*' + $icsv + ': S-1-5-32-545 *'))
+    Ok ('old runner folder, a file in it Authenticated Users may read: a problem [' + $r + ']') ($r -like ('*' + $ijs + ': S-1-5-11 *'))
+    Eq 'old run, things in it others may read: nothing changed' ((@($in, $inr, $ipng, $icsv, $ijs) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }) -join ' ') $before
+
+    # An elevated probe run directly (not through the runner) on old output
+    # folders: the run folder with an inherit-only Users read rule; an old
+    # run with a png folder and a file others may read in it; a log file
+    # Users may read; a log in a folder whose rules let Users read what is
+    # made in it. Each is a problem, nothing made.
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'pe1' -ProbeSid $b -ProbeElevated $true } $okr $me
+    $pe1 = [System.IO.Path]::GetFullPath($f.RunDir)
+    & icacls $pe1 /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' | Out-Null
+    $r = (@(& $GuardMod { param($a, $d, $o) Initialize-JlsAdminOutput -Root $a -Dirs @($d, (Join-Path $d 'task')) -RunDir $d -Owner $o } $okr $pe1 $me) -join '; ')
+    Ok ('elevated probe, old run folder with Users read on what is made in it: a problem [' + $r + ']') ($r -like ('*' + $pe1 + ': S-1-5-32-545 * on what is made in it*'))
+    Ok 'elevated probe, old run folder with Users read on what is made in it: nothing made' (-not (Test-Path -LiteralPath (Join-Path $pe1 'task')))
+    $f = & $GuardMod { param($a, $b) New-JlsRunFolders -Root $a -Run 'pe2' -ProbeSid $b -ProbeElevated $true } $okr $me
+    $pe2 = [System.IO.Path]::GetFullPath($f.RunDir)
+    $p2png = Join-Path $pe2 'png'
+    New-Item -ItemType Directory -Path (Join-Path $p2png 'old') | Out-Null
+    & icacls (Join-Path $p2png 'old') /grant '*S-1-5-32-545:(OI)(IO)R' | Out-Null
+    $p2f = Join-Path $p2png 'calib-still-001.png'
+    [System.IO.File]::WriteAllText($p2f, 'x')
+    & icacls $p2f /grant '*S-1-5-32-545:R' | Out-Null
+    $lg = Join-Path $pe2 'probe.log'
+    [System.IO.File]::WriteAllText($lg, 'x')
+    & icacls $lg /grant '*S-1-5-11:R' | Out-Null
+    $r = (@(& $GuardMod { param($a, $d, $l, $o) Initialize-JlsAdminOutput -Root $a -Dirs @($d, (Join-Path $d 'task')) -Files @($l) -RunDir $d -Owner $o } $okr $pe2 $lg $me) -join '; ')
+    Ok ('elevated probe, old run, a folder deep in it with Users read on what is made in it: a problem [' + $r + ']') ($r -like ('*' + (Join-Path $p2png 'old') + ': S-1-5-32-545 * on what is made in it*'))
+    Ok ('elevated probe, old run, a png in it Users may read: a problem [' + $r + ']') ($r -like ('*' + $p2f + ': S-1-5-32-545 *'))
+    Ok ('elevated probe, old log file Authenticated Users may read: a problem [' + $r + ']') ($r -like ('*' + $lg + ': S-1-5-11 *'))
+    Ok 'elevated probe, old run with things others may read: nothing made' (-not (Test-Path -LiteralPath (Join-Path $pe2 'task')))
+    $r = (@(& $GuardMod { param($a, $l) Initialize-JlsAdminOutput -Root $a -Dirs @($a) -Files @($l) } $Safe (Join-Path $Safe 'pe3.log')) -join '; ')
+    Ok ('elevated probe, log in a root that lets Users read what is made in it: a problem [' + $r + ']') ($r -like ('*' + [System.IO.Path]::GetFullPath($Safe) + ': S-1-5-32-545 *'))
+    Ok 'elevated probe, log in a root Users may read: no log made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'pe3.log')))
 }
 
 Section 'the elevated runner reads a probe file through one checked handle' {
@@ -1702,7 +1789,7 @@ Section 'an elevated probe loads modules and compiles only from admin-only folde
     # and %TEMP% pointing nowhere, the probe still compiles, then stops
     # where outage mode without the runner stops.
     $nowhere = Join-Path $Work 'no-such-tmp-probe'
-    $log = Join-Path $Safe 'compile-probe.log'
+    $log = Join-Path $Safe 'compile-probe\probe.log'
     $cmd = "`$env:TMP = '" + $nowhere + "'; `$env:TEMP = `$env:TMP; & '" + (Join-Path $bin 'jlsmooth.ps1') + "' -Mode outage -App jerislink -Root '" + $Safe + "' -Run compile-probe -LogFile '" + $log + "'; exit `$LASTEXITCODE"
     $o = @(& { $ErrorActionPreference = 'Continue'; & $Ps -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 } | ForEach-Object { [string]$_ })
     Eq 'probe, %TMP% nowhere: exit' $LASTEXITCODE 2
@@ -2034,7 +2121,7 @@ Section 'an elevated probe reads only what admins alone can change' {
     Ok ('admin-only scripts and parameters, output others may change: nothing written [' + ($o -join ' | ') + ']') (-not (Test-Path -LiteralPath $logC) -and -not (Test-Path -LiteralPath (Join-Path $Work 'elev-c')))
 
     # All admin-only: the probe runs; outage mode still only through the runner.
-    $log = Join-Path $Safe 'outage-direct.log'
+    $log = Join-Path $Safe 'outage-direct\probe.log'
     $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Mode outage -App jerislink -Root $Safe -Run outage-direct -LogFile $log | ForEach-Object { [string]$_ })
     Eq 'outage without the runner: exit' $LASTEXITCODE 2
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
@@ -2047,7 +2134,7 @@ Section 'an elevated probe reads only what admins alone can change' {
     $fake = Join-Path $Work 'swap\Jerislink.exe'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fake) | Out-Null
     [System.IO.File]::WriteAllText($fake, 'not a program')
-    $log = Join-Path $Safe 'launch-swap.log'
+    $log = Join-Path $Safe 'launch-swap\probe.log'
     $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Mode launch -App jerislink -Viewer $fake -HostIp 127.0.0.1 -Root $Safe -Run launch-swap -LogFile $log | ForEach-Object { [string]$_ })
     Eq 'viewer others may change: exit' $LASTEXITCODE 2
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
@@ -2058,7 +2145,7 @@ Section 'an elevated probe reads only what admins alone can change' {
     if (-not $edgeExe) { Write-Host 'page others may change: skipped (no Edge)'; return }
     $page = Join-Path $Work 'swap\page.html'
     [System.IO.File]::WriteAllText($page, '<html></html>')
-    $log = Join-Path $Safe 'calib-swap.log'
+    $log = Join-Path $Safe 'calib-swap\probe.log'
     $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Mode calib -Edge $edgeExe -Page $page -Seconds 1 -Trials 1 -Root $Safe -Run calib-swap -LogFile $log | ForEach-Object { [string]$_ })
     Eq 'page others may change: exit' $LASTEXITCODE 2
     $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
@@ -2075,7 +2162,7 @@ Section 'an elevated probe reusing an old run checks what is in it' {
     function Old-Run([string]$name) { return (& $GuardMod { param($r, $n, $s) New-JlsRunFolders -Root $r -Run $n -ProbeSid $s -ProbeElevated $true } $Safe $name $me).RunDir }
     function Target([string]$name) { $t = Join-Path $Work $name; New-Item -ItemType Directory -Force -Path $t | Out-Null; return $t }
     function Probe([string]$run, [string[]]$more) {
-        $script:ProbeLog = Join-Path $Safe ($run + '.log')
+        $script:ProbeLog = Join-Path $Safe ($run + '\probe.log')
         $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $bin 'jlsmooth.ps1'), '-Root', $Safe, '-Run', $run, '-LogFile', $script:ProbeLog) + $more
         return @(& $Ps @a | ForEach-Object { [string]$_ })
     }
@@ -2117,6 +2204,26 @@ Section 'an elevated probe reusing an old run checks what is in it' {
     New-Item -ItemType SymbolicLink -Path $map -Target $mapTarget | Out-Null
     $o = Probe 'reuse-link' @('-Mode', 'latency', '-App', 'jerislink', '-Set', 'x')
     Refused-Before-Writing 'old run, map file a link' $o $map ''
+
+    # Old output folders that others could read from once the probe writes
+    # there: a run folder whose rules give Users read on what is made in it
+    # (inherit only), an old png others may read, and a log in -Root, which
+    # lets Users read what is made in it. Refused before writing.
+    $d = Old-Run 'reuse-read'
+    & icacls $d /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' | Out-Null
+    $o = Probe 'reuse-read' @('-Mode', 'close', '-App', 'local')
+    Refused-Before-Writing 'old run, Users read on what is made in it' $o ([System.IO.Path]::GetFullPath($d) + ': S-1-5-32-545') ''
+    $d = Old-Run 'reuse-read2'
+    New-Item -ItemType Directory -Path (Join-Path $d 'png') | Out-Null
+    $p = Join-Path $d 'png\calib-still-001.png'
+    [System.IO.File]::WriteAllText($p, 'x')
+    & icacls $p /grant '*S-1-5-32-545:R' | Out-Null
+    $o = Probe 'reuse-read2' @('-Mode', 'close', '-App', 'local')
+    Refused-Before-Writing 'old run, a png others may read' $o ($p + ': S-1-5-32-545') ''
+    $script:ProbeLog = Join-Path $Safe 'read-root.log'
+    $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Root $Safe -Run 'read-root' -LogFile $script:ProbeLog -Mode close -App local | ForEach-Object { [string]$_ })
+    Refused-Before-Writing 'log in a root Users may read' $o ([System.IO.Path]::GetFullPath($Safe) + ': S-1-5-32-545') ''
+    Ok 'log in a root Users may read: no run folder made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'read-root')))
 
     # An old run with only what an elevated probe leaves there still runs.
     $d = Old-Run 'reuse-ok'
