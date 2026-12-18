@@ -29,7 +29,7 @@ jobs:
         run: cmake -S personal/core -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --config Release
-      - name: Shared tests (connection password vectors, NFC, AUTH against a loopback fake host, UDP tags)
+      - name: Shared tests (connection password vectors, NFC, AUTH, UDP tags, control, clipboard and file sessions against loopback fake hosts)
         run: ctest --test-dir build -C Release -V
       - name: Keep the auth transcript
         if: always()

@@ -2,9 +2,10 @@
 #include "conn_auth.hpp"
 
 #include "file_proto.hpp"
+#include "../core/crypto_compat.hpp"
+#include "../core/session_socket.hpp"
 
 #include <windows.h>
-#include <bcrypt.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -73,126 +74,36 @@ bool FileSession::sleepFor(int ms) {
     return !stopRequested_;
 }
 
+// M0: the transport is jl::session (core/session_socket.hpp), shared with
+// ClipboardChannel and the Mac viewer; on Windows the same Winsock calls.
 void FileSession::closeSocket(SOCKET& s) {
-    if (s != INVALID_SOCKET) {
-        shutdown(s, SD_BOTH);
-        closesocket(s);
-        s = INVALID_SOCKET;
-    }
+    jl::session::closeBoth(s);
 }
 
 // Same connect as ClipboardChannel: bound to the tailnet address, 250 ms
 // non-blocking connect, then blocking I/O with a send/receive guard.
 SOCKET FileSession::connectSocket() {
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return INVALID_SOCKET;
-
-    BOOL noDelay = TRUE;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
-    DWORD ioTimeoutMs = kAckTimeoutMs;
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ioTimeoutMs), sizeof(ioTimeoutMs));
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ioTimeoutMs), sizeof(ioTimeoutMs));
-
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    if (inet_pton(AF_INET, localIp_.c_str(), &local.sin_addr) != 1 ||
-        bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    sockaddr_in remote{};
-    remote.sin_family = AF_INET;
-    remote.sin_port = htons(port_);
-    if (inet_pton(AF_INET, remoteIp_.c_str(), &remote.sin_addr) != 1) {
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    u_long nonBlocking = 1;
-    if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    int rc = connect(s, reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
-    if (rc == SOCKET_ERROR) {
-        const int e = WSAGetLastError();
-        if (e != WSAEWOULDBLOCK && e != WSAEINPROGRESS && e != WSAEINVAL) {
-            closesocket(s);
-            return INVALID_SOCKET;
-        }
-        fd_set writeSet, errorSet;
-        FD_ZERO(&writeSet);
-        FD_ZERO(&errorSet);
-        FD_SET(s, &writeSet);
-        FD_SET(s, &errorSet);
-        timeval tv{};
-        tv.tv_usec = 250000;
-        rc = select(0, nullptr, &writeSet, &errorSet, &tv);
-        if (rc <= 0 || FD_ISSET(s, &errorSet)) {
-            closesocket(s);
-            return INVALID_SOCKET;
-        }
-        int soError = 0;
-        int soLen = sizeof(soError);
-        if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &soLen) != 0 || soError != 0) {
-            closesocket(s);
-            return INVALID_SOCKET;
-        }
-    }
-    nonBlocking = 0;
-    if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    return s;
+    return jl::session::connectBound(localIp_, remoteIp_, port_, kAckTimeoutMs, 250);
 }
 
 bool FileSession::waitReadable(SOCKET s, int ms) {
-    fd_set readSet;
-    FD_ZERO(&readSet);
-    FD_SET(s, &readSet);
-    timeval tv{};
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    return select(0, &readSet, nullptr, nullptr, &tv) > 0;
+    return jl::net::waitReadableMs(s, ms) == jl::net::Wait::Ready;
 }
 
 bool FileSession::sendAll(SOCKET s, const uint8_t* data, size_t size) {
-    size_t offset = 0;
-    while (offset < size) {
-        const int n = send(s, reinterpret_cast<const char*>(data + offset), static_cast<int>(size - offset), 0);
-        if (n <= 0) return false;
-        offset += static_cast<size_t>(n);
-    }
-    return true;
+    return jl::session::sendAll(s, data, size);
 }
 
 bool FileSession::recvExact(SOCKET s, uint8_t* data, size_t size) {
-    size_t offset = 0;
-    while (offset < size) {
-        const int n = recv(s, reinterpret_cast<char*>(data + offset), static_cast<int>(size - offset), 0);
-        if (n <= 0) return false;
-        offset += static_cast<size_t>(n);
-    }
-    return true;
+    return jl::session::recvExact(s, data, size);
 }
 
 bool FileSession::sendPacket(SOCKET s, uint8_t type, const std::vector<uint8_t>& payload) {
-    if (payload.size() > jl::file::kMaxPayload) return false;
-    const uint16_t len = static_cast<uint16_t>(payload.size());
-    std::vector<uint8_t> packet{'M', 'R', 'C', '1', 1, type, uint8_t(len >> 8), uint8_t(len)};
-    packet.insert(packet.end(), payload.begin(), payload.end());
-    return sendAll(s, packet.data(), packet.size());
+    return jl::session::sendPacket(s, type, payload.data(), payload.size(), jl::file::kMaxPayload);
 }
 
 bool FileSession::recvPacket(SOCKET s, uint8_t& type, std::vector<uint8_t>& payload) {
-    uint8_t header[8]{};
-    if (!recvExact(s, header, sizeof(header))) return false;
-    if (header[0] != 'M' || header[1] != 'R' || header[2] != 'C' || header[3] != '1' || header[4] != 1) return false;
-    const uint16_t len = uint16_t((uint16_t(header[6]) << 8) | header[7]);
-    if (len > jl::file::kMaxPayload) return false;
-    type = header[5];
-    payload.assign(len, 0);
-    return len == 0 || recvExact(s, payload.data(), len);
+    return jl::session::recvPacket(s, type, payload, jl::file::kMaxPayload);
 }
 
 void FileSession::run() {
@@ -400,33 +311,6 @@ std::wstring leafName(std::wstring p) {
     if (leaf.size() >= 2 && leaf[1] == L':') return {};  // a drive root
     return leaf;
 }
-
-class Sha256 {
-public:
-    Sha256() {
-        ok_ = BCryptOpenAlgorithmProvider(&alg_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
-              BCryptCreateHash(alg_, &hash_, nullptr, 0, nullptr, 0, 0) == 0;
-    }
-    ~Sha256() {
-        if (hash_) BCryptDestroyHash(hash_);
-        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
-    }
-    Sha256(const Sha256&) = delete;
-    Sha256& operator=(const Sha256&) = delete;
-    bool ok() const { return ok_; }
-    bool update(const uint8_t* d, size_t n) {
-        return ok_ && BCryptHashData(hash_, const_cast<PUCHAR>(d), ULONG(n), 0) == 0;
-    }
-    bool finish(std::vector<uint8_t>& out) {
-        out.assign(32, 0);
-        return ok_ && BCryptFinishHash(hash_, out.data(), 32, 0) == 0;
-    }
-
-private:
-    BCRYPT_ALG_HANDLE alg_ = nullptr;
-    BCRYPT_HASH_HANDLE hash_ = nullptr;
-    bool ok_ = false;
-};
 
 const char* statusName(uint8_t s) {
     using namespace jl::file::status;
@@ -732,7 +616,7 @@ std::string FileSession::runUpload(SOCKET s) {
             finish(UploadState::Failed, "failed:open");
             return "";
         }
-        Sha256 sha;
+        jl::crypto::Sha256 sha;
         uint64_t offset = 0;
         std::string fail;
         while (offset < e.size && fail.empty()) {

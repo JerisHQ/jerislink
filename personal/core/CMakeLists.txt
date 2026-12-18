@@ -44,3 +44,35 @@ add_test(NAME conn_auth
 add_executable(JerislinkCompatCallsTest compat_calls_test.cpp)
 jerislink_core_target(JerislinkCompatCallsTest)
 add_test(NAME compat_calls COMMAND JerislinkCompatCallsTest)
+
+# The session transport (session_socket.hpp: bound connect, MRC1 framing),
+# the socket calls the control channel makes through net_compat.hpp, and the
+# SHA-256 a file upload is hashed with.
+add_executable(JerislinkSessionSocketTest session_socket_test.cpp)
+jerislink_core_target(JerislinkSessionSocketTest)
+add_test(NAME session_socket COMMAND JerislinkSessionSocketTest)
+
+# Control channel (control_channel.hpp): reconnect and AUTH off the UI
+# thread, queued input, the read-only view, HOST_INFO, liveness and frame
+# shown, against loopback fake hosts. About three minutes.
+add_executable(JerislinkControlReconnectTest "${JERISLINK_VIEWER_DIR}/control_reconnect_test.cpp")
+jerislink_core_target(JerislinkControlReconnectTest)
+add_test(NAME control_reconnect COMMAND JerislinkControlReconnectTest)
+set_tests_properties(control_reconnect PROPERTIES TIMEOUT 600)
+
+# Clipboard text sync (clipboard_channel.cpp) with an in-memory clipboard in
+# place of the OS one.
+add_executable(JerislinkClipboardChannelTest
+    "${JERISLINK_VIEWER_DIR}/clipboard_channel_test.cpp"
+    "${JERISLINK_VIEWER_DIR}/clipboard_channel.cpp")
+jerislink_core_target(JerislinkClipboardChannelTest)
+add_test(NAME clipboard_channel COMMAND JerislinkClipboardChannelTest)
+
+# File transfer wire format and the upload rules (file_proto.hpp,
+# file_upload.hpp). The file system side of file sessions stays per platform.
+add_executable(JerislinkFileProtoTest "${JERISLINK_VIEWER_DIR}/file_proto_test.cpp")
+jerislink_core_target(JerislinkFileProtoTest)
+add_test(NAME file_proto COMMAND JerislinkFileProtoTest)
+add_executable(JerislinkFileUploadTest "${JERISLINK_VIEWER_DIR}/file_upload_test.cpp")
+jerislink_core_target(JerislinkFileUploadTest)
+add_test(NAME file_upload COMMAND JerislinkFileUploadTest)

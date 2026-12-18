@@ -1,6 +1,5 @@
 #pragma once
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "../core/net_compat.hpp"
 #include "conn_auth.hpp"
 #include "host_info.hpp"
 #include <algorithm>
@@ -41,6 +40,11 @@ struct VideoConfigResult {
 
 class ControlChannel {
 public:
+    // M0 (Mac viewer): sockets through jl::net (core/net_compat.hpp),
+    // Winsock on Windows and POSIX on the Mac.
+    using Socket = jl::net::Socket;
+    static constexpr Socket kNoSocket = jl::net::kInvalidSocket;
+
     ControlChannel(std::string localIp, std::string remoteIp, uint16_t port)
         : localIp_(std::move(localIp)), remoteIp_(std::move(remoteIp)), port_(port) {}
     ~ControlChannel() {
@@ -72,7 +76,7 @@ public:
             a->cancel = true;  // ends the worker's connect / AUTH waits within 50 ms
             a->stats.dropped += a->queue.size();
             a->queue.clear();
-            if (a->pending != INVALID_SOCKET) shutdown(a->pending, SD_BOTH);
+            if (a->pending != kNoSocket) jl::net::shutdownBoth(a->pending);
         }
         a->cv.notify_all();
         if (a->worker.joinable()) a->worker.join();
@@ -105,7 +109,7 @@ public:
         if (on) {
             auto a = std::make_shared<Async>();
             a->s = s_;
-            s_ = INVALID_SOCKET;
+            s_ = kNoSocket;
             a->pointerSync = pointerSync_.load(std::memory_order_relaxed);
             a->liveness = liveness_.load(std::memory_order_relaxed);
             a->frameShown = frameShown_.load(std::memory_order_relaxed);
@@ -117,7 +121,7 @@ public:
             // start-up ping, so this one counts. Nothing else uses the
             // socket yet; a failed send hands it over like any live send.
             bool lost = false;
-            if (a->liveness && a->s != INVALID_SOCKET) {
+            if (a->liveness && a->s != kNoSocket) {
                 if (sendAllOn(a->s, livenessPings(1))) {
                     ++a->stats.livenessPings;
                     a->lastLivenessPing = std::chrono::steady_clock::now();
@@ -206,8 +210,8 @@ public:
         a->buttonsDown.clear();
         --a->discardWaiting;
         // Live and no reconnect running: only this (UI) thread sends on a->s.
-        if (a->connecting || a->s == INVALID_SOCKET || !hasOwedLocked(*a)) return n;
-        const SOCKET live = a->s;
+        if (a->connecting || a->s == kNoSocket || !hasOwedLocked(*a)) return n;
+        const Socket live = a->s;
         const Owed owed = takeOwedLocked(*a);
         bool failNow = false;  // tests (r3)
         if (a->failLiveSends > 0) { --a->failLiveSends; failNow = true; }
@@ -252,7 +256,7 @@ public:
         if (!async_) return false;
         std::lock_guard<std::mutex> g(async_->m);
         Async& a = *async_;
-        if (a.stopping || a.connecting || a.paused || a.s != INVALID_SOCKET) return false;
+        if (a.stopping || a.connecting || a.paused || a.s != kNoSocket) return false;
         if (!jl::auth::mayConnect()) return false;
         const auto now = std::chrono::steady_clock::now();
         if (now < a.nextTry) return false;
@@ -371,11 +375,11 @@ public:
     bool livenessTick(std::chrono::steady_clock::time_point now) {
         std::shared_ptr<Async> a = async_;
         if (!a) return false;
-        SOCKET live = INVALID_SOCKET;
+        Socket live = kNoSocket;
         bool failNow = false;  // tests
         {
             std::lock_guard<std::mutex> g(a->m);
-            if (!a->liveness || a->stopping || a->connecting || !a->queue.empty() || a->s == INVALID_SOCKET)
+            if (!a->liveness || a->stopping || a->connecting || !a->queue.empty() || a->s == kNoSocket)
                 return false;
             if (now - a->lastLivenessPing < std::chrono::milliseconds(kLivenessPingMs)) return false;
             live = a->s;
@@ -436,11 +440,11 @@ public:
     bool frameShownTick(std::chrono::steady_clock::time_point now, uint64_t shownFid, uint64_t shownGen) {
         std::shared_ptr<Async> a = async_;
         if (!a || shownFid == 0) return false;
-        SOCKET live = INVALID_SOCKET;
+        Socket live = kNoSocket;
         bool failNow = false;  // tests
         {
             std::lock_guard<std::mutex> g(a->m);
-            if (!a->frameShown || a->stopping || a->connecting || !a->queue.empty() || a->s == INVALID_SOCKET)
+            if (!a->frameShown || a->stopping || a->connecting || !a->queue.empty() || a->s == kNoSocket)
                 return false;
             if (!jl::hostinfo::frameShownDue(shownFid, shownGen, a->liveUdp, a->shownFid, a->shownGen)) return false;
             if (now - a->lastFrameShown < std::chrono::milliseconds(kFrameShownGapMs)) return false;
@@ -483,7 +487,7 @@ public:
         enum class Need { None, Bind, Connect };
         const auto need = [&] {
             if (!a->pointerSync || a->stopping || a->connecting || !a->queue.empty()) return Need::None;
-            if (a->s == INVALID_SOCKET) return Need::Connect;
+            if (a->s == kNoSocket) return Need::Connect;
             if (hasOwedLocked(*a) || (a->boundGen == a->liveGen && a->boundPort == port)) return Need::None;
             return Need::Bind;
         };
@@ -495,7 +499,7 @@ public:
         if (n == Need::Connect) keepSession();
         if (n != Need::Bind) return false;
         pollHostNotice();  // as sendQueued: a "replaced" notice ends the attempt first
-        SOCKET live = INVALID_SOCKET;
+        Socket live = kNoSocket;
         bool failNow = false;  // tests
         {
             std::lock_guard<std::mutex> g(a->m);
@@ -524,7 +528,7 @@ public:
         ReconnectStats r = async_->stats;
         r.connecting = async_->connecting;
         r.pausedNow = async_->paused;
-        r.live = async_->s != INVALID_SOCKET;
+        r.live = async_->s != kNoSocket;
         return r;
     }
 
@@ -597,16 +601,14 @@ public:
         return sendPacketRetry(kForceQuitOpenType, {});
     }
 
-    void setIoTimeoutMs(DWORD timeoutMs) {
+    void setIoTimeoutMs(uint32_t timeoutMs) {
         ioTimeoutMs_ = timeoutMs ? timeoutMs : 1;
         std::unique_lock<std::mutex> g;
-        SOCKET* sp = &s_;
+        Socket* sp = &s_;
         if (async_) { g = std::unique_lock<std::mutex>(async_->m); sp = &async_->s; }
-        if (*sp != INVALID_SOCKET) {
-            setsockopt(*sp, SOL_SOCKET, SO_SNDTIMEO,
-                       reinterpret_cast<const char*>(&ioTimeoutMs_), sizeof(ioTimeoutMs_));
-            setsockopt(*sp, SOL_SOCKET, SO_RCVTIMEO,
-                       reinterpret_cast<const char*>(&ioTimeoutMs_), sizeof(ioTimeoutMs_));
+        if (*sp != kNoSocket) {
+            jl::net::setSendTimeoutMs(*sp, ioTimeoutMs_);
+            jl::net::setRecvTimeoutMs(*sp, ioTimeoutMs_);
         }
     }
 
@@ -647,7 +649,7 @@ public:
     // once; Winsock's shutdown() does not wake a recv() blocked in another
     // thread.
     enum class VideoExchange { Ok, Failed, Replaced };
-    static VideoExchange exchangeVideoConfig(SOCKET s, DWORD ioTimeoutMs, const std::vector<uint8_t>& payload,
+    static VideoExchange exchangeVideoConfig(Socket s, uint32_t ioTimeoutMs, const std::vector<uint8_t>& payload,
                                              bool clientHevc, VideoConfigResult& result,
                                              const std::atomic<bool>* cancel = nullptr) {
         const uint16_t n = static_cast<uint16_t>(payload.size());
@@ -659,9 +661,8 @@ public:
         // Host before ACK so the client never feeds old-codec packets into a
         // newly selected decoder. Allow more time than the low-latency input
         // path's normal 100 ms receive timeout for this one control exchange.
-        DWORD configTimeoutMs = std::max<DWORD>(1500, ioTimeoutMs);
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&configTimeoutMs),
-                   sizeof(configTimeoutMs));
+        const uint32_t configTimeoutMs = std::max<uint32_t>(1500, ioTimeoutMs);
+        jl::net::setRecvTimeoutMs(s, configTimeoutMs);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(configTimeoutMs);
         auto recvAck = [&](uint8_t* p, size_t count) {
             return cancel ? recvExactCancellable(s, p, count, deadline, *cancel) : recvExactOn(s, p, count);
@@ -702,9 +703,7 @@ public:
             if (!result.hostInfo) return VideoExchange::Failed;
         }
         result.acked = true;
-        DWORD normalTimeoutMs = ioTimeoutMs;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&normalTimeoutMs),
-                   sizeof(normalTimeoutMs));
+        jl::net::setRecvTimeoutMs(s, ioTimeoutMs);
 
         const uint8_t status = reply[1];
         const uint8_t selected = reply[2];
@@ -809,9 +808,9 @@ public:
     bool connected() const {
         if (async_) {
             std::lock_guard<std::mutex> g(async_->m);
-            return async_->s != INVALID_SOCKET;
+            return async_->s != kNoSocket;
         }
-        return s_ != INVALID_SOCKET;
+        return s_ != kNoSocket;
     }
     // r2 (Pepper's PR-C review, item 2): UI thread only, every 250 ms and
     // before each send on the live socket. After AUTH the Mac writes
@@ -825,13 +824,13 @@ public:
     bool pollHostNotice() {
         std::shared_ptr<Async> a = async_;
         if (!a) return false;
-        SOCKET s = INVALID_SOCKET;
+        Socket s = kNoSocket;
         {
             std::lock_guard<std::mutex> g(a->m);
             if (a->connecting || a->stopping) return false;
             s = a->s;
         }
-        if (s == INVALID_SOCKET) return false;
+        if (s == kNoSocket) return false;
         // H2 r9: the pongs to the liveness pings go first.
         uint8_t b[kPongBytes]{};
         const Peek p = peekPastPongs(s, b);
@@ -844,7 +843,7 @@ public:
         const bool replaced = isReplacedNotice(b, std::min(n, kHostNoticeBytes));
         if (n > 0 && !replaced) return false;  // partial or other bytes: not ours to read
         if (replaced) {
-            recv(s, reinterpret_cast<char*>(b), kHostNoticeBytes, 0);
+            jl::net::recvSome(s, b, kHostNoticeBytes);
             if (auto c = jl::auth::current()) c->hostReplaced(authChannel_);
         }
         std::lock_guard<std::mutex> g(a->m);
@@ -873,18 +872,14 @@ public:
         for (int i = 0; i < n && i < 8; ++i) if (b[i] != want[i]) return false;
         return true;
     }
-    static Peek peekPastPongs(SOCKET s, uint8_t (&b)[kPongBytes]) {
+    static Peek peekPastPongs(Socket s, uint8_t (&b)[kPongBytes]) {
         Peek p;
         for (;;) {
-            fd_set rd;
-            FD_ZERO(&rd);
-            FD_SET(s, &rd);
-            timeval tv{0, 0};
-            if (select(0, &rd, nullptr, nullptr, &tv) != 1) return p;
-            p.n = recv(s, reinterpret_cast<char*>(b), kPongBytes, MSG_PEEK);
+            if (jl::net::waitReadableMs(s, 0) != jl::net::Wait::Ready) return p;
+            p.n = int(jl::net::peekSome(s, b, kPongBytes));
             p.readable = true;
             if (!isPong(b, p.n)) return p;
-            recv(s, reinterpret_cast<char*>(b), kPongBytes, 0);
+            jl::net::recvSome(s, b, kPongBytes);
             ++p.pongs;
             p.readable = false;
         }
@@ -912,7 +907,7 @@ public:
     // about a second (no RST), so the rest is normally already here.
     static constexpr int kNoticeWaitMs = 250;
     // r5: run by the worker; `cancel` (stop()) ends the wait.
-    static bool readNoticeBeforeClose(SOCKET s, const std::atomic<bool>* cancel = nullptr) {
+    static bool readNoticeBeforeClose(Socket s, const std::atomic<bool>* cancel = nullptr) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kNoticeWaitMs);
         uint8_t b[kPongBytes]{};
         for (;;) {
@@ -921,7 +916,7 @@ public:
             if (!p.readable) return false;
             const int n = p.n;
             if (isReplacedNotice(b, std::min(n, kHostNoticeBytes))) {
-                recv(s, reinterpret_cast<char*>(b), kHostNoticeBytes, 0);
+                jl::net::recvSome(s, b, kHostNoticeBytes);
                 return true;
             }
             if (!isNoticePrefix(b, n) && !isPongPrefix(b, n)) return false;
@@ -944,19 +939,19 @@ private:
         p.push_back(uint8_t(v >> 8)); p.push_back(uint8_t(v));
     }
 
-    static void closeSocket(SOCKET& s) {
-        if (s != INVALID_SOCKET) {
-            shutdown(s, SD_BOTH);
-            closesocket(s);
-            s = INVALID_SOCKET;
+    static void closeSocket(Socket& s) {
+        if (s != kNoSocket) {
+            jl::net::shutdownBoth(s);
+            jl::net::closeSocket(s);
+            s = kNoSocket;
         }
     }
 
     bool ensureConnected() {
-        if (s_ != INVALID_SOCKET) return true;
+        if (s_ != kNoSocket) return true;
         jl::udptag::takePublished();  // r15: only what this AUTH publishes
         s_ = openSocket(localIp_, remoteIp_, port_, ioTimeoutMs_, authChannel_);
-        if (s_ == INVALID_SOCKET) return false;
+        if (s_ == kNoSocket) return false;
         udp_ = bindUdpSession(authChannel_);
         return true;
     }
@@ -975,79 +970,66 @@ private:
     // TCP connect, then the connection password (v0.4.0) before the first
     // message. Blocking: the UI thread only reaches it at startup.
     // `onSocket` (the background worker) is told the socket while it is
-    // being connected, so stop() can cut it short, and INVALID_SOCKET just
+    // being connected, so stop() can cut it short, and kNoSocket just
     // before it is closed here; returning false aborts the attempt.
-    static SOCKET openSocket(const std::string& localIp, const std::string& remoteIp, uint16_t port,
-                             DWORD ioTimeoutMs, jl::auth::Channel authChannel,
-                             const std::function<bool(SOCKET)>& onSocket = {}) {
+    static Socket openSocket(const std::string& localIp, const std::string& remoteIp, uint16_t port,
+                             uint32_t ioTimeoutMs, jl::auth::Channel authChannel,
+                             const std::function<bool(Socket)>& onSocket = {}) {
         // One connection at a time may answer a challenge (conn_auth.hpp).
         const auto slot = jl::auth::connectSlot();
-        if (!jl::auth::mayConnect()) return INVALID_SOCKET;
-        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET) return INVALID_SOCKET;
-        if (onSocket && !onSocket(s)) { closesocket(s); return INVALID_SOCKET; }
-        auto closesocket = [&onSocket](SOCKET x) {
-            if (onSocket) onSocket(INVALID_SOCKET);
-            return ::closesocket(x);
+        if (!jl::auth::mayConnect()) return kNoSocket;
+        Socket s = jl::net::tcpSocket(AF_INET);
+        if (s == kNoSocket) return kNoSocket;
+        if (onSocket && !onSocket(s)) { jl::net::closeSocket(s); return kNoSocket; }
+        auto drop = [&onSocket](Socket x) {
+            if (onSocket) onSocket(kNoSocket);
+            jl::net::closeSocket(x);
         };
-        BOOL noDelay = TRUE;
-        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ioTimeoutMs), sizeof(ioTimeoutMs));
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ioTimeoutMs), sizeof(ioTimeoutMs));
+        jl::net::setNoDelay(s);
+        jl::net::setSendTimeoutMs(s, ioTimeoutMs);
+        jl::net::setRecvTimeoutMs(s, ioTimeoutMs);
         sockaddr_in local{};
         local.sin_family = AF_INET;
         local.sin_port = 0;
         if (inet_pton(AF_INET, localIp.c_str(), &local.sin_addr) != 1 ||
             bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
-            closesocket(s); return INVALID_SOCKET;
+            drop(s); return kNoSocket;
         }
         sockaddr_in remote{};
         remote.sin_family = AF_INET;
         remote.sin_port = htons(port);
         if (inet_pton(AF_INET, remoteIp.c_str(), &remote.sin_addr) != 1) {
-            closesocket(s); return INVALID_SOCKET;
+            drop(s); return kNoSocket;
         }
 
-        u_long nonBlocking = 1;
-        if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
-            closesocket(s); return INVALID_SOCKET;
+        if (!jl::net::setNonBlocking(s, true)) {
+            drop(s); return kNoSocket;
         }
         const auto connectStart = jl::auth::Clock::now();
-        int rc = connect(s, reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
-        if (rc == SOCKET_ERROR) {
-            int e = WSAGetLastError();
-            if (e != WSAEWOULDBLOCK && e != WSAEINPROGRESS && e != WSAEINVAL) {
-                closesocket(s); return INVALID_SOCKET;
+        if (connect(s, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) != 0) {
+            if (!jl::net::connectPending()) {
+                drop(s); return kNoSocket;
             }
             // In slices, so stop() can cut a slow connect short (jl::auth::tCancel).
             const auto connectDeadline = connectStart + std::chrono::milliseconds(ioTimeoutMs);
-            fd_set writeSet, errorSet;
+            jl::net::Wait w = jl::net::Wait::Timeout;
             for (;;) {
-                if (jl::auth::cancelled()) { rc = 0; break; }
+                if (jl::auth::cancelled()) { w = jl::net::Wait::Timeout; break; }
                 const int ms = jl::auth::msUntil(connectDeadline);
                 const int slice = std::min(ms, jl::auth::kCancelSliceMs);
-                FD_ZERO(&writeSet); FD_ZERO(&errorSet);
-                FD_SET(s, &writeSet); FD_SET(s, &errorSet);
-                timeval tv{slice / 1000, (slice % 1000) * 1000};
-                rc = select(0, nullptr, &writeSet, &errorSet, &tv);
-                if (rc != 0 || ms == 0) break;
+                w = jl::net::waitConnectMs(s, slice);
+                if (w != jl::net::Wait::Timeout || ms == 0) break;
             }
-            if (rc <= 0 || FD_ISSET(s, &errorSet)) {
-                closesocket(s); return INVALID_SOCKET;
-            }
-            int soError = 0;
-            int soLen = sizeof(soError);
-            if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &soLen) != 0 || soError != 0) {
-                closesocket(s); return INVALID_SOCKET;
+            if (w != jl::net::Wait::Ready || jl::net::socketError(s) != 0) {
+                drop(s); return kNoSocket;
             }
         }
-        nonBlocking = 0;
-        if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
-            closesocket(s); return INVALID_SOCKET;
+        if (!jl::net::setNonBlocking(s, false)) {
+            drop(s); return kNoSocket;
         }
         // v0.4.0: prove the connection password before the first message.
         if (!jl::auth::gate(s, authChannel, jl::auth::msSince(connectStart))) {
-            closesocket(s); return INVALID_SOCKET;
+            drop(s); return kNoSocket;
         }
         return s;
     }
@@ -1072,8 +1054,8 @@ private:
         std::mutex m;
         std::condition_variable cv;
         std::thread worker;
-        SOCKET s = INVALID_SOCKET;        // live connection (UI sends on it)
-        SOCKET pending = INVALID_SOCKET;  // being connected by the worker
+        Socket s = kNoSocket;        // live connection (UI sends on it)
+        Socket pending = kNoSocket;  // being connected by the worker
         bool connecting = false;          // a reconnect is asked for or running
         bool wake = false;                // the worker should start one
         bool stopping = false;
@@ -1110,7 +1092,7 @@ private:
         // failed on the UI thread. The worker reads a "replaced" notice still
         // arriving on it (up to kNoticeWaitMs) and closes it, before it starts
         // any reconnect, so the UI thread never waits for it.
-        SOCKET noticeSock = INVALID_SOCKET;
+        Socket noticeSock = kNoSocket;
         // r5 (item 3): the VIDEO_CONFIG request run on each new connection
         // (empty: none), and the newest answer for the UI thread.
         std::vector<uint8_t> renegotiate;
@@ -1341,19 +1323,19 @@ private:
         for (const auto& b : o.buttons) a.owedButtons.insert(b);
     }
 
-    static bool sendAllOn(SOCKET s, const std::vector<uint8_t>& b) {
+    static bool sendAllOn(Socket s, const std::vector<uint8_t>& b) {
         size_t off = 0;
         while (off < b.size()) {
-            int r = send(s, reinterpret_cast<const char*>(b.data() + off), static_cast<int>(b.size() - off), 0);
+            const long r = jl::net::sendSome(s, b.data() + off, b.size() - off);
             if (r <= 0) return false;
             off += static_cast<size_t>(r);
         }
         return true;
     }
-    static bool recvExactOn(SOCKET s, uint8_t* p, size_t n) {
+    static bool recvExactOn(Socket s, uint8_t* p, size_t n) {
         size_t off = 0;
         while (off < n) {
-            int r = recv(s, reinterpret_cast<char*>(p + off), static_cast<int>(n - off), 0);
+            const long r = jl::net::recvSome(s, p + off, n - off);
             if (r <= 0) return false;
             off += static_cast<size_t>(r);
         }
@@ -1362,44 +1344,39 @@ private:
 
     // r5: recvExactOn for the worker: waits for data in 50 ms slices, so
     // `cancel` (stop()) or the deadline ends it at once.
-    static bool recvExactCancellable(SOCKET s, uint8_t* p, size_t n,
+    static bool recvExactCancellable(Socket s, uint8_t* p, size_t n,
                                      std::chrono::steady_clock::time_point deadline,
                                      const std::atomic<bool>& cancel) {
         size_t off = 0;
         while (off < n) {
             if (cancel || std::chrono::steady_clock::now() >= deadline) return false;
-            fd_set rd; FD_ZERO(&rd); FD_SET(s, &rd);
-            timeval tv{0, 50 * 1000};
-            const int sel = select(0, &rd, nullptr, nullptr, &tv);
-            if (sel < 0) return false;
-            if (sel == 0) continue;
-            int r = recv(s, reinterpret_cast<char*>(p + off), static_cast<int>(n - off), 0);
+            const jl::net::Wait w = jl::net::waitReadableMs(s, 50);
+            if (w == jl::net::Wait::Error) return false;
+            if (w == jl::net::Wait::Timeout) continue;
+            const long r = jl::net::recvSome(s, p + off, n - off);
             if (r <= 0) return false;
             off += static_cast<size_t>(r);
         }
         return true;
     }
 
-    static bool setNonBlocking(SOCKET s, bool on) {
-        u_long v = on ? 1 : 0;
-        return ioctlsocket(s, FIONBIO, &v) == 0;
+    static bool setNonBlocking(Socket s, bool on) {
+        return jl::net::setNonBlocking(s, on);
     }
 
     // Waits up to `ms` for room in the send buffer of a non-blocking socket.
-    static bool waitWritable(SOCKET s, int ms) {
-        fd_set ws; FD_ZERO(&ws); FD_SET(s, &ws);
-        timeval tv{ms / 1000, (ms % 1000) * 1000};
-        return select(0, nullptr, &ws, nullptr, &tv) > 0;
+    static bool waitWritable(Socket s, int ms) {
+        return jl::net::waitWritableMs(s, ms) == jl::net::Wait::Ready;
     }
 
     // The rest of a frame whose first bytes are already out (non-blocking
     // socket, no lock held).
-    static bool sendRestNonBlocking(SOCKET s, const std::vector<uint8_t>& b, size_t off,
+    static bool sendRestNonBlocking(Socket s, const std::vector<uint8_t>& b, size_t off,
                                     std::chrono::steady_clock::time_point deadline, const std::atomic<bool>& cancel) {
         while (off < b.size()) {
-            const int r = send(s, reinterpret_cast<const char*>(b.data() + off), static_cast<int>(b.size() - off), 0);
+            const long r = jl::net::sendSome(s, b.data() + off, b.size() - off);
             if (r > 0) { off += static_cast<size_t>(r); continue; }
-            if (r == 0 || WSAGetLastError() != WSAEWOULDBLOCK) return false;
+            if (r == 0 || !jl::net::lastWouldBlock()) return false;
             if (cancel || std::chrono::steady_clock::now() >= deadline) return false;
             waitWritable(s, 50);
         }
@@ -1416,7 +1393,7 @@ private:
     // the check runs again before the next try. Once the first bytes are
     // out the item is committed and the rest goes without the lock.
     enum class Flush { Sent, Discarded, Stopped, Failed };
-    static Flush flushOneLocked(Async& a, std::unique_lock<std::mutex>& lk, SOCKET s, const Queued& q) {
+    static Flush flushOneLocked(Async& a, std::unique_lock<std::mutex>& lk, Socket s, const Queued& q) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFlushSendTimeoutMs);
         // r7: nothing of the item went out; the caller drops it (an owed
         // Release is restored by the caller instead).
@@ -1486,15 +1463,15 @@ private:
                 a.stats.positionsSkipped += positionsSkipped;
                 return Flush::Sent;
             }
-            int sent = SOCKET_ERROR;
+            long sent = -1;
             bool full = false;
             if (a.forceWouldBlock > 0) {
                 --a.forceWouldBlock;
                 full = true;
             } else {
-                sent = send(s, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0);
-                if (sent == SOCKET_ERROR) {
-                    if (WSAGetLastError() != WSAEWOULDBLOCK) return failedUnsent();
+                sent = jl::net::sendSome(s, wire.data(), wire.size());
+                if (sent < 0) {
+                    if (!jl::net::lastWouldBlock()) return failedUnsent();
                     full = true;
                 } else if (sent == 0) {
                     return failedUnsent();
@@ -1561,10 +1538,10 @@ private:
     // connects (TCP and AUTH, without the lock), then sends the queue one
     // event at a time (lock only to pop) and hands the socket to the UI.
     static void workerLoop(std::shared_ptr<Async> a, std::string localIp, std::string remoteIp, uint16_t port,
-                           DWORD timeout, jl::auth::Channel ch) {
-        const auto onSocket = [a](SOCKET x) {
+                           uint32_t timeout, jl::auth::Channel ch) {
+        const auto onSocket = [a](Socket x) {
             std::lock_guard<std::mutex> g(a->m);
-            if (x != INVALID_SOCKET && a->stopping) return false;
+            if (x != kNoSocket && a->stopping) return false;
             a->pending = x;
             return true;
         };
@@ -1574,14 +1551,14 @@ private:
         jl::auth::NoChallengeRetry noChallenge(ch);
         std::unique_lock<std::mutex> lk(a->m);
         for (;;) {
-            a->cv.wait(lk, [&] { return a->stopping || a->wake || a->noticeSock != INVALID_SOCKET; });
+            a->cv.wait(lk, [&] { return a->stopping || a->wake || a->noticeSock != kNoSocket; });
             if (a->stopping) break;
-            if (a->noticeSock != INVALID_SOCKET) {
+            if (a->noticeSock != kNoSocket) {
                 // r5 (item 1): a live connection whose send failed. Its
                 // "replaced" notice, when one is arriving, is read before
                 // any reconnect: seen, the attempt halts and the reconnect
                 // below finds mayConnect() false.
-                SOCKET ns = std::exchange(a->noticeSock, INVALID_SOCKET);
+                Socket ns = std::exchange(a->noticeSock, kNoSocket);
                 lk.unlock();
                 const bool replaced = readNoticeBeforeClose(ns, &a->cancel);
                 closeSocket(ns);
@@ -1600,14 +1577,14 @@ private:
             }
             lk.unlock();
             jl::udptag::takePublished();  // r15: only what this AUTH publishes
-            SOCKET s = openSocket(localIp, remoteIp, port, timeout, ch, onSocket);
+            Socket s = openSocket(localIp, remoteIp, port, timeout, ch, onSocket);
             // r15: on the thread that ran the AUTH, before the lock; bound
             // as it goes live (below).
-            const uint64_t authUdp = s != INVALID_SOCKET ? bindUdpSession(ch) : uint64_t(0);
+            const uint64_t authUdp = s != kNoSocket ? bindUdpSession(ch) : uint64_t(0);
             lk.lock();
-            a->pending = INVALID_SOCKET;
+            a->pending = kNoSocket;
             if (a->stopping) { closeSocket(s); break; }
-            if (s == INVALID_SOCKET) {
+            if (s == kNoSocket) {
                 const int wait = noChallenge.afterFailure();
                 if (wait > 0) {
                     // The Mac (known to want a password) sent no challenge
@@ -1651,7 +1628,7 @@ private:
                     if (auto c = jl::auth::current()) c->hostReplaced(ch);
                 }
                 lk.lock();
-                a->pending = INVALID_SOCKET;
+                a->pending = kNoSocket;
                 if (a->stopping) { closeSocket(s); break; }
                 if (x != VideoExchange::Ok) {
                     // No ACK: this connection is not used. The next
@@ -1748,11 +1725,11 @@ private:
     // live socket failed: the socket stops being live and goes to the
     // worker, which reads a "replaced" notice still arriving on it and
     // closes it before any reconnect (workerLoop). Nothing waits here.
-    static void handOverForNoticeLocked(Async& a, SOCKET live) {
-        if (a.s != live || live == INVALID_SOCKET) return;
+    static void handOverForNoticeLocked(Async& a, Socket live) {
+        if (a.s != live || live == kNoSocket) return;
         closeSocket(a.noticeSock);  // not taken yet: only the newest matters
         a.noticeSock = live;
-        a.s = INVALID_SOCKET;
+        a.s = kNoSocket;
         ++a.stats.noticeReads;
         a.cv.notify_all();
     }
@@ -1773,7 +1750,7 @@ private:
             click = packet(0x24, {uint8_t(ptr >> 24), uint8_t(ptr >> 16), uint8_t(ptr >> 8), uint8_t(ptr)});
             click.insert(click.end(), b.begin(), b.end());
         }
-        SOCKET live = INVALID_SOCKET;
+        Socket live = kNoSocket;
         std::vector<uint8_t> wire;
         Owed owed;
         Held held;
@@ -1782,7 +1759,7 @@ private:
             std::lock_guard<std::mutex> g(a->m);
             if (a->stopping) return false;
             if (!a->connecting && a->queue.empty()) live = a->s;
-            if (live != INVALID_SOCKET) {
+            if (live != kNoSocket) {
                 // H2: on the live connection a button goes behind a
                 // POINTER_SYNC when it has one, on its own otherwise (the
                 // pointer went by UDP just before).
@@ -1799,7 +1776,7 @@ private:
                 if (a->failLiveSends > 0) { --a->failLiveSends; failNow = true; }
             }
         }
-        if (live != INVALID_SOCKET) {
+        if (live != kNoSocket) {
             if (!failNow && (wire.empty() || sendAllOn(live, wire))) {
                 if (owed.count) {
                     std::lock_guard<std::mutex> g(a->m);
@@ -1870,7 +1847,7 @@ private:
     bool sendAll(const uint8_t* p, size_t n) {
         size_t off = 0;
         while (off < n) {
-            int r = send(s_, reinterpret_cast<const char*>(p + off), static_cast<int>(n-off), 0);
+            const long r = jl::net::sendSome(s_, p + off, n - off);
             if (r <= 0) return false;
             off += static_cast<size_t>(r);
         }
@@ -1880,7 +1857,7 @@ private:
     bool recvExact(uint8_t* p, size_t n) {
         size_t off = 0;
         while (off < n) {
-            int r = recv(s_, reinterpret_cast<char*>(p+off), static_cast<int>(n-off), 0);
+            const long r = jl::net::recvSome(s_, p + off, n - off);
             if (r <= 0) return false;
             off += static_cast<size_t>(r);
         }
@@ -1910,8 +1887,8 @@ private:
 
     std::string localIp_, remoteIp_;
     uint16_t port_;
-    SOCKET s_ = INVALID_SOCKET;
-    DWORD ioTimeoutMs_ = 100;
+    Socket s_ = kNoSocket;
+    uint32_t ioTimeoutMs_ = 100;
     jl::auth::Channel authChannel_ = jl::auth::Channel::Control;
     uint64_t udp_ = 0;  // r15: the UDP session s_ is bound to (bindUdpSession)
     std::shared_ptr<Async> async_;

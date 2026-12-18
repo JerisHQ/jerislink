@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <utility>
 #include "clipboard_channel.hpp"
+#include "clipboard_win.hpp"
 #include "file_session.hpp"
 #include "hardware_video_pipeline.hpp"
 #include "present_confirm.hpp"
@@ -7115,7 +7116,7 @@ static int appMain(int argc, char** argv) {
             }
 
             clipboard = std::make_unique<ClipboardChannel>(
-                o.bindIp, o.sourceIp, o.controlPort,
+                o.bindIp, o.sourceIp, o.controlPort, std::make_shared<WinTextClipboard>(),
                 [](const std::string& message) { logLine(message); });
             clipboard->start();
             gClipboard = clipboard.get();

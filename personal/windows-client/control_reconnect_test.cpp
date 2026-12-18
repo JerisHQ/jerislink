@@ -44,6 +44,8 @@
 // connection's input, then one a second from the UI thread) and drops their
 // pongs; it names the MRM1 socket (0x27 then 0x24) once per connection and
 // port. A macOS host gets neither.
+// M0 (Mac viewer): the same test on Windows and macOS; sockets through
+// jl::net (core/net_compat.hpp).
 //
 // A loopback fake host with a password. Its challenge comes 600 ms late once
 // the viewer knows the Mac wants a password (no probe then); the first
@@ -56,17 +58,25 @@
 #include "../windows-host/host_protocol.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
 #include <thread>
 
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace {
 
 using namespace jl::auth;
+namespace net = jl::net;
+using Socket = net::Socket;
+
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 int gPass = 0;
 int gFail = 0;
@@ -101,8 +111,8 @@ Bytes challengeFor(const Secret& sec, std::array<uint8_t, kNonceBytes>& hn) {
 enum class Answer { Ok, Locked };
 
 // One host-side connection: slow challenge, check the proof, answer.
-bool hostAuth(SOCKET s, const Secret& sec, Answer ans, int delayMs = kSlowAuthMs) {
-    Sleep(DWORD(delayMs));
+bool hostAuth(Socket s, const Secret& sec, Answer ans, int delayMs = kSlowAuthMs) {
+    sleepMs(int(delayMs));
     std::array<uint8_t, kNonceBytes> hn{};
     const Bytes ch = challengeFor(sec, hn);
     if (!sendAllBytes(s, frame(kTypeChallenge, ch.data(), ch.size()))) return false;
@@ -127,30 +137,30 @@ bool hostAuth(SOCKET s, const Secret& sec, Answer ans, int delayMs = kSlowAuthMs
 }
 
 struct Listener {
-    SOCKET ls = INVALID_SOCKET;
+    Socket ls = net::kInvalidSocket;
     uint16_t port = 0;
     Listener() {
-        ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ls = net::tcpSocket();
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a));
         listen(ls, 4);
-        int n = sizeof(a);
+        net::SockLen n = sizeof(a);
         getsockname(ls, reinterpret_cast<sockaddr*>(&a), &n);
         port = ntohs(a.sin_port);
     }
-    ~Listener() { closesocket(ls); }
-    SOCKET accept(int timeoutMs) {
-        fd_set rs; FD_ZERO(&rs); FD_SET(ls, &rs);
-        timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-        if (select(0, &rs, nullptr, nullptr, &tv) <= 0) return INVALID_SOCKET;
-        return ::accept(ls, nullptr, nullptr);
+    ~Listener() { net::closeSocket(ls); }
+    Socket accept(int timeoutMs) {
+        if (net::waitReadableMs(ls, timeoutMs) != net::Wait::Ready) return net::kInvalidSocket;
+        Socket s = ::accept(ls, nullptr, nullptr);
+        if (s != net::kInvalidSocket) net::noSigPipe(s);
+        return s;
     }
 };
 
 // Reads control frames (type + payload) until `n` arrived or the deadline.
-std::vector<std::pair<uint8_t, Bytes>> readFrames(SOCKET s, size_t n, int ms) {
+std::vector<std::pair<uint8_t, Bytes>> readFrames(Socket s, size_t n, int ms) {
     std::vector<std::pair<uint8_t, Bytes>> out;
     const auto deadline = Clock::now() + std::chrono::milliseconds(ms);
     while (out.size() < n) {
@@ -181,12 +191,7 @@ std::shared_ptr<Client> makeClient(std::atomic<int>& terminals, std::atomic<int>
     o.intent = intent;
     o.password = kPw;
     o.remember = false;
-    o.storeDir = L"";
-    {
-        wchar_t base[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, base);
-        o.storeDir = std::wstring(base) + L"jl-reconnect-test";
-    }
+    o.storeDir = (std::filesystem::temp_directory_path() / "jl-reconnect-test").wstring();
     auto c = std::make_shared<Client>(std::move(o));
     c->setTerminalHandler([&](const Report& r) { ++terminals; lastOutcome = int(r.outcome); });
     return c;
@@ -212,10 +217,10 @@ void reconnectTests() {
     // takes > 150 ms plus PBKDF2 (600k iterations). The calls return at once.
     std::vector<std::pair<uint8_t, Bytes>> got1;
     bool auth1 = false;
-    SOCKET hs1 = INVALID_SOCKET;
+    Socket hs1 = net::kInvalidSocket;
     std::thread host1([&] {
         hs1 = l.accept(5000);
-        if (hs1 == INVALID_SOCKET) return;
+        if (hs1 == net::kInvalidSocket) return;
         auth1 = hostAuth(hs1, sec, Answer::Ok, kFirstAuthMs);
         if (auth1) got1 = readFrames(hs1, 3, 8000);
     });
@@ -223,7 +228,7 @@ void reconnectTests() {
     ui.call([&] { return control.sendKey(true, 0x0041); });
     for (uint16_t x = 100; x <= 500; x += 100) {
         ui.call([&] { return control.sendMouseMoveAbsolute(x, 200); });
-        Sleep(5);
+        sleepMs(5);
     }
     ui.call([&] { return control.sendKey(false, 0x0041); });
     expect(ui.maxMs < kUiBudgetMs, "reconnect in background: UI calls return at once (max " + std::to_string(int(ui.maxMs)) + " ms)");
@@ -249,22 +254,22 @@ void reconnectTests() {
     std::atomic<bool> got2{false};
     bool auth2 = false;
     std::thread host2([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth2 = hostAuth(s, sec, Answer::Ok);
         if (auth2 && !readFrames(s, 1, 4000).empty()) got2 = true;
-        Sleep(100);
-        closesocket(s);
+        sleepMs(100);
+        net::closeSocket(s);
     });
-    shutdown(hs1, SD_BOTH);
-    closesocket(hs1);
+    net::shutdownBoth(hs1);
+    net::closeSocket(hs1);
     ui.maxMs = 0;
     int calls = 0;
     const auto t0 = Clock::now();
     while (!got2 && msSince(t0) < 6000) {
         ui.call([&] { return control.sendMouseMoveAbsolute(uint16_t(calls % 1000), 300); });
         ++calls;
-        Sleep(16);
+        sleepMs(16);
     }
     host2.join();
     expect(auth2 && got2, "disconnect: reconnected in the background and input arrives again");
@@ -277,30 +282,30 @@ void reconnectTests() {
     // dropped, and later calls return false at once without connecting.
     bool lockedSent = false;
     std::thread host3([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         hostAuth(s, sec, Answer::Locked);
         lockedSent = true;
-        Sleep(200);
-        closesocket(s);
+        sleepMs(200);
+        net::closeSocket(s);
     });
     // Our end of the last connection is gone too (host2 closed it).
     ui.maxMs = 0;
     const auto t1 = Clock::now();
     while (terminals.load() == 0 && msSince(t1) < 6000) {
         ui.call([&] { return control.sendKey(true, 0x0043); });
-        Sleep(16);
+        sleepMs(16);
     }
     host3.join();
     expect(lockedSent && terminals.load() == 1 && lastOutcome.load() == int(Outcome::Locked),
            "locked via background channel: viewer told once (Locked)");
     expect(client->lastTerminal().retrySeconds == 90, "  deadline kept for the launch screen (90 s)");
     expect(ui.maxMs < kUiBudgetMs, "  no UI call stalled (max " + std::to_string(int(ui.maxMs)) + " ms)");
-    Sleep(100);
+    sleepMs(100);
     ui.maxMs = 0;
     const bool sent = ui.call([&] { return control.sendKey(false, 0x0043); });
     expect(!sent && ui.maxMs < kUiBudgetMs && !mayConnect(), "  after the lockout: calls fail fast, no new connection");
-    expect(l.accept(300) == INVALID_SOCKET, "  no further connection attempt");
+    expect(l.accept(300) == net::kInvalidSocket, "  no further connection attempt");
     setCurrent(nullptr);
 }
 
@@ -321,16 +326,16 @@ void stopTests() {
     control->setBackgroundReconnect(true);
     std::atomic<bool> accepted{false};
     std::thread host([&] {
-        SOCKET s = l.accept(3000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(3000);
+        if (s == net::kInvalidSocket) return;
         accepted = true;
-        Sleep(2500);  // silent host
-        closesocket(s);
+        sleepMs(2500);  // silent host
+        net::closeSocket(s);
     });
     UiClock ui;
     ui.call([&] { return control->sendKey(true, 0x0041); });
-    for (int i = 0; i < 50 && !accepted; ++i) Sleep(10);
-    Sleep(100);
+    for (int i = 0; i < 50 && !accepted; ++i) sleepMs(10);
+    sleepMs(100);
     expect(accepted && control->reconnectStats().connecting, "stop: a reconnect is running (host silent)");
     const double joinMs = control->stop();
     const auto st = control->reconnectStats();
@@ -340,20 +345,20 @@ void stopTests() {
     const bool sent = ui.call([&] { return control->sendKey(false, 0x0041); });
     expect(!sent && ui.maxMs < kUiBudgetMs, "  after stop: calls fail fast");
     control.reset();  // destructor after stop(): no second join, no crash
-    expect(l.accept(300) == INVALID_SOCKET, "  no further connection attempt");
+    expect(l.accept(300) == net::kInvalidSocket, "  no further connection attempt");
     host.join();
     // Destroyed without stop() while a reconnect runs: the destructor joins.
     auto c2 = std::make_unique<ControlChannel>("127.0.0.1", "127.0.0.1", l.port);
     c2->setIoTimeoutMs(3000);
     c2->setBackgroundReconnect(true);
     std::thread host2([&] {
-        SOCKET s = l.accept(3000);
-        if (s == INVALID_SOCKET) return;
-        Sleep(2500);
-        closesocket(s);
+        Socket s = l.accept(3000);
+        if (s == net::kInvalidSocket) return;
+        sleepMs(2500);
+        net::closeSocket(s);
     });
     c2->sendKey(true, 0x0041);
-    Sleep(150);
+    sleepMs(150);
     const auto t0 = Clock::now();
     c2.reset();
     expect(msSince(t0) < 1000.0, "destructor during a reconnect: joined (" + std::to_string(int(msSince(t0))) + " ms)");
@@ -378,12 +383,12 @@ void staleInputTests() {
     control.setIoTimeoutMs(100);
     control.setBackgroundReconnect(true);
 
-    SOCKET hs = INVALID_SOCKET;
+    Socket hs = net::kInvalidSocket;
     bool auth1 = false;
     std::vector<std::pair<uint8_t, Bytes>> early;
     std::thread host1([&] {
         hs = l.accept(5000);
-        if (hs == INVALID_SOCKET) return;
+        if (hs == net::kInvalidSocket) return;
         auth1 = hostAuth(hs, sec, Answer::Ok, kFirstAuthMs);
         if (auth1) early = readFrames(hs, 1, 800);
     });
@@ -393,7 +398,7 @@ void staleInputTests() {
     host1.join();
     expect(auth1 && dropped == 2, "focus lost: 2 queued events discarded");
     expect(early.empty(), "  nothing replayed after the reconnect");
-    for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+    for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
     expect(control.reconnectStats().discarded == 2 && control.reconnectStats().reconnects == 1, "  stats: discarded=2, reconnected");
     control.sendKey(true, 0x0042);
     auto fresh = readFrames(hs, 1, 2000);
@@ -403,17 +408,17 @@ void staleInputTests() {
     // viewer) is queued right in front of it.
     control.notePointer(0x1234, 0xABCD);
     control.close();
-    shutdown(hs, SD_BOTH);
-    closesocket(hs);
+    net::shutdownBoth(hs);
+    net::closeSocket(hs);
     std::vector<std::pair<uint8_t, Bytes>> got;
     bool auth2 = false;
     std::thread host2([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth2 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
         if (auth2) got = readFrames(s, 4, 3000);
-        Sleep(100);
-        closesocket(s);
+        sleepMs(100);
+        net::closeSocket(s);
     });
     control.sendMouseButtonExtended(0, true, 1);
     control.sendMouseButtonExtended(0, false, 1);
@@ -449,24 +454,24 @@ void r4InputTests() {
         std::atomic<bool> entered{false}, release{false};
         control.setBeforeFlushSendForTest([&] {
             entered = true;
-            for (int i = 0; i < 400 && !release; ++i) Sleep(5);
+            for (int i = 0; i < 400 && !release; ++i) sleepMs(5);
         });
-        SOCKET hs = INVALID_SOCKET;
+        Socket hs = net::kInvalidSocket;
         bool auth = false;
         std::vector<std::pair<uint8_t, Bytes>> got;
         std::thread host([&] {
             hs = l.accept(5000);
-            if (hs == INVALID_SOCKET) return;
+            if (hs == net::kInvalidSocket) return;
             auth = hostAuth(hs, sec, Answer::Ok, kFirstAuthMs);
             if (auth) got = readFrames(hs, 1, 1500);
         });
         control.sendKey(true, 0x0041);
         control.sendKey(false, 0x0041);
-        for (int i = 0; i < 600 && !entered; ++i) Sleep(5);
+        for (int i = 0; i < 600 && !entered; ++i) sleepMs(5);
         const size_t queued = control.discardQueuedInput();  // WM_KILLFOCUS while key A down is in flight
         release = true;
         host.join();
-        for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+        for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         const auto st = control.reconnectStats();
         expect(entered && auth && queued == 1, "r4 in flight: worker held key A down when focus left (1 more queued)");
         expect(got.empty(), "  nothing reached the Mac (" + std::to_string(got.size()) + " frames)");
@@ -476,7 +481,7 @@ void r4InputTests() {
         auto fresh = readFrames(hs, 1, 2000);
         expect(fresh.size() == 1 && fresh[0].second[2] == 0x42, "  new input after focus returns goes out");
         control.stop();
-        closesocket(hs);
+        net::closeSocket(hs);
     }
 
     // (b) Full queue: a queued click with its position is at the front when
@@ -486,16 +491,16 @@ void r4InputTests() {
         control.setIoTimeoutMs(100);
         control.setBackgroundReconnect(true);
         std::atomic<bool> release{false};
-        control.setBeforeFlushSendForTest([&] { for (int i = 0; i < 400 && !release; ++i) Sleep(5); });
+        control.setBeforeFlushSendForTest([&] { for (int i = 0; i < 400 && !release; ++i) sleepMs(5); });
         std::vector<std::pair<uint8_t, Bytes>> got;
         bool auth = false;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth) got = readFrames(s, ControlChannel::kQueueMax + 2, 4000);
-            Sleep(100);
-            closesocket(s);
+            sleepMs(100);
+            net::closeSocket(s);
         });
         control.notePointer(0x1111, 0x2222);
         control.sendMouseButtonExtended(0, true, 1);  // one item: 0x24 + 0x25
@@ -524,17 +529,17 @@ void r4InputTests() {
         control.setBackgroundReconnect(true);
         std::atomic<int> calls{0};
         control.setBeforeFlushSendForTest([&] {
-            if (calls++ == 0) Sleep(DWORD(ControlChannel::kQueueMaxAgeMs + 300));
+            if (calls++ == 0) sleepMs(int(ControlChannel::kQueueMaxAgeMs + 300));
         });
         std::vector<std::pair<uint8_t, Bytes>> got;
         bool auth = false;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth) got = readFrames(s, 3, ControlChannel::kQueueMaxAgeMs + 2500);
-            Sleep(100);
-            closesocket(s);
+            sleepMs(100);
+            net::closeSocket(s);
         });
         control.notePointer(0x3333, 0x4444);
         control.sendKey(true, 0x0041);
@@ -551,7 +556,7 @@ void r4InputTests() {
 
 // A host connection that sends no challenge for `ms` (then a late one),
 // watching for anything the viewer sends (a probe or an answer).
-bool silentConn(SOCKET s, const Secret& sec, int ms) {
+bool silentConn(Socket s, const Secret& sec, int ms) {
     uint8_t type = 0;
     Bytes p;
     const Io io = recvFrame(s, Clock::now() + std::chrono::milliseconds(ms), type, p);
@@ -589,19 +594,19 @@ void r5Tests() {
             ++gaps;
             queued = control.discardQueuedInput();  // WM_KILLFOCUS in the gap
         });
-        SOCKET hs = INVALID_SOCKET;
+        Socket hs = net::kInvalidSocket;
         bool auth = false;
         std::vector<std::pair<uint8_t, Bytes>> got;
         std::thread host([&] {
             hs = l.accept(5000);
-            if (hs == INVALID_SOCKET) return;
+            if (hs == net::kInvalidSocket) return;
             auth = hostAuth(hs, sec, Answer::Ok, kFirstAuthMs);
             if (auth) got = readFrames(hs, 1, 1500);
         });
         control.sendKey(true, 0x0041);
         control.sendKey(false, 0x0041);
         host.join();
-        for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+        for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         const auto st = control.reconnectStats();
         expect(auth && gaps == 1 && queued == 1, "r5 gap: focus left while key A down waited for room (1 more queued)");
         expect(got.empty(), "  nothing reached the Mac (" + std::to_string(got.size()) + " frames)");
@@ -611,7 +616,7 @@ void r5Tests() {
         auto fresh = readFrames(hs, 1, 2000);
         expect(fresh.size() == 1 && fresh[0].second[2] == 0x42, "  new input after focus returns goes out (blocking again)");
         control.stop();
-        closesocket(hs);
+        net::closeSocket(hs);
     }
 
     // (e) The commit point: the check passed and send() is next, under the
@@ -630,15 +635,15 @@ void r5Tests() {
         control.setAtCommitForTest([&] {
             if (commits++ != 0) return;
             focus = std::thread([&] { queued = control.discardQueuedInput(); discardDone = true; });
-            Sleep(150);
+            sleepMs(150);
             blockedAtCommit = !discardDone;  // still waiting for the lock
         });
-        SOCKET hs = INVALID_SOCKET;
+        Socket hs = net::kInvalidSocket;
         bool auth = false;
         std::vector<std::pair<uint8_t, Bytes>> got;
         std::thread host([&] {
             hs = l.accept(5000);
-            if (hs == INVALID_SOCKET) return;
+            if (hs == net::kInvalidSocket) return;
             auth = hostAuth(hs, sec, Answer::Ok, kFirstAuthMs);
             if (auth) got = readFrames(hs, 3, 1500);
         });
@@ -646,7 +651,7 @@ void r5Tests() {
         control.sendKey(false, 0x0041);
         host.join();
         if (focus.joinable()) focus.join();
-        for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+        for (int i = 0; i < 100 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         const auto st = control.reconnectStats();
         expect(auth && commits == 1 && blockedAtCommit && queued <= 1,
                "r5 commit: focus loss waited for the send already committed");
@@ -658,7 +663,7 @@ void r5Tests() {
                "  stats: flushed=1, discarded=1 (the queued up), released=1 (sent for the down)");
         control.setAtCommitForTest(nullptr);
         control.stop();
-        closesocket(hs);
+        net::closeSocket(hs);
     }
 
     // (f) Background NoChallenge: the session is up (authenticated), the
@@ -678,30 +683,30 @@ void r5Tests() {
         std::atomic<bool> probed{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
-            closesocket(s);  // the control connection drops
+            net::closeSocket(s);  // the control connection drops
             s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            if (s == net::kInvalidSocket) return;
             if (silentConn(s, sec, 2500)) probed = true;
-            closesocket(s);
+            net::closeSocket(s);
             s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            if (s == net::kInvalidSocket) return;
             auth2 = hostAuth(s, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s, 64, 2000);
-            closesocket(s);
+            net::closeSocket(s);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
-        Sleep(200);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
+        sleepMs(200);
         // Input until the worker sees the dropped socket and reconnects.
         for (int i = 0; i < 200 && !control.reconnectStats().connecting; ++i) {
             control.sendKey(true, 0x0043);
-            Sleep(16);
+            sleepMs(16);
         }
-        for (int i = 0; i < 500 && control.reconnectStats().noChallengeRetries == 0; ++i) Sleep(10);
+        for (int i = 0; i < 500 && control.reconnectStats().noChallengeRetries == 0; ++i) sleepMs(10);
         control.sendKey(true, 0x0046);  // typed while the retry waits: queued for it
         host.join();
         const auto st = control.reconnectStats();
@@ -736,39 +741,39 @@ void r5Tests() {
         std::atomic<bool> noiseDone{false}, noiseOver{false};
         std::vector<std::pair<uint8_t, Bytes>> got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) readFrames(s, 1, 2000);
-            closesocket(s);
+            net::closeSocket(s);
             for (int i = 0; i < 1 + kNoChallengeRetries; ++i) {
                 s = l.accept(8000);
-                if (s == INVALID_SOCKET) return;
+                if (s == net::kInvalidSocket) return;
                 ++silent;
                 if (silentConn(s, sec, 2300)) ++probes;
-                closesocket(s);
+                net::closeSocket(s);
             }
             // Paused: any connection now is a new round nobody asked for.
             while (!noiseDone) {
                 s = l.accept(50);
-                if (s != INVALID_SOCKET) { ++noiseConns; closesocket(s); }
+                if (s != net::kInvalidSocket) { ++noiseConns; net::closeSocket(s); }
             }
             noiseOver = true;  // the fresh key's connection is not taken for noise
             s = l.accept(15000);
-            if (s == INVALID_SOCKET) return;
+            if (s == net::kInvalidSocket) return;
             auth2 = hostAuth(s, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s, 64, 2000);
-            closesocket(s);
+            net::closeSocket(s);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
-        Sleep(200);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
+        sleepMs(200);
         for (int i = 0; i < 200 && !control.reconnectStats().connecting; ++i) {
             control.sendKey(true, 0x0044);
-            Sleep(16);
+            sleepMs(16);
         }
-        for (int i = 0; i < 3000 && control.reconnectStats().paused == 0; ++i) Sleep(10);
-        Sleep(300);  // past the normal retry gap
+        for (int i = 0; i < 3000 && control.reconnectStats().paused == 0; ++i) sleepMs(10);
+        sleepMs(300);  // past the normal retry gap
         const auto mid = control.reconnectStats();
         const uint32_t pausedBits = c->takePausedChannels();
         expect(mid.paused == 1 && mid.noChallengeRetries == uint64_t(kNoChallengeRetries) && silent == 1 + kNoChallengeRetries,
@@ -781,9 +786,9 @@ void r5Tests() {
         for (int i = 0; i < 90; ++i) {
             ui.call([&] { return control.sendMouseMoveAbsolute(uint16_t(100 + i), 200); });
             ui.call([&] { return control.sendKey(true, 0x0044); });  // auto-repeat
-            Sleep(16);
+            sleepMs(16);
         }
-        Sleep(600);
+        sleepMs(600);
         noiseDone = true;
         const auto quiet = control.reconnectStats();
         expect(noiseConns == 0 && !quiet.connecting && quiet.pausedNow && quiet.pausedDrops >= 180 &&
@@ -792,11 +797,11 @@ void r5Tests() {
                    " connections, " + std::to_string(quiet.pausedDrops) + " dropped)");
         expect(ui.maxMs < kUiBudgetMs && c->takePausedChannels() == 0,
                "  r6: UI calls return at once while paused, no second paused report");
-        for (int i = 0; i < 100 && !noiseOver; ++i) Sleep(10);
+        for (int i = 0; i < 100 && !noiseOver; ++i) sleepMs(10);
         const bool resumed = control.resumeOnUserKey();  // a fresh key press
         control.sendKey(true, 0x0045);
         host.join();
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) sleepMs(10);
         const auto after = control.reconnectStats();
         expect(resumed && after.resumes == 1 && !after.pausedNow && !control.resumeOnUserKey(),
                "  r6: a fresh key press ends the pause (once)");
@@ -845,21 +850,21 @@ void r6Tests() {
         control.setAtCommitForTest([&] {
             if (commits++ != 0) return;
             focus = std::thread([&] { control.discardQueuedInput(); discardDone = true; });
-            Sleep(50);
+            sleepMs(50);
         });
-        SOCKET hs = INVALID_SOCKET;
+        Socket hs = net::kInvalidSocket;
         bool auth = false;
         std::vector<std::pair<uint8_t, Bytes>> got;
         std::thread host([&] {
             hs = l.accept(5000);
-            if (hs == INVALID_SOCKET) return;
+            if (hs == net::kInvalidSocket) return;
             auth = hostAuth(hs, sec, Answer::Ok, kFirstAuthMs);
             if (auth) got = readFrames(hs, 4, 2500);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && !discardDone; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !discardDone; ++i) sleepMs(10);
         if (focus.joinable()) focus.join();
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         control.sendKey(false, 0x0041);  // after the focus loss
         control.sendKey(true, 0x0042);   // focus back: new input
         control.sendKey(false, 0x0042);
@@ -872,7 +877,7 @@ void r6Tests() {
         expect(st.released == 1 && st.swallowed == 1, "  stats: released=1, swallowed=1 (the later A up)");
         control.setAtCommitForTest(nullptr);
         control.stop();
-        closesocket(hs);
+        net::closeSocket(hs);
     }
 
     // (i) Live: key A and the right button (0x21) went out on the live
@@ -882,25 +887,25 @@ void r6Tests() {
         ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
         control.setIoTimeoutMs(100);
         control.setBackgroundReconnect(true);
-        SOCKET hs = INVALID_SOCKET;
+        Socket hs = net::kInvalidSocket;
         bool auth = false;
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::atomic<bool> firstIn{false};
         std::thread host([&] {
             hs = l.accept(5000);
-            if (hs == INVALID_SOCKET) return;
+            if (hs == net::kInvalidSocket) return;
             auth = hostAuth(hs, sec, Answer::Ok, kFirstAuthMs);
             if (auth) first = readFrames(hs, 1, 2000);
             firstIn = true;
             if (auth) got = readFrames(hs, 6, 2500);
         });
         control.sendKey(true, 0x0050);  // starts the connection
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.sendKey(false, 0x0050);
         control.sendKey(true, 0x0041);
         control.sendMouseButton(1, true);
-        Sleep(100);
+        sleepMs(100);
         const size_t n = control.discardQueuedInput();
         const auto mid = control.reconnectStats();
         control.sendKey(false, 0x0041);    // viewer: WM_KEYUP after the focus loss
@@ -918,7 +923,7 @@ void r6Tests() {
                    std::to_string(got.size()) + " frames)");
         expect(st.released == 2 && st.swallowed == 2, "  stats: released=2, swallowed=2 (the viewer's later ups)");
         control.stop();
-        closesocket(hs);
+        net::closeSocket(hs);
     }
 
     // (j) Reconnect: key A and the left button with a click count (0x25)
@@ -934,28 +939,28 @@ void r6Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 2, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok);  // 600 ms: focus leaves meanwhile
             if (auth2) got = readFrames(s2, 4, 2000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         control.sendMouseButtonExtended(0, true, 2);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
         control.close();                 // the connection dropped
         control.sendKey(false, 0x0041);  // waits for the reconnect
-        for (int i = 0; i < 100 && !control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 100 && !control.reconnectStats().connecting; ++i) sleepMs(10);
         const size_t n = control.discardQueuedInput();
         const auto mid = control.reconnectStats();
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) sleepMs(10);
         control.sendMouseButtonExtended(0, false, 2);  // viewer: releaseRemoteButtons
         control.sendKey(true, 0x0042);
         host.join();
@@ -985,30 +990,30 @@ void r6Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 2, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok);  // 600 ms: focus leaves meanwhile
             if (auth2) got = readFrames(s2, 4, 2000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0041);
         control.sendKey(false, 0x0041);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
         control.close();                 // the connection dropped
         control.sendKey(true, 0x0058);   // starts the reconnect, waits for it
         control.sendMouseButton(1, true);
-        for (int i = 0; i < 100 && !control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 100 && !control.reconnectStats().connecting; ++i) sleepMs(10);
         const size_t n = control.discardQueuedInput();
         const auto mid = control.reconnectStats();
         control.sendKey(false, 0x0058);  // the WM_KEYUP handled after the focus change
         control.sendMouseButton(1, false);
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) sleepMs(10);
         control.sendKey(true, 0x0042);
         control.sendKey(false, 0x0042);
         host.join();
@@ -1035,29 +1040,29 @@ void r6Tests() {
         std::atomic<bool> reset{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { reset = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { reset = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
-            linger lg{1, 0};  // closesocket sends RST
+            linger lg{1, 0};  // the close sends RST
             setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
-            closesocket(s);
+            net::closeSocket(s);
             reset = true;
-            SOCKET s2 = l.accept(5000);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok);  // 600 ms: focus leaves meanwhile
             if (auth2) got = readFrames(s2, 4, 2000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && !reset; ++i) Sleep(10);
-        Sleep(200);                      // the RST has arrived
+        for (int i = 0; i < 300 && !reset; ++i) sleepMs(10);
+        sleepMs(200);                      // the RST has arrived
         control.sendKey(true, 0x0058);   // the send fails: waits for the reconnect
-        for (int i = 0; i < 100 && !control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 100 && !control.reconnectStats().connecting; ++i) sleepMs(10);
         const size_t n = control.discardQueuedInput();
         const auto mid = control.reconnectStats();
         control.sendKey(false, 0x0058);
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) sleepMs(10);
         control.sendKey(true, 0x0042);
         control.sendKey(false, 0x0042);
         host.join();
@@ -1124,31 +1129,31 @@ void r7Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
             firstIn = true;
             for (int i = 0; i < 2; ++i) {
-                SOCKET q = l.accept(5000);
-                if (i == 0) closesocket(s);
-                if (q == INVALID_SOCKET) return;
+                Socket q = l.accept(5000);
+                if (i == 0) net::closeSocket(s);
+                if (q == net::kInvalidSocket) return;
                 silentConn(q, sec, 2300);
-                closesocket(q);
+                net::closeSocket(q);
             }
             s = l.accept(8000);
-            if (s == INVALID_SOCKET) return;
+            if (s == net::kInvalidSocket) return;
             auth2 = hostAuth(s, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s, 4, 2000);
-            closesocket(s);
+            net::closeSocket(s);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.close();                 // the connection dropped
         control.sendKey(false, 0x0041);  // waits for the reconnect
         control.sendKey(true, 0x0058);
-        Sleep(DWORD(ControlChannel::kQueueMaxAgeMs + 300));
+        sleepMs(int(ControlChannel::kQueueMaxAgeMs + 300));
         const auto mid = control.reconnectStats();
         control.sendKey(false, 0x0058);  // A up and X down age out here
         control.sendKey(true, 0x0042);
@@ -1184,21 +1189,21 @@ void r7Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok);  // 600 ms: the queue fills meanwhile
             if (auth2) got = readFrames(s2, 300, 2500);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.close();
         control.sendKey(false, 0x0041);
         control.sendKey(true, 0x0058);
@@ -1235,36 +1240,36 @@ void r7Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, mid, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok, 100);
             if (auth2) mid = readFrames(s2, 1, 3500);  // the viewer gives up on it
-            closesocket(s2);
-            SOCKET s3 = l.accept(8000);
-            if (s3 == INVALID_SOCKET) return;
+            net::closeSocket(s2);
+            Socket s3 = l.accept(8000);
+            if (s3 == net::kInvalidSocket) return;
             auth3 = hostAuth(s3, sec, Answer::Ok, 100);
             if (auth3) got = readFrames(s3, 4, 2000);
-            closesocket(s3);
+            net::closeSocket(s3);
         });
         control.sendKey(true, 0x0041);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
-        control.setFlushWouldBlockForTest(1000000, [] { Sleep(60); });
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
+        control.setFlushWouldBlockForTest(1000000, [] { sleepMs(60); });
         control.close();
         const auto before = control.reconnectStats();
         control.sendKey(true, 0x0058);   // the flush of this one fails
         control.sendKey(false, 0x0041);
         control.sendKey(false, 0x0058);
-        for (int i = 0; i < 600 && control.reconnectStats().dropped == before.dropped; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 600 && control.reconnectStats().dropped == before.dropped; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.setFlushWouldBlockForTest(0, nullptr);
-        Sleep(DWORD(ControlChannel::kRetryGapMs + 50));  // B may start the next attempt
+        sleepMs(int(ControlChannel::kRetryGapMs + 50));  // B may start the next attempt
         const auto failed = control.reconnectStats();
         control.sendKey(true, 0x0042);
         control.sendKey(false, 0x0042);
@@ -1294,28 +1299,28 @@ void r7Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 3, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok);
             if (auth2) got = readFrames(s2, 4, 2000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0050);  // starts the connection
         control.sendKey(false, 0x0050);
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         control.notePointer(0x5555, 0x6666);
         control.sendMouseButton(0, true);   // live: the Mac has it down
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
         control.close();                    // the connection dropped
         control.discardQueuedInput();       // focus leaves: button up owed
         control.sendMouseButton(0, false);  // viewer: releaseRemoteButtons, queued with 0x24
-        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().reconnects < 2; ++i) sleepMs(10);
         control.sendKey(true, 0x0042);
         control.sendKey(false, 0x0042);
         host.join();
@@ -1355,32 +1360,32 @@ void r7Tests() {
         std::atomic<int> silent{0};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 2, 2000);
             firstIn = true;
             for (int i = 0; i < 1 + kNoChallengeRetries; ++i) {
-                SOCKET q = l.accept(8000);
-                if (i == 0) closesocket(s);
-                if (q == INVALID_SOCKET) return;
+                Socket q = l.accept(8000);
+                if (i == 0) net::closeSocket(s);
+                if (q == net::kInvalidSocket) return;
                 ++silent;
                 silentConn(q, sec, 2300);
-                closesocket(q);
+                net::closeSocket(q);
             }
             s = l.accept(20000);
-            if (s == INVALID_SOCKET) return;
+            if (s == net::kInvalidSocket) return;
             auth2 = hostAuth(s, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s, 5, 2000);
-            closesocket(s);
+            net::closeSocket(s);
         });
         control.sendKey(true, 0x0041);
         control.sendKey(true, 0x0042);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.close();
         control.sendKey(false, 0x0041);  // waits through the retries
-        for (int i = 0; i < 3000 && control.reconnectStats().paused == 0; ++i) Sleep(10);
+        for (int i = 0; i < 3000 && control.reconnectStats().paused == 0; ++i) sleepMs(10);
         control.sendKey(false, 0x0042);  // paused: dropped, B up owed
         control.sendKey(true, 0x0058);   // paused: a whole press dropped
         control.sendKey(false, 0x0058);
@@ -1450,31 +1455,31 @@ void r8Tests() {
         std::atomic<bool> firstIn{false}, upIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got1, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; upIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; upIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
             firstIn = true;
-            SOCKET q = l.accept(5000);
-            closesocket(s);
-            if (q == INVALID_SOCKET) { upIn = true; return; }
+            Socket q = l.accept(5000);
+            net::closeSocket(s);
+            if (q == net::kInvalidSocket) { upIn = true; return; }
             silentConn(q, sec, 2300);
-            closesocket(q);
+            net::closeSocket(q);
             s = l.accept(8000);
-            if (s == INVALID_SOCKET) { upIn = true; return; }
+            if (s == net::kInvalidSocket) { upIn = true; return; }
             auth2 = hostAuth(s, sec, Answer::Ok, 1000);
             if (auth2 && empty) got1 = readFrames(s, 1, 1000);  // with no other input
             upIn = true;
             if (auth2) got = readFrames(s, empty ? 2 : 3, 3000);
-            closesocket(s);
+            net::closeSocket(s);
         });
         control.sendKey(true, kShift);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.close();                    // the connection dropped
         control.sendKey(false, kShift);     // waits for the reconnect
         if (!empty) {
-            Sleep(2000);
+            sleepMs(2000);
             const auto mid = control.reconnectStats();
             control.sendKey(true, 0x004B);  // K: queued before Shift up ages
             control.sendKey(false, 0x004B);
@@ -1491,7 +1496,7 @@ void r8Tests() {
             expect(st.owedOnDrop == 1 && st.released == 1 && st.swallowed == 0,
                    "  stats: owedOnDrop=1 (found by the worker), released=1");
         } else {
-            for (int i = 0; i < 1000 && !upIn; ++i) Sleep(10);
+            for (int i = 0; i < 1000 && !upIn; ++i) sleepMs(10);
             const auto mid = control.reconnectStats();
             control.sendKey(true, 0x004B);  // only after the Mac got Shift up (or gave up waiting)
             control.sendKey(false, 0x004B);
@@ -1529,27 +1534,27 @@ void r8Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 2, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s2, ControlChannel::kQueueMax + 4, 3000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0050);
         control.sendKey(false, 0x0050);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
-        control.setFlushWouldBlockForTest(1000000, [] { Sleep(20); });
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
+        control.setFlushWouldBlockForTest(1000000, [] { sleepMs(20); });
         control.close();
         const auto before = control.reconnectStats();
         control.sendKey(true, 0x0044);  // D down: taken by the worker, cannot go out
-        for (int i = 0; i < 300 && control.reconnectStats().flushWaits == before.flushWaits; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().flushWaits == before.flushWaits; ++i) sleepMs(10);
         const auto inFlight = control.reconnectStats();
         control.sendKey(false, 0x0044);  // D up: queued behind it
         for (size_t i = 0; i < ControlChannel::kQueueMax; ++i) control.sendKey(i % 2 == 0, 0x0043);  // pushes D up out
@@ -1584,32 +1589,32 @@ void r8Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 2, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s2, 3, 7000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, 0x0050);
         control.sendKey(false, 0x0050);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         std::atomic<bool> slow{false};
         control.setBeforeFlushSendForTest([&] {
-            if (!slow.exchange(true)) Sleep(DWORD(ControlChannel::kQueueMaxAgeMs + 300));
+            if (!slow.exchange(true)) sleepMs(int(ControlChannel::kQueueMaxAgeMs + 300));
         });
-        control.setFlushWouldBlockForTest(1000000, [] { Sleep(20); });
+        control.setFlushWouldBlockForTest(1000000, [] { sleepMs(20); });
         control.close();
         const auto before = control.reconnectStats();
         control.sendKey(true, 0x0044);
         control.sendKey(false, 0x0044);
-        for (int i = 0; i < 600 && control.reconnectStats().flushWaits == before.flushWaits; ++i) Sleep(10);
+        for (int i = 0; i < 600 && control.reconnectStats().flushWaits == before.flushWaits; ++i) sleepMs(10);
         const auto inFlight = control.reconnectStats();
         control.sendKey(true, 0x0042);   // D up (3.3 s old) ages out here
         const auto mid = control.reconnectStats();
@@ -1663,38 +1668,38 @@ void r9Tests() {
         std::atomic<bool> firstIn{false};
         std::vector<std::pair<uint8_t, Bytes>> first, got;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) { firstIn = true; return; }
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
             if (auth1) first = readFrames(s, 1, 2000);
             firstIn = true;
-            SOCKET s2 = l.accept(5000);
-            closesocket(s);
-            if (s2 == INVALID_SOCKET) return;
+            Socket s2 = l.accept(5000);
+            net::closeSocket(s);
+            if (s2 == net::kInvalidSocket) return;
             auth2 = hostAuth(s2, sec, Answer::Ok, 100);
             if (auth2) got = readFrames(s2, 5, 7000);
-            closesocket(s2);
+            net::closeSocket(s2);
         });
         control.sendKey(true, kShift);
-        for (int i = 0; i < 300 && !firstIn; ++i) Sleep(10);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         std::atomic<bool> slow{false};
         control.setBeforeFlushSendForTest([&] {
-            if (!slow.exchange(true)) Sleep(2000);
+            if (!slow.exchange(true)) sleepMs(2000);
         });
-        control.setFlushWouldBlockForTest(1000000, [] { Sleep(20); });
+        control.setFlushWouldBlockForTest(1000000, [] { sleepMs(20); });
         control.close();                        // the connection dropped
         const auto before = control.reconnectStats();
         control.sendKey(true, 0x004B);          // K down: taken by the worker
         control.sendKey(false, kShift);         // Shift up: queued behind it
         const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 600 && control.reconnectStats().flushWaits == before.flushWaits; ++i) Sleep(10);
+        for (int i = 0; i < 600 && control.reconnectStats().flushWaits == before.flushWaits; ++i) sleepMs(10);
         const auto inFlight = control.reconnectStats();  // K down waits for room, lock let go
         std::this_thread::sleep_until(t0 + std::chrono::milliseconds(ControlChannel::kQueueMaxAgeMs + 300));
         control.sendKey(true, 0x0042);          // B down: Shift up (3.3 s old) ages out here
         const auto mid = control.reconnectStats();
         control.setFlushWouldBlockForTest(0, nullptr);
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
         control.sendKey(false, 0x004B);
         control.sendKey(false, 0x0042);
         host.join();
@@ -1744,24 +1749,24 @@ void prcR2Tests() {
     bool auth1 = false, auth2 = false;
     std::atomic<bool> dropNow{false}, dropped{false}, sendNotice{false}, noticeSent{false};
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth1 = hostAuth(s, sec, Answer::Ok, 100);
-        while (!dropNow) Sleep(10);
-        shutdown(s, SD_BOTH);
-        closesocket(s);  // the Mac dropped it without a notice
+        while (!dropNow) sleepMs(10);
+        net::shutdownBoth(s);
+        net::closeSocket(s);  // the Mac dropped it without a notice
         dropped = true;
-        SOCKET s2 = l.accept(8000);
-        if (s2 == INVALID_SOCKET) return;
+        Socket s2 = l.accept(8000);
+        if (s2 == net::kInvalidSocket) return;
         auth2 = hostAuth(s2, sec, Answer::Ok, 100);
-        while (!sendNotice) Sleep(10);
+        while (!sendNotice) sleepMs(10);
         const Bytes p{6};
         noticeSent = sendAllBytes(s2, frame(kTypeResult, p.data(), p.size()));
-        Sleep(300);
-        closesocket(s2);
+        sleepMs(300);
+        net::closeSocket(s2);
     });
     const bool started = control.keepSession();
-    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) Sleep(10);
+    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) sleepMs(10);
     expect(started && auth1 && control.reconnectStats().reconnects == 1 && control.sentEvents() == 0,
            "prc r2 read-only: keepSession made the authenticated session, no input sent");
     expect(!control.keepSession(), "  connected: keepSession does nothing");
@@ -1769,14 +1774,14 @@ void prcR2Tests() {
     // (b) The Mac dropped the connection: the poll sees the close, and the
     // next keepSession brings the session back.
     dropNow = true;
-    for (int i = 0; i < 300 && !dropped; ++i) Sleep(10);
+    for (int i = 0; i < 300 && !dropped; ++i) sleepMs(10);
     bool reStarted = false;
     for (int i = 0; i < 300 && !reStarted; ++i) {
         control.pollHostNotice();
         reStarted = control.keepSession();
-        Sleep(10);
+        sleepMs(10);
     }
-    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects < 2); ++i) Sleep(10);
+    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects < 2); ++i) sleepMs(10);
     expect(reStarted && auth2 && control.reconnectStats().reconnects == 2 && terminals == 0,
            "  dropped: seen by the poll, keepSession reconnected");
 
@@ -1785,13 +1790,13 @@ void prcR2Tests() {
     bool seen = false;
     for (int i = 0; i < 300 && !seen; ++i) {
         seen = control.pollHostNotice();
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     expect(noticeSent && seen && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect(),
            "prc r2 replaced: notice read, viewer told once (Replaced), attempt halted");
     expect(!control.keepSession() && !control.sendKey(true, 0x0041), "  no reconnect: keepSession and input do nothing");
-    expect(l.accept(500) == INVALID_SOCKET, "  no further connection attempt");
+    expect(l.accept(500) == net::kInvalidSocket, "  no further connection attempt");
     control.stop();
     setCurrent(nullptr);
 }
@@ -1850,25 +1855,25 @@ void prcR3Tests() {
     bool auth = false;
     std::atomic<bool> go{false}, partSent{false}, restSent{false};
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth = hostAuth(s, sec, Answer::Ok, 100);
-        while (!go) Sleep(10);
+        while (!go) sleepMs(10);
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
-        Sleep(200);  // the viewer's send fails in this gap (r5: the tail comes well after it returned)
+        sleepMs(200);  // the viewer's send fails in this gap (r5: the tail comes well after it returned)
         restSent = sendAllBytes(s, Bytes(all.begin() + 4, all.end()));
-        shutdown(s, SD_SEND);
-        Sleep(1200);  // like the Mac: FIN, then linger, no RST
-        closesocket(s);
+        net::shutdownSend(s);
+        sleepMs(1200);  // like the Mac: FIN, then linger, no RST
+        net::closeSocket(s);
     });
     control.keepSession();
-    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) Sleep(10);
+    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) sleepMs(10);
     expect(auth && control.reconnectStats().reconnects == 1, "prc r3: session authenticated");
 
     go = true;
-    for (int i = 0; i < 300 && !partSent; ++i) Sleep(5);
-    Sleep(20);  // the first 4 bytes are in the viewer's receive buffer
+    for (int i = 0; i < 300 && !partSent; ++i) sleepMs(5);
+    sleepMs(20);  // the first 4 bytes are in the viewer's receive buffer
     control.setFailLiveSendsForTest(1);
     const auto t0 = std::chrono::steady_clock::now();
     const bool sent = control.sendKey(true, 0x0041);
@@ -1876,7 +1881,7 @@ void prcR3Tests() {
     // r5 (Pepper's r4 review, item 1): the UI thread does not wait for the
     // tail (about 180 ms later here); the worker reads it.
     const bool notYet = terminals == 0;
-    for (int i = 0; i < 100 && (terminals == 0 || control.reconnectStats().connecting); ++i) Sleep(10);
+    for (int i = 0; i < 100 && (terminals == 0 || control.reconnectStats().connecting); ++i) sleepMs(10);
     const auto stats = control.reconnectStats();
     expect(!sent && waitedMs < 100 && notYet,
            "prc r5 notice: the failed send returns at once (" + std::to_string(waitedMs) + " ms), the UI thread does not wait for the notice");
@@ -1884,7 +1889,7 @@ void prcR3Tests() {
            "prc r3 split notice + failed send: rest of the notice read (r5: by the worker), Replaced, attempt halted");
     expect(stats.reconnects == 1 && stats.dropped >= 1, "prc r5 notice: the queued key is dropped, no reconnect was made");
     expect(!control.keepSession() && !control.sendKey(true, 0x0042), "  no reconnect: keepSession and input do nothing");
-    expect(l.accept(500) == INVALID_SOCKET, "  no further connection attempt (no AUTH taking the session back)");
+    expect(l.accept(500) == net::kInvalidSocket, "  no further connection attempt (no AUTH taking the session back)");
     host.join();
     control.stop();
     setCurrent(nullptr);
@@ -1903,7 +1908,7 @@ using SessionId = std::array<uint8_t, kSessionIdBytes>;
 // mac_c) is refused while another viewer is connected, whatever it holds.
 // Returns 1 (OK sent), 2 (REPLACED sent), 0 (no proof). `named` gets what
 // the viewer appended (empty: a plain 64-byte answer).
-int hostAuthSession(SOCKET s, const Secret& sec, const SessionId& give, const SessionId* live, Bytes& named) {
+int hostAuthSession(Socket s, const Secret& sec, const SessionId& give, const SessionId* live, Bytes& named) {
     std::array<uint8_t, kNonceBytes> hn{};
     const Bytes ch = challengeFor(sec, hn);
     if (!sendAllBytes(s, frame(kTypeChallenge, ch.data(), ch.size()))) return 0;
@@ -1949,46 +1954,46 @@ void prcR4Case(Missed how, const char* label) {
     Bytes firstNamed, againNamed;
     std::atomic<bool> taken{false}, partSent{false}, closedByHost{false};
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         first = hostAuthSession(s, sec, mine, nullptr, firstNamed);
-        while (!taken) Sleep(10);
+        while (!taken) sleepMs(10);
         // Another viewer authenticated (session `other`). This connection
         // then misses its notice in one of three ways.
         const Bytes all(notice, notice + sizeof(notice));
         if (how == Missed::LateTail) {
             partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
         } else if (how == Missed::NeverSent) {
-            shutdown(s, SD_BOTH);
-            closesocket(s);
-            s = INVALID_SOCKET;
+            net::shutdownBoth(s);
+            net::closeSocket(s);
+            s = net::kInvalidSocket;
             closedByHost = true;
         }
-        SOCKET s2 = l.accept(8000);
-        if (s2 != INVALID_SOCKET) {
+        Socket s2 = l.accept(8000);
+        if (s2 != net::kInvalidSocket) {
             again = hostAuthSession(s2, sec, other, &other, againNamed);
-            Sleep(300);
-            closesocket(s2);
+            sleepMs(300);
+            net::closeSocket(s2);
         }
-        if (s != INVALID_SOCKET) {
+        if (s != net::kInvalidSocket) {
             // The rest of the notice, long after the viewer gave up on it
             // (or the whole notice, after the viewer's send already failed).
             sendAllBytes(s, how == Missed::LateTail ? Bytes(all.begin() + 4, all.end()) : all);
-            closesocket(s);
+            net::closeSocket(s);
         }
     });
     control.keepSession();
-    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) Sleep(10);
+    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) sleepMs(10);
     expect(first == 1 && firstNamed.empty() && control.reconnectStats().reconnects == 1,
            std::string("prc r4 ") + label + ": first AUTH of the attempt names no session");
 
     taken = true;
     if (how == Missed::LateTail) {
-        for (int i = 0; i < 300 && !partSent; ++i) Sleep(5);
-        Sleep(20);  // 4 bytes in the viewer's receive buffer; the tail comes > 250 ms later
+        for (int i = 0; i < 300 && !partSent; ++i) sleepMs(5);
+        sleepMs(20);  // 4 bytes in the viewer's receive buffer; the tail comes > 250 ms later
     }
     if (how == Missed::NeverSent) {
-        for (int i = 0; i < 300 && !closedByHost; ++i) Sleep(5);
+        for (int i = 0; i < 300 && !closedByHost; ++i) sleepMs(5);
     } else {
         control.setFailLiveSendsForTest(1);
         const auto t0 = std::chrono::steady_clock::now();
@@ -2002,7 +2007,7 @@ void prcR4Case(Missed how, const char* label) {
     for (int i = 0; i < 600 && terminals == 0; ++i) {
         control.pollHostNotice();
         control.keepSession();
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     // r14: the control reconnect carries the "auto" flag, never its old id.
@@ -2011,7 +2016,7 @@ void prcR4Case(Missed how, const char* label) {
            std::string("  ") + label + ": the reconnect is flagged auto (72-byte answer, no old id) and got REPLACED (no takeover)");
     expect(terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect(),
            std::string("  ") + label + ": viewer told once (Replaced), attempt halted");
-    expect(!control.keepSession() && !control.sendKey(true, 0x0042) && l.accept(500) == INVALID_SOCKET,
+    expect(!control.keepSession() && !control.sendKey(true, 0x0042) && l.accept(500) == net::kInvalidSocket,
            std::string("  ") + label + ": no further connection attempt (the session is not taken back)");
     control.stop();
     setCurrent(nullptr);
@@ -2068,27 +2073,27 @@ void prcR4ReadOnlyTests() {
         std::atomic<int> silent{0}, noiseConns{0};
         std::atomic<bool> noiseDone{false};
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(5000);
+            if (s == net::kInvalidSocket) return;
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
-            Sleep(200);
-            closesocket(s);
+            sleepMs(200);
+            net::closeSocket(s);
             for (int i = 0; i < 1 + kNoChallengeRetries; ++i) {
                 s = l.accept(8000);
-                if (s == INVALID_SOCKET) return;
+                if (s == net::kInvalidSocket) return;
                 ++silent;
                 silentConn(s, sec, 2300);
-                closesocket(s);
+                net::closeSocket(s);
             }
             while (!noiseDone) {
                 s = l.accept(50);
-                if (s != INVALID_SOCKET) { ++noiseConns; closesocket(s); }
+                if (s != net::kInvalidSocket) { ++noiseConns; net::closeSocket(s); }
             }
             s = l.accept(15000);
-            if (s == INVALID_SOCKET) return;
+            if (s == net::kInvalidSocket) return;
             auth2 = hostAuth(s, sec, Answer::Ok, 100);
-            Sleep(300);
-            closesocket(s);
+            sleepMs(300);
+            net::closeSocket(s);
         });
         ReadOnlyRecovery ro(1500);
         const auto t0 = Clock::now();
@@ -2102,19 +2107,19 @@ void prcR4ReadOnlyTests() {
         for (int i = 0; i < 3000 && control.reconnectStats().paused == 0; ++i) {
             control.pollHostNotice();
             if (!control.reconnectStats().pausedNow) control.keepSession();
-            Sleep(10);
+            sleepMs(10);
         }
         const auto mid = control.reconnectStats();
         // Paused: keepSession alone does nothing for 1 s.
         for (int i = 0; i < 40; ++i) {
             control.keepSession();
-            Sleep(25);
+            sleepMs(25);
         }
         noiseDone = true;
         const auto quiet = control.reconnectStats();
         for (int i = 0; i < 800 && control.reconnectStats().reconnects < 2; ++i) {
             tick();
-            Sleep(25);
+            sleepMs(25);
         }
         host.join();
         const auto after = control.reconnectStats();
@@ -2164,21 +2169,21 @@ void prcR5RenegotiateTest() {
     std::atomic<bool> done{false};
     std::thread host([&] {
         for (int i = 0; i < 4; ++i) {
-            SOCKET s = l.accept(8000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(8000);
+            if (s == net::kInvalidSocket) return;
             auth[i] = hostAuth(s, sec, Answer::Ok, 50);
             req[i] = readFrames(s, 1, 3000);
             if (plan[i].ack) {
-                Sleep(300);  // the Mac applying the configuration
+                sleepMs(300);  // the Mac applying the configuration
                 const Bytes ack{1, 0, 1, uint8_t(0x20 | (plan[i].audio ? 0x80 : 0)), 0, 25};
                 sendAllBytes(s, frame(0x41, ack.data(), ack.size()));
                 if (i == 3) {
-                    while (!done) Sleep(10);
+                    while (!done) sleepMs(10);
                 } else {
-                    Sleep(400);  // live for a while, then the Mac goes away
+                    sleepMs(400);  // live for a while, then the Mac goes away
                 }
             }
-            closesocket(s);
+            net::closeSocket(s);
         }
     });
     UiClock ui;
@@ -2198,7 +2203,7 @@ void prcR5RenegotiateTest() {
             }
             return true;
         });
-        Sleep(10);
+        sleepMs(10);
     }
     done = true;
     host.join();
@@ -2243,14 +2248,14 @@ void prcR5ReplacedInsteadOfAckTest() {
     bool auth = false;
     std::vector<std::pair<uint8_t, Bytes>> req;
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth = hostAuth(s, sec, Answer::Ok, 50);
         req = readFrames(s, 1, 3000);
         sendAllBytes(s, Bytes(notice, notice + sizeof(notice)));
-        shutdown(s, SD_SEND);
-        Sleep(1000);
-        closesocket(s);
+        net::shutdownSend(s);
+        sleepMs(1000);
+        net::closeSocket(s);
     });
     UiClock ui;
     for (int i = 0; i < 500 && terminals == 0; ++i) {
@@ -2259,9 +2264,9 @@ void prcR5ReplacedInsteadOfAckTest() {
             control.keepSession();
             return true;
         });
-        Sleep(10);
+        sleepMs(10);
     }
-    for (int i = 0; i < 100 && control.reconnectStats().connecting; ++i) Sleep(10);
+    for (int i = 0; i < 100 && control.reconnectStats().connecting; ++i) sleepMs(10);
     host.join();
     const auto st = control.reconnectStats();
     expect(auth && req.size() == 1 && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect(),
@@ -2269,7 +2274,7 @@ void prcR5ReplacedInsteadOfAckTest() {
     expect(st.renegotiations == 0 && st.renegotiateFailures == 1 && st.reconnects == 0 && !control.takeRenegotiated() &&
                !control.connected(),
            "  the connection is not used and no answer reaches the viewer");
-    expect(!control.keepSession() && l.accept(500) == INVALID_SOCKET && ui.maxMs < kUiBudgetMs,
+    expect(!control.keepSession() && l.accept(500) == net::kInvalidSocket && ui.maxMs < kUiBudgetMs,
            "  no further connection attempt; the UI thread never waited (max " + std::to_string(ui.maxMs) + " ms)");
     control.stop();
     setCurrent(nullptr);
@@ -2294,16 +2299,16 @@ void prcR5StopDuringRenegotiateTest() {
     std::atomic<bool> started{false}, release{false};
     control.setBeforeRenegotiateForTest([&] { started = true; });
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         hostAuth(s, sec, Answer::Ok, 50);
         readFrames(s, 1, 3000);
-        while (!release) Sleep(10);  // no ACK
-        closesocket(s);
+        while (!release) sleepMs(10);  // no ACK
+        net::closeSocket(s);
     });
     control.keepSession();
-    for (int i = 0; i < 500 && !started; ++i) Sleep(10);
-    Sleep(100);  // the worker waits for the ACK (up to 1.5 s)
+    for (int i = 0; i < 500 && !started; ++i) sleepMs(10);
+    sleepMs(100);  // the worker waits for the ACK (up to 1.5 s)
     const double joinMs = control.stop();
     release = true;
     host.join();
@@ -2333,40 +2338,40 @@ void prcR5DiscardNoticeTest() {
     std::atomic<bool> go{false}, partSent{false}, restSent{false}, gotKey{false};
     std::vector<std::pair<uint8_t, Bytes>> keys;
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth = hostAuth(s, sec, Answer::Ok, 100);
         keys = readFrames(s, 1, 3000);  // the key down
         gotKey = true;
-        while (!go) Sleep(10);
+        while (!go) sleepMs(10);
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
-        Sleep(200);
+        sleepMs(200);
         restSent = sendAllBytes(s, Bytes(all.begin() + 4, all.end()));
-        shutdown(s, SD_SEND);
-        Sleep(1200);
-        closesocket(s);
+        net::shutdownSend(s);
+        sleepMs(1200);
+        net::closeSocket(s);
     });
     control.keepSession();
-    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) Sleep(10);
+    for (int i = 0; i < 500 && (control.reconnectStats().connecting || control.reconnectStats().reconnects == 0); ++i) sleepMs(10);
     const bool down = control.sendKey(true, 0x0041);
-    for (int i = 0; i < 300 && !gotKey; ++i) Sleep(10);
+    for (int i = 0; i < 300 && !gotKey; ++i) sleepMs(10);
     go = true;
-    for (int i = 0; i < 300 && !partSent; ++i) Sleep(5);
-    Sleep(20);
+    for (int i = 0; i < 300 && !partSent; ++i) sleepMs(5);
+    sleepMs(20);
     control.setFailLiveSendsForTest(1);
     const auto t0 = Clock::now();
     control.discardQueuedInput();  // focus lost: the release of 0x41 is owed, its send fails
     const double waited = msSince(t0);
     const bool notYet = terminals == 0;
-    for (int i = 0; i < 100 && terminals == 0; ++i) Sleep(10);
+    for (int i = 0; i < 100 && terminals == 0; ++i) sleepMs(10);
     const auto st = control.reconnectStats();
     expect(auth && down && keys.size() == 1 && waited < 100 && notYet,
            "prc r5 notice (focus loss): the failed release returns at once (" + std::to_string(int(waited)) + " ms)");
     expect(restSent && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && st.noticeReads == 1 &&
                st.reconnects == 1,
            "  the worker reads the notice: Replaced, attempt halted, no reconnect");
-    expect(!control.keepSession() && l.accept(500) == INVALID_SOCKET, "  no further connection attempt");
+    expect(!control.keepSession() && l.accept(500) == net::kInvalidSocket, "  no further connection attempt");
     host.join();
     control.stop();
     setCurrent(nullptr);
@@ -2393,18 +2398,18 @@ void prcR6StopMidAckTest() {
     control.setBeforeRenegotiateForTest([&] { started = true; });
     std::vector<std::pair<uint8_t, Bytes>> req;
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         hostAuth(s, sec, Answer::Ok, 50);
         req = readFrames(s, 1, 3000);
         const uint8_t head[3] = {'M', 'R', 'C'};
         partSent = sendAllBytes(s, Bytes(head, head + sizeof(head)));
-        while (!release) Sleep(10);  // the rest of the ACK never comes
-        closesocket(s);
+        while (!release) sleepMs(10);  // the rest of the ACK never comes
+        net::closeSocket(s);
     });
     control.keepSession();
-    for (int i = 0; i < 500 && !partSent; ++i) Sleep(10);
-    Sleep(100);  // the worker holds 3 bytes and waits for the other 5
+    for (int i = 0; i < 500 && !partSent; ++i) sleepMs(10);
+    sleepMs(100);  // the worker holds 3 bytes and waits for the other 5
     const double joinMs = control.stop();
     release = true;
     host.join();
@@ -2429,7 +2434,7 @@ void prcR5Tests() {
 // reconnects on its own.
 // Reads the RESPONSE of one AUTH, then closes with no result (the Mac
 // took over, but its AUTH_OK did not go out). `named`: the id it carried.
-bool hostAuthOkLost(SOCKET s, const Secret& sec, Bytes& named) {
+bool hostAuthOkLost(Socket s, const Secret& sec, Bytes& named) {
     std::array<uint8_t, kNonceBytes> hn{};
     const Bytes ch = challengeFor(sec, hn);
     bool ok = sendAllBytes(s, frame(kTypeChallenge, ch.data(), ch.size()));
@@ -2438,8 +2443,8 @@ bool hostAuthOkLost(SOCKET s, const Secret& sec, Bytes& named) {
     ok = ok && recvFrame(s, Clock::now() + std::chrono::seconds(10), type, p) == Io::Ok && type == kTypeResponse &&
          (p.size() == kResponseBytes || p.size() == kResumeResponseBytes);
     if (ok) named.assign(p.begin() + kResponseBytes, p.end());
-    shutdown(s, SD_BOTH);
-    closesocket(s);
+    net::shutdownBoth(s);
+    net::closeSocket(s);
     return ok;
 }
 
@@ -2465,38 +2470,38 @@ void prcR9OkLostTest() {
     std::atomic<int> stage{0};
     std::atomic<bool> dropNow{false}, noticeNow{false};
     std::thread host([&] {
-        SOCKET s1 = l.accept(5000);
-        if (s1 == INVALID_SOCKET) return;
+        Socket s1 = l.accept(5000);
+        if (s1 == net::kInvalidSocket) return;
         lost1 = hostAuthOkLost(s1, sec, named1);
-        SOCKET s2 = l.accept(8000);
-        if (s2 == INVALID_SOCKET) return;
+        Socket s2 = l.accept(8000);
+        if (s2 == net::kInvalidSocket) return;
         ok1 = hostAuthSession(s2, sec, mine, nullptr, named2);
         stage = 1;
-        while (!dropNow) Sleep(10);
+        while (!dropNow) sleepMs(10);
         // The connection drops; the viewer's own reconnect takes over again
         // and that OK is lost too.
-        shutdown(s2, SD_BOTH);
-        closesocket(s2);
-        SOCKET s3 = l.accept(8000);
-        if (s3 == INVALID_SOCKET) return;
+        net::shutdownBoth(s2);
+        net::closeSocket(s2);
+        Socket s3 = l.accept(8000);
+        if (s3 == net::kInvalidSocket) return;
         lost2 = hostAuthOkLost(s3, sec, named3);
-        SOCKET s4 = l.accept(8000);
-        if (s4 == INVALID_SOCKET) return;
+        Socket s4 = l.accept(8000);
+        if (s4 == net::kInvalidSocket) return;
         ok2 = hostAuthSession(s4, sec, mine2, nullptr, named4);
         stage = 2;
-        while (!noticeNow) Sleep(10);
+        while (!noticeNow) sleepMs(10);
         // Another viewer took over: the REPLACED notice, then the close.
         sendAllBytes(s4, Bytes(notice, notice + sizeof(notice)));
-        Sleep(300);
-        closesocket(s4);
+        sleepMs(300);
+        net::closeSocket(s4);
     });
     auto drive = [&](int until) {
         for (int i = 0; i < 1000 && stage < until && terminals == 0; ++i) {
             control.pollHostNotice();
             control.keepSession();
-            Sleep(10);
+            sleepMs(10);
         }
-        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+        for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
     };
     drive(1);
     // r15 (Pepper's r14 review, item 1): the user's Connect sent the one
@@ -2518,11 +2523,11 @@ void prcR9OkLostTest() {
     for (int i = 0; i < 300 && terminals == 0; ++i) {
         control.pollHostNotice();
         control.keepSession();
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     expect(terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && !control.keepSession() &&
-               l.accept(500) == INVALID_SOCKET,
+               l.accept(500) == net::kInvalidSocket,
            "prc r9 replaced: the replaced viewer is told once (Replaced) and does not reconnect on its own");
     control.stop();
     setCurrent(nullptr);
@@ -2560,15 +2565,15 @@ void prcR15LostOkTest() {
         Bytes named1, named2;
         std::atomic<bool> hostDone{false};
         std::thread host([&] {
-            SOCKET s1 = l.accept(5000);
-            if (s1 != INVALID_SOCKET) {
+            Socket s1 = l.accept(5000);
+            if (s1 != net::kInvalidSocket) {
                 lost = hostAuthOkLost(s1, sec, named1);
                 // Another viewer connects now and holds the session (other).
-                SOCKET s2 = l.accept(8000);
-                if (s2 != INVALID_SOCKET) {
+                Socket s2 = l.accept(8000);
+                if (s2 != net::kInvalidSocket) {
                     retry = hostAuthSession(s2, sec, other, &other, named2);
-                    Sleep(200);
-                    closesocket(s2);
+                    sleepMs(200);
+                    net::closeSocket(s2);
                 }
             }
             hostDone = true;
@@ -2576,19 +2581,19 @@ void prcR15LostOkTest() {
         for (int i = 0; i < 1000 && !hostDone && terminals == 0; ++i) {
             control.pollHostNotice();
             control.keepSession();
-            Sleep(10);
+            sleepMs(10);
         }
         for (int i = 0; i < 300 && terminals == 0; ++i) {
             control.pollHostNotice();
             control.keepSession();
-            Sleep(10);
+            sleepMs(10);
         }
         host.join();
         const bool flagged = named2.size() == kSessionIdBytes && std::equal(named2.begin(), named2.end(), kAutoMarker);
         expect(lost && named1.empty() && flagged && retry == 2,
                "prc r15 lost OK: the Connect's one manual AUTH lost its OK; the retry after another viewer connected is flagged auto and gets REPLACED (no takeover)");
         expect(terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && !control.keepSession() &&
-                   l.accept(500) == INVALID_SOCKET,
+                   l.accept(500) == net::kInvalidSocket,
                "prc r15 lost OK: the attempt halts (Replaced) and nothing reconnects on its own");
         control.stop();
         setCurrent(nullptr);
@@ -2606,16 +2611,16 @@ void prcR15LostOkTest() {
         std::atomic<int> got{-1};
         Bytes named;
         std::thread host([&] {
-            SOCKET s = l.accept(5000);
-            if (s != INVALID_SOCKET) {
+            Socket s = l.accept(5000);
+            if (s != net::kInvalidSocket) {
                 got = hostAuthSession(s, sec, mine, nullptr, named);
-                Sleep(200);
-                closesocket(s);
+                sleepMs(200);
+                net::closeSocket(s);
             }
         });
         for (int i = 0; i < 500 && got < 0; ++i) {
             control.keepSession();
-            Sleep(10);
+            sleepMs(10);
         }
         host.join();
         const bool flagged = named.size() == kSessionIdBytes && std::equal(named.begin(), named.end(), kAutoMarker);
@@ -2666,15 +2671,15 @@ void prcR14RetryCapTests() {
     std::atomic<int> refusedConns{0};
     std::atomic<bool> hostDone{false};
     std::thread host([&] {
-        SOCKET s = l.accept(5000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(5000);
+        if (s == net::kInvalidSocket) return;
         auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
-        Sleep(200);
-        closesocket(s);
+        sleepMs(200);
+        net::closeSocket(s);
         // Every reconnect is closed at once (the Mac is unreachable).
         while (!hostDone) {
-            SOCKET r = l.accept(50);
-            if (r != INVALID_SOCKET) { ++refusedConns; closesocket(r); }
+            Socket r = l.accept(50);
+            if (r != net::kInvalidSocket) { ++refusedConns; net::closeSocket(r); }
         }
     });
     const double capMs = 1500;
@@ -2695,15 +2700,15 @@ void prcR14RetryCapTests() {
             if (ro.wantResume(rs.pausedNow, nowMs)) control.resumeOnUserKey();
             control.keepSession();
         }
-        Sleep(25);
+        sleepMs(25);
     }
-    for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) Sleep(10);
+    for (int i = 0; i < 300 && control.reconnectStats().connecting; ++i) sleepMs(10);
     const int triedBefore = refusedConns;
     // Nothing reconnects any more, even when asked.
     for (int i = 0; i < 40; ++i) {
         control.keepSession();
         control.resumeOnUserKey();
-        Sleep(25);
+        sleepMs(25);
     }
     const int triedAfter = refusedConns;
     hostDone = true;
@@ -2749,7 +2754,7 @@ Bytes syncPayload(uint16_t nx, uint16_t ny, uint32_t seq, uint16_t port = kUdpPo
 }
 // H2 r9: control frames without the liveness pings (0x01) a Windows host
 // gets; `pings` counts the ones skipped.
-std::vector<std::pair<uint8_t, Bytes>> readInput(SOCKET s, size_t n, int ms, int* pings = nullptr) {
+std::vector<std::pair<uint8_t, Bytes>> readInput(Socket s, size_t n, int ms, int* pings = nullptr) {
     std::vector<std::pair<uint8_t, Bytes>> out;
     const auto deadline = Clock::now() + std::chrono::milliseconds(ms);
     while (out.size() < n) {
@@ -2768,7 +2773,7 @@ template <typename F> bool waitFor(F f, int ms) {
     const auto t0 = Clock::now();
     while (!f()) {
         if (msSince(t0) > ms) return false;
-        Sleep(5);
+        sleepMs(5);
     }
     return true;
 }
@@ -2805,12 +2810,12 @@ void h2OldViewerReconnectTest() {
         size_t replyBytes[kSessions] = {};
         std::thread host([&] {
             for (int i = 0; i < kSessions; ++i) {
-                SOCKET s = l.accept(unasked ? 2500 : 8000);
-                if (s == INVALID_SOCKET) return;
+                Socket s = l.accept(unasked ? 2500 : 8000);
+                if (s == net::kInvalidSocket) return;
                 ++accepted;
                 std::vector<std::pair<uint8_t, Bytes>> req;
                 if (hostAuth(s, sec, Answer::Ok, 50)) req = readFrames(s, 1, 3000);
-                if (req.size() != 1 || req[0].first != 0x40) { closesocket(s); return; }
+                if (req.size() != 1 || req[0].first != 0x40) { net::closeSocket(s); return; }
                 if (req[0].second.size() > 2 && (req[0].second[2] & jl::hostinfo::kViewerCapHostInfo)) ++asked;
                 Bytes out = winReply(req[0].second);
                 if (unasked) {
@@ -2819,8 +2824,8 @@ void h2OldViewerReconnectTest() {
                 }
                 replyBytes[i] = out.size();
                 sendAllBytes(s, out);
-                Sleep(300);
-                closesocket(s);  // the host goes away
+                sleepMs(300);
+                net::closeSocket(s);  // the host goes away
             }
         });
         UiClock ui;
@@ -2833,7 +2838,7 @@ void h2OldViewerReconnectTest() {
                 control.keepSession();
                 return true;
             });
-            Sleep(10);
+            sleepMs(10);
         }
         host.join();
         bool allAcked = !answers.empty();
@@ -2883,33 +2888,33 @@ void h2HostInfoTest() {
     size_t ackBytes[4] = {};
     std::thread host([&] {
         for (int i = 0; i < 4; ++i) {
-            SOCKET s = l.accept(8000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(8000);
+            if (s == net::kInvalidSocket) return;
             auth[i] = hostAuth(s, sec, Answer::Ok, 50);
             const auto req = readFrames(s, 1, 3000);
-            if (req.size() != 1 || req[0].first != 0x40) { closesocket(s); return; }
+            if (req.size() != 1 || req[0].first != 0x40) { net::closeSocket(s); return; }
             if (req[0].second.size() > 2 && (req[0].second[2] & jl::hostinfo::kViewerCapHostInfo)) ++asked;
             const Bytes reply = i == 2 ? frame(0x41, macAck.data(), macAck.size()) : winReply(req[0].second);
             ackBytes[i] = size_t((reply[6] << 8) | reply[7]);
             if (i == 1) {
                 const size_t ackEnd = 8 + ackBytes[i];
                 sendAllBytes(s, Bytes(reply.begin(), reply.begin() + ackEnd));
-                Sleep(100);
+                sleepMs(100);
                 sendAllBytes(s, Bytes(reply.begin() + ackEnd, reply.begin() + ackEnd + 5));
-                Sleep(100);
+                sleepMs(100);
                 sendAllBytes(s, Bytes(reply.begin() + ackEnd + 5, reply.end()));
             } else {
                 sendAllBytes(s, reply);
             }
             if (i == 3) {
-                Sleep(300);  // live for a while first
+                sleepMs(300);  // live for a while first
                 sendAllBytes(s, Bytes(notice, notice + sizeof(notice)));
-                shutdown(s, SD_SEND);
-                Sleep(1000);
+                net::shutdownSend(s);
+                sleepMs(1000);
             } else {
-                Sleep(400);  // live for a while, then the host goes away
+                sleepMs(400);  // live for a while, then the host goes away
             }
-            closesocket(s);
+            net::closeSocket(s);
         }
     });
     UiClock ui;
@@ -2921,7 +2926,7 @@ void h2HostInfoTest() {
             control.keepSession();
             return true;
         });
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     const bool four = answers.size() == 4;
@@ -2972,17 +2977,17 @@ void h2InteractiveTest() {
     int pings[4] = {};
     bool auth0 = false, auth1 = false;
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) return;
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         f0 = readFrames(s, 1, 3000);
         if (f0.size() == 1 && f0[0].first == 0x40) sendAllBytes(s, winReply(f0[0].second));
         f1 = readInput(s, 2, 3000, &pings[0]);  // H2 r9: two pings go first
         f2 = readInput(s, 2, 5000, &pings[1]);
-        closesocket(s);
+        net::closeSocket(s);
         step = 1;
         s = l.accept(8000);
-        if (s == INVALID_SOCKET) return;
+        if (s == net::kInvalidSocket) return;
         auth1 = hostAuth(s, sec, Answer::Ok, 50);
         f3 = readInput(s, 2, 5000, &pings[2]);
         step = 2;
@@ -2992,7 +2997,7 @@ void h2InteractiveTest() {
         step = 4;
         f6 = readInput(s, 1, 500, &pings[3]);
         step = 5;
-        closesocket(s);
+        net::closeSocket(s);
     });
     UiClock ui;
     ui.call([&] { return control.sendMouseButtonExtended(0, true, 1); });  // queued: starts the reconnect
@@ -3008,7 +3013,7 @@ void h2InteractiveTest() {
     control.notePointer(3000, 4000, 42, kUdpPort);
     ui.call([&] { return control.sendMouseButtonExtended(0, false, 1); });  // live
     waitFor([&] { return step >= 1; }, 8000);
-    Sleep(150);  // the close has arrived
+    sleepMs(150);  // the close has arrived
     control.notePointer(5000, 6000, 43, kUdpPort);
     ui.call([&] { return control.sendMouseButtonExtended(0, true, 1); });  // sees the close: queued
     waitFor([&] { return step >= 2; }, 8000);
@@ -3074,8 +3079,8 @@ void h2ReviewR2Test() {
     std::vector<std::pair<uint8_t, Bytes>> r0, r1, after0, f1;
     std::atomic<bool> done{false};
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) { done = true; return; }
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) { done = true; return; }
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         r0 = readFrames(s, 1, 3000);
         if (r0.size() == 1 && r0[0].first == 0x40) {
@@ -3088,14 +3093,14 @@ void h2ReviewR2Test() {
             sent0 = ackEnd == 8 + 11 && sendAllBytes(s, reply);
         }
         after0 = readFrames(s, 1, 1000);  // the viewer closes it: nothing comes
-        closesocket(s);
+        net::closeSocket(s);
         s = l.accept(8000);
-        if (s == INVALID_SOCKET) { done = true; return; }
+        if (s == net::kInvalidSocket) { done = true; return; }
         auth1 = hostAuth(s, sec, Answer::Ok, 50);
         r1 = readFrames(s, 1, 3000);
         if (r1.size() == 1 && r1[0].first == 0x40) sendAllBytes(s, frame(0x41, macAck.data(), macAck.size()));
         f1 = readFrames(s, 2, 3000);
-        closesocket(s);
+        net::closeSocket(s);
         done = true;
     });
     UiClock ui;
@@ -3109,7 +3114,7 @@ void h2ReviewR2Test() {
             control.keepSession();
             return true;
         });
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     ui.call([&] {
@@ -3161,11 +3166,11 @@ void h2R9LivenessTest() {
     double tickGapMs = 0.0;
     bool auth0 = false;
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) { step = 9; return; }
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         const auto req = readFrames(s, 1, 3000);
-        if (req.size() != 1 || req[0].first != 0x40) { closesocket(s); step = 9; return; }
+        if (req.size() != 1 || req[0].first != 0x40) { net::closeSocket(s); step = 9; return; }
         sendAllBytes(s, winReply(req[0].second));
         first = readFrames(s, 3, 3000);  // the worker's two pings, then the key
         Bytes two = pong;
@@ -3187,10 +3192,10 @@ void h2R9LivenessTest() {
         Bytes tail = pong;
         tail.insert(tail.end(), notice, notice + sizeof(notice));
         sendAllBytes(s, tail);  // a pong, then the notice, in one write
-        shutdown(s, SD_SEND);
+        net::shutdownSend(s);
         step = 3;
-        Sleep(1000);
-        closesocket(s);
+        sleepMs(1000);
+        net::closeSocket(s);
     });
     UiClock ui;
     ui.call([&] { return control.sendKey(true, 0x0041); });  // queued: starts the reconnect
@@ -3211,7 +3216,7 @@ void h2R9LivenessTest() {
             liveAtTwo = rs.live;
             control.setLiveness(false);
         }
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     const auto rs = control.reconnectStats();
@@ -3261,23 +3266,23 @@ void h2R9PointerBindTest() {
     int pings1 = 0, pings2 = 0;
     bool auth0 = false, auth1 = false, renegotiated2 = false;
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) { step = 9; return; }
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         const auto req = readFrames(s, 1, 3000);
-        if (req.size() != 1 || req[0].first != 0x40) { closesocket(s); step = 9; return; }
+        if (req.size() != 1 || req[0].first != 0x40) { net::closeSocket(s); step = 9; return; }
         sendAllBytes(s, winReply(req[0].second));
         c1 = readInput(s, 4, 5000, &pings1);
-        closesocket(s);  // the host goes away
+        net::closeSocket(s);  // the host goes away
         step = 1;
         s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        if (s == net::kInvalidSocket) { step = 9; return; }
         auth1 = hostAuth(s, sec, Answer::Ok, 50);
         c2 = readInput(s, 2, 5000, &pings2);
         renegotiated2 = !c2.empty() && c2[0].first == 0x40;
         step = 2;
         c2after = readInput(s, 1, 700);
-        closesocket(s);
+        net::closeSocket(s);
         step = 3;
     });
     UiClock ui;
@@ -3298,7 +3303,7 @@ void h2R9PointerBindTest() {
     ui.call([&] { return b2 = control.notePointerUdp(1200, 2200, 7, kUdpPort); });   // named already
     ui.call([&] { return b3 = control.notePointerUdp(1300, 2300, 8, port2); });      // a new UDP socket
     waitFor([&] { return step >= 1; }, 8000);
-    Sleep(150);  // the close has arrived
+    sleepMs(150);  // the close has arrived
     ui.call([&] { control.pollHostNotice(); return true; });
     ui.call([&] { return control.notePointerUdp(1400, 2400, 9, port2); });  // no connection: asks for one
     const bool live2 = waitLive();
@@ -3347,13 +3352,13 @@ void h2R9MacUnchangedTest() {
     std::vector<std::pair<uint8_t, Bytes>> got;
     bool auth0 = false;
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) { done = true; return; }
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) { done = true; return; }
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         const auto req = readFrames(s, 1, 3000);
         if (req.size() == 1 && req[0].first == 0x40) sendAllBytes(s, frame(0x41, macAck.data(), macAck.size()));
         got = readFrames(s, 2, 2500);
-        closesocket(s);
+        net::closeSocket(s);
         done = true;
     });
     UiClock ui;
@@ -3369,7 +3374,7 @@ void h2R9MacUnchangedTest() {
             return true;
         });
         ++x;
-        Sleep(10);
+        sleepMs(10);
     }
     host.join();
     const auto rs = control.reconnectStats();
@@ -3406,8 +3411,8 @@ void h2R10StartupPingTest() {
         std::vector<std::pair<uint8_t, Bytes>> startup, got;
         bool auth0 = false;
         std::thread host([&] {
-            SOCKET s = l.accept(8000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(8000);
+            if (s == net::kInvalidSocket) return;
             auth0 = hostAuth(s, sec, Answer::Ok, 50);
             startup = readFrames(s, 1, 3000);  // the start-up ping
             if (startup.size() == 1 && startup[0].first == 0x01)
@@ -3418,12 +3423,12 @@ void h2R10StartupPingTest() {
                 sendAllBytes(s, windows ? winReply(req[0].second) : frame(0x41, macAck.data(), macAck.size()));
             }
             got = readFrames(s, windows ? 3 : 2, 3000);
-            Sleep(200);
-            closesocket(s);
+            sleepMs(200);
+            net::closeSocket(s);
         });
         const bool pinged = control.ping();
         const auto vc = control.negotiateVideo("h264", true, false, 25, false);
-        Sleep(300);  // the window and the video pipeline
+        sleepMs(300);  // the window and the video pipeline
         control.setBackgroundReconnect(true);
         const auto rs0 = control.reconnectStats();
         const bool down = control.sendKey(true, 0x0041);
@@ -3472,8 +3477,8 @@ void h7bFrameShownTest() {
         std::vector<std::pair<uint8_t, Bytes>> got;
         bool auth0 = false, asked = false;
         std::thread host([&] {
-            SOCKET s = l.accept(8000);
-            if (s == INVALID_SOCKET) return;
+            Socket s = l.accept(8000);
+            if (s == net::kInvalidSocket) return;
             auth0 = hostAuth(s, sec, Answer::Ok, 50);
             const auto ping = readFrames(s, 1, 3000);  // the start-up ping
             if (ping.size() == 1 && ping[0].first == 0x01)
@@ -3485,8 +3490,8 @@ void h7bFrameShownTest() {
                 sendAllBytes(s, jlh::videoConfigReply(d, info));
             }
             got = readFrames(s, reads ? 6 : 2, 3000);
-            Sleep(200);
-            closesocket(s);
+            sleepMs(200);
+            net::closeSocket(s);
         });
         const bool pinged = control.ping();
         const auto vc = control.negotiateVideo("h264", true, false, 25, false);
@@ -3573,19 +3578,19 @@ void h7bFrameShownGenerationTest() {
     std::vector<std::pair<uint8_t, Bytes>> c1, c2, c2after;
     bool auth0 = false, auth1 = false, asked1 = false, asked2 = false;
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) { step = 9; return; }
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         auto req = readFrames(s, 1, 3000);
         asked1 = req.size() == 1 && req[0].first == 0x40 &&
                  (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
-        if (!asked1) { closesocket(s); step = 9; return; }
+        if (!asked1) { net::closeSocket(s); step = 9; return; }
         sendAllBytes(s, reply(req[0].second));
         c1 = readInput(s, 2, 5000);  // the key, the old process's frame 5
-        closesocket(s);              // the host process goes away
+        net::closeSocket(s);              // the host process goes away
         step = 1;
         s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        if (s == net::kInvalidSocket) { step = 9; return; }
         auth1 = hostAuth(s, sec, Answer::Ok, 50);
         req = readFrames(s, 1, 3000);
         asked2 = req.size() == 1 && req[0].first == 0x40 &&
@@ -3594,7 +3599,7 @@ void h7bFrameShownGenerationTest() {
         c2 = readInput(s, 2, 5000);  // the key, the new process's frame 5
         step = 2;
         c2after = readInput(s, 1, 700);
-        closesocket(s);
+        net::closeSocket(s);
         step = 3;
     });
     UiClock ui;
@@ -3615,7 +3620,7 @@ void h7bFrameShownGenerationTest() {
     const uint64_t g1 = jl::udptag::generation();  // r15: its AUTH's session
     ui.call([&] { return s1 = control.frameShownTick(ms(0), 5, g1); });  // the old process's frame 5
     waitFor([&] { return step >= 1; }, 8000);
-    Sleep(150);  // the close has arrived
+    sleepMs(150);  // the close has arrived
     ui.call([&] { control.pollHostNotice(); return true; });
     ui.call([&] { return up = control.sendKey(false, 0x0041); });  // queued: asks for a connection
     const bool live2 = waitLive();
@@ -3686,22 +3691,22 @@ void h7bFrameShownCheckRaceTest() {
     std::vector<std::pair<uint8_t, Bytes>> c1, c2, c2after;
     bool auth0 = false, auth1 = false, asked1 = false, asked2 = false;
     std::thread host([&] {
-        SOCKET s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) { step = 9; return; }
         auth0 = hostAuth(s, sec, Answer::Ok, 50);
         auto req = readFrames(s, 1, 3000);
         asked1 = req.size() == 1 && req[0].first == 0x40 &&
                  (req[0].second[2] & jl::hostinfo::kViewerCapFrameShown) != 0;
-        if (!asked1) { closesocket(s); step = 9; return; }
+        if (!asked1) { net::closeSocket(s); step = 9; return; }
         sendAllBytes(s, reply(req[0].second));
         c1 = readInput(s, 1, 5000);  // the key
         // Open until the viewer has seen this connection live and taken its
         // UDP key, then the host process goes away.
         waitFor([&] { return seen1.load(); }, 8000);
-        closesocket(s);
+        net::closeSocket(s);
         step = 1;
         s = l.accept(8000);
-        if (s == INVALID_SOCKET) { step = 9; return; }
+        if (s == net::kInvalidSocket) { step = 9; return; }
         // The new process answers once the viewer checked the old datagram:
         // its AUTH (the new UDP key) lands between the check and the rest.
         waitFor([&] { return checked.load(); }, 8000);
@@ -3713,7 +3718,7 @@ void h7bFrameShownCheckRaceTest() {
         c2 = readInput(s, 2, 5000);  // the key, the new process's frame 5
         step = 2;
         c2after = readInput(s, 1, 700);
-        closesocket(s);
+        net::closeSocket(s);
         step = 3;
     });
     UiClock ui;
@@ -3764,7 +3769,7 @@ void h7bFrameShownCheckRaceTest() {
     // The old process's frame 5, sent just before it went away.
     const Bytes oldFive = datagram(5, session1);
     waitFor([&] { return step >= 1; }, 8000);
-    Sleep(150);  // the close has arrived
+    sleepMs(150);  // the close has arrived
     ui.call([&] { control.pollHostNotice(); return true; });
     ui.call([&] { return up = control.sendKey(false, 0x0041); });  // queued: asks for a connection
     // The old frame 5 arrives now: checked against connection 1's session,
@@ -3835,8 +3840,7 @@ void waitStatusTests() {
 }
 
 int main() {
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    net::startup();
     waitStatusTests();
     reconnectTests();
     stopTests();
@@ -3866,7 +3870,7 @@ int main() {
     h7bFrameShownTest();
     h7bFrameShownGenerationTest();
     h7bFrameShownCheckRaceTest();
-    WSACleanup();
+    net::cleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }
