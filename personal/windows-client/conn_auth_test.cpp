@@ -56,6 +56,17 @@ std::string hexOf(const std::string& s) { return hex(reinterpret_cast<const uint
 
 void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
+// Polls `ready` every 5 ms for up to `ms`: true once it holds.
+template <typename F>
+bool waitFor(F ready, int ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+        if (ready()) return true;
+        if (std::chrono::steady_clock::now() >= end) return false;
+        sleepMs(5);
+    }
+}
+
 unsigned long processId() {
 #ifdef _WIN32
     return GetCurrentProcessId();
@@ -343,20 +354,10 @@ struct Seen {
     uint8_t chan = 0;
 };
 
-// Challenge -> response -> result, as a v0.4.0 host with a password.
-// splitMs > 0: the challenge's first 3 bytes now, the rest splitMs later.
-void hostWithPassword(Socket s, const Secret& sec, HostAnswer ans, Channel expectChan, Seen& seen, uint8_t tries = 4,
-                      int splitMs = 0) {
-    std::array<uint8_t, kNonceBytes> hn{};
-    const Bytes chPayload = challengeFor(sec, hn);
-    if (splitMs > 0) {
-        const Bytes f = frame(kTypeChallenge, chPayload.data(), chPayload.size());
-        net::sendSome(s, f.data(), 3);
-        sleepMs(splitMs);
-        net::sendSome(s, f.data() + 3, f.size() - 3);
-    } else {
-        hostSend(s, kTypeChallenge, chPayload);
-    }
+// After the challenge with nonce `hn` went out: response -> result, as a
+// v0.4.0 host with a password.
+void hostAnswer(Socket s, const Secret& sec, const std::array<uint8_t, kNonceBytes>& hn, HostAnswer ans, Channel expectChan,
+                Seen& seen, uint8_t tries = 4) {
     uint8_t type = 0;
     Bytes p;
     if (hostRecv(s, 15000, type, p) != Io::Ok || type != kTypeResponse || (p.size() != kResponseBytes && p.size() != kResumeResponseBytes)) return;
@@ -388,6 +389,13 @@ void hostWithPassword(Socket s, const Secret& sec, HostAnswer ans, Channel expec
         res = {4};
     }
     hostSend(s, kTypeResult, res);
+}
+
+// Challenge -> response -> result, as a v0.4.0 host with a password.
+void hostWithPassword(Socket s, const Secret& sec, HostAnswer ans, Channel expectChan, Seen& seen, uint8_t tries = 4) {
+    std::array<uint8_t, kNonceBytes> hn{};
+    hostSend(s, kTypeChallenge, challengeFor(sec, hn));
+    hostAnswer(s, sec, hn, ans, expectChan, seen, tries);
 }
 
 class FakeHost {
@@ -893,17 +901,37 @@ void reviewFixTests() {
     }
 
     // 2: the challenge's header arrives in pieces across the probe wait:
-    // the bytes are kept and no probe goes out.
-    {
+    // the bytes read are kept, no probe goes out, the login succeeds.
+    // Checked by order, not by sleeps: the host's first part is sent (and
+    // its count checked) before the client's exchange starts, and the rest
+    // only once the client's probe wait has ended with that part read
+    // (auth.probe_skipped) and nothing sent to the host. The 3-byte case
+    // starts late on purpose (longer than the 300 ms probe wait), as a slow
+    // first run did.
+    for (const size_t cut : {size_t(1), size_t(3), size_t(7)}) {
+        const std::string at = "split header at byte " + std::to_string(cut) + ": ";
         Logged log;
         auto c = makeClient(kGood, false, L"", log);
         Seen seen;
+        long firstSent = -1;
+        bool waitEnded = false;
+        bool quiet = false;
+        bool restSent = false;
         Report r = host.run(*c, Channel::Control, [&](Socket s) {
-            sleepMs(100);
-            hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen, 4, 600);
+            if (cut == 3) sleepMs(400);
+            std::array<uint8_t, kNonceBytes> hn{};
+            const Bytes payload = challengeFor(sec, hn);
+            const Bytes f = frame(kTypeChallenge, payload.data(), payload.size());
+            firstSent = net::sendSome(s, f.data(), cut);
+            waitEnded = waitFor([&] { return log.containsText("auth.probe_skipped"); }, 5000);
+            quiet = net::waitReadableMs(s, 0) == net::Wait::Timeout;
+            restSent = sendAllBytes(s, Bytes(f.begin() + std::ptrdiff_t(cut), f.end()));
+            hostAnswer(s, sec, hn, HostAnswer::Ok, Channel::Control, seen);
         });
-        expect(r.outcome == Outcome::Ok && seen.macValid && !seen.probe, "split header: kept, no probe, ok");
-        expect(log.count("auth.probe ") == 0 && log.containsText("auth.probe_skipped"), "  probe skipped (frame started)");
+        expect(firstSent == long(cut), at + "first send wrote " + std::to_string(firstSent) + " bytes");
+        expect(waitEnded && log.count("auth.probe ") == 0, at + "probe wait ended with the part read: skipped, no probe");
+        expect(quiet && restSent, at + "nothing came from the client before the rest; the rest went in full");
+        expect(r.outcome == Outcome::Ok && seen.gotResponse && seen.macValid && !seen.probe, at + "bytes kept, authenticated");
     }
 
     // 2: probe crosses a late challenge and the host counted it.

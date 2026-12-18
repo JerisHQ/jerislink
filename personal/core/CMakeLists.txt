@@ -37,3 +37,10 @@ add_executable(JerislinkConnAuthTest "${JERISLINK_VIEWER_DIR}/conn_auth_test.cpp
 jerislink_core_target(JerislinkConnAuthTest)
 add_test(NAME conn_auth
          COMMAND JerislinkConnAuthTest "${JERISLINK_PROTOCOL_DIR}/auth_vectors.json" "${CMAKE_BINARY_DIR}/auth-transcript.txt")
+
+# Platform calls the behaviour tests cannot see: compat_calls_test.cpp swaps
+# one OS call for a recording stand-in (CNG random bytes on Windows; close()
+# and SIGPIPE on macOS).
+add_executable(JerislinkCompatCallsTest compat_calls_test.cpp)
+jerislink_core_target(JerislinkCompatCallsTest)
+add_test(NAME compat_calls COMMAND JerislinkCompatCallsTest)
