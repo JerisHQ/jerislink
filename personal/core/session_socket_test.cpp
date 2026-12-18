@@ -8,16 +8,25 @@
 // local address, a bad remote address or a closed port gives no socket.
 // MRC1 framing: 'M' 'R' 'C' '1' 1 type len_hi len_lo, then the payload; a
 // payload over the caller's limit is neither sent nor read.
+// On macOS (POSIX) a signal during a wait does not end it early: the wait
+// goes on until its socket is ready or its own time is up.
 
 #include "session_socket.hpp"
 #include "crypto_compat.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <pthread.h>
+#include <signal.h>
+#endif
 
 namespace {
 
@@ -236,6 +245,155 @@ void netTests() {
     net::closeSocket(s);
 }
 
+#ifndef _WIN32
+// A signal while a wait is under way (POSIX): poll() then fails with EINTR.
+// The wait goes on for what is left of its own time; it does not come back
+// as a timeout early. Another thread sends SIGUSR1 to the waiting thread at
+// 100 ms and, for the Ready cases, makes the socket ready at 400 ms.
+std::atomic<int> gSignals{0};
+
+void onSignal(int) { gSignals.fetch_add(1); }
+
+// A connected pair whose sending side cannot send: small fixed buffers (no
+// auto-sizing), the sender non-blocking and filled until it would block,
+// the receiver not reading.
+struct FullPair {
+    Socket ls = net::kInvalidSocket;
+    Socket c = net::kInvalidSocket;
+    Socket a = net::kInvalidSocket;
+    FullPair() {
+        const int small = 16 * 1024;
+        ls = net::tcpSocket();
+        setsockopt(ls, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        listen(ls, 1);
+        net::SockLen n = sizeof(addr);
+        getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &n);
+        c = net::tcpSocket();
+        setsockopt(c, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+        if (connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return;
+        a = ::accept(ls, nullptr, nullptr);
+        if (a == net::kInvalidSocket) return;
+        net::noSigPipe(a);
+        net::setNonBlocking(c, true);
+        net::setNonBlocking(a, true);
+        std::vector<uint8_t> chunk(64 * 1024, 0x5a);
+        // Up to 1 s for the buffers to fill: the stack moves data on as it fills.
+        const auto until = Clock::now() + std::chrono::seconds(1);
+        bool blocked = false;
+        while (Clock::now() < until) {
+            const long r = net::sendSome(c, chunk.data(), chunk.size());
+            if (r > 0) continue;
+            if (r < 0 && net::lastWouldBlock()) {
+                blocked = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (net::waitWritableMs(c, 0) == net::Wait::Timeout) break;
+                continue;
+            }
+            blocked = false;
+            break;
+        }
+        full = blocked && net::waitWritableMs(c, 0) == net::Wait::Timeout;
+    }
+    ~FullPair() {
+        net::closeSocket(c);
+        net::closeSocket(a);
+        net::closeSocket(ls);
+    }
+    // Reads what the receiver has until stop is set, so the sender has room.
+    void drainUntil(const std::atomic<bool>& stop) {
+        std::vector<uint8_t> buf(64 * 1024);
+        while (!stop) {
+            if (net::recvSome(a, buf.data(), buf.size()) <= 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    bool full = false;
+};
+
+// Runs wait() (up to 1200 ms) on this thread; at 100 ms SIGUSR1 interrupts
+// it, at 400 ms ready() runs on the helper thread (if given). Returns what
+// the wait returned, how long it took and how many signals it saw.
+struct Interrupted {
+    net::Wait w = net::Wait::Error;
+    double ms = 0;
+    int signals = 0;
+};
+
+template <typename WaitFn>
+Interrupted interruptedWait(WaitFn wait, const std::function<void()>& ready) {
+    const pthread_t self = pthread_self();
+    const int before = gSignals.load();
+    std::thread helper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        pthread_kill(self, SIGUSR1);
+        if (!ready) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        ready();
+    });
+    const auto t0 = Clock::now();
+    Interrupted r;
+    r.w = wait();
+    r.ms = msSince(t0);
+    helper.join();
+    r.signals = gSignals.load() - before;
+    return r;
+}
+
+void eintrTests() {
+    struct sigaction sa{};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // no SA_RESTART; poll() is not restarted either way
+    struct sigaction old{};
+    sigaction(SIGUSR1, &sa, &old);
+
+    {
+        FullPair f;
+        expect(f.full, "EINTR: a sender with a full send buffer is not writable");
+        const auto r = interruptedWait([&] { return net::waitConnectMs(f.c, 1200); }, nullptr);
+        expect(r.signals == 1 && r.w == net::Wait::Timeout && r.ms >= 1100 && r.ms < 3000,
+               "waitConnectMs: a signal at 100 ms, never ready: Timeout only after the full 1200 ms (" +
+                   std::to_string(int(r.ms)) + " ms, signals " + std::to_string(r.signals) + ")");
+    }
+    {
+        FullPair f;
+        std::atomic<bool> stop{false};
+        std::thread drain;
+        const auto r = interruptedWait([&] { return net::waitConnectMs(f.c, 1200); },
+                                       [&] { drain = std::thread([&] { f.drainUntil(stop); }); });
+        stop = true;
+        if (drain.joinable()) drain.join();
+        expect(f.full && r.signals == 1 && r.w == net::Wait::Ready && r.ms >= 300 && r.ms < 1200,
+               "waitConnectMs: a signal at 100 ms, ready at 400 ms: Ready (" + std::to_string(int(r.ms)) + " ms)");
+    }
+    {
+        FullPair f;
+        std::atomic<bool> stop{false};
+        std::thread drain;
+        const auto r = interruptedWait([&] { return net::waitWritableMs(f.c, 1200); },
+                                       [&] { drain = std::thread([&] { f.drainUntil(stop); }); });
+        stop = true;
+        if (drain.joinable()) drain.join();
+        expect(f.full && r.signals == 1 && r.w == net::Wait::Ready && r.ms >= 300 && r.ms < 1200,
+               "waitWritableMs: a signal at 100 ms, writable at 400 ms: Ready (" + std::to_string(int(r.ms)) + " ms)");
+    }
+    {
+        Pair p;
+        const uint8_t one = 1;
+        const auto r = interruptedWait([&] { return net::waitReadableMs(p.c, 1200); },
+                                       [&] { net::sendSome(p.a, &one, 1); });
+        expect(p.ok() && r.signals == 1 && r.w == net::Wait::Ready && r.ms >= 300 && r.ms < 1200,
+               "waitReadableMs: a signal at 100 ms, data at 400 ms: Ready (" + std::to_string(int(r.ms)) + " ms)");
+    }
+
+    sigaction(SIGUSR1, &old, nullptr);
+}
+#endif
+
 std::string hex(const uint8_t* p, size_t n) {
     static const char* d = "0123456789abcdef";
     std::string s;
@@ -272,6 +430,9 @@ int main() {
     connectTests();
     framingTests();
     netTests();
+#ifndef _WIN32
+    eintrTests();
+#endif
     sha256Tests();
     net::cleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
