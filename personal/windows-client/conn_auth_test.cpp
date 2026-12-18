@@ -9,16 +9,22 @@
 // one channel at a time, distrusted saved keys, secrets wiped; and the UDP
 // session hold the viewer's A/V sync sets its delay in (#87 r5).
 //
-// Usage: JerislinkConnAuthTest <path to auth_vectors.json>
+// Usage: JerislinkConnAuthTest <path to auth_vectors.json> [transcript]
+//
+// With a second argument it also writes what it computed from fixed inputs
+// (the vectors, the prc r5 vector, the NFC cases) one value per line, so CI
+// can check that every platform computes the same bytes (core.yml).
 #include "conn_auth.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -34,6 +40,14 @@ void expect(bool cond, const std::string& what) {
     if (cond) { ++gPass; std::printf("PASS %s\n", what.c_str()); }
     else { ++gFail; std::printf("FAIL %s\n", what.c_str()); }
 }
+
+// name=value lines for the transcript (fixed inputs only: no random or
+// timing values, so the file is the same on every platform).
+std::vector<std::string> gTranscript;
+
+void note(const std::string& name, const std::string& value) { gTranscript.push_back(name + "=" + value); }
+
+std::string hexOf(const std::string& s) { return hex(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
 
 // MARK: Tiny JSON field reader (the vectors file is flat strings / numbers)
 
@@ -112,11 +126,14 @@ void vectorTests(const char* path) {
         ++count;
         const std::wstring pw = widen(jsonField(v, "password"));
         const std::string nfc = normalizedUtf8(pw);
+        const std::string tn = "vector." + name + ".";
+        note(tn + "password_nfc_utf8", hexOf(nfc));
         expect(hex(reinterpret_cast<const uint8_t*>(nfc.data()), nfc.size()) == jsonField(v, "password_nfc_utf8"),
                "vector '" + name + "': NFC UTF-8 bytes");
         const Bytes salt = unhex(jsonField(v, "salt"));
         const uint32_t iter = uint32_t(std::strtoul(jsonField(v, "iterations").c_str(), nullptr, 10));
         auto k = deriveKey(pw, salt.data(), salt.size(), iter);
+        note(tn + "key", k ? hex(k->data(), k->size()) : "none");
         expect(k && hex(k->data(), k->size()) == jsonField(v, "key"), "vector '" + name + "': PBKDF2 key");
         if (!k) continue;
         const Bytes hn = unhex(jsonField(v, "host_nonce"));
@@ -125,6 +142,8 @@ void vectorTests(const char* path) {
         const Channel ch = channelFrom(jsonField(v, "channel"));
         auto mc = *macClient(*k, hn.data(), cn.data(), ch, hid.data());
         auto mh = *macHost(*k, hn.data(), cn.data(), ch);
+        note(tn + "mac_c", hex(mc.data(), mc.size()));
+        note(tn + "mac_h", hex(mh.data(), mh.size()));
         expect(hex(mc.data(), mc.size()) == jsonField(v, "mac_c"), "vector '" + name + "': mac_c");
         expect(hex(mh.data(), mh.size()) == jsonField(v, "mac_h"), "vector '" + name + "': mac_h");
         // Wire layout.
@@ -134,6 +153,7 @@ void vectorTests(const char* path) {
                "vector '" + name + "': AUTH_CHALLENGE decodes");
         Bytes resp = cn;
         resp.insert(resp.end(), mc.begin(), mc.end());
+        note(tn + "response_payload", hex(resp.data(), resp.size()));
         expect(hex(resp.data(), resp.size()) == jsonField(v, "response_payload"), "vector '" + name + "': AUTH_RESPONSE bytes");
         auto r = Result::decode(unhex(jsonField(v, "result_ok_payload")));
         expect(r && r->status == Result::Status::Ok && hex(r->macH.data(), r->macH.size()) == jsonField(v, "mac_h") &&
@@ -148,19 +168,25 @@ void vectorTests(const char* path) {
         if (!jsonField(v, "session_key").empty()) {
             const Bytes sid = unhex(jsonField(v, "session_id"));
             auto ks = sessionKey(*k, hn.data(), cn.data(), sid.data());
+            note(tn + "session_key", ks ? hex(ks->data(), ks->size()) : "none");
             expect(ks && hex(ks->data(), ks->size()) == jsonField(v, "session_key"), "vector '" + name + "': session_key");
             if (ks) {
                 const Bytes pv = unhex(jsonField(v, "udp_v2h_packet"));
                 const Bytes ph = unhex(jsonField(v, "udp_h2v_packet"));
                 auto tv = udpTag(*ks, false, pv.data(), pv.size());
                 auto th = udpTag(*ks, true, ph.data(), ph.size());
+                note(tn + "udp_v2h_tag", tv ? hex(tv->data(), tv->size()) : "none");
+                note(tn + "udp_h2v_tag", th ? hex(th->data(), th->size()) : "none");
                 expect(tv && hex(tv->data(), tv->size()) == jsonField(v, "udp_v2h_tag"), "vector '" + name + "': udp v2h tag");
                 expect(th && hex(th->data(), th->size()) == jsonField(v, "udp_h2v_tag"), "vector '" + name + "': udp h2v tag");
                 // The reusable CNG tagger the viewer sends and checks with
                 // gives the same bytes.
                 uint8_t t1[8], t2[8];
-                expect(udptag::Tagger(*ks, false).tag(pv.data(), pv.size(), t1) && hex(t1, 8) == jsonField(v, "udp_v2h_tag") &&
-                           udptag::Tagger(*ks, true).tag(ph.data(), ph.size(), t2) && hex(t2, 8) == jsonField(v, "udp_h2v_tag"),
+                const bool okV = udptag::Tagger(*ks, false).tag(pv.data(), pv.size(), t1);
+                const bool okH = udptag::Tagger(*ks, true).tag(ph.data(), ph.size(), t2);
+                note(tn + "tagger_v2h", okV ? hex(t1, 8) : "none");
+                note(tn + "tagger_h2v", okH ? hex(t2, 8) : "none");
+                expect(okV && hex(t1, 8) == jsonField(v, "udp_v2h_tag") && okH && hex(t2, 8) == jsonField(v, "udp_h2v_tag"),
                        "vector '" + name + "': Tagger matches udp_tag");
                 ++udpVectors;
             }
@@ -186,6 +212,8 @@ void wireTests() {
         const uint8_t resume[kSessionIdBytes] = {1, 2, 3, 4, 5, 6, 7, 8};
         const auto plain = macClient(k, hn.data(), cn.data(), Channel::Control, hid.data());
         const auto signedResume = macClient(k, hn.data(), cn.data(), Channel::Control, hid.data(), resume);
+        note("prc_r5.mac_c", plain ? hex(plain->data(), plain->size()) : "none");
+        note("prc_r5.mac_c_resume", signedResume ? hex(signedResume->data(), signedResume->size()) : "none");
         expect(plain && hex(plain->data(), plain->size()) == "f80179160e285469a687e3e15aa31a4b9d4c1839d172211f97629a2194cb93bc",
                "prc r5 vector: mac_c without a resume id (unchanged)");
         expect(signedResume && hex(signedResume->data(), signedResume->size()) ==
@@ -206,6 +234,45 @@ void wireTests() {
     expect(isTerminal(Outcome::Replaced) && std::string(outcomeName(Outcome::Replaced)) == "replaced",
            "replaced: terminal, named");
     expect(!Result::decode(Bytes{9}).has_value(), "unknown status rejected");
+}
+
+// The password's NFC UTF-8 bytes on each platform's normalizer (Windows
+// NormalizeString, macOS CFStringNormalize). Code points, so the same
+// cases build on UTF-16 and UTF-32 wchar_t.
+std::wstring fromCodePoints(std::initializer_list<char32_t> cps) {
+    std::wstring w;
+    for (char32_t c : cps) {
+        if (sizeof(wchar_t) == 2 && c > 0xFFFF) {
+            c -= 0x10000;
+            w.push_back(wchar_t(0xD800 + (c >> 10)));
+            w.push_back(wchar_t(0xDC00 + (c & 0x3FF)));
+        } else {
+            w.push_back(wchar_t(c));
+        }
+    }
+    return w;
+}
+
+void nfcTests() {
+    struct Case { const char* name; std::wstring in; const char* nfcHex; };
+    const Case cases[] = {
+        {"empty", fromCodePoints({}), ""},
+        {"e_acute_nfd", fromCodePoints({U'e', 0x0301}), "c3a9"},
+        {"a_acute_nfd", fromCodePoints({U'A', 0x0301}), "c381"},
+        {"a_ring_nfd", fromCodePoints({U'A', 0x030A}), "c385"},
+        {"angstrom_sign", fromCodePoints({0x212B}), "c385"},
+        {"ohm_sign", fromCodePoints({0x2126}), "cea9"},
+        {"hangul_jamo", fromCodePoints({0x1112, 0x1161, 0x11AB}), "ed959c"},
+        {"fi_ligature_kept", fromCodePoints({0xFB01}), "efac81"},
+        {"marks_reordered", fromCodePoints({U'q', 0x0307, 0x0323}), "71cca3cc87"},
+        {"non_bmp", fromCodePoints({0x1F600}), "f09f9880"},
+        {"lone_surrogate", std::wstring(1, wchar_t(0xD800)), ""},
+    };
+    for (const Case& c : cases) {
+        const std::string got = hexOf(normalizedUtf8(c.in));
+        note(std::string("nfc.") + c.name, got);
+        expect(got == c.nfcHex, std::string("nfc ") + c.name + ": " + got);
+    }
 }
 
 // MARK: Fake host on loopback
@@ -1488,11 +1555,19 @@ int main(int argc, char** argv) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     if (argc < 2) {
-        std::printf("FAIL usage: JerislinkConnAuthTest <auth_vectors.json>\n");
+        std::printf("FAIL usage: JerislinkConnAuthTest <auth_vectors.json> [transcript]\n");
         return 2;
     }
     vectorTests(argv[1]);
     wireTests();
+    nfcTests();
+    if (argc >= 3) {
+        std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
+        for (const std::string& line : gTranscript) out << line << '\n';
+        out.flush();
+        expect(bool(out) && gTranscript.size() >= 30,
+               "transcript written (" + std::to_string(gTranscript.size()) + " values): " + argv[2]);
+    }
     dpapiTests();
     passwordHostTests();
     oldAndTransitionTests();
