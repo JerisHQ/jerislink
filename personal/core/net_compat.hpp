@@ -70,8 +70,10 @@ inline void closeSocket(Socket s) {
 #ifdef _WIN32
     closesocket(s);
 #else
-    while (close(s) != 0 && errno == EINTR) {
-    }
+    // Once, even after EINTR: Linux has already released the descriptor by
+    // then and POSIX leaves it unspecified, so a second close() could close
+    // a socket another thread has just been given the same number for.
+    (void)close(s);
 #endif
 }
 
