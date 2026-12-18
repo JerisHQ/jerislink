@@ -104,10 +104,11 @@ inline bool hmacSha256(const uint8_t* key, size_t keyLen, std::initializer_list<
 }
 
 inline bool randomBytes(uint8_t* p, size_t n) {
-    if (!n) return true;
 #ifdef _WIN32
+    // The CNG call and its status, as before the shared core: zero bytes too.
     return NT_SUCCESS(BCryptGenRandom(nullptr, p, ULONG(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG));
 #else
+    if (!n) return true;
     return CCRandomGenerateBytes(p, n) == kCCSuccess;
 #endif
 }
