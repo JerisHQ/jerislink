@@ -61,9 +61,11 @@ that the probe task is registered with run level Limited and that the probe
 refuses `outage` without the runner. Elevated, it also makes an admin-only
 copy of the tools under ProgramData (removed at the end) and checks the run
 folders the elevated runner makes, that an elevated probe refuses arguments,
-scripts or output folders others may change (exit 4), and that the elevated
-runner refuses scripts or a `-Root` others may change and an outage without
-`-App`.
+scripts or output folders others may change (exit 4), that the probe and
+the runner refuse a `-Set` that is not one plain name and the probe a
+named file outside this run before they make anything, and that the
+elevated runner refuses scripts or a `-Root` others may change and an
+outage without `-App`.
 
 The `smoothness-tools` workflow runs all of the above, then copies the tools
 into an admin-only folder as [Elevation](#elevation) describes and runs from
@@ -166,6 +168,18 @@ ending in `-runner` (any case) or a dot, not a device name (`CON`, `NUL`,
 `COM1`, ... also with an extension). Both scripts refuse any other name
 before they make anything, so a run cannot leave `-Root` or land on the
 runner folder of another run.
+
+`-Set` must be one plain name by the same rule (it is part of the probe's
+file names: no `\`, `/` or `..`, not a full path). The files the runner
+names for the probe must be in this run: `-LogFile`, `-DoneFile` and
+`-ReadyFile` in `<Run>` (the runner uses `<Run>\task`), `-EndFile` and
+`-OutageFile` in `<Run>-runner`. Both scripts refuse a bad `-Set` before
+they make anything; the probe refuses a named file outside this run the
+same way (exit 2, or 4 elevated). Each file or folder the probe then makes,
+writes or reads for the run is checked to be in `<Run>` (the runner's
+files: `<Run>-runner`) just before it is used, so no name from a parameter
+or an old file (an app name in `current.txt`, a PNG name in a quality CSV)
+can take it to another folder under `-Root`.
 
 An elevated process must not read, run or write anything that others could
 change or swap. So, elevated:

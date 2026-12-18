@@ -144,6 +144,12 @@ $taskDir = Join-Path $runDir 'task'
 # anything is made.
 $nameBad = @(Get-JlsRunNameProblems -Root $Root -Run $Run)
 if ($nameBad.Count -gt 0) { Write-Host ('refused: -Run must name one plain folder right under -Root that is not a runner folder: ' + ($nameBad -join '; ')); exit 2 }
+# -Set is one plain name by the same rule (the probe builds its file names
+# from it, and refuses it too), checked before anything is made.
+if ($Set) {
+    $setBad = @(Get-JlsNameProblems -Name $Set -What '-Set')
+    if ($setBad.Count -gt 0) { Write-Host ('refused: -Set must be one plain name: ' + ($setBad -join '; ')); exit 2 }
+}
 
 $outage = ($Mode -eq 'outage')
 $letter = ''

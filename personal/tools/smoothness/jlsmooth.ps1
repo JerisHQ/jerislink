@@ -44,8 +44,14 @@
 
   -Run must name one plain folder right under <Root> that is not a runner
   folder: letters, digits, dots, dashes and underscores, not ending in
-  -runner or a dot, not a device name such as CON or NUL. Otherwise the
-  probe stops (exit 2, or 4 elevated) having written nothing.
+  -runner or a dot, not a device name such as CON or NUL. -Set must be one
+  plain name by the same rule (no \, / or .., not a full path). The files
+  the runner names must be in this run: -LogFile, -DoneFile and -ReadyFile
+  in <Run> (the runner uses <Run>\task), -EndFile and -OutageFile in
+  <Run>-runner. Otherwise the probe stops (exit 2, or 4 elevated) having
+  written nothing. Every file or folder it makes, writes or reads for the
+  run is checked again to be in <Run> (the runner's files: <Run>-runner)
+  just before it is used.
 
   Elevated: the probe task has run level Limited, but Windows still gives
   some accounts their full token (UAC off, or the built-in Administrator
@@ -159,22 +165,28 @@ function Fail([string]$m) { Log ('CHECK FAILED: ' + $m); $script:ExitCode = [mat
 function Fmt([double]$v, [int]$dp) { return $v.ToString('F' + $dp, $Inv) }
 function Write-Text([string]$path, [string]$text) { [System.IO.File]::WriteAllText((Use-Path $path), $text, $Utf8) }
 
-# Elevated, the probe reads, writes or makes a file or folder below -Root
-# only after checking that no one else may change or swap it or a folder on
-# the way (Get-JlsBelowProblems): an old run may hold junctions, links or
-# files with other permissions. Returns the path.
-function Use-Path([string]$path, [string]$kind = 'file') {
+# The probe reads, writes or makes a file or folder of a run only in this
+# run: in the run folder, or $inDir (the runner's end and outage files, which
+# it only reads: the runner folder of this run); Get-JlsOutsideProblem, so
+# no name from a parameter or an old file can take it elsewhere under
+# -Root. Elevated, only after checking that no one else may change or swap
+# it or a folder on the way (Get-JlsBelowProblems): an old run may hold
+# junctions, links or files with other permissions. Returns the path.
+function Use-Path([string]$path, [string]$kind = 'file', [string]$inDir = '') {
+    if (-not $inDir) { $inDir = $OutDir }
+    $out = Get-JlsOutsideProblem -Dir $inDir -Path $path
+    if ($out) { throw ('the probe writes and reads only in this run: ' + $out) }
     if (-not $script:Elevated) { return $path }
     $bad = @(Get-JlsBelowProblems -Base $Root -Path $path -Kind $kind -Owner $script:Me)
     if ($bad.Count -gt 0) { throw ('this probe runs elevated and others can change or swap ' + $path + ': ' + ($bad -join '; ')) }
     return $path
 }
 
-# A file (or folder) in the run folder, checked.
+# A file (or folder) in the run folder, checked (Use-Path).
 function Run-Path([string]$name, [string]$kind = 'file') { return (Use-Path (Join-Path $OutDir $name) $kind) }
 
-# A folder below -Root, made when missing (elevated: owner Administrators,
-# an OWNER RIGHTS read rule), checked before and after.
+# A folder in the run folder, made when missing (elevated: owner
+# Administrators, an OWNER RIGHTS read rule), checked before and after.
 function New-OutFolder([string]$path) {
     [void](Use-Path $path 'dir')
     if (-not (Test-Path -LiteralPath $path)) {
@@ -293,7 +305,10 @@ function Current-App {
     if ($App) { return $App }
     $kv = [JlSmooth.Csv]::ReadKv((Run-Path 'current.txt'))
     if (-not $kv.ContainsKey('app')) { throw 'no current.txt in the run folder: run -Mode find first (or give -App)' }
-    return $kv['app']
+    # The app is part of file names (map-<app>.txt): only the three apps.
+    $a = $kv['app']
+    if (@('local', 'jerislink', 'parsec') -notcontains $a) { throw ('current.txt names app [' + $a + ']: not local, jerislink or parsec') }
+    return $a
 }
 
 function Load-Map([string]$a) {
@@ -493,6 +508,7 @@ function Mode-Calib {
     # writes there with the probe's token); an old profile is never reused.
     $base = New-OutFolder (Join-Path $OutDir 'calib-edge')
     $prof = Join-Path $base ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    [void](Use-Path $prof 'dir')
     New-Item -ItemType Directory -Path $prof | Out-Null
     [void](Use-Path $prof 'dir')
     $edgeArgs = @('--user-data-dir="' + $prof + '"', '--no-first-run', '--no-default-browser-check', '--kiosk', $url, '--edge-kiosk-type=fullscreen')
@@ -649,7 +665,7 @@ function Mode-Quality {
 # The outage CSV as the runner last wrote it (read with sharing, so the
 # runner can replace it meanwhile); no rows while it is missing.
 function Read-OutageRows([string]$path) {
-    if (-not [System.IO.File]::Exists((Use-Path $path))) { return @() }
+    if (-not [System.IO.File]::Exists((Use-Path $path 'file' $RunnerDir))) { return @() }
     $text = $null
     try {
         $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
@@ -672,8 +688,8 @@ function Watch-Outages($p, [string]$csv, $durs) {
     $checked = 0
     while ($true) {
         Start-Sleep -Milliseconds 250
-        $ended = [System.IO.File]::Exists((Use-Path $EndFile))
-        if ($ended -and -not $script:OutageEnd) { $script:OutageEnd = [JlSmooth.Csv]::ReadKv((Use-Path $EndFile)) }
+        $ended = [System.IO.File]::Exists((Use-Path $EndFile 'file' $RunnerDir))
+        if ($ended -and -not $script:OutageEnd) { $script:OutageEnd = [JlSmooth.Csv]::ReadKv((Use-Path $EndFile 'file' $RunnerDir)) }
         $rows = @(Read-OutageRows $csv)
         $now = [System.Diagnostics.Stopwatch]::GetTimestamp()
         while ($checked -lt $rows.Count) {
@@ -734,7 +750,7 @@ function Mode-Outage {
         catch { Log ('ERROR: ' + $_.Exception.Message); $script:ExitCode = 2 }
         $p.D.Close()
         if ($recs) { [JlSmooth.Probe]::WriteFrames((Use-Path $framesCsv), $recs) }
-        if ([System.IO.File]::Exists((Use-Path $OutageFile))) { [System.IO.File]::Copy($OutageFile, (Use-Path $csv), $true) }
+        if ([System.IO.File]::Exists((Use-Path $OutageFile 'file' $RunnerDir))) { [System.IO.File]::Copy($OutageFile, (Use-Path $csv), $true) }
         $prog = $(if ($script:OutageEnd -and $script:OutageEnd.ContainsKey('program')) { $script:OutageEnd['program'] } else { '' })
         Write-Meta $csv ([ordered]@{ app = $a; qpc_freq = $freq; program = $prog; durations = $Durations; gap_seconds = $GapSeconds; mode = 1 }) $p.M
     }
@@ -773,6 +789,22 @@ if ($nameBad.Count -gt 0) {
     exit $(if ($script:Elevated) { 4 } else { 2 })
 }
 $OutDir = Join-Path $Root $Run
+$RunnerDir = Join-Path $Root ($Run + '-runner')
+# -Set is one plain name (the probe builds file names from it), and the
+# files the runner names are in this run: what the probe writes (-LogFile,
+# -DoneFile, -ReadyFile) in the run folder, what it only reads (-EndFile,
+# -OutageFile) in the runner folder. Checked before anything is made; each
+# file or folder is checked again where it is used (Use-Path).
+$pathBad = @()
+if ($Set) { $pathBad += @(Get-JlsNameProblems -Name $Set -What '-Set') }
+foreach ($f in @(@('-LogFile', $LogFile, $OutDir), @('-DoneFile', $DoneFile, $OutDir), @('-ReadyFile', $ReadyFile, $OutDir), @('-EndFile', $EndFile, $RunnerDir), @('-OutageFile', $OutageFile, $RunnerDir))) {
+    if ($f[1]) { $pathBad += @(Get-JlsOutsideProblem -Dir $f[2] -Path $f[1] | ForEach-Object { $f[0] + ' ' + $_ }) }
+}
+if ($pathBad.Count -gt 0) {
+    Write-Host ('refused: -Set must be one plain name, and the probe writes only in ' + $OutDir + ' and reads the runner''s files only in ' + $RunnerDir + ':')
+    foreach ($l in $pathBad) { Write-Host ('  ' + $l) }
+    exit $(if ($script:Elevated) { 4 } else { 2 })
+}
 # Output folders: the run folder and the folders of the files the runner
 # named. Elevated, only admin-only ones under an admin-only root, and
 # nothing in an old run folder that others may change or swap.

@@ -680,21 +680,53 @@ function Get-JlsReadInside {
     }
 }
 
+# Whether -Name is one plain name (-What, such as -Run or -Set, names it
+# in the lines): 1 to 64 letters, digits, dots, dashes and underscores,
+# starting with a letter or digit, not ending in a dot, not a device name
+# (CON, NUL, COM1 ... also with an extension). So it holds no \, /, .. or
+# colon, is not a full path and is not changed by Windows (a trailing dot
+# or space, an 8.3 short name with ~). One line per problem; none when it
+# is fine.
+function Get-JlsNameProblems {
+    param([string]$Name, [Parameter(Mandatory = $true)][string]$What)
+    $w = $What + ' [' + $Name + ']'
+    if ($Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') { return ($w + ': use 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit') }
+    if ($Name.EndsWith('.')) { $w + ': ends in a dot, which Windows drops' }
+    if ($Name.Split('.')[0] -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z') { $w + ': a device name' }
+}
+
+# Whether -Path is in the folder -Dir (below it, not -Dir itself), as
+# Windows resolves both: nothing when it is, else one line. Each part of
+# the path below -Dir must be a plain name (not empty, . or .., no colon),
+# so a \\?\ path (which Windows does not resolve) or a stream name cannot
+# leave -Dir either. Nothing is looked up on disk: links are checked where
+# the path is used (Get-JlsBelowProblems).
+function Get-JlsOutsideProblem {
+    param([Parameter(Mandatory = $true)][string]$Dir, [string]$Path)
+    $full = $null
+    try {
+        $d = [System.IO.Path]::GetFullPath($Dir).TrimEnd('\')
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    }
+    catch { return ($Path + ': ' + $_.Exception.Message) }
+    $out = ($Path + ': not in ' + $d)
+    if ($full.Length -le $d.Length + 1 -or -not $full.StartsWith($d + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $out }
+    foreach ($part in $full.Substring($d.Length + 1).Split('\')) {
+        if ($part -eq '' -or $part -eq '.' -or $part -eq '..' -or $part.Contains(':')) { return $out }
+    }
+}
+
 # Whether -Run names one plain folder right under -Root, as is, that is not
-# a runner folder: 1 to 64 letters, digits, dots, dashes and underscores,
-# starting with a letter or digit, not ending in a dot or in -runner (any
-# case), not a device name (CON, NUL, COM1 ... also with an extension). So
-# it cannot leave -Root, be changed by Windows (a trailing dot or space, an
-# 8.3 short name with ~) or meet the runner folder of another run. One line
-# per problem; none when it is fine.
+# a runner folder: one plain name (Get-JlsNameProblems), not ending in
+# -runner (any case). So it cannot leave -Root or meet the runner folder of
+# another run. One line per problem; none when it is fine.
 function Get-JlsRunNameProblems {
     param([Parameter(Mandatory = $true)][string]$Root, [string]$Run)
     $what = '-Run [' + $Run + ']'
-    if ($Run -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') { return ($what + ': use 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit') }
     $bad = New-Object System.Collections.Generic.List[string]
-    if ($Run.EndsWith('.')) { $bad.Add($what + ': ends in a dot, which Windows drops') }
+    foreach ($l in @(Get-JlsNameProblems -Name $Run -What '-Run')) { $bad.Add($l) }
+    if ($bad.Count -gt 0 -and $Run -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') { return $bad.ToArray() }
     if ($Run -match '-runner\z') { $bad.Add($what + ': ends in -runner, the name of a runner folder') }
-    if ($Run.Split('.')[0] -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z') { $bad.Add($what + ': a device name') }
     if ($bad.Count -gt 0) { return $bad.ToArray() }
     $ci = [System.StringComparison]::OrdinalIgnoreCase
     try {

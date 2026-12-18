@@ -48,6 +48,13 @@
     a junction, link or open permission among the run's entries (png
     folder, Edge profile, map and current files) before it writes, and
     checks each file or folder below the root just before it uses it
+  - -Set is one plain name (the -Run rule) and a path is in a folder only
+    below it; elevated, a -Set that leaves the run (..\x, a full path,
+    another run) or a -LogFile, -DoneFile, -ReadyFile outside the run or
+    an -EndFile or -OutageFile outside its runner folder is refused with
+    exit 4 before anything is made (no run folder, no log, nothing new in
+    the root or the other run), and so is an app in an old current.txt
+    that is not one of the three; the runner refuses such a -Set too
   - all scripts parse; jlsmooth-run.ps1 has the same parameters as
     jlsmooth.ps1 and registers the probe task with run level Limited; the probe
     never loads the outage script and refuses outage mode without the runner;
