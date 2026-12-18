@@ -6,7 +6,9 @@
 // need: the socket type, close, shutdown, socket options (TCP_NODELAY,
 // send / receive timeouts, non-blocking), waits for readable / writable /
 // connected, and send / recv / peek that retry EINTR and never raise
-// SIGPIPE. On Windows each call is the Winsock call the viewer made before.
+// SIGPIPE. On POSIX a signal does not cut a wait short: the wait goes on
+// for what is left of its time. On Windows each call is the Winsock call
+// the viewer made before.
 //
 // On Windows the includes are the ones conn_auth.hpp always had (winsock2
 // before windows.h), so every file that took Winsock and Win32 through
@@ -29,6 +31,7 @@
 #include <unistd.h>
 #endif
 
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -181,6 +184,23 @@ inline Socket tcpSocket(int family = AF_INET) {
 
 enum class Wait { Ready, Timeout, Error };
 
+#ifndef _WIN32
+// poll() on one socket for up to ms. A signal on this thread makes poll()
+// fail with EINTR (it is never restarted); that does not end the wait: poll
+// runs again for what is left of the same deadline. > 0 ready, 0 the time
+// is up, < 0 an error (errno says which, never EINTR).
+inline int pollMs(pollfd& p, int ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+        const int rc = poll(&p, 1, ms);
+        if (rc >= 0 || errno != EINTR) return rc;
+        const auto left =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        ms = left > 0 ? int(left) : 0;
+    }
+}
+#endif
+
 // Waits up to ms (0: just look) for data, a close or an error to read.
 inline Wait waitReadableMs(Socket s, int ms) {
     if (ms < 0) ms = 0;
@@ -196,11 +216,9 @@ inline Wait waitReadableMs(Socket s, int ms) {
     pollfd p{};
     p.fd = s;
     p.events = POLLIN;
-    const int rc = poll(&p, 1, ms);
+    const int rc = pollMs(p, ms);
     if (rc > 0) return Wait::Ready;  // POLLIN, POLLHUP or POLLERR: the next recv says which
-    if (rc == 0) return Wait::Timeout;
-    // EINTR: as a timeout; the caller's deadline loop waits again for what is left.
-    return errno == EINTR ? Wait::Timeout : Wait::Error;
+    return rc == 0 ? Wait::Timeout : Wait::Error;
 #endif
 }
 
@@ -219,10 +237,9 @@ inline Wait waitWritableMs(Socket s, int ms) {
     pollfd p{};
     p.fd = s;
     p.events = POLLOUT;
-    const int rc = poll(&p, 1, ms);
+    const int rc = pollMs(p, ms);
     if (rc > 0) return Wait::Ready;  // POLLOUT, POLLHUP or POLLERR: the next send says which
-    if (rc == 0) return Wait::Timeout;
-    return errno == EINTR ? Wait::Timeout : Wait::Error;
+    return rc == 0 ? Wait::Timeout : Wait::Error;
 #endif
 }
 
@@ -245,8 +262,8 @@ inline Wait waitConnectMs(Socket s, int ms) {
     pollfd p{};
     p.fd = s;
     p.events = POLLOUT;
-    const int rc = poll(&p, 1, ms);
-    if (rc < 0) return errno == EINTR ? Wait::Timeout : Wait::Error;
+    const int rc = pollMs(p, ms);
+    if (rc < 0) return Wait::Error;
     if (rc == 0) return Wait::Timeout;
     if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return Wait::Error;
     return Wait::Ready;

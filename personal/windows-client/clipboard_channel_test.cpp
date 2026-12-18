@@ -172,7 +172,9 @@ void clipboardTests() {
     const std::string hello = "h\xC3\xA9llo \xE4\xB8\x96\xE7\x95\x8C";  // "héllo 世界"
     clip->copy(hello);
     expect(hostRecv(s, type, payload, 2000) && type == kText && payload == hello, "copy: sent as CLIPBOARD_TEXT, UTF-8");
-    expect(ch.sent() == 1 && log.waitFor("clipboard.tx bytes=" + std::to_string(hello.size())), "  counted and logged");
+    // The host can have the frame before the worker counts it: the log line
+    // comes after the count, so wait for it first.
+    expect(log.waitFor("clipboard.tx bytes=" + std::to_string(hello.size())) && ch.sent() == 1, "  counted and logged");
     clip->copy(hello);
     expect(quiet(s, 400), "  the same text copied again is not sent again");
 
@@ -183,7 +185,7 @@ void clipboardTests() {
 
     ch.resendCurrent();
     expect(hostRecv(s, type, payload, 2000) && type == kText && payload == "from host", "resendCurrent: the current text again");
-    expect(ch.sent() == 2 && log.waitFor("clipboard.tx_resend bytes=9"), "  counted, logged as tx_resend");
+    expect(log.waitFor("clipboard.tx_resend bytes=9") && ch.sent() == 2, "  counted, logged as tx_resend");
 
     clip->setWriteResult(TextClipboard::Write::BadText);
     expect(hostSend(s, kText, "\xFF\xFE"), "host bad UTF-8: sent");

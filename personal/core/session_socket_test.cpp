@@ -182,13 +182,43 @@ void framingTests() {
         std::vector<uint8_t> pl;
         expect(q.ok() && !session::recvPacket(q.c, t, pl, 0xffff), "recvPacket: version 2 is refused");
     }
+    // Header and the whole payload, filled with 0x5a.
+    const auto frame = [](size_t len) {
+        std::vector<uint8_t> f{'M', 'R', 'C', '1', 1, 0x31, uint8_t(len >> 8), uint8_t(len & 0xff)};
+        f.resize(8 + len, 0x5a);
+        return f;
+    };
     {
         Pair q;
-        const std::vector<uint8_t> raw{'M', 'R', 'C', '1', 1, 0x31, 0xF4, 0x00};  // 62464 bytes announced
-        session::sendAll(q.a, raw.data(), raw.size());
+        net::setSendTimeoutMs(q.a, 3000);
+        const auto raw = frame(60 * 1024);
+        std::thread sender([&] { session::sendAll(q.a, raw.data(), raw.size()); });
         uint8_t t = 0;
         std::string pl;
-        expect(q.ok() && !session::recvPacket(q.c, t, pl, 60 * 1024), "recvPacket: a length over the limit is refused");
+        const bool ok = session::recvPacket(q.c, t, pl, 60 * 1024);
+        sender.join();
+        expect(q.ok() && ok && t == 0x31 && pl == std::string(60 * 1024, '\x5a'),
+               "recvPacket: a payload of exactly the limit is read whole");
+    }
+    {
+        // The whole frame is there before recvPacket runs, so only the
+        // length check can refuse it; without it the read would succeed.
+        Pair q;
+        net::setSendTimeoutMs(q.a, 3000);
+        const auto raw = frame(60 * 1024 + 1);
+        bool sent = false;
+        std::thread sender([&] { sent = session::sendAll(q.a, raw.data(), raw.size()); });
+        sender.join();
+        expect(q.ok() && sent, "recvPacket: the whole frame, the limit + 1 byte, went out");
+        uint8_t t = 0;
+        std::string pl;
+        const auto t0 = Clock::now();
+        const bool ok = session::recvPacket(q.c, t, pl, 60 * 1024);
+        const double ms = msSince(t0);
+        expect(!ok && ms < 1000, "recvPacket: a length over the limit is refused at once (" + std::to_string(int(ms)) + " ms)");
+        uint8_t first = 0;
+        expect(net::waitReadableMs(q.c, 1000) == net::Wait::Ready && net::peekSome(q.c, &first, 1) == 1 && first == 0x5a,
+               "  from the header: the payload is left unread");
     }
 
     Pair r;
