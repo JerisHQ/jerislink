@@ -1950,8 +1950,9 @@ Section 'every place the elevated runner and probe read, write or load code is o
         # -ArgsFile: elevated, Get-JlsPathProblems first; then itself again.
         'jlsmooth.ps1 (script) Get-Content',
         'jlsmooth.ps1 (script) & $PSCommandPath',
-        # -LogFile and -DoneFile: elevated, Initialize-JlsAdminOutput -Files
-        # (under the admin-only -Root, no link on the way).
+        # -LogFile and -DoneFile: in the run folder (checked before anything
+        # is made); elevated, Initialize-JlsAdminOutput -Files (under the
+        # admin-only -Root, no link on the way).
         'jlsmooth.ps1 Log [System.IO.File]::AppendAllText',
         'jlsmooth.ps1 (script) [System.IO.File]::WriteAllText',
         # Not elevated only (elevated: Initialize-JlsAdminOutput,
@@ -2228,8 +2229,7 @@ Section 'an elevated probe reusing an old run checks what is in it' {
 
     # Old output folders that others could read from once the probe writes
     # there: a run folder whose rules give Users read on what is made in it
-    # (inherit only), an old png others may read, and a log in -Root, which
-    # lets Users read what is made in it. Refused before writing.
+    # (inherit only) and an old png others may read. Refused before writing.
     $d = Old-Run 'reuse-read'
     & icacls $d /grant '*S-1-5-32-545:(OI)(CI)(IO)RX' | Out-Null
     $o = Probe 'reuse-read' @('-Mode', 'close', '-App', 'local')
@@ -2241,10 +2241,12 @@ Section 'an elevated probe reusing an old run checks what is in it' {
     & icacls $p /grant '*S-1-5-32-545:R' | Out-Null
     $o = Probe 'reuse-read2' @('-Mode', 'close', '-App', 'local')
     Refused-Before-Writing 'old run, a png others may read' $o ($p + ': S-1-5-32-545') ''
+    # A log in -Root (which lets Users read what is made in it) is not in
+    # the run folder: refused before the read rules are looked at.
     $script:ProbeLog = Join-Path $Safe 'read-root.log'
     $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin 'jlsmooth.ps1') -Root $Safe -Run 'read-root' -LogFile $script:ProbeLog -Mode close -App local | ForEach-Object { [string]$_ })
-    Refused-Before-Writing 'log in a root Users may read' $o ([System.IO.Path]::GetFullPath($Safe) + ': S-1-5-32-545') ''
-    Ok 'log in a root Users may read: no run folder made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'read-root')))
+    Refused-Before-Writing 'log in the root, not the run folder' $o ('-LogFile ' + $script:ProbeLog + ': not in') ''
+    Ok 'log in the root, not the run folder: no run folder made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'read-root')))
 
     # An old run with only what an elevated probe leaves there still runs.
     $d = Old-Run 'reuse-ok'
@@ -2287,6 +2289,103 @@ Section 'an elevated probe reusing an old run checks what is in it' {
     foreach ($n in @('r1', 'ci', 'ci-filtered', 'run-20261215-1030', 'A1.b_c')) {
         Eq ('run name ' + $n + ': no problem') (@(& $GuardMod { param($r, $n) Get-JlsRunNameProblems -Root $r -Run $n } $Safe $n) -join '; ') ''
     }
+}
+
+Section '-Set is one plain name; a path is in a folder only below it' {
+    # -Set is one plain name, the same rule as -Run: the probe builds its
+    # CSV and PNG names from it.
+    function Name-Bad([string]$n) { return @(& $GuardMod { param($n) Get-JlsNameProblems -Name $n -What '-Set' } $n) }
+    foreach ($n in @('A1', 'B2', 'AQ20', 'BQ10', 'calib', 'A1.b_c')) { Eq ('-Set ' + $n + ': no problem') ((Name-Bad $n) -join '; ') '' }
+    foreach ($n in @('..\x', '..', '.', 'a\b', 'a/b', (Join-Path $Work 'set-abs\A'), 'C:x', '\\?\C:\x', 'a.', 'a ', ' a', 'NUL', 'com1.csv', 'a:b', '')) {
+        $bad = Name-Bad $n
+        Ok ('-Set [' + $n + ']: refused [' + ($bad -join '; ') + ']') ($bad.Count -ge 1 -and ($bad -join ' ').Contains('-Set [' + $n + ']'))
+    }
+
+    # A path is in a folder only below it, as Windows resolves both, and
+    # each part below it is a plain name (no .., no stream after a colon).
+    function Outside([string]$d, [string]$p) { return [string](& $GuardMod { param($d, $p) Get-JlsOutsideProblem -Dir $d -Path $p } $d $p) }
+    $run = Join-Path $Work 'in-run\r1'
+    foreach ($p in @((Join-Path $run 'A1-latency.csv'), (Join-Path $run 'png\A1-still-001.png'), (Join-Path $run 'task\x.log'), ($run + '\.\png\x.png'))) { Eq ('in the run: ' + $p) (Outside $run $p) '' }
+    foreach ($p in @($run, ($run + '\'), ($run + '\..\r2\A1-latency.csv'), ($run + '\..\x.csv'), ($run + '-runner\x.end'), ($run + 'x\a.csv'), (Join-Path $Work 'x.log'), ('\\?\' + $run + '\..\x.csv'), ($run + '\a.csv:s'))) {
+        $r = Outside $run $p
+        Ok ('not in the run: ' + $p + ' [' + $r + ']') ($r.Length -gt 0)
+    }
+}
+
+Section 'the probe writes only in this run' {
+    if (-not $Safe) {
+        # Not elevated, the probe refuses a -Set that is not one plain name too.
+        $o = @(& $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth.ps1') -Mode latency -App local -Set '..\x' -Root $Work -Run 'set-user' | ForEach-Object { [string]$_ })
+        Eq 'probe, -Set ..\x: exit' $LASTEXITCODE 2
+        Ok ('probe, -Set ..\x: says why [' + ($o -join ' | ') + ']') (($o -join ' ').Contains('-Set [..\x]'))
+        Ok 'probe, -Set ..\x: no run folder made' (-not (Test-Path -LiteralPath (Join-Path $Work 'set-user')))
+        Write-Host 'elevated probe checks skipped (not admin)'
+        return
+    }
+
+    # Elevated, from the admin-only layout: a -Set, -LogFile, -DoneFile or
+    # -ReadyFile that would leave this run (into the root, another run or
+    # anywhere else), or an -EndFile or -OutageFile outside this run's
+    # runner folder, is refused with exit 4 before anything is made or
+    # written: no run folder, no log, nothing new in the root or the other
+    # run.
+    $bin = Join-Path $Safe 'bin'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $other = (& $GuardMod { param($r, $n, $s) New-JlsRunFolders -Root $r -Run $n -ProbeSid $s -ProbeElevated $true } $Safe 'set-other' $me).RunDir
+    function Seen { return (((Get-ChildItem -LiteralPath $Safe -Force -Name | Sort-Object) -join ',') + ' | ' + ((Get-ChildItem -LiteralPath $other -Force -Recurse -Name | Sort-Object) -join ',')) }
+    function Probe([string]$run, [string[]]$more) {
+        $script:ProbeLog = Join-Path $Safe ($run + '\probe.log')
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $bin 'jlsmooth.ps1'), '-Root', $Safe, '-Run', $run) + $more
+        if (-not ($more -contains '-LogFile')) { $a += @('-LogFile', $script:ProbeLog) }
+        return @(& $Ps @a | ForEach-Object { [string]$_ })
+    }
+    function Refused([string]$what, [string]$run, [string[]]$more, [string]$says) {
+        $before = Seen
+        $o = Probe $run $more
+        Eq ($what + ': exit') $LASTEXITCODE 4
+        Ok ($what + ': says why [' + ($o -join ' | ') + ']') (($o -join ' ').Contains($says))
+        Ok ($what + ': no log written') (-not (Test-Path -LiteralPath $script:ProbeLog))
+        Ok ($what + ': no run folder made') (-not (Test-Path -LiteralPath (Join-Path $Safe $run)))
+        Eq ($what + ': nothing new in the root or the other run') (Seen) $before
+    }
+
+    # -Set out of the run: up (..\x), a full path, into another run.
+    $abs = Join-Path $Safe 'set-abs-target\A'
+    Refused '-Set ..\x' 'set-up' @('-Mode', 'latency', '-App', 'local', '-Set', '..\x') '-Set [..\x]'
+    Refused '-Set a full path' 'set-abs' @('-Mode', 'fps', '-App', 'local', '-Content', 'heavy', '-Set', $abs) ('-Set [' + $abs + ']')
+    Ok '-Set a full path: its folder not made' (-not (Test-Path -LiteralPath (Join-Path $Safe 'set-abs-target')))
+    Refused '-Set into another run' 'set-rel' @('-Mode', 'quality', '-App', 'local', '-Content', 'still', '-Set', '..\set-other\A') '-Set [..\set-other\A]'
+
+    # The files the runner names, pointed at another run or the root.
+    $p = Join-Path $other 'log-out.log'
+    Refused '-LogFile in another run' 'log-out' @('-Mode', 'close', '-App', 'local', '-LogFile', $p) ('-LogFile ' + $p + ': not in')
+    $p = Join-Path $other 'done-out.done'
+    Refused '-DoneFile in another run' 'done-out' @('-Mode', 'close', '-App', 'local', '-DoneFile', $p) ('-DoneFile ' + $p + ': not in')
+    $p = Join-Path $other 'ready-out.ready'
+    Refused '-ReadyFile in another run' 'ready-out' @('-Mode', 'close', '-App', 'local', '-ReadyFile', $p) ('-ReadyFile ' + $p + ': not in')
+    $p = Join-Path $other 'end-out.end'
+    Refused '-EndFile in another run' 'end-out' @('-Mode', 'close', '-App', 'local', '-EndFile', $p) ('-EndFile ' + $p + ': not in')
+    $p = Join-Path $Safe 'outage-out.csv'
+    Refused '-OutageFile in the root' 'outage-out' @('-Mode', 'close', '-App', 'local', '-OutageFile', $p) ('-OutageFile ' + $p + ': not in')
+    $p = Join-Path $Safe 'end-run\x.end'
+    Refused '-EndFile in the run folder, not the runner folder' 'end-run' @('-Mode', 'close', '-App', 'local', '-EndFile', $p) ('-EndFile ' + $p + ': not in')
+
+    # The layout the runner uses still runs: log and done file in
+    # <Run>\task.
+    $log = Join-Path $Safe 'files-ok\task\x.log'
+    $done = Join-Path $Safe 'files-ok\task\x.done'
+    $o = Probe 'files-ok' @('-Mode', 'close', '-App', 'local', '-LogFile', $log, '-DoneFile', $done)
+    Eq ('log and done file in <Run>\task: exit [' + ($o -join ' | ') + ']') $LASTEXITCODE 0
+    Ok 'log and done file in <Run>\task: done file says 0' ((Test-Path -LiteralPath $done) -and [System.IO.File]::ReadAllText($done).Trim() -eq '0')
+
+    # An app name in an old current.txt that is not one of the three is
+    # refused, not used as part of a file name.
+    $d = (& $GuardMod { param($r, $n, $s) New-JlsRunFolders -Root $r -Run $n -ProbeSid $s -ProbeElevated $true } $Safe 'cur-bad' $me).RunDir
+    [System.IO.File]::WriteAllText((Join-Path $d 'current.txt'), "app=..\..\..\x`n")
+    $o = Probe 'cur-bad' @('-Mode', 'latency', '-Set', 'A1')
+    $text = $(if (Test-Path -LiteralPath $script:ProbeLog) { [System.IO.File]::ReadAllText($script:ProbeLog) } else { '' })
+    Eq 'current.txt with app ..\..\..\x: exit' $LASTEXITCODE 2
+    Ok 'current.txt with app ..\..\..\x: says why' ($text.Contains('current.txt names app [..\..\..\x]: not local, jerislink or parsec')) ($text + ($o -join ' | '))
 }
 
 Section 'outage script with the real Windows Firewall' {
@@ -2403,7 +2502,7 @@ Section 'the runner: outage only through it; elevated, only from an admin-only l
     if (-not $IsAdmin) {
         # Not elevated, the probe runs from anywhere; outage mode still
         # needs the runner.
-        $log = Join-Path $Work 'outage-direct.log'
+        $log = Join-Path $Work 'outage-direct\probe.log'
         $o = & $Ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'jlsmooth.ps1') -Mode outage -App jerislink -Root $Work -Run outage-direct -LogFile $log
         Eq 'outage without the runner: exit' $LASTEXITCODE 2
         $text = $(if (Test-Path -LiteralPath $log) { [System.IO.File]::ReadAllText($log) } else { '' })
@@ -2443,6 +2542,16 @@ Section 'the runner: outage only through it; elevated, only from an admin-only l
     Eq 'run name of a runner folder: exit' $LASTEXITCODE 2
     Ok ('run name of a runner folder: says why [' + ($o -join ' | ') + ']') (($o -join ' ') -cmatch 'refused: -Run')
     Ok 'run name of a runner folder: nothing made' (Nothing-Made $Safe 'x-runner')
+
+    # -Set must be one plain name (the probe builds file names from it):
+    # refused before the layout is checked or anything is made (here a root
+    # others may write, which the runner would refuse only later).
+    foreach ($s in @('..\x', (Join-Path $Safe 'set-abs-target\A'), '..\set-other\A')) {
+        $o = Runner $binRunner @('-Mode', 'latency', '-Root', $Work, '-Run', 'runner-set', '-Set', $s, '-TaskTimeoutMin', '1')
+        Eq ('runner, -Set ' + $s + ': exit') $LASTEXITCODE 2
+        Ok ('runner, -Set ' + $s + ': says why [' + ($o -join ' | ') + ']') (($o -join ' ').Contains('-Set [' + $s + ']'))
+        Ok ('runner, -Set ' + $s + ': nothing made') (Nothing-Made $Work 'runner-set')
+    }
 
     # -Root a junction, or under one, to an admin-only folder: refused before
     # anything is made or any permission changes. Run only once the guard
