@@ -9,6 +9,9 @@
 // one channel at a time, distrusted saved keys, secrets wiped; and the UDP
 // session hold the viewer's A/V sync sets its delay in (#87 r5).
 //
+// Runs on Windows and macOS. Checks that need the saved-key store (DPAPI,
+// Windows only for now) print SKIP elsewhere and count as skipped.
+//
 // Usage: JerislinkConnAuthTest <path to auth_vectors.json> [transcript]
 //
 // With a second argument it also writes what it computed from fixed inputs
@@ -19,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -26,12 +30,13 @@
 #include <thread>
 #include <vector>
 
-#pragma comment(lib, "ws2_32.lib")
-
 namespace {
 
 using namespace jl::auth;
 namespace udptag = jl::udptag;
+namespace net = jl::net;
+namespace fs = std::filesystem;
+using Socket = net::Socket;
 
 int gPass = 0;
 int gFail = 0;
@@ -48,6 +53,27 @@ std::vector<std::string> gTranscript;
 void note(const std::string& name, const std::string& value) { gTranscript.push_back(name + "=" + value); }
 
 std::string hexOf(const std::string& s) { return hex(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+unsigned long processId() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+// Blocks that need a saved-key store run only where there is one (DPAPI on
+// Windows; the Mac viewer's Keychain store comes later). Elsewhere they
+// print SKIP and are counted.
+int gSkip = 0;
+bool haveStore(const char* what) {
+    if (HostKeyStore::kAvailable) return true;
+    ++gSkip;
+    std::printf("SKIP %s (no saved-key store on this platform yet)\n", what);
+    return false;
+}
 
 // MARK: Tiny JSON field reader (the vectors file is flat strings / numbers)
 
@@ -89,12 +115,7 @@ Bytes unhex(const std::string& h) {
     return b;
 }
 
-std::wstring widen(const std::string& utf8) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), nullptr, 0);
-    std::wstring w(size_t(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), &w[0], n);
-    return w;
-}
+std::wstring widen(const std::string& utf8) { return jl::text::wideFromUtf8(utf8); }
 
 Channel channelFrom(const std::string& s) {
     if (s == "clipboard") return Channel::Clipboard;
@@ -179,7 +200,7 @@ void vectorTests(const char* path) {
                 note(tn + "udp_h2v_tag", th ? hex(th->data(), th->size()) : "none");
                 expect(tv && hex(tv->data(), tv->size()) == jsonField(v, "udp_v2h_tag"), "vector '" + name + "': udp v2h tag");
                 expect(th && hex(th->data(), th->size()) == jsonField(v, "udp_h2v_tag"), "vector '" + name + "': udp h2v tag");
-                // The reusable CNG tagger the viewer sends and checks with
+                // The reusable tagger the viewer sends and checks with
                 // gives the same bytes.
                 uint8_t t1[8], t2[8];
                 const bool okV = udptag::Tagger(*ks, false).tag(pv.data(), pv.size(), t1);
@@ -292,11 +313,11 @@ Secret makeSecret(const std::wstring& password) {
     return s;
 }
 
-bool hostSend(SOCKET s, uint8_t type, const Bytes& payload) {
+bool hostSend(Socket s, uint8_t type, const Bytes& payload) {
     return sendAllBytes(s, frame(type, payload.data(), payload.size()));
 }
 
-Io hostRecv(SOCKET s, int ms, uint8_t& type, Bytes& payload) {
+Io hostRecv(Socket s, int ms, uint8_t& type, Bytes& payload) {
     return recvFrame(s, Clock::now() + std::chrono::milliseconds(ms), type, payload);
 }
 
@@ -324,15 +345,15 @@ struct Seen {
 
 // Challenge -> response -> result, as a v0.4.0 host with a password.
 // splitMs > 0: the challenge's first 3 bytes now, the rest splitMs later.
-void hostWithPassword(SOCKET s, const Secret& sec, HostAnswer ans, Channel expectChan, Seen& seen, uint8_t tries = 4,
+void hostWithPassword(Socket s, const Secret& sec, HostAnswer ans, Channel expectChan, Seen& seen, uint8_t tries = 4,
                       int splitMs = 0) {
     std::array<uint8_t, kNonceBytes> hn{};
     const Bytes chPayload = challengeFor(sec, hn);
     if (splitMs > 0) {
         const Bytes f = frame(kTypeChallenge, chPayload.data(), chPayload.size());
-        send(s, reinterpret_cast<const char*>(f.data()), 3, 0);
-        Sleep(DWORD(splitMs));
-        send(s, reinterpret_cast<const char*>(f.data() + 3), int(f.size() - 3), 0);
+        net::sendSome(s, f.data(), 3);
+        sleepMs(splitMs);
+        net::sendSome(s, f.data() + 3, f.size() - 3);
     } else {
         hostSend(s, kTypeChallenge, chPayload);
     }
@@ -371,37 +392,35 @@ void hostWithPassword(SOCKET s, const Secret& sec, HostAnswer ans, Channel expec
 
 class FakeHost {
 public:
-    using Script = std::function<void(SOCKET)>;
+    using Script = std::function<void(Socket)>;
     FakeHost() {
-        ls_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ls_ = net::tcpSocket();
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a.sin_port = 0;
         bind(ls_, reinterpret_cast<sockaddr*>(&a), sizeof(a));
         listen(ls_, 4);
-        int n = sizeof(a);
+        net::SockLen n = sizeof(a);
         getsockname(ls_, reinterpret_cast<sockaddr*>(&a), &n);
         port_ = ntohs(a.sin_port);
     }
-    ~FakeHost() { closesocket(ls_); }
+    ~FakeHost() { net::closeSocket(ls_); }
 
     // Accept one connection, run `script` on it in a thread; `run` then
     // connects a client socket, hands it to `client`, and joins.
     Report run(Client& c, Channel ch, Script script, double* connectMsOut = nullptr) {
         std::thread t([&] {
-            SOCKET s = accept(ls_, nullptr, nullptr);
-            if (s == INVALID_SOCKET) return;
+            Socket s = accept(ls_, nullptr, nullptr);
+            if (s == net::kInvalidSocket) return;
             script(s);
             // Let the client finish reading before the close.
-            shutdown(s, SD_SEND);
-            char buf[64];
-            fd_set rs; FD_ZERO(&rs); FD_SET(s, &rs);
-            timeval tv{0, 200000};
-            if (select(0, &rs, nullptr, nullptr, &tv) > 0) recv(s, buf, sizeof(buf), 0);
-            closesocket(s);
+            net::shutdownSend(s);
+            uint8_t buf[64];
+            if (net::waitReadableMs(s, 200) == net::Wait::Ready) net::recvSome(s, buf, sizeof(buf));
+            net::closeSocket(s);
         });
-        SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        Socket cs = net::tcpSocket();
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -411,13 +430,13 @@ public:
         const double ms = msSince(t0);
         if (connectMsOut) *connectMsOut = ms;
         Report r = c.handshake(cs, ch, ms);
-        closesocket(cs);
+        net::closeSocket(cs);
         t.join();
         return r;
     }
 
 private:
-    SOCKET ls_ = INVALID_SOCKET;
+    Socket ls_ = net::kInvalidSocket;
     uint16_t port_ = 0;
 };
 
@@ -443,33 +462,24 @@ struct Logged {
 };
 
 std::wstring tempStore(const wchar_t* tag) {
-    wchar_t base[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, base);
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec);
     wchar_t name[64];
-    std::swprintf(name, 64, L"jl-auth-test-%ls-%lu", tag, GetCurrentProcessId());
-    std::wstring dir = std::wstring(base) + name;
-    return dir;
+    std::swprintf(name, 64, L"jl-auth-test-%ls-%lu", tag, processId());
+    return (base / name).wstring();
 }
 
 void removeStore(const std::wstring& dir) {
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.cFileName[0] != L'.') DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
-    RemoveDirectoryW(dir.c_str());
+    std::error_code ec;
+    fs::remove_all(fs::path(dir), ec);
 }
 
 int filesIn(const std::wstring& dir) {
     int n = 0;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do { if (fd.cFileName[0] != L'.') ++n; } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    std::error_code ec;
+    for (fs::directory_iterator it(fs::path(dir), ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().wstring().rfind(L".", 0) != 0) ++n;
+    }
     return n;
 }
 
@@ -497,6 +507,16 @@ void dpapiTests() {
     randomBytes(e.salt.data(), e.salt.size());
     randomBytes(e.key.data(), e.key.size());
     e.iterations = kIterations;
+    if (!haveStore("dpapi: saved-key round trip, sealed file, damaged file, remove results")) {
+        // No store: Remember keeps nothing and nothing reaches the disk.
+        expect(!st.save(e) && !st.exists(e.hostId) && !st.load(e.hostId).has_value() && filesIn(dir) == 0,
+               "no store: save keeps nothing, no file written");
+        expect(st.remove(e.hostId) == HostKeyStore::Removal::Missing &&
+                   HostKeyStore(L"").remove(e.hostId) == HostKeyStore::Removal::Failed && HostKeyStore::defaultDir().empty(),
+               "no store: remove finds nothing, no default directory");
+        removeStore(dir);
+        return;
+    }
     expect(!st.exists(e.hostId), "dpapi: no file before save");
     expect(st.save(e), "dpapi: save");
     expect(st.exists(e.hostId), "dpapi: file at <dir>\\<host_id hex>.bin");
@@ -505,7 +525,7 @@ void dpapiTests() {
            "dpapi: round trip gives the same host_id, salt, iter, K");
     // The file is sealed: K does not appear in it.
     {
-        std::ifstream f(st.pathFor(e.hostId), std::ios::binary);
+        std::ifstream f(fs::path(st.pathFor(e.hostId)), std::ios::binary);
         std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         std::string k(reinterpret_cast<const char*>(e.key.data()), e.key.size());
         expect(raw.find(k) == std::string::npos && raw.find("JLK1") == std::string::npos, "dpapi: file holds no plain K");
@@ -516,7 +536,7 @@ void dpapiTests() {
     expect(!st.load(other).has_value(), "dpapi: other host id loads nothing");
     // A damaged file loads nothing.
     {
-        std::fstream f(st.pathFor(e.hostId), std::ios::in | std::ios::out | std::ios::binary);
+        std::fstream f(fs::path(st.pathFor(e.hostId)), std::ios::in | std::ios::out | std::ios::binary);
         f.seekp(40);
         f.put('\x5A');
     }
@@ -526,6 +546,7 @@ void dpapiTests() {
     // A file that cannot be deleted (open without delete sharing) is emptied
     // instead, and an empty file never loads.
     expect(st.save(e), "dpapi: save again");
+#ifdef _WIN32
     {
         HANDLE hold = CreateFileW(st.pathFor(e.hostId).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -535,6 +556,7 @@ void dpapiTests() {
         expect(!st.load(e.hostId).has_value(), "dpapi: emptied file loads nothing");
         st.remove(e.hostId);
     }
+#endif
     removeStore(dir);
 }
 
@@ -549,38 +571,38 @@ void passwordHostTests() {
         Logged log;
         auto c = makeClient(kGoodNfd, false, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
         expect(r.outcome == Outcome::Ok, "password host, correct (NFD typed), remember off: ok");
         expect(seen.macValid, "  host accepted mac_c on control (chan 1)");
         expect(c->mode() == Client::Mode::Password, "  mode = password");
         expect(filesIn(dir) == 0, "  remember off: no file written");
         Seen seen2;
-        r = host.run(*c, Channel::Clipboard, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen2); });
+        r = host.run(*c, Channel::Clipboard, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen2); });
         expect(r.outcome == Outcome::Ok && seen2.macValid, "  clipboard channel (chan 2) authenticates on its own");
         Seen seen3, seen4;
-        r = host.run(*c, Channel::File, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::File, seen3); });
+        r = host.run(*c, Channel::File, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::File, seen3); });
         expect(r.outcome == Outcome::Ok && seen3.macValid, "  file channel (chan 3) authenticates on its own");
-        r = host.run(*c, Channel::Ping, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen4); });
+        r = host.run(*c, Channel::Ping, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen4); });
         expect(r.outcome == Outcome::Ok && seen4.macValid, "  ping channel (chan 4) authenticates on its own");
         expect(log.count("auth.kdf") == 1, "  PBKDF2 ran once for 4 channels (" + std::to_string(log.count("auth.kdf")) + ")");
         expect(log.count("auth.probe") == 0, "  password host is never probed");
         expect(filesIn(dir) == 0, "  still no file after 4 channels");
         // A channel that answers with the wrong channel number fails the host's check.
         Seen seen5;
-        r = host.run(*c, Channel::Clipboard, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen5); });
+        r = host.run(*c, Channel::Clipboard, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen5); });
         expect(!seen5.macValid, "  mac_c binds the channel (clipboard MAC fails as control)");
         removeStore(dir);
     }
 
     // Correct password, Remember on: file written; a new viewer run with no
     // password connects from it without PBKDF2.
-    {
+    if (haveStore("password host, remember on: file written, restart without PBKDF2, new salt, typed + remember off")) {
         const std::wstring dir = tempStore(L"save");
         removeStore(dir);
         Logged log;
         auto c = makeClient(kGood, true, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
         expect(r.outcome == Outcome::Ok, "password host, correct, remember on: ok");
         HostKeyStore st(dir);
         expect(st.exists(sec.hostId) && filesIn(dir) == 1, "  remember on: one file written");
@@ -590,7 +612,7 @@ void passwordHostTests() {
         Logged log2;
         auto c2 = makeClient(L"", false, dir, log2);  // viewer restarted
         Seen seen2;
-        r = host.run(*c2, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen2); });
+        r = host.run(*c2, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen2); });
         expect(r.outcome == Outcome::Ok && seen2.macValid, "  restart: remembered host connects with no password typed");
         expect(log2.count("auth.kdf") == 0, "  restart: no PBKDF2 (K from DPAPI)");
         expect(st.exists(sec.hostId), "  restart: file kept");
@@ -601,7 +623,7 @@ void passwordHostTests() {
         Logged log3;
         auto c3 = makeClient(L"", false, dir, log3);
         Seen seen3;
-        r = host.run(*c3, Channel::Control, [&](SOCKET s) { hostWithPassword(s, changed, HostAnswer::Ok, Channel::Control, seen3); });
+        r = host.run(*c3, Channel::Control, [&](Socket s) { hostWithPassword(s, changed, HostAnswer::Ok, Channel::Control, seen3); });
         expect(r.outcome == Outcome::NeedPassword && !seen3.gotResponse, "  new salt: need password, nothing sent");
         expect(!st.exists(sec.hostId), "  new salt: stale file deleted");
         clearDistrustedForTest();
@@ -611,7 +633,7 @@ void passwordHostTests() {
         Logged log4;
         auto c4 = makeClient(kGood, false, dir, log4);
         Seen seen4;
-        r = host.run(*c4, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen4); });
+        r = host.run(*c4, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen4); });
         expect(r.outcome == Outcome::Ok && !st.exists(sec.hostId), "  typed + remember off: old file removed");
         removeStore(dir);
     }
@@ -626,7 +648,7 @@ void passwordHostTests() {
         Report last;
         c->setTerminalHandler([&](const Report& r) { ++terminals; last = r; });
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen, 4); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen, 4); });
         expect(seen.gotResponse && !seen.macValid, "wrong password: host saw a bad mac_c");
         expect(r.outcome == Outcome::Fail && r.triesLeft == 4 && !r.usedSavedKey, "wrong password: fail, 4 tries left");
         expect(filesIn(dir) == 0, "  remember on but wrong: no file");
@@ -636,7 +658,7 @@ void passwordHostTests() {
     }
 
     // Saved key no longer works: file deleted at once.
-    {
+    if (haveStore("saved key no longer works: file deleted")) {
         const std::wstring dir = tempStore(L"failsaved");
         removeStore(dir);
         HostKeyStore st(dir);
@@ -644,7 +666,7 @@ void passwordHostTests() {
         Logged log;
         auto c = makeClient(L"", false, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Fail, Channel::Control, seen, 2); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Fail, Channel::Control, seen, 2); });
         expect(r.outcome == Outcome::Fail && r.usedSavedKey && r.triesLeft == 2, "saved key fails: fail, usedSavedKey");
         expect(!st.exists(sec.hostId), "  saved key file deleted after fail");
         clearDistrustedForTest();
@@ -658,7 +680,7 @@ void passwordHostTests() {
         Logged log;
         auto c = makeClient(kGood, true, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::BadMacH, Channel::Control, seen); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::BadMacH, Channel::Control, seen); });
         expect(r.outcome == Outcome::HostMismatch, "bad mac_h: host identity mismatch");
         expect(filesIn(dir) == 0, "  bad mac_h: nothing saved even with remember on");
         expect(c->halted(), "  bad mac_h: client halts");
@@ -669,18 +691,18 @@ void passwordHostTests() {
     {
         Logged log;
         auto c = makeClient(kGood, false, L"", log);
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostSend(s, kTypeResult, Bytes{2, 0, 0, 0, 125}); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostSend(s, kTypeResult, Bytes{2, 0, 0, 0, 125}); });
         expect(r.outcome == Outcome::Locked && r.retrySeconds == 125, "locked before challenge: locked 125 s");
         auto c2 = makeClient(kGood, false, L"", log);
-        r = host.run(*c2, Channel::Control, [&](SOCKET s) { hostSend(s, kTypeResult, Bytes{3}); });
+        r = host.run(*c2, Channel::Control, [&](Socket s) { hostSend(s, kTypeResult, Bytes{3}); });
         expect(r.outcome == Outcome::Blocked, "blocked before challenge: blocked");
         auto c3 = makeClient(kGood, false, L"", log);
         Seen seen;
-        r = host.run(*c3, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::AuthRequired, Channel::Control, seen); });
+        r = host.run(*c3, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::AuthRequired, Channel::Control, seen); });
         expect(r.outcome == Outcome::AuthRequired, "auth_required result: auth_required");
         // open_ip_only without a probe is not trusted.
         auto c4 = makeClient(kGood, false, L"", log);
-        r = host.run(*c4, Channel::Control, [&](SOCKET s) { hostSend(s, kTypeResult, Bytes{5}); });
+        r = host.run(*c4, Channel::Control, [&](Socket s) { hostSend(s, kTypeResult, Bytes{5}); });
         expect(r.outcome == Outcome::Network && c4->mode() == Client::Mode::Unknown, "unasked open_ip_only: ignored");
     }
 
@@ -691,7 +713,7 @@ void passwordHostTests() {
         Logged log;
         auto c = makeClient(L"", false, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
         expect(r.outcome == Outcome::NeedPassword && !seen.gotResponse, "no password known: need password, no response sent");
         removeStore(dir);
     }
@@ -701,11 +723,11 @@ void passwordHostTests() {
         Logged log;
         auto c = makeClient(kBad, false, L"", log);
         Seen seen;
-        host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen, 3); });
+        host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen, 3); });
         setCurrent(c);
         expect(!mayConnect(), "halted: channels may not connect");
         Seen seen2;
-        Report r = host.run(*c, Channel::Clipboard, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen2); });
+        Report r = host.run(*c, Channel::Clipboard, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen2); });
         expect(r.outcome == Outcome::Fail && !seen2.gotResponse, "halted: no second try spent");
         setCurrent(nullptr);
         expect(mayConnect(), "no client: channels connect as before");
@@ -722,7 +744,7 @@ void oldAndTransitionTests() {
         auto c = makeClient(kGood, false, L"", log);
         Seen seen;
         const auto t0 = Clock::now();
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) {
+        Report r = host.run(*c, Channel::Control, [&](Socket s) {
             uint8_t type = 0;
             Bytes p;
             while (hostRecv(s, 2600, type, p) == Io::Ok) {
@@ -747,7 +769,7 @@ void oldAndTransitionTests() {
         Logged log;
         auto c = makeClient(L"", false, L"", log);
         int afterMs = -1;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) {
+        Report r = host.run(*c, Channel::Control, [&](Socket s) {
             const auto t0 = Clock::now();
             uint8_t type = 0;
             Bytes p;
@@ -761,7 +783,7 @@ void oldAndTransitionTests() {
         expect(c->transition(), "transition: mode remembered (overlay shows the no-password notice)");
         // Next channel: shorter wait, same answer.
         int afterMs2 = -1;
-        r = host.run(*c, Channel::Clipboard, [&](SOCKET s) {
+        r = host.run(*c, Channel::Clipboard, [&](Socket s) {
             const auto t0 = Clock::now();
             uint8_t type = 0;
             Bytes p;
@@ -786,8 +808,8 @@ void oldAndTransitionTests() {
         o.hostKey = "127.0.0.9:7001";
         o.log = log.fn();
         auto c = std::make_shared<Client>(std::move(o));
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) {
-            Sleep(450);
+        Report r = host.run(*c, Channel::Control, [&](Socket s) {
+            sleepMs(450);
             std::array<uint8_t, kNonceBytes> hn{};
             hostSend(s, kTypeChallenge, challengeFor(sec, hn));
             uint8_t type = 0;
@@ -802,8 +824,8 @@ void oldAndTransitionTests() {
         o2.log = log.fn();
         auto c2 = std::make_shared<Client>(std::move(o2));
         Seen seen;
-        r = host.run(*c2, Channel::Control, [&](SOCKET s) {
-            Sleep(450);  // still slow, but a password host is not probed again
+        r = host.run(*c2, Channel::Control, [&](Socket s) {
+            sleepMs(450);  // still slow, but a password host is not probed again
             hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen);
         });
         expect(r.outcome == Outcome::Ok && seen.macValid && !seen.probe, "  next attempt: no probe, authenticated");
@@ -823,7 +845,7 @@ void reviewFixTests() {
         Logged log;
         auto c = makeClient(kGood, true, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::OpenIpOnly, Channel::Control, seen); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::OpenIpOnly, Channel::Control, seen); });
         expect(seen.gotResponse && seen.macValid, "open_ip_only after proof: host got a real mac_c");
         expect(r.outcome == Outcome::HostMismatch, "open_ip_only after proof: host identity mismatch, no channel");
         expect(c->halted() && c->mode() != Client::Mode::Transition, "  halted, not treated as a transition host");
@@ -839,7 +861,7 @@ void reviewFixTests() {
         auto c = makeClient(kGood, false, L"", log);
         Seen seen;
         hmacFaultsForTest() = 1;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
         hmacFaultsForTest() = 0;
         expect(r.outcome == Outcome::LocalError, "hmac failure: local error");
         expect(!seen.gotResponse, "  hmac failure: no response sent to the host");
@@ -851,7 +873,7 @@ void reviewFixTests() {
         Logged log;
         auto c = makeClient(kGood, false, L"", log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) {
+        Report r = host.run(*c, Channel::Control, [&](Socket s) {
             // The client's mac_c succeeds; the next HMAC (its mac_h check) fails.
             std::array<uint8_t, kNonceBytes> hn{};
             hostSend(s, kTypeChallenge, challengeFor(sec, hn));
@@ -876,8 +898,8 @@ void reviewFixTests() {
         Logged log;
         auto c = makeClient(kGood, false, L"", log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) {
-            Sleep(100);
+        Report r = host.run(*c, Channel::Control, [&](Socket s) {
+            sleepMs(100);
             hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen, 4, 600);
         });
         expect(r.outcome == Outcome::Ok && seen.macValid && !seen.probe, "split header: kept, no probe, ok");
@@ -886,8 +908,8 @@ void reviewFixTests() {
 
     // 2: probe crosses a late challenge and the host counted it.
     auto raceHost = [&](Bytes answer) {
-        return [&sec, answer](SOCKET s) {
-            Sleep(450);
+        return [&sec, answer](Socket s) {
+            sleepMs(450);
             std::array<uint8_t, kNonceBytes> hn{};
             hostSend(s, kTypeChallenge, challengeFor(sec, hn));
             uint8_t type = 0;
@@ -905,7 +927,7 @@ void reviewFixTests() {
         expect(r.outcome == Outcome::Retry && r.probeRace && r.triesLeft == 4, "probe race counted (4 left): one retry");
         expect(!c->halted() && c->holdsSecrets(), "  not halted; the password was never tried, so it is kept");
         Seen seen;
-        r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+        r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
         expect(r.outcome == Outcome::Ok && seen.macValid && !seen.probe, "  retry: no probe, ok");
         removeStore(dir);
     }
@@ -923,7 +945,7 @@ void reviewFixTests() {
         expect(r.outcome == Outcome::Locked && r.retrySeconds == 300 && r.probeRace, "probe race that locked: locked 300 s, no retry");
         expect(c->halted(), "  halted");
     }
-    {
+    if (haveStore("probe race: saved key kept")) {
         // A saved key is not touched by a probe race (no password tried).
         const std::wstring dir = tempStore(L"racesaved");
         removeStore(dir);
@@ -941,31 +963,29 @@ void reviewFixTests() {
     {
         Logged log;
         auto c = makeClient(kBad, false, L"", log);  // mode unknown: still one at a time
-        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        Socket ls = net::tcpSocket();
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a));
         listen(ls, 4);
-        int n = sizeof(a);
+        net::SockLen n = sizeof(a);
         getsockname(ls, reinterpret_cast<sockaddr*>(&a), &n);
         std::atomic<int> responses{0};
         std::atomic<int> accepted{0};
         std::thread hostT([&] {
             for (int i = 0; i < 2; ++i) {
-                fd_set rs; FD_ZERO(&rs); FD_SET(ls, &rs);
-                timeval tv{2, 0};
-                if (select(0, &rs, nullptr, nullptr, &tv) <= 0) break;
-                SOCKET s = accept(ls, nullptr, nullptr);
-                if (s == INVALID_SOCKET) break;
+                if (net::waitReadableMs(ls, 2000) != net::Wait::Ready) break;
+                Socket s = accept(ls, nullptr, nullptr);
+                if (s == net::kInvalidSocket) break;
                 ++accepted;
                 std::thread([&, s] {
                     Seen seen;
                     hostWithPassword(s, sec, HostAnswer::Fail, Channel::Clipboard, seen, 4);
                     if (seen.gotResponse) ++responses;
-                    shutdown(s, SD_SEND);
-                    Sleep(300);
-                    closesocket(s);
+                    net::shutdownSend(s);
+                    sleepMs(300);
+                    net::closeSocket(s);
                 }).detach();
             }
         });
@@ -974,17 +994,17 @@ void reviewFixTests() {
         auto channel = [&](int i) {
             auto slot = connectSlot();
             if (!mayConnect()) { out[i] = c->lastTerminal(); return; }
-            SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            Socket cs = net::tcpSocket();
             connect(cs, reinterpret_cast<sockaddr*>(&a), sizeof(a));
             out[i] = c->handshake(cs, Channel::Clipboard, 1.0);
-            closesocket(cs);
+            net::closeSocket(cs);
         };
         std::thread t1(channel, 0), t2(channel, 1);
         t1.join(); t2.join();
         hostT.join();
-        Sleep(400);
+        sleepMs(400);
         setCurrent(nullptr);
-        closesocket(ls);
+        net::closeSocket(ls);
         expect(responses.load() == 1, "single flight: host saw one response for two channels (" + std::to_string(responses.load()) + ")");
         expect(out[0].outcome == Outcome::Fail && out[1].outcome == Outcome::Fail, "  both channels end with the same fail");
         expect(accepted.load() == 1, "  the second channel did not even connect (" + std::to_string(accepted.load()) + ")");
@@ -992,6 +1012,7 @@ void reviewFixTests() {
 
     // 6: a failed saved key whose file could not be deleted is never loaded
     // again, by this client or the next one.
+#ifdef _WIN32
     {
         const std::wstring dir = tempStore(L"distrust");
         removeStore(dir);
@@ -1004,7 +1025,7 @@ void reviewFixTests() {
         Logged log;
         auto c = makeClient(L"", false, dir, log);
         Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Fail, Channel::Control, seen, 3); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Fail, Channel::Control, seen, 3); });
         expect(r.outcome == Outcome::Fail && r.usedSavedKey, "distrust: saved key fails");
         expect(log.containsText("auth.saved_key_dropped reason=fail file=failed"), "  log says the delete failed (not 'deleted')");
         expect(r.savedKeyFile && std::string(r.savedKeyFile) == "failed" && log.containsText("tries=3 saved_key=failed") &&
@@ -1015,7 +1036,7 @@ void reviewFixTests() {
         Logged log2;
         auto c2 = makeClient(L"", false, dir, log2);
         Seen seen2;
-        r = host.run(*c2, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen2); });
+        r = host.run(*c2, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen2); });
         expect(r.outcome == Outcome::NeedPassword && !seen2.gotResponse, "  next client: not used again, nothing sent");
         expect(log2.containsText("auth.saved_key_skipped reason=distrusted"), "  logged saved_key_skipped");
         // Carried to a relaunched process.
@@ -1027,8 +1048,11 @@ void reviewFixTests() {
         st.remove(sec.hostId);
         removeStore(dir);
     }
+#else
+    haveStore("distrust: undeletable saved key never used again");
+#endif
     // 6: a successful delete is logged as such.
-    {
+    if (haveStore("drop: deleted and logged deleted")) {
         const std::wstring dir = tempStore(L"dropok");
         removeStore(dir);
         HostKeyStore st(dir);
@@ -1036,7 +1060,7 @@ void reviewFixTests() {
         Logged log;
         auto c = makeClient(L"", false, dir, log);
         Seen seen;
-        host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Fail, Channel::Control, seen, 3); });
+        host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Fail, Channel::Control, seen, 3); });
         expect(log.containsText("auth.saved_key_dropped reason=fail file=deleted") && !st.exists(sec.hostId), "drop: deleted and logged deleted");
         expect(log.containsText("tries=3 saved_key=deleted"), "  auth.result logs saved_key=deleted");
         clearDistrustedForTest();
@@ -1048,14 +1072,14 @@ void reviewFixTests() {
         Logged log;
         auto c = makeClient(kGood, false, L"", log);
         expect(c->holdsSecrets(), "wipe: typed password held before the attempt");
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostSend(s, kTypeResult, Bytes{2, 0, 0, 0, 60}); });
+        Report r = host.run(*c, Channel::Control, [&](Socket s) { hostSend(s, kTypeResult, Bytes{2, 0, 0, 0, 60}); });
         expect(r.outcome == Outcome::Locked && !c->holdsSecrets(), "wipe: locked before a challenge wipes the typed password");
         auto c2 = makeClient(kGood, false, L"", log);
         Seen seen;
-        host.run(*c2, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+        host.run(*c2, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
         expect(c2->holdsSecrets(), "wipe: K kept in memory while the session runs");
         Seen seen2;
-        r = host.run(*c2, Channel::File, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::AuthRequired, Channel::File, seen2); });
+        r = host.run(*c2, Channel::File, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::AuthRequired, Channel::File, seen2); });
         expect(r.outcome == Outcome::AuthRequired && !c2->holdsSecrets(), "wipe: a background channel's terminal answer wipes K");
     }
 }
@@ -1067,7 +1091,7 @@ struct SilentHost {
     std::atomic<bool> gotData{false};
     // Waits ms, then (lateChallenge) sends a challenge nobody reads any
     // more, then watches for anything the viewer sends.
-    void run(SOCKET s, int ms, const Secret* lateChallenge) {
+    void run(Socket s, int ms, const Secret* lateChallenge) {
         uint8_t type = 0;
         Bytes p;
         const Io io = hostRecv(s, ms, type, p);
@@ -1098,7 +1122,7 @@ void r4KnownPasswordTests() {
         FakeHost host;
         SilentHost h;
         const auto t0 = Clock::now();
-        Report r = host.run(*c, Channel::Ping, [&](SOCKET s) { h.run(s, 2300, nullptr); });
+        Report r = host.run(*c, Channel::Ping, [&](Socket s) { h.run(s, 2300, nullptr); });
         expect(r.outcome == Outcome::NoChallenge && c->halted() && isTerminal(r.outcome),
                "r4 known password, challenge lost: no_challenge, ends the attempt");
         expect(!h.gotData && log.count("auth.probe ") == 0, "  no probe, nothing sent: no try spent");
@@ -1120,10 +1144,10 @@ void r4KnownPasswordTests() {
         auto c = std::make_shared<Client>(std::move(o));
         FakeHost host;
         Seen seen;
-        Report r = host.run(*c, Channel::Ping, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen); });
+        Report r = host.run(*c, Channel::Ping, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen); });
         expect(r.outcome == Outcome::Ok && knownMode(hostKey) == HostMode::Password, "r4 learned password mode on the first connection");
         SilentHost h;
-        r = host.run(*c, Channel::Control, [&](SOCKET s) { h.run(s, 2500, &sec); });
+        r = host.run(*c, Channel::Control, [&](Socket s) { h.run(s, 2500, &sec); });
         expect(r.outcome == Outcome::NoChallenge && !h.gotData && log.count("auth.probe ") == 0,
                "  late challenge on the next connection: no_challenge, no probe, no answer");
         expect(knownMode(hostKey) == HostMode::Password, "  mark kept");
@@ -1139,8 +1163,8 @@ void r4KnownPasswordTests() {
         auto c = std::make_shared<Client>(std::move(o));
         FakeHost host;
         Seen seen;
-        Report r = host.run(*c, Channel::Ping, [&](SOCKET s) {
-            Sleep(900);  // slower than any probe wait: a probe would have gone
+        Report r = host.run(*c, Channel::Ping, [&](Socket s) {
+            sleepMs(900);  // slower than any probe wait: a probe would have gone
             hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen);
         });
         expect(r.outcome == Outcome::Ok && seen.macValid && !seen.probe && log.count("auth.probe ") == 0,
@@ -1158,7 +1182,7 @@ void r4KnownPasswordTests() {
         o.log = log.fn();
         auto c = std::make_shared<Client>(std::move(o));
         FakeHost host;
-        Report r = host.run(*c, Channel::Ping, [&](SOCKET s) {
+        Report r = host.run(*c, Channel::Ping, [&](Socket s) {
             uint8_t type = 0;
             Bytes p;
             if (hostRecv(s, 3000, type, p) == Io::Ok) hostSend(s, kTypeResult, Bytes{5});
@@ -1193,16 +1217,16 @@ void r5BackgroundNoChallengeTests() {
         o0.log = log0.fn();
         auto c0 = std::make_shared<Client>(std::move(o0));
         SilentHost h;
-        Report r = host.run(*c0, Channel::Control, [&](SOCKET s) { h.run(s, 2300, nullptr); });
+        Report r = host.run(*c0, Channel::Control, [&](Socket s) { h.run(s, 2300, nullptr); });
         expect(r.outcome == Outcome::NoChallenge && c0->halted() && !c0->authenticatedOnce(),
                "r5 first connection NoChallenge: still ends the attempt (first-connect timeout may stop)");
         clearKnownModesForTest();
     }
     Seen seen;
-    Report r = host.run(*c, Channel::Ping, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen); });
+    Report r = host.run(*c, Channel::Ping, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen); });
     expect(r.outcome == Outcome::Ok && c->authenticatedOnce(), "r5 session up (first channel authenticated)");
     SilentHost h;
-    r = host.run(*c, Channel::Clipboard, [&](SOCKET s) { h.run(s, 2500, &sec); });
+    r = host.run(*c, Channel::Clipboard, [&](Socket s) { h.run(s, 2500, &sec); });
     expect(r.outcome == Outcome::NoChallenge && !c->halted() && terminals == 0,
            "r5 background NoChallenge (challenge 2.5 s late): session kept, viewer not told to end");
     expect(!h.gotData && log.count("auth.probe ") == 0, "  no probe, nothing sent: no try spent");
@@ -1242,7 +1266,7 @@ void r5BackgroundNoChallengeTests() {
     retry.reset();
     // Then the late Mac answers in time: the same client authenticates.
     Seen seen2;
-    r = host.run(*c, Channel::Clipboard, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen2); });
+    r = host.run(*c, Channel::Clipboard, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen2); });
     expect(r.outcome == Outcome::Ok && seen2.macValid && !seen2.probe, "  next try authenticates with the password, no probe");
     tLastGate = Outcome::Network;
     setCurrent(nullptr);
@@ -1258,13 +1282,13 @@ void r3Tests() {
     // may probe; the others wait for its outcome and never probe.
     {
         clearKnownModesForTest();
-        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        Socket ls = net::tcpSocket();
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a));
         listen(ls, 8);
-        int n = sizeof(a);
+        net::SockLen n = sizeof(a);
         getsockname(ls, reinterpret_cast<sockaddr*>(&a), &n);
         const std::string hostKey = "127.0.0.1:" + std::to_string(ntohs(a.sin_port));
         rememberMode(hostKey, HostMode::Transition);  // an earlier attempt saw open_ip_only
@@ -1274,23 +1298,21 @@ void r3Tests() {
         std::thread hostT([&] {
             // 3 channels + the one reconnect after a counted probe.
             for (int i = 0; i < 4; ++i) {
-                fd_set rs; FD_ZERO(&rs); FD_SET(ls, &rs);
-                timeval tv{3, 0};
-                if (select(0, &rs, nullptr, nullptr, &tv) <= 0) break;
-                SOCKET s = accept(ls, nullptr, nullptr);
-                if (s == INVALID_SOCKET) break;
+                if (net::waitReadableMs(ls, 3000) != net::Wait::Ready) break;
+                Socket s = accept(ls, nullptr, nullptr);
+                if (s == net::kInvalidSocket) break;
                 ++accepted;
                 std::lock_guard<std::mutex> g(connsM);
                 conns.emplace_back([&, s] {
-                    Sleep(200);
+                    sleepMs(200);
                     Seen seen;
                     // A PR-A host: a zero-MAC answer is a wrong try (4 left).
                     hostWithPassword(s, sec, HostAnswer::Ok, Channel::Clipboard, seen, 4);
                     if (seen.gotResponse && seen.probe) ++probes;
                     if (seen.gotResponse && seen.macValid) ++proofs;
-                    shutdown(s, SD_SEND);
-                    Sleep(200);
-                    closesocket(s);
+                    net::shutdownSend(s);
+                    sleepMs(200);
+                    net::closeSocket(s);
                 });
             }
         });
@@ -1307,11 +1329,11 @@ void r3Tests() {
             for (int attempt = 0; attempt < 2; ++attempt) {
                 auto slot = connectSlot();
                 if (!mayConnect()) { out[i] = c->lastTerminal(); return; }
-                SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                Socket cs = net::tcpSocket();
                 const auto t0 = Clock::now();
                 connect(cs, reinterpret_cast<sockaddr*>(&a), sizeof(a));
                 out[i] = c->handshake(cs, Channel::Clipboard, msSince(t0));
-                closesocket(cs);
+                net::closeSocket(cs);
                 if (out[i].outcome != Outcome::Retry) return;
             }
         };
@@ -1323,7 +1345,7 @@ void r3Tests() {
             for (auto& t : conns) t.join();
         }
         setCurrent(nullptr);
-        closesocket(ls);
+        net::closeSocket(ls);
         expect(probes.load() <= 1, "concurrent probes: host counted at most 1 probe for 3 channels (" +
                                        std::to_string(probes.load()) + ")");
         expect(out[0].outcome == Outcome::Ok && out[1].outcome == Outcome::Ok && out[2].outcome == Outcome::Ok,
@@ -1343,8 +1365,8 @@ void r3Tests() {
         FakeHost host;
         Seen seen;
         // (FakeHost listens on another port; the mode comes from the Client.)
-        Report r = host.run(*c2, Channel::Ping, [&](SOCKET s) {
-            Sleep(450);
+        Report r = host.run(*c2, Channel::Ping, [&](Socket s) {
+            sleepMs(450);
             hostWithPassword(s, sec, HostAnswer::Ok, Channel::Ping, seen);
         });
         expect(r.outcome == Outcome::Ok && seen.macValid && !seen.probe && log2.count("auth.probe ") == 0,
@@ -1373,31 +1395,35 @@ void r3Tests() {
         const std::wstring dir = tempStore(L"undistrust");
         removeStore(dir);
         clearDistrustedForTest();
-        distrustHost(sec.hostId);
         FakeHost host;
-        Logged log;
-        auto c = makeClient(kGood, true, dir, log);
-        Seen seen;
-        Report r = host.run(*c, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
-        HostKeyStore st(dir);
-        expect(r.outcome == Outcome::Ok && st.exists(sec.hostId), "undistrust: right password saved");
-        expect(!hostDistrusted(sec.hostId) && encodeDistrusted().empty() &&
-                   log.containsText("auth.saved_key written=1 distrust=cleared"),
-               "  mark lifted after mutual check + DPAPI write (not carried to a relaunch)");
-        Logged log2;
-        auto c2 = makeClient(L"", false, dir, log2);
-        Seen seen2;
-        r = host.run(*c2, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen2); });
-        expect(r.outcome == Outcome::Ok && seen2.macValid && !log2.containsText("saved_key_skipped"),
-               "  next start: connects with the new saved key");
-        removeStore(dir);
+        Report r;
+        if (haveStore("undistrust: right password saved, mark lifted, next start uses the new key")) {
+            distrustHost(sec.hostId);
+            Logged log;
+            auto c = makeClient(kGood, true, dir, log);
+            Seen seen;
+            r = host.run(*c, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen); });
+            HostKeyStore st(dir);
+            expect(r.outcome == Outcome::Ok && st.exists(sec.hostId), "undistrust: right password saved");
+            expect(!hostDistrusted(sec.hostId) && encodeDistrusted().empty() &&
+                       log.containsText("auth.saved_key written=1 distrust=cleared"),
+                   "  mark lifted after mutual check + DPAPI write (not carried to a relaunch)");
+            Logged log2;
+            auto c2 = makeClient(L"", false, dir, log2);
+            Seen seen2;
+            r = host.run(*c2, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen2); });
+            expect(r.outcome == Outcome::Ok && seen2.macValid && !log2.containsText("saved_key_skipped"),
+                   "  next start: connects with the new saved key");
+            removeStore(dir);
+        }
 
-        // DPAPI write fails: the mark stays.
+        // The saved-key write fails (DPAPI, or no store on this platform):
+        // the mark stays.
         distrustHost(sec.hostId);
         Logged log3;
         auto c3 = makeClient(kGood, true, dir + L"\bad?name", log3);
         Seen seen3;
-        r = host.run(*c3, Channel::Control, [&](SOCKET s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen3); });
+        r = host.run(*c3, Channel::Control, [&](Socket s) { hostWithPassword(s, sec, HostAnswer::Ok, Channel::Control, seen3); });
         expect(r.outcome == Outcome::Ok && hostDistrusted(sec.hostId) && log3.containsText("auth.saved_key written=0"),
                "  save failed: mark kept");
         clearDistrustedForTest();
@@ -1412,7 +1438,7 @@ void udpTagTests() {
     SessionKey k{}, k2{};
     for (size_t i = 0; i < k.size(); ++i) { k[i] = uint8_t(i + 1); k2[i] = uint8_t(0xA0 + i); }
     Tagger hv(k, true), vh(k, false), hvOld(k2, true);
-    expect(hv.ok() && vh.ok() && hvOld.ok(), "udp: CNG reusable HMAC taggers set up");
+    expect(hv.ok() && vh.ok() && hvOld.ok(), "udp: reusable HMAC taggers set up");
     // A 30-byte MR02-like datagram from the host.
     uint8_t pkt[30];
     std::memcpy(pkt, "MR02", 4);
@@ -1552,8 +1578,7 @@ void udpTagHoldTests() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    jl::net::startup();
     if (argc < 2) {
         std::printf("FAIL usage: JerislinkConnAuthTest <auth_vectors.json> [transcript]\n");
         return 2;
@@ -1576,7 +1601,8 @@ int main(int argc, char** argv) {
     r5BackgroundNoChallengeTests();
     udpTagTests();
     udpTagHoldTests();
-    WSACleanup();
+    jl::net::cleanup();
+    if (gSkip) std::printf("%d skipped (no saved-key store on this platform yet)\n", gSkip);
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

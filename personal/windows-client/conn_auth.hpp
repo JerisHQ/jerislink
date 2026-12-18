@@ -11,7 +11,8 @@
 //
 // The viewer checks mac_h too (mutual check). The password never leaves the
 // PC and is never written down: only K, sealed with DPAPI (CurrentUser), and
-// only when "Remember password" is ticked. K is derived once per host and
+// only when "Remember password" is ticked (Windows; other platforms keep no
+// saved key yet). K is derived once per host and
 // cached, so reconnects never run PBKDF2 again.
 //
 // Hosts that do not send 0x05:
@@ -21,6 +22,10 @@
 //   - 0.3.x host: answers nothing; 2 s after connect the viewer gives up
 //     with "host too old". No password is sent and there is no fallback to
 //     an unauthenticated session.
+//
+// Portable: sockets, crypto and NFC come from ../core (Winsock + CNG +
+// NormalizeString on Windows, POSIX + CommonCrypto + CoreFoundation on
+// macOS), so the same file builds the Mac viewer.
 //
 // Once a connection ends with an answer the user must act on (wrong
 // password, lockout, blocked, mutual check failed, old host, password
@@ -46,11 +51,13 @@
 // personal/protocol/auth_vectors.json has vectors for the maths here;
 // conn_auth_test.cpp checks them.
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#include <bcrypt.h>
-#include <wincrypt.h>
+#include "../core/net_compat.hpp"     // Winsock (winsock2 before windows.h) or POSIX sockets
+#include "../core/crypto_compat.hpp"  // CNG or CommonCrypto
+#include "../core/text_compat.hpp"    // NFC: NormalizeString or CFStringNormalize
+
+#ifdef _WIN32
+#include <wincrypt.h>  // DPAPI: the saved key (HostKeyStore)
+#endif
 
 #include <algorithm>
 #include <array>
@@ -73,10 +80,6 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "normaliz.lib")
-#endif
-
-#ifndef NT_SUCCESS
-#define NT_SUCCESS(s) (((NTSTATUS)(s)) >= 0)
 #endif
 
 namespace jl::auth {
@@ -147,9 +150,9 @@ using Bytes = std::vector<uint8_t>;
 using HostId = std::array<uint8_t, kHostIdBytes>;
 using Salt = std::array<uint8_t, kSaltBytes>;
 
-inline void wipe(void* p, size_t n) { if (p && n) SecureZeroMemory(p, n); }
-inline void wipe(std::wstring& s) { if (!s.empty()) wipe(&s[0], s.size() * sizeof(wchar_t)); s.clear(); }
-inline void wipe(std::string& s) { if (!s.empty()) wipe(&s[0], s.size()); s.clear(); }
+inline void wipe(void* p, size_t n) { crypto::secureZero(p, n); }
+inline void wipe(std::wstring& s) { text::wipe(s); }
+inline void wipe(std::string& s) { text::wipe(s); }
 
 // K. Every copy, temporaries included (PBKDF2 output, the DPAPI copy, the
 // cache), is wiped when it goes out of scope.
@@ -173,37 +176,11 @@ inline std::string hex(const uint8_t* p, size_t n) {
 // MARK: Maths
 
 // NFC, then UTF-8. Empty or invalid input gives an empty result.
-inline std::string normalizedUtf8(const std::wstring& password) {
-    if (password.empty()) return {};
-    std::wstring nfc;
-    int need = NormalizeString(NormalizationC, password.c_str(), int(password.size()), nullptr, 0);
-    for (int attempt = 0; attempt < 4 && need > 0; ++attempt) {
-        nfc.assign(size_t(need), L'\0');
-        int got = NormalizeString(NormalizationC, password.c_str(), int(password.size()), &nfc[0], need);
-        if (got > 0) { nfc.resize(size_t(got)); break; }
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) { wipe(nfc); return {}; }
-        need = -got;
-        wipe(nfc);  // a partial NFC copy may already hold password text
-    }
-    if (nfc.empty()) return {};
-    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, nfc.c_str(), int(nfc.size()), nullptr, 0, nullptr, nullptr);
-    std::string out;
-    if (bytes > 0) {
-        out.assign(size_t(bytes), '\0');
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, nfc.c_str(), int(nfc.size()), &out[0], bytes, nullptr, nullptr);
-    }
-    wipe(nfc);
-    return out;
-}
+inline std::string normalizedUtf8(const std::wstring& password) { return text::nfcUtf8(password); }
 
 inline bool pbkdf2(const std::string& utf8, const uint8_t* salt, size_t saltLen, uint32_t iterations, uint8_t* out, size_t outLen) {
     if (utf8.empty() || iterations == 0) return false;
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG))) return false;
-    NTSTATUS st = BCryptDeriveKeyPBKDF2(alg, reinterpret_cast<PUCHAR>(const_cast<char*>(utf8.data())), ULONG(utf8.size()),
-                                        const_cast<PUCHAR>(salt), ULONG(saltLen), iterations, out, ULONG(outLen), 0);
-    BCryptCloseAlgorithmProvider(alg, 0);
-    return NT_SUCCESS(st);
+    return crypto::pbkdf2Sha256(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size(), salt, saltLen, iterations, out, outLen);
 }
 
 inline std::optional<Key> deriveKey(const std::wstring& password, const uint8_t* salt, size_t saltLen, uint32_t iterations) {
@@ -221,25 +198,12 @@ inline std::atomic<int>& hmacFaultsForTest() {
     return n;
 }
 
-// False when CNG fails; `out` is then all zero and must not be used (no
-// handshake goes on with it).
+// False when CNG (CommonCrypto on the Mac) fails; `out` is then all zero
+// and must not be used (no handshake goes on with it).
 inline bool hmacSha256(const uint8_t* key, size_t keyLen, std::initializer_list<std::pair<const uint8_t*, size_t>> parts, Mac& out) {
     out.fill(0);
     if (hmacFaultsForTest().load() > 0 && hmacFaultsForTest().fetch_sub(1) > 0) return false;
-    bool ok = false;
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE h = nullptr;
-    if (NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG))) {
-        if (NT_SUCCESS(BCryptCreateHash(alg, &h, nullptr, 0, const_cast<PUCHAR>(key), ULONG(keyLen), 0))) {
-            ok = true;
-            for (const auto& part : parts) {
-                if (part.second && !NT_SUCCESS(BCryptHashData(h, const_cast<PUCHAR>(part.first), ULONG(part.second), 0))) ok = false;
-            }
-            if (!ok || !NT_SUCCESS(BCryptFinishHash(h, out.data(), ULONG(out.size()), 0))) ok = false;
-            BCryptDestroyHash(h);
-        }
-        BCryptCloseAlgorithmProvider(alg, 0);
-    }
+    const bool ok = crypto::hmacSha256(key, keyLen, parts, out.data());
     if (!ok) out.fill(0);
     return ok;
 }
@@ -297,9 +261,7 @@ inline bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t n) {
     return diff == 0;
 }
 
-inline bool randomBytes(uint8_t* p, size_t n) {
-    return NT_SUCCESS(BCryptGenRandom(nullptr, p, ULONG(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG));
-}
+inline bool randomBytes(uint8_t* p, size_t n) { return crypto::randomBytes(p, n); }
 
 // MARK: Wire
 
@@ -377,38 +339,37 @@ enum class Io { Ok, Timeout, Closed };
 
 // A thread that may be told to give up (the control channel's reconnect
 // worker, see ControlChannel::stop()) points this at its flag. Waits then
-// end within kCancelSliceMs: shutdown() does not wake select() on Windows.
+// end within kCancelSliceMs: shutdown() does not wake select() on Windows
+// (nor, reliably, poll() on macOS).
 inline thread_local const std::atomic<bool>* tCancel = nullptr;
 constexpr int kCancelSliceMs = 50;
 inline bool cancelled() { return tCancel && tCancel->load(); }
 
-inline Io waitReadable(SOCKET s, Clock::time_point deadline) {
+inline Io waitReadable(net::Socket s, Clock::time_point deadline) {
     for (;;) {
         if (cancelled()) return Io::Closed;
         int ms = msUntil(deadline);
         const int slice = tCancel ? std::min(ms, kCancelSliceMs) : ms;
-        fd_set rs; FD_ZERO(&rs); FD_SET(s, &rs);
-        timeval tv{slice / 1000, (slice % 1000) * 1000};
-        int rc = select(0, &rs, nullptr, nullptr, &tv);
-        if (rc > 0) return Io::Ok;
-        if (rc == SOCKET_ERROR) return Io::Closed;
+        const net::Wait w = net::waitReadableMs(s, slice);
+        if (w == net::Wait::Ready) return Io::Ok;
+        if (w == net::Wait::Error) return Io::Closed;
         if (ms == 0) return Io::Timeout;
     }
 }
 
-inline Io recvExactBy(SOCKET s, uint8_t* p, size_t n, Clock::time_point deadline) {
+inline Io recvExactBy(net::Socket s, uint8_t* p, size_t n, Clock::time_point deadline) {
     size_t off = 0;
     while (off < n) {
         Io w = waitReadable(s, deadline);
         if (w != Io::Ok) return w;
-        int r = recv(s, reinterpret_cast<char*>(p + off), int(n - off), 0);
+        const long r = net::recvSome(s, p + off, n - off);
         if (r <= 0) return Io::Closed;
         off += size_t(r);
     }
     return Io::Ok;
 }
 
-inline Io recvFrame(SOCKET s, Clock::time_point deadline, uint8_t& type, Bytes& payload) {
+inline Io recvFrame(net::Socket s, Clock::time_point deadline, uint8_t& type, Bytes& payload) {
     uint8_t h[8]{};
     Io io = recvExactBy(s, h, 8, deadline);
     if (io != Io::Ok) return io;
@@ -427,7 +388,7 @@ inline Io recvFrame(SOCKET s, Clock::time_point deadline, uint8_t& type, Bytes& 
 // split over the probe wait is finished by the next read, not dropped.
 class FrameReader {
 public:
-    explicit FrameReader(SOCKET s) : s_(s) {}
+    explicit FrameReader(net::Socket s) : s_(s) {}
 
     // Some bytes of the next frame have arrived.
     bool started() const { return have_ > 0; }
@@ -455,14 +416,14 @@ private:
         while (got < n) {
             Io w = waitReadable(s_, deadline);
             if (w != Io::Ok) return w;
-            int r = recv(s_, reinterpret_cast<char*>(p + got), int(n - got), 0);
+            const long r = net::recvSome(s_, p + got, n - got);
             if (r <= 0) return Io::Closed;
             got += size_t(r);
         }
         return Io::Ok;
     }
 
-    SOCKET s_;
+    net::Socket s_;
     uint8_t h_[8]{};
     size_t have_ = 0;
     Bytes body_;
@@ -470,10 +431,10 @@ private:
     bool bodyStarted_ = false;
 };
 
-inline bool sendAllBytes(SOCKET s, const Bytes& b) {
+inline bool sendAllBytes(net::Socket s, const Bytes& b) {
     size_t off = 0;
     while (off < b.size()) {
-        int r = send(s, reinterpret_cast<const char*>(b.data() + off), int(b.size() - off), 0);
+        const long r = net::sendSome(s, b.data() + off, b.size() - off);
         if (r <= 0) return false;
         off += size_t(r);
     }
@@ -484,8 +445,18 @@ inline bool sendAllBytes(SOCKET s, const Bytes& b) {
 
 // One file per host: <dir>\<hex host_id>.bin = CryptProtectData("JLK1" |
 // host_id | salt | iter | K). The password itself is never stored.
+//
+// Windows only for now. Elsewhere (the Mac viewer, M0) HostKeyStore keeps
+// nothing: save() fails, so "Remember password" logs auth.saved_key
+// written=0 and the key lives only as long as the Client. The Keychain
+// store comes with the Mac viewer's M4.
 class HostKeyStore {
 public:
+#ifdef _WIN32
+    static constexpr bool kAvailable = true;
+#else
+    static constexpr bool kAvailable = false;
+#endif
     struct Entry { HostId hostId{}; Salt salt{}; uint32_t iterations = 0; Key key; };
 
     // What remove() did. Emptied: the file could not be deleted, so it was
@@ -503,6 +474,9 @@ public:
 
     explicit HostKeyStore(std::wstring dir) : dir_(std::move(dir)) {}
 
+    const std::wstring& dir() const { return dir_; }
+
+#ifdef _WIN32
     // %LOCALAPPDATA%\JerisLink\hosts
     static std::wstring defaultDir() {
         wchar_t buf[MAX_PATH]{};
@@ -510,8 +484,6 @@ public:
         if (n == 0 || n >= MAX_PATH) return {};
         return std::wstring(buf) + L"\\JerisLink\\hosts";
     }
-
-    const std::wstring& dir() const { return dir_; }
 
     std::wstring pathFor(const HostId& id) const {
         std::string h = hex(id.data(), id.size());
@@ -608,6 +580,23 @@ private:
         }
     }
 
+public:
+#else
+    // No store yet (see above): nothing is written, read or found.
+    static std::wstring defaultDir() { return {}; }
+
+    std::wstring pathFor(const HostId& id) const {
+        std::string h = hex(id.data(), id.size());
+        return dir_ + L"/" + std::wstring(h.begin(), h.end()) + L".bin";
+    }
+
+    bool save(const Entry&) const { return false; }
+    std::optional<Entry> load(const HostId&) const { return std::nullopt; }
+    bool exists(const HostId&) const { return false; }
+    Removal remove(const HostId&) const { return dir_.empty() ? Removal::Failed : Removal::Missing; }
+#endif
+
+private:
     std::wstring dir_;
 };
 
@@ -864,7 +853,7 @@ public:
     // Runs the AUTH exchange on a freshly connected TCP socket, before the
     // channel's first message. `connectMs` is how long the TCP connect took
     // (sets the transition probe wait on slow links).
-    Report handshake(SOCKET s, Channel ch, double connectMs) {
+    Report handshake(net::Socket s, Channel ch, double connectMs) {
         Report r = exchange(s, ch, connectMs);
         note(std::string("auth.result chan=") + channelName(ch) + " outcome=" + outcomeName(r.outcome) +
              (r.outcome == Outcome::Fail ? " tries=" + std::to_string(r.triesLeft) : std::string()) +
@@ -938,7 +927,7 @@ public:
     bool authenticatedOnce() const { std::lock_guard<std::mutex> g(m_); return authed_; }
 
 private:
-    Report exchange(SOCKET s, Channel ch, double connectMs) {
+    Report exchange(net::Socket s, Channel ch, double connectMs) {
         Report rep;
         if (halted_) { rep = lastTerminal(); return rep; }
         const auto start = Clock::now();
@@ -1398,7 +1387,7 @@ inline bool mayConnect() {
 }
 
 // After connecting: true when the channel may send its first message.
-inline bool gate(SOCKET s, Channel ch, double connectMs) {
+inline bool gate(net::Socket s, Channel ch, double connectMs) {
     auto c = current();
     if (!c) return true;
     Report r = c->handshake(s, ch, connectMs);

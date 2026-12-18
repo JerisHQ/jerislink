@@ -24,9 +24,7 @@
 //   Keyed    tags on every send; only datagrams with a good h2v tag are
 //            taken.
 
-#include <winsock2.h>
-#include <windows.h>
-#include <bcrypt.h>
+#include "../core/crypto_compat.hpp"  // CNG or CommonCrypto (and, on Windows, winsock2/windows/bcrypt)
 
 #include <array>
 #include <atomic>
@@ -39,14 +37,6 @@
 #include <string>
 #include <utility>
 
-#ifdef _MSC_VER
-#pragma comment(lib, "bcrypt.lib")
-#endif
-
-#ifndef NT_SUCCESS
-#define NT_SUCCESS(s) (((NTSTATUS)(s)) >= 0)
-#endif
-
 namespace jl::udptag {
 
 constexpr size_t kTagBytes = 8;
@@ -55,42 +45,25 @@ constexpr size_t kVersionByte = 4;
 constexpr uint8_t kFlag = 0x80;
 using SessionKey = std::array<uint8_t, kKeyBytes>;
 
-// HMAC-SHA256 with K_s for one direction. CNG reusable hash: no allocation
-// per datagram. One mutex per tagger; the viewer has one sealer (v2h) and
-// one verifier (h2v) per session.
+// HMAC-SHA256 with K_s for one direction (crypto::KeyedHmac: a CNG reusable
+// hash on Windows, no allocation per datagram; CommonCrypto on macOS). The
+// viewer has one sealer (v2h) and one verifier (h2v) per session.
 class Tagger {
 public:
-    Tagger(const SessionKey& key, bool hostToViewer) : dir_{hostToViewer ? "h2v" : "v2h"} {
-        if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg_, BCRYPT_SHA256_ALGORITHM, nullptr,
-                                                    BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG))) {
-            alg_ = nullptr;
-            return;
-        }
-        if (!NT_SUCCESS(BCryptCreateHash(alg_, &h_, nullptr, 0, const_cast<PUCHAR>(key.data()), ULONG(key.size()),
-                                         BCRYPT_HASH_REUSABLE_FLAG))) {
-            h_ = nullptr;
-        }
-    }
-    ~Tagger() {
-        if (h_) BCryptDestroyHash(h_);
-        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
-    }
+    Tagger(const SessionKey& key, bool hostToViewer) : dir_{hostToViewer ? "h2v" : "v2h"}, h_(key.data(), key.size()) {}
     Tagger(const Tagger&) = delete;
     Tagger& operator=(const Tagger&) = delete;
 
-    bool ok() const { return h_ != nullptr; }
+    bool ok() const { return h_.ok(); }
 
-    // The tag of n bytes at p. False (and `out` zero) when CNG failed.
+    // The tag of n bytes at p. False (and `out` zero) when the platform
+    // crypto failed.
     bool tag(const uint8_t* p, size_t n, uint8_t out[kTagBytes]) const {
         std::memset(out, 0, kTagBytes);
-        if (!h_) return false;
-        uint8_t mac[32];
-        std::lock_guard<std::mutex> g(m_);
-        if (!NT_SUCCESS(BCryptHashData(h_, reinterpret_cast<PUCHAR>(const_cast<char*>(dir_)), 3, 0))) return false;
-        if (n && !NT_SUCCESS(BCryptHashData(h_, const_cast<PUCHAR>(p), ULONG(n), 0))) return false;
-        if (!NT_SUCCESS(BCryptFinishHash(h_, mac, sizeof(mac), 0))) return false;
+        uint8_t mac[crypto::kSha256Bytes];
+        if (!h_.mac({{reinterpret_cast<const uint8_t*>(dir_), 3}, {p, n}}, mac)) return false;
         std::memcpy(out, mac, kTagBytes);
-        SecureZeroMemory(mac, sizeof(mac));
+        crypto::secureZero(mac, sizeof(mac));
         return true;
     }
 
@@ -116,9 +89,7 @@ public:
 
 private:
     const char* dir_;
-    BCRYPT_ALG_HANDLE alg_ = nullptr;
-    BCRYPT_HASH_HANDLE h_ = nullptr;
-    mutable std::mutex m_;
+    crypto::KeyedHmac h_;
 };
 
 enum class Mode : uint8_t { Open = 0, Pending = 1, Keyed = 2 };
@@ -174,8 +145,8 @@ inline void publishPending() {
     s->mode = Mode::Pending;
     detail::store(std::move(s));
 }
-// False when CNG could not set up the taggers: the state is then Pending
-// (nothing taken, nothing tagged), never Open.
+// False when the platform crypto could not set up the taggers: the state is
+// then Pending (nothing taken, nothing tagged), never Open.
 inline bool publishKey(const SessionKey& k) {
     auto s = std::make_shared<Session>();
     auto sealer = std::make_shared<Tagger>(k, false);
