@@ -1,7 +1,7 @@
 #pragma once
 // SHA-256 primitives shared by the Windows viewer, the Windows host and the
-// Mac viewer (M0): HMAC-SHA256, PBKDF2-HMAC-SHA256, random bytes and a wipe
-// the compiler cannot drop.
+// Mac viewer (M0): HMAC-SHA256, PBKDF2-HMAC-SHA256, incremental SHA-256,
+// random bytes and a wipe the compiler cannot drop.
 //
 // Windows: CNG (BCrypt), exactly the calls conn_auth.hpp and udp_tag.hpp
 // made before. Apple: CommonCrypto (libSystem, no extra framework).
@@ -14,6 +14,7 @@
 #include <bcrypt.h>
 #elif defined(__APPLE__)
 #include <CommonCrypto/CommonCryptoError.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 #include <CommonCrypto/CommonRandom.h>
@@ -26,6 +27,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "bcrypt.lib")
@@ -115,12 +117,19 @@ inline bool randomBytes(uint8_t* p, size_t n) {
 
 // HMAC-SHA256 under one key for many messages (the UDP tags: one per
 // datagram). Windows: a CNG reusable hash, no allocation per message, one
-// mutex. Apple: CCHmacInit per message on a stack context (two SHA-256
-// blocks for the key pads), so calls never share state.
+// mutex; after a failed call the hash is reset (or made again from a copy
+// of the key) so the next message never includes the failed one's input.
+// Apple: CCHmacInit per message on a stack context (two SHA-256 blocks for
+// the key pads), so calls never share state.
 class KeyedHmac {
 public:
     KeyedHmac(const uint8_t* key, size_t keyLen) {
 #ifdef _WIN32
+        if (keyLen <= sizeof(key_)) {
+            for (size_t i = 0; i < keyLen; ++i) key_[i] = key[i];
+            keyLen_ = keyLen;
+            keyKept_ = true;
+        }
         if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg_, BCRYPT_SHA256_ALGORITHM, nullptr,
                                                     BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG))) {
             alg_ = nullptr;
@@ -140,15 +149,15 @@ public:
 #ifdef _WIN32
         if (h_) BCryptDestroyHash(h_);
         if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
-#else
-        secureZero(key_, sizeof(key_));
 #endif
+        secureZero(key_, sizeof(key_));
     }
     KeyedHmac(const KeyedHmac&) = delete;
     KeyedHmac& operator=(const KeyedHmac&) = delete;
 
     bool ok() const {
 #ifdef _WIN32
+        std::lock_guard<std::mutex> g(m_);
         return h_ != nullptr;
 #else
         return ok_;
@@ -158,32 +167,122 @@ public:
     // HMAC of the concatenated parts. False (and `out` zero) on failure.
     bool mac(std::initializer_list<Part> parts, uint8_t out[kSha256Bytes]) const {
         for (size_t i = 0; i < kSha256Bytes; ++i) out[i] = 0;
-        if (!ok()) return false;
 #ifdef _WIN32
         std::lock_guard<std::mutex> g(m_);
+        if (!h_) return false;
+        bool fed = true;
         for (const auto& part : parts) {
-            if (part.second && !NT_SUCCESS(BCryptHashData(h_, const_cast<PUCHAR>(part.first), ULONG(part.second), 0))) return false;
+            if (part.second && !NT_SUCCESS(BCryptHashData(h_, const_cast<PUCHAR>(part.first), ULONG(part.second), 0))) {
+                fed = false;
+                break;
+            }
         }
-        if (!NT_SUCCESS(BCryptFinishHash(h_, out, ULONG(kSha256Bytes), 0))) {
-            secureZero(out, kSha256Bytes);
-            return false;
-        }
-        return true;
+        if (fed && NT_SUCCESS(BCryptFinishHash(h_, out, ULONG(kSha256Bytes), 0))) return true;
+        secureZero(out, kSha256Bytes);
+        resetLocked(/*finishFailed=*/fed);
+        return false;
 #else
+        if (!ok_) return false;
         return hmacSha256(key_, keyLen_, parts, out);
 #endif
     }
 
 private:
 #ifdef _WIN32
+    // After a failed mac, under m_: the next message must start from the key
+    // alone. A reusable hash starts again after BCryptFinishHash; when that
+    // fails (here or in mac), the hash is made again from the kept key. If
+    // that fails too, or the key was too long to keep, ok() turns false and
+    // every later mac fails.
+    void resetLocked(bool finishFailed) const {
+        if (!finishFailed) {
+            uint8_t scratch[kSha256Bytes];
+            const bool reset = NT_SUCCESS(BCryptFinishHash(h_, scratch, ULONG(kSha256Bytes), 0));
+            secureZero(scratch, sizeof(scratch));
+            if (reset) return;
+        }
+        BCryptDestroyHash(h_);
+        h_ = nullptr;
+        if (!keyKept_) return;
+        if (!NT_SUCCESS(BCryptCreateHash(alg_, &h_, nullptr, 0, const_cast<PUCHAR>(key_), ULONG(keyLen_), BCRYPT_HASH_REUSABLE_FLAG)))
+            h_ = nullptr;
+    }
+
     BCRYPT_ALG_HANDLE alg_ = nullptr;
-    BCRYPT_HASH_HANDLE h_ = nullptr;
+    mutable BCRYPT_HASH_HANDLE h_ = nullptr;
     mutable std::mutex m_;
+    uint8_t key_[64]{};
+    size_t keyLen_ = 0;
+    bool keyKept_ = false;
 #else
     uint8_t key_[64]{};
     size_t keyLen_ = 0;
     bool ok_ = false;
 #endif
+};
+
+// Incremental SHA-256 (a file upload is hashed chunk by chunk as it is
+// sent). One message per object: update any number of times, then finish
+// once. Windows: CNG, the calls the file session made before. Apple:
+// CommonCrypto CC_SHA256_*.
+class Sha256 {
+public:
+    Sha256() {
+#ifdef _WIN32
+        ok_ = NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg_, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+              NT_SUCCESS(BCryptCreateHash(alg_, &hash_, nullptr, 0, nullptr, 0, 0));
+#else
+        ok_ = CC_SHA256_Init(&ctx_) == 1;
+#endif
+    }
+    ~Sha256() {
+#ifdef _WIN32
+        if (hash_) BCryptDestroyHash(hash_);
+        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
+#else
+        secureZero(&ctx_, sizeof(ctx_));
+#endif
+    }
+    Sha256(const Sha256&) = delete;
+    Sha256& operator=(const Sha256&) = delete;
+
+    bool ok() const { return ok_; }
+
+    bool update(const uint8_t* d, size_t n) {
+        if (!ok_) return false;
+        while (n) {
+            const size_t step = n > 0x40000000u ? 0x40000000u : n;  // fits ULONG / CC_LONG
+#ifdef _WIN32
+            if (!NT_SUCCESS(BCryptHashData(hash_, const_cast<PUCHAR>(d), ULONG(step), 0))) return false;
+#else
+            if (CC_SHA256_Update(&ctx_, d, CC_LONG(step)) != 1) return false;
+#endif
+            d += step;
+            n -= step;
+        }
+        return true;
+    }
+
+    // The 32-byte digest. After this the object is spent (ok() false).
+    bool finish(std::vector<uint8_t>& out) {
+        out.assign(kSha256Bytes, 0);
+        if (!ok_) return false;
+        ok_ = false;
+#ifdef _WIN32
+        return NT_SUCCESS(BCryptFinishHash(hash_, out.data(), ULONG(kSha256Bytes), 0));
+#else
+        return CC_SHA256_Final(out.data(), &ctx_) == 1;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE alg_ = nullptr;
+    BCRYPT_HASH_HANDLE hash_ = nullptr;
+#else
+    CC_SHA256_CTX ctx_{};
+#endif
+    bool ok_ = false;
 };
 
 }  // namespace jl::crypto

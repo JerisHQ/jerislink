@@ -1,10 +1,12 @@
 #pragma once
 // TCP socket basics shared by the Windows viewer and the Mac viewer (M0).
 //
-// Winsock on Windows, POSIX (BSD sockets) everywhere else. Only what the
-// viewer's AUTH exchange and its tests need: the socket type, close,
-// shutdown of the send side, a wait for readable data, and send / recv that
-// retry EINTR and never raise SIGPIPE.
+// Winsock on Windows, POSIX (BSD sockets) everywhere else. What the
+// viewer's AUTH exchange, control channel and clipboard / file sessions
+// need: the socket type, close, shutdown, socket options (TCP_NODELAY,
+// send / receive timeouts, non-blocking), waits for readable / writable /
+// connected, and send / recv / peek that retry EINTR and never raise
+// SIGPIPE. On Windows each call is the Winsock call the viewer made before.
 //
 // On Windows the includes are the ones conn_auth.hpp always had (winsock2
 // before windows.h), so every file that took Winsock and Win32 through
@@ -17,10 +19,13 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -83,6 +88,80 @@ inline void shutdownSend(Socket s) {
 #endif
 }
 
+inline void shutdownBoth(Socket s) {
+#ifdef _WIN32
+    shutdown(s, SD_BOTH);
+#else
+    shutdown(s, SHUT_RDWR);
+#endif
+}
+
+inline bool setNoDelay(Socket s) {
+#ifdef _WIN32
+    BOOL on = TRUE;
+#else
+    int on = 1;
+#endif
+    return setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on)) == 0;
+}
+
+// SO_SNDTIMEO / SO_RCVTIMEO: a blocking send or recv fails after ms
+// (0: waits for ever). Windows takes a DWORD of ms, POSIX a timeval.
+inline bool setTimeoutOpt(Socket s, int opt, uint32_t ms) {
+#ifdef _WIN32
+    DWORD v = ms;
+#else
+    timeval v{};
+    v.tv_sec = time_t(ms / 1000);
+    v.tv_usec = suseconds_t((ms % 1000) * 1000);
+#endif
+    return setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
+}
+inline bool setSendTimeoutMs(Socket s, uint32_t ms) { return setTimeoutOpt(s, SO_SNDTIMEO, ms); }
+inline bool setRecvTimeoutMs(Socket s, uint32_t ms) { return setTimeoutOpt(s, SO_RCVTIMEO, ms); }
+
+inline bool setNonBlocking(Socket s, bool on) {
+#ifdef _WIN32
+    u_long v = on ? 1 : 0;
+    return ioctlsocket(s, FIONBIO, &v) == 0;
+#else
+    const int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(s, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0;
+#endif
+}
+
+// The last socket call on this thread failed because a non-blocking socket
+// would have had to wait.
+inline bool lastWouldBlock() {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+// After connect() on a non-blocking socket failed: the connect is under way
+// (wait with waitConnectMs, then read socketError).
+inline bool connectPending() {
+#ifdef _WIN32
+    const int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS || e == WSAEINVAL;
+#else
+    // EINTR: the connect goes on in the background, as with EINPROGRESS.
+    return errno == EINPROGRESS || errno == EINTR;
+#endif
+}
+
+// SO_ERROR: 0 when the socket has no pending error (a connect succeeded).
+// -1 when it cannot be read.
+inline int socketError(Socket s) {
+    int e = 0;
+    SockLen n = sizeof(e);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&e), &n) != 0) return -1;
+    return e;
+}
+
 // A send on this socket never raises SIGPIPE (Apple: SO_NOSIGPIPE).
 inline void noSigPipe(Socket s) {
 #if defined(SO_NOSIGPIPE)
@@ -125,6 +204,55 @@ inline Wait waitReadableMs(Socket s, int ms) {
 #endif
 }
 
+// Waits up to ms (0: just look) until a send would not block.
+inline Wait waitWritableMs(Socket s, int ms) {
+    if (ms < 0) ms = 0;
+#ifdef _WIN32
+    fd_set ws;
+    FD_ZERO(&ws);
+    FD_SET(s, &ws);
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    const int rc = select(0, nullptr, &ws, nullptr, &tv);
+    if (rc > 0) return Wait::Ready;
+    return rc == 0 ? Wait::Timeout : Wait::Error;
+#else
+    pollfd p{};
+    p.fd = s;
+    p.events = POLLOUT;
+    const int rc = poll(&p, 1, ms);
+    if (rc > 0) return Wait::Ready;  // POLLOUT, POLLHUP or POLLERR: the next send says which
+    if (rc == 0) return Wait::Timeout;
+    return errno == EINTR ? Wait::Timeout : Wait::Error;
+#endif
+}
+
+// Waits up to ms for a non-blocking connect to end. Ready: it ended without
+// an error the wait could see (read socketError to be sure). Error: it
+// failed (Windows: the except set; POSIX: POLLERR, POLLHUP or POLLNVAL).
+inline Wait waitConnectMs(Socket s, int ms) {
+    if (ms < 0) ms = 0;
+#ifdef _WIN32
+    fd_set ws, es;
+    FD_ZERO(&ws);
+    FD_ZERO(&es);
+    FD_SET(s, &ws);
+    FD_SET(s, &es);
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    const int rc = select(0, nullptr, &ws, &es, &tv);
+    if (rc < 0 || FD_ISSET(s, &es)) return Wait::Error;
+    return rc == 0 ? Wait::Timeout : Wait::Ready;
+#else
+    pollfd p{};
+    p.fd = s;
+    p.events = POLLOUT;
+    const int rc = poll(&p, 1, ms);
+    if (rc < 0) return errno == EINTR ? Wait::Timeout : Wait::Error;
+    if (rc == 0) return Wait::Timeout;
+    if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return Wait::Error;
+    return Wait::Ready;
+#endif
+}
+
 // One recv. > 0 bytes, 0 the peer closed, < 0 an error. EINTR is retried.
 inline long recvSome(Socket s, uint8_t* p, size_t n) {
 #ifdef _WIN32
@@ -149,6 +277,18 @@ inline long sendSome(Socket s, const uint8_t* p, size_t n) {
 #endif
     for (;;) {
         const ssize_t r = send(s, p, n, flags);
+        if (r >= 0 || errno != EINTR) return long(r);
+    }
+#endif
+}
+
+// One recv with MSG_PEEK: the bytes stay to be read. As recvSome.
+inline long peekSome(Socket s, uint8_t* p, size_t n) {
+#ifdef _WIN32
+    return recv(s, reinterpret_cast<char*>(p), int(n > size_t(INT_MAX) ? size_t(INT_MAX) : n), MSG_PEEK);
+#else
+    for (;;) {
+        const ssize_t r = recv(s, p, n, MSG_PEEK);
         if (r >= 0 || errno != EINTR) return long(r);
     }
 #endif

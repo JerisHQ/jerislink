@@ -1,19 +1,38 @@
 #pragma once
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "../core/net_compat.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
+
+// The OS clipboard as ClipboardChannel sees it: plain text, UTF-8. M0 (Mac
+// viewer): the channel itself is the same on Windows and macOS; Windows
+// implements this with the Win32 clipboard (clipboard_win.hpp), the Mac
+// with NSPasteboard (M5). Called from the channel's worker thread only.
+class TextClipboard {
+public:
+    virtual ~TextClipboard() = default;
+    // Changes whenever the clipboard's content does (any app, or writeText).
+    virtual uint64_t changeCount() = 0;
+    // The text on the clipboard. False when there is no text, or it cannot
+    // be read or converted to UTF-8; empty text is true with "".
+    virtual bool readText(std::string& utf8) = 0;
+    enum class Write { Applied, BadText, Failed };
+    // Puts text on the clipboard. BadText: not valid UTF-8, nothing written.
+    // Failed: the clipboard would not take it.
+    virtual Write writeText(const std::string& utf8) = 0;
+};
 
 class ClipboardChannel {
 public:
     using LogFn = std::function<void(const std::string&)>;
 
-    ClipboardChannel(std::string localIp, std::string remoteIp, uint16_t port, LogFn logFn);
+    ClipboardChannel(std::string localIp, std::string remoteIp, uint16_t port, std::shared_ptr<TextClipboard> clipboard,
+                     LogFn logFn);
     ~ClipboardChannel();
 
     ClipboardChannel(const ClipboardChannel&) = delete;
@@ -21,8 +40,8 @@ public:
 
     void start();
     void stop();
-    // Send the current Windows clipboard text again, even if it was sent
-    // before (the Mac pasteboard was overwritten since). Any thread.
+    // Send the current clipboard text again, even if it was sent before
+    // (the Mac pasteboard was overwritten since). Any thread.
     void resendCurrent() { resendRequested_ = true; }
 
     uint64_t sent() const { return sent_.load(); }
@@ -36,23 +55,16 @@ private:
     static constexpr size_t kMaxClipboardBytes = 60 * 1024;
 
     void run();
-    SOCKET connectSocket();
-    void closeSocket(SOCKET& s);
-    bool sendPacket(SOCKET s, uint8_t type, const std::string& payload);
-    bool recvPacket(SOCKET s, uint8_t& type, std::string& payload);
-    bool sendAll(SOCKET s, const uint8_t* data, size_t size);
-    bool recvExact(SOCKET s, uint8_t* data, size_t size);
-
-    static bool readClipboardText(std::wstring& text);
-    static bool writeClipboardText(const std::wstring& text);
-    static bool wideToUtf8(const std::wstring& text, std::string& utf8);
-    static bool utf8ToWide(const std::string& utf8, std::wstring& text);
+    jl::net::Socket connectSocket();
+    bool sendPacket(jl::net::Socket s, uint8_t type, const std::string& payload);
+    bool recvPacket(jl::net::Socket s, uint8_t& type, std::string& payload);
 
     void log(const std::string& message) const;
 
     std::string localIp_;
     std::string remoteIp_;
     uint16_t port_ = 0;
+    std::shared_ptr<TextClipboard> clipboard_;
     LogFn logFn_;
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> resendRequested_{false};

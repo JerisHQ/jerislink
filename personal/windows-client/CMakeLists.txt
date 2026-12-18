@@ -57,7 +57,7 @@ endif()
 
 set(JERISLINK_LIBS ws2_32 ole32 mfplat mf mfuuid wmcodecdspuuid user32 gdi32 iphlpapi dwmapi d3d11 dxgi advapi32 avrt bcrypt crypt32 normaliz shell32 oleaut32 shlwapi uuid)
 
-add_executable(Jerislink WIN32 viewer.cpp clipboard_channel.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
+add_executable(Jerislink WIN32 viewer.cpp clipboard_channel.cpp clipboard_win.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
 target_compile_definitions(Jerislink PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(Jerislink PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(Jerislink PRIVATE ${JERISLINK_LIBS} opus comctl32)
@@ -67,7 +67,7 @@ endif()
 
 # CI-only: the real settings / volume dialogs rendered to BMP for review.
 # Not installed or packaged.
-add_executable(JerislinkUiSnapshot WIN32 EXCLUDE_FROM_ALL viewer.cpp clipboard_channel.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
+add_executable(JerislinkUiSnapshot WIN32 EXCLUDE_FROM_ALL viewer.cpp clipboard_channel.cpp clipboard_win.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
 target_compile_definitions(JerislinkUiSnapshot PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX JERISLINK_UI_SNAPSHOT)
 target_include_directories(JerislinkUiSnapshot PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(JerislinkUiSnapshot PRIVATE ${JERISLINK_LIBS} opus comctl32)
