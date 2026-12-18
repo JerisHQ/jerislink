@@ -17,7 +17,6 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
-#include <csignal>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -46,15 +45,14 @@ inline constexpr Socket kInvalidSocket = -1;
 #endif
 
 // Once per process, before the first socket. Windows: WSAStartup.
-// POSIX: SIGPIPE is ignored, so a send to a peer that has gone returns an
-// error instead of ending the process (macOS has no MSG_NOSIGNAL on every
-// SDK; SO_NOSIGPIPE below covers sockets made here as well).
+// POSIX: nothing. The process's SIGPIPE handling is left to the app: a send
+// to a peer that has gone returns an error because sendSome passes
+// MSG_NOSIGNAL, and sockets from tcpSocket also carry SO_NOSIGPIPE (Apple).
 inline bool startup() {
 #ifdef _WIN32
     WSADATA wsa;
     return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
 #else
-    std::signal(SIGPIPE, SIG_IGN);
     return true;
 #endif
 }
@@ -147,7 +145,7 @@ inline long sendSome(Socket s, const uint8_t* p, size_t n) {
 #ifdef MSG_NOSIGNAL
     const int flags = MSG_NOSIGNAL;
 #else
-    const int flags = 0;
+    const int flags = 0;  // an SDK without it: the socket needs noSigPipe
 #endif
     for (;;) {
         const ssize_t r = send(s, p, n, flags);
