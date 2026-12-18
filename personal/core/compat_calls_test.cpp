@@ -5,6 +5,9 @@
 //
 // Windows: randomBytes makes exactly the CNG call the viewer made before the
 // shared core, a zero-length request included, and returns CNG's status.
+// KeyedHmac: when BCryptHashData fails part way, or BCryptFinishHash fails,
+// the reusable hash is reset (or made again from the key), so the next tag
+// covers its own message only and not the input of the failed call.
 // POSIX: closeSocket calls close() once, even when it reports EINTR (a retry
 // could close a socket another thread has just been given the same number
 // for); startup() leaves the process's SIGPIPE handling alone, and a send to
@@ -39,10 +42,36 @@ NTSTATUS WINAPI recordGenRandom(BCRYPT_ALG_HANDLE alg, PUCHAR buf, ULONG len, UL
     gGen.flags = flags;
     return gGen.answer;
 }
+
+// BCryptHashData and BCryptFinishHash as CNG does them, except that the call
+// numbered failDataAt / failFinishAt (counted from 1, 0: none) returns
+// STATUS_UNSUCCESSFUL without touching the hash: input given before it stays
+// in a reusable hash, as after a real failure part way.
+struct HashCalls {
+    int dataCalls = 0;
+    int finishCalls = 0;
+    int failDataAt = 0;
+    int failFinishAt = 0;
+};
+HashCalls gHash;
+
+NTSTATUS WINAPI recordHashData(BCRYPT_HASH_HANDLE h, PUCHAR in, ULONG n, ULONG flags) {
+    if (++gHash.dataCalls == gHash.failDataAt) return NTSTATUS(0xC0000001L);
+    return BCryptHashData(h, in, n, flags);
+}
+
+NTSTATUS WINAPI recordFinishHash(BCRYPT_HASH_HANDLE h, PUCHAR out, ULONG n, ULONG flags) {
+    if (++gHash.finishCalls == gHash.failFinishAt) return NTSTATUS(0xC0000001L);
+    return BCryptFinishHash(h, out, n, flags);
+}
 }  // namespace
 
 #define BCryptGenRandom recordGenRandom
+#define BCryptHashData recordHashData
+#define BCryptFinishHash recordFinishHash
 #include "crypto_compat.hpp"
+#undef BCryptFinishHash
+#undef BCryptHashData
 #undef BCryptGenRandom
 #else
 #include <arpa/inet.h>
@@ -123,6 +152,68 @@ void randomTests() {
     gGen.answer = kUnsuccessful;
     ok = jl::crypto::randomBytes(buf, sizeof(buf));
     expect(!ok && gGen.calls == 1, "randomBytes(16): CNG's failure status returned");
+}
+
+bool allZero(const uint8_t* p, size_t n) {
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; ++i) acc |= p[i];
+    return acc == 0;
+}
+
+bool same(const uint8_t* a, const uint8_t* b, size_t n) {
+    for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) return false;
+    return true;
+}
+
+// A UDP tag after a failed one must cover its own datagram only. Before the
+// reset, a BCryptHashData failure part way left the earlier part in the
+// reusable hash and the next tag was HMAC(earlier part || next message).
+void keyedHmacTests() {
+    using jl::crypto::kSha256Bytes;
+    uint8_t key[32];
+    for (size_t i = 0; i < sizeof(key); ++i) key[i] = uint8_t(i * 7 + 1);
+    const uint8_t first[] = {'v', '2', 'h'};
+    const uint8_t second[] = {'f', 'a', 'i', 'l', 'i', 'n', 'g', ' ', 'p', 'a', 'r', 't'};
+    const uint8_t next[] = {'n', 'e', 'x', 't', ' ', 'd', 'a', 't', 'a', 'g', 'r', 'a', 'm'};
+
+    gHash = HashCalls{};
+    uint8_t want[kSha256Bytes]{};
+    const bool oneShot = jl::crypto::hmacSha256(key, sizeof(key), {{next, sizeof(next)}}, want);
+    uint8_t stale[kSha256Bytes]{};
+    jl::crypto::hmacSha256(key, sizeof(key), {{first, sizeof(first)}, {next, sizeof(next)}}, stale);
+
+    jl::crypto::KeyedHmac h(key, sizeof(key));
+    uint8_t out[kSha256Bytes]{};
+    gHash = HashCalls{};
+    bool ok = h.ok() && h.mac({{next, sizeof(next)}}, out);
+    expect(oneShot && ok && same(out, want, kSha256Bytes), "KeyedHmac: the tag is the one-shot HMAC of the message");
+
+    struct Case {
+        const char* name;
+        int failDataAt;
+        int failFinishAt;
+    };
+    const Case cases[] = {
+        {"BCryptHashData fails on the second part", 2, 0},
+        {"BCryptHashData fails on the second part and the reset BCryptFinishHash fails too", 2, 1},
+        {"BCryptFinishHash fails after both parts", 0, 1},
+    };
+    for (const Case& c : cases) {
+        uint8_t failed[kSha256Bytes];
+        for (auto& b : failed) b = 0xAA;
+        gHash = HashCalls{};
+        gHash.failDataAt = c.failDataAt;
+        gHash.failFinishAt = c.failFinishAt;
+        ok = h.mac({{first, sizeof(first)}, {second, sizeof(second)}}, failed);
+        expect(!ok && allZero(failed, kSha256Bytes), std::string(c.name) + ": false, the tag all zero");
+
+        gHash = HashCalls{};
+        for (auto& b : out) b = 0;
+        ok = h.mac({{next, sizeof(next)}}, out);
+        expect(ok && h.ok() && same(out, want, kSha256Bytes),
+               std::string("  then the next tag covers its own message only") +
+                   (same(out, stale, kSha256Bytes) ? " (got HMAC of the failed call's first part plus the message)" : ""));
+    }
 }
 
 #else
@@ -213,6 +304,7 @@ void sigpipeTests() {
 int main() {
 #ifdef _WIN32
     randomTests();
+    keyedHmacTests();
 #else
     sigpipeTests();
     closeTests();
