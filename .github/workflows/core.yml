@@ -1,0 +1,60 @@
+name: core
+
+# The shared C++ core (personal/core): one CMake project built and tested on
+# Windows and macOS, then the bytes both computed from the auth vectors
+# compared. The Windows viewer and the Mac viewer use the same sources.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: shared tests (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+          - platform: macos
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Configure
+        run: cmake -S personal/core -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Shared tests (connection password vectors, NFC, AUTH against a loopback fake host, UDP tags)
+        run: ctest --test-dir build -C Release -V
+      - name: Keep the auth transcript
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: auth-transcript-${{ matrix.platform }}
+          path: build/auth-transcript.txt
+          if-no-files-found: error
+
+  compare:
+    name: same auth bytes on Windows and macOS
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: auth-transcript-*
+          path: transcripts
+      - name: Compare the transcripts
+        run: |
+          set -eu
+          w=transcripts/auth-transcript-windows/auth-transcript.txt
+          m=transcripts/auth-transcript-macos/auth-transcript.txt
+          test -s "$w"
+          test -s "$m"
+          sha256sum "$w" "$m"
+          diff -u "$w" "$m"
+          echo "identical: $(wc -l < "$w") values"
