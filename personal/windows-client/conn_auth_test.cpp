@@ -19,6 +19,7 @@
 // can check that every platform computes the same bytes (core.yml).
 #include "conn_auth.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
@@ -416,8 +417,11 @@ public:
     ~FakeHost() { net::closeSocket(ls_); }
 
     // Accept one connection, run `script` on it in a thread; `run` then
-    // connects a client socket, hands it to `client`, and joins.
-    Report run(Client& c, Channel ch, Script script, double* connectMsOut = nullptr) {
+    // connects a client socket, hands it to `client`, and joins. With
+    // `hostFirst`, the client starts only once the script has set it (up to
+    // 10 s), so the script can put bytes on the wire before the exchange.
+    Report run(Client& c, Channel ch, Script script, double* connectMsOut = nullptr,
+               const std::atomic<bool>* hostFirst = nullptr) {
         std::thread t([&] {
             Socket s = accept(ls_, nullptr, nullptr);
             if (s == net::kInvalidSocket) return;
@@ -437,6 +441,7 @@ public:
         connect(cs, reinterpret_cast<sockaddr*>(&a), sizeof(a));
         const double ms = msSince(t0);
         if (connectMsOut) *connectMsOut = ms;
+        if (hostFirst) waitFor([hostFirst] { return hostFirst->load(); }, 10000);
         Report r = c.handshake(cs, ch, ms);
         net::closeSocket(cs);
         t.join();
@@ -917,17 +922,19 @@ void reviewFixTests() {
         bool waitEnded = false;
         bool quiet = false;
         bool restSent = false;
+        std::atomic<bool> first{false};
         Report r = host.run(*c, Channel::Control, [&](Socket s) {
             if (cut == 3) sleepMs(400);
             std::array<uint8_t, kNonceBytes> hn{};
             const Bytes payload = challengeFor(sec, hn);
             const Bytes f = frame(kTypeChallenge, payload.data(), payload.size());
             firstSent = net::sendSome(s, f.data(), cut);
+            first = true;
             waitEnded = waitFor([&] { return log.containsText("auth.probe_skipped"); }, 5000);
             quiet = net::waitReadableMs(s, 0) == net::Wait::Timeout;
             restSent = sendAllBytes(s, Bytes(f.begin() + std::ptrdiff_t(cut), f.end()));
             hostAnswer(s, sec, hn, HostAnswer::Ok, Channel::Control, seen);
-        });
+        }, nullptr, &first);
         expect(firstSent == long(cut), at + "first send wrote " + std::to_string(firstSent) + " bytes");
         expect(waitEnded && log.count("auth.probe ") == 0, at + "probe wait ended with the part read: skipped, no probe");
         expect(quiet && restSent, at + "nothing came from the client before the rest; the rest went in full");
