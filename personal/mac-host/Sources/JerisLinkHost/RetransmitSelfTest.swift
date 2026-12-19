@@ -108,10 +108,59 @@ enum RetransmitSelfTest {
         expect(CaptureClock.elapsedMS(since: 1_000_000, now: 13_500_000) == 12.5, "latency: capture elapsed ms")
         expect(CaptureClock.elapsedMS(since: 0, now: 5) == 0 && CaptureClock.elapsedMS(since: 9, now: 5) == 0, "latency: unknown or future capture is 0")
 
+        encoderDropIDs(expect)
         loopback(expect)
         r9StreamBlock(expect)
         r10ResendBlock(expect)
         return failures == 0 ? 0 : 1
+    }
+
+    /// Wire ids when rate control drops frames (WireFrameNumbering). The
+    /// encoder sends one frame in 14, as at the bitrate floor with a 4K
+    /// picture. With ids taken at submit every sent frame after the first
+    /// leaves 13 ids that the viewer NACKs and the cache cannot serve; with
+    /// ids taken at output there is no hole. The send cadence must not read
+    /// the pause between two sent frames as delay.
+    private static func encoderDropIDs(_ check: (Bool, String) -> Void) {
+        let ms: UInt64 = 1_000_000
+        var numbering = WireFrameNumbering()
+        var submitIDs: [UInt64] = []
+        var wireIDs: [UInt64] = []
+        for submitted in UInt64(1)...UInt64(140) {
+            if (submitted - 1) % 14 != 0 {
+                numbering.noteDropped(forcedKeyframe: submitted == 2)
+                continue
+            }
+            submitIDs.append(submitted)
+            wireIDs.append(numbering.next())
+        }
+        check(wireIDs == Array(UInt64(1)...UInt64(10)) && numbering.lastID == 10,
+              "wire ids: 10 frames sent of 140 submitted -> ids 1...10, no hole")
+        check(numbering.dropped == 130 && numbering.droppedForcedKeyframes == 1,
+              "wire ids: 130 dropped, 1 of them a forced keyframe")
+        check(numbering.fields == "wire=10 vt_dropped=130 kf_dropped=1", "wire ids: stats fields")
+
+        // The viewer NACKs every id below the newest one it has seen.
+        func unserved(_ ids: [UInt64]) -> Int {
+            var cache = RetransmitFrameCache()
+            for (k, id) in ids.enumerated() {
+                cache.insert(frameID: id, data: Data(repeating: 1, count: 100), keyFrame: k == 0,
+                             packetCount: 1, now: UInt64(k) * ms)
+            }
+            let now = UInt64(ids.count) * ms
+            guard let newest = ids.last else { return 0 }
+            return (1...newest).filter { cache.lookup(frameID: $0, now: now) == nil }.count
+        }
+        let atSubmit = unserved(submitIDs), atOutput = unserved(wireIDs)
+        print("wire ids: ids at submit reach \(submitIDs.last ?? 0) with \(atSubmit) ids never sent; ids at output reach \(wireIDs.last ?? 0) with \(atOutput)")
+        check(atSubmit == 117 && atOutput == 0, "wire ids: ids the cache cannot serve 117 -> 0")
+
+        let frameMs = 1000.0 / 60
+        var cadence = ArrivalSlope(nominalFrameMs: frameMs)
+        for (k, id) in wireIDs.enumerated() { cadence.onFrame(id, nowMs: Double(k) * 14 * frameMs) }
+        let window = cadence.take()
+        check(window.samples == 0 && !window.valid,
+              "wire ids: a 14-frame pause between two sent frames is no send-cadence sample")
     }
 
     /// Real sockets on 127.0.0.1: frame -> NACK -> retransmit, and ping -> pong.

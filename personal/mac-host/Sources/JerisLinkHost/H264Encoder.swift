@@ -24,7 +24,11 @@ final class H264Encoder: FrameEncoder {
     private let fps: Int32
     private let rateTarget = EncoderRateTarget()
     private let udpSender: UDPFrameSender?
+    // Pictures handed to VideoToolbox (the stats line prefix). The id on the
+    // wire comes from wireNumbering, when a frame is sent.
     private var frameID: UInt64 = 0
+    private var wireNumbering = WireFrameNumbering()
+    private var encodeErrors: UInt64 = 0
     private var encodedFrames: UInt64 = 0
     // Capture (SCStreamFrameInfo.displayTime) -> encoded frame out of VT:
     // window since the previous stats line, and the whole session.
@@ -176,9 +180,12 @@ final class H264Encoder: FrameEncoder {
         keyframeRequestLock.unlock()
         rateTarget.applyPending(to: session, fps: fps)
 
+        statsLock.lock()
         frameID &+= 1
+        let submittedID = frameID
+        statsLock.unlock()
         let context = FrameContext(
-            frameID: frameID,
+            frameID: submittedID,
             captureNanos: captureNanos,
             submitNanos: DispatchTime.now().uptimeNanoseconds,
             forcedKeyframeRequested: forceKeyframe
@@ -246,10 +253,13 @@ final class H264Encoder: FrameEncoder {
             totalLatencySumMS / n,
             totalLatencyMaxMS
         )
+        // submitted: pictures handed to VT; wire: frames sent; vt_dropped:
+        // frames rate control dropped (kf_dropped of them forced keyframes).
+        let drops = " submitted=\(frameID) " + wireNumbering.fields + " encode_errors=\(encodeErrors)"
         let capture = " " + captureEncodeWindow.fields("cap_enc") + " " + captureEncodeSession.fields("cap_enc_all")
         captureEncodeWindow.reset()
-        if let udpSender { return base + capture + keyframes + " " + rateTarget.statsFields + " " + udpSender.statsLine() }
-        return base + capture + keyframes
+        if let udpSender { return base + drops + capture + keyframes + " " + rateTarget.statsFields + " " + udpSender.statsLine() }
+        return base + drops + capture + keyframes
     }
 
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {
@@ -294,6 +304,17 @@ final class H264Encoder: FrameEncoder {
               let sampleBuffer,
               CMSampleBufferDataIsReady(sampleBuffer)
         else {
+            // Nothing is sent, so no wire id is used. A dropped forced
+            // keyframe is only counted: VT has put the keyframe on a later
+            // frame (kf_forced rose with every request while kf_emitted
+            // stayed put and keyframes still went out).
+            statsLock.lock()
+            if status != noErr {
+                encodeErrors &+= 1
+            } else {
+                wireNumbering.noteDropped(forcedKeyframe: context?.forcedKeyframeRequested ?? false)
+            }
+            statsLock.unlock()
             return
         }
 
@@ -302,8 +323,11 @@ final class H264Encoder: FrameEncoder {
         let callbackLatencyMS = Double(callbackNanos - context.submitNanos) / 1_000_000.0
 
         guard let encoded = writer.annexBFrame(sampleBuffer: sampleBuffer) else { return }
+        statsLock.lock()
+        let wireID = wireNumbering.next()
+        statsLock.unlock()
         if encoded.keyFrame { formatLog.noteKeyframe(sampleBuffer) }
-        sliceLog?.note(sampleBuffer, frameID: context.frameID, keyFrame: encoded.keyFrame)
+        sliceLog?.note(sampleBuffer, frameID: wireID, keyFrame: encoded.keyFrame)
         if context.forcedKeyframeRequested {
             if encoded.keyFrame {
                 keyframeRequestLock.lock()
@@ -319,7 +343,7 @@ final class H264Encoder: FrameEncoder {
         let sendStartNanos = DispatchTime.now().uptimeNanoseconds
         let prepLatencyMS = Double(sendStartNanos - callbackNanos) / 1_000_000.0
 
-        udpSender?.send(frameID: context.frameID, data: encoded.data, keyFrame: encoded.keyFrame)
+        udpSender?.send(frameID: wireID, data: encoded.data, keyFrame: encoded.keyFrame)
         let sendEndNanos = DispatchTime.now().uptimeNanoseconds
         let sendLatencyMS = Double(sendEndNanos - sendStartNanos) / 1_000_000.0
         let totalLatencyMS = Double(sendEndNanos - context.submitNanos) / 1_000_000.0

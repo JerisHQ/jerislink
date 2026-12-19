@@ -18,6 +18,9 @@
 // 5. Review of #106 r13 (item 1): a frame's stream generation is the one
 //    set when its first packet arrived (any index), with and without NACK;
 //    a frame started before a reconnect keeps the old one.
+// 6. Encoder-dropped frames: the same encoder output with frame ids taken
+//    at submit (a hole per dropped frame, the NACK / reset loop) and at
+//    output (no hole).
 #include "abr.hpp"
 #include "present_scheduler.hpp"
 #include "udp_plan.hpp"
@@ -29,6 +32,7 @@
 #include <deque>
 #include <memory>
 #include <queue>
+#include <string>
 #include <random>
 
 using namespace jl;
@@ -2431,6 +2435,118 @@ static void testAbrWithoutNackRecovery() {
     CHECK(silent.zeroReports == silent.reports);
 }
 
+// Encoder-dropped frames and the wire frame id. At the bitrate floor with a
+// 4K picture the host encoder's rate control sent about one frame in 14. The
+// id used to be taken when a picture went into the encoder, so every dropped
+// frame left a hole in the ids. The viewer NACKed each hole as a whole lost
+// frame; the host had nothing to resend (the frame was never encoded) and
+// asked its encoder for a keyframe (150 ms gate); the 40 ms hold ran out
+// first, so the viewer reset and waited for that keyframe. The keyframe came,
+// the next sent frame opened the next hole, and only keyframes reached the
+// screen. The same encoder output, numbered when a frame leaves the encoder:
+// no hole, no NACK, no reset, every sent frame shown.
+struct EncoderDropRun {
+    uint64_t sent = 0, keyframesSent = 0, shown = 0, nackTx = 0, wholeFrameNacks = 0, hostMiss = 0;
+    uint64_t deadlineMiss = 0, recoveries = 0, keyframeRequests = 0;
+    std::vector<uint64_t> shownFids, nackFids;  // first few
+};
+
+static EncoderDropRun runEncoderDrops(bool idsAtOutput) {
+    EncoderDropRun out;
+    const double frameMs = 1000.0 / 60.0;
+    const int frames = 600;       // 10 s at 60 fps
+    const int sendEvery = 14;     // rate control drops the other 13
+    const double oneWayMs = 5.0;
+    const uint16_t keyPackets = 12, pPackets = 2;
+    std::vector<uint64_t> sentIds;  // what the host's frame cache could resend
+    bool keyPending = true;
+    double gateMs = -1, nowMs = 0;
+    auto gate = [&] {  // KeyframeRequestGate(minimumInterval: 0.15)
+        if (gateMs >= 0 && nowMs - gateMs < 150) return;
+        gateMs = nowMs;
+        keyPending = true;
+    };
+    ReceiverHooks h;
+    h.submit = [&](uint64_t fid, const std::vector<uint8_t>&, bool, bool) {
+        ++out.shown;
+        if (out.shownFids.size() < 4) out.shownFids.push_back(fid);
+    };
+    h.resetForNewStream = [] {};
+    h.requestKeyframe = [&] { ++out.keyframeRequests; gate(); };
+    h.sendNack = [&](uint64_t fid, const std::vector<NackRange>& ranges) {
+        ++out.nackTx;
+        if (out.nackFids.size() < 4) out.nackFids.push_back(fid);
+        for (auto& r : ranges) if (r.start == 0 && r.count == 0xFFFF) ++out.wholeFrameNacks;
+        if (std::find(sentIds.begin(), sentIds.end(), fid) == sentIds.end()) {
+            ++out.hostMiss;  // RetransmitResult.miss -> keyframe through the gate
+            gate();
+        }
+    };
+    VideoReceiver r(nackConfig(), h);
+    r.start();
+    std::deque<std::pair<double, std::vector<uint8_t>>> link;
+    auto runUntil = [&](double until) {
+        for (; nowMs < until; nowMs += 0.5) {
+            while (!link.empty() && link.front().first <= nowMs) {
+                r.onPacket(link.front().second.data(), link.front().second.size(), nowMs, 0);
+                link.pop_front();
+            }
+            r.tick(nowMs);
+        }
+    };
+    uint64_t wireId = 0;
+    for (int k = 0; k < frames; ++k) {
+        runUntil(k * frameMs);
+        const uint64_t submitId = uint64_t(k) + 1;
+        if (k % sendEvery != 0) continue;  // dropped by rate control: nothing on the wire
+        const bool key = keyPending;
+        keyPending = false;
+        const uint64_t fid = idsAtOutput ? ++wireId : submitId;
+        sentIds.push_back(fid);
+        ++out.sent;
+        if (key) ++out.keyframesSent;
+        const uint16_t cnt = key ? keyPackets : pPackets;
+        for (uint16_t i = 0; i < cnt; ++i) link.push_back({nowMs + oneWayMs, packet(fid, i, cnt, key)});
+    }
+    runUntil(frames * frameMs + 300);
+    out.deadlineMiss = r.stats().nackDeadlineMiss;
+    out.recoveries = r.stats().strictRecoveryEvents;
+    return out;
+}
+
+static std::string fidList(const std::vector<uint64_t>& v) {
+    std::string s;
+    for (auto f : v) s += (s.empty() ? "" : ",") + std::to_string(f);
+    return s;
+}
+
+static void testEncoderDropWireIds() {
+    const EncoderDropRun before = runEncoderDrops(false), after = runEncoderDrops(true);
+    for (const auto* run : {&before, &after}) {
+        std::printf("encoder drops, ids at %s: sent=%llu keyframes=%llu shown=%llu nack_tx=%llu whole_frame=%llu "
+                    "host_miss=%llu deadline_miss=%llu recoveries=%llu keyframe_requests=%llu shown_fids=%s nack_fids=%s\n",
+                    run == &before ? "submit" : "output",
+                    (unsigned long long)run->sent, (unsigned long long)run->keyframesSent,
+                    (unsigned long long)run->shown, (unsigned long long)run->nackTx,
+                    (unsigned long long)run->wholeFrameNacks, (unsigned long long)run->hostMiss,
+                    (unsigned long long)run->deadlineMiss, (unsigned long long)run->recoveries,
+                    (unsigned long long)run->keyframeRequests, fidList(run->shownFids).c_str(),
+                    fidList(run->nackFids).c_str());
+    }
+    // Before: the freeze loop. Each keyframe is followed by a hole at fid + 1.
+    CHECK(before.sent == 43);
+    CHECK(before.deadlineMiss >= 15 && before.recoveries >= before.deadlineMiss);
+    CHECK(before.hostMiss == before.nackTx && before.nackTx > 0);
+    CHECK(before.keyframesSent >= 15);
+    CHECK(before.shown <= before.keyframesSent);
+    CHECK(before.nackFids.size() >= 1 && before.nackFids[0] == 2);
+    // After: the same encoder output, one id per sent frame.
+    CHECK(after.sent == 43 && after.shown == 43);
+    CHECK(after.nackTx == 0 && after.deadlineMiss == 0);
+    CHECK(after.keyframesSent == 1 && after.keyframeRequests == 1);  // the startup request only
+    CHECK(after.recoveries == 0);
+}
+
 int main() {
     testStrictWithoutNack();
     testCaptureTime();
@@ -2439,6 +2555,7 @@ int main() {
     testTailLossAndWholeFrame();
     testDeadlineMiss();
     testKeyframeJump();
+    testEncoderDropWireIds();
     testNackEncoding();
     testLateRetransmitIsNotRestart();
     testNackAttemptsPerFrame();
