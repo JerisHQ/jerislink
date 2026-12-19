@@ -77,9 +77,14 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     /// Runs on `queue` while frames are parked; returns when none is left.
     /// It waits for the encoder only while a frame is parked, so an idle
     /// screen (no new frames) never trips the output timeout.
+    ///
+    /// The parked frame is taken only once the encoder has room for it.
+    /// While it waits, drain holds no frame: a parked frame that a newer one
+    /// replaces is released at once, so its capture surface goes back to
+    /// ScreenCaptureKit instead of staying in use until the wait ends.
     private func drain() {
         cond.lock()
-        while !stopped, let frame = parked {
+        while !stopped, parked != nil {
             if tracksOutput && inFlight >= maxInFlight {
                 let deadline = Date().addingTimeInterval(outputTimeout)
                 while tracksOutput && inFlight >= maxInFlight && !stopped {
@@ -91,6 +96,7 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
                 }
                 continue // a newer frame may have been parked meanwhile
             }
+            guard let frame = parked else { break }
             parked = nil
             if tracksOutput { inFlight += 1 }
             handedOff &+= 1

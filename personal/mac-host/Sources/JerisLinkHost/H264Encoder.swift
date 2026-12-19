@@ -48,7 +48,7 @@ final class H264Encoder: FrameEncoder {
     /// Per-frame slice/NAL lines; nil unless JERISLINK_DEBUG=1.
     private let sliceLog: H264SliceLog?
     /// FrameEncoder.setFrameDoneHandler (under statsLock).
-    private var frameDoneHandler: (@Sendable (Bool) -> Void)?
+    private var frameDoneHandler: (@Sendable (EncoderFrameDone) -> Void)?
 
     init(width: Int32, height: Int32, fps: Int32, bitrate: Int,
          keyframeInterval: Int32? = nil,
@@ -227,11 +227,11 @@ final class H264Encoder: FrameEncoder {
             statsLock.lock()
             let frameDone = frameDoneHandler
             statsLock.unlock()
-            frameDone?(false)
+            frameDone?(EncoderFrameDone(captureNanos: captureNanos, delivered: false))
         }
     }
 
-    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool {
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
         statsLock.lock()
         frameDoneHandler = handler
         statsLock.unlock()
@@ -330,7 +330,7 @@ final class H264Encoder: FrameEncoder {
         let frameDone = frameDoneHandler
         statsLock.unlock()
         var delivered = false
-        defer { frameDone?(delivered) }
+        defer { frameDone?(EncoderFrameDone(captureNanos: context?.captureNanos ?? 0, delivered: delivered)) }
 
         guard status == noErr,
               !infoFlags.contains(.frameDropped),

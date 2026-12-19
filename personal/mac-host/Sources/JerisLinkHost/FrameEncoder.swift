@@ -22,17 +22,29 @@ protocol FrameEncoder: AnyObject {
     /// Counts an ABR change for the stats line (no log line per change).
     func noteAbrChange(_ change: AbrChange)
     /// Called once for every frame that leaves the encoder, on the encoder's
-    /// thread: true when it was sent, false when it was dropped or failed.
-    /// Set it before the first encode. Returns false when the encoder cannot
-    /// report this (then nothing is called).
-    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool
+    /// thread (or inside `encode` when VideoToolbox refuses the frame), with
+    /// the frame's capture time and whether it was sent. Set it before the
+    /// first encode. Returns false when the encoder cannot report this (then
+    /// nothing is called).
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool
+}
+
+/// One frame leaving the encoder (FrameEncoder.setFrameDoneHandler).
+struct EncoderFrameDone: Sendable {
+    /// The `captureNanos` passed to `encode` for this frame. It names the
+    /// frame, so a listener pairs each report with its own frame even when a
+    /// later frame fails inside `encode` before an earlier one comes out of
+    /// VideoToolbox. 0 when the encoder lost the frame's context.
+    let captureNanos: UInt64
+    /// true when the frame was sent, false when it was dropped or failed.
+    let delivered: Bool
 }
 
 extension FrameEncoder {
     func requestKeyframe() {}
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {}
     func noteAbrChange(_ change: AbrChange) {}
-    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool { false }
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool { false }
 }
 
 /// Pending ABR rate change for a VT session (set from any thread, applied on

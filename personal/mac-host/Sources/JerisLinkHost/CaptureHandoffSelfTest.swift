@@ -15,6 +15,8 @@ enum CaptureHandoffSelfTest {
         }
         modelChecks(expect)
         latestChecks(expect)
+        surfaceChecks(expect)
+        benchChecks(expect)
         return failures == 0 ? 0 : 1
     }
 
@@ -72,9 +74,11 @@ enum CaptureHandoffSelfTest {
         private let lock = NSLock()
         private let reports: Bool
         private let deferDone: Bool
-        private var handler: (@Sendable (Bool) -> Void)?
+        private var handler: (@Sendable (EncoderFrameDone) -> Void)?
         private var gate: DispatchSemaphore?
-        private var pending = 0
+        /// Frames inside the encoder (deferDone). Like VideoToolbox, it keeps
+        /// each frame's buffer until the frame comes out.
+        private var pending: [(captureNanos: UInt64, buffer: CVPixelBuffer)] = []
         private var captures: [UInt64] = []
         private var finished = false
         let entered = DispatchSemaphore(value: 0)
@@ -99,22 +103,23 @@ enum CaptureHandoffSelfTest {
             let g = gate
             gate = nil
             let done = reports && !deferDone ? handler : nil
-            if reports && deferDone { pending += 1 }
+            if reports && deferDone { pending.append((captureNanos, pixelBuffer)) }
             lock.unlock()
             entered.signal()
             g?.wait()
-            done?(true)
+            done?(EncoderFrameDone(captureNanos: captureNanos, delivered: true))
         }
 
+        /// The oldest frame inside the encoder comes out (and its buffer is released).
         func releaseDone() {
             lock.lock()
-            let h = pending > 0 ? handler : nil
-            if pending > 0 { pending -= 1 }
+            let h = handler
+            let out = pending.isEmpty ? nil : pending.removeFirst().captureNanos
             lock.unlock()
-            h?(true)
+            if let out { h?(EncoderFrameDone(captureNanos: out, delivered: true)) }
         }
 
-        func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool {
+        func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
             guard reports else { return false }
             lock.lock(); self.handler = handler; lock.unlock()
             return true
@@ -198,5 +203,178 @@ enum CaptureHandoffSelfTest {
         let stats = lc.statsLine()
         expect(stats.contains("handoff=latest") && stats.contains("output_timeouts=1"),
                "handoff latest: stats line shows the handoff counters")
+    }
+
+    // MARK: - Capture surfaces
+
+    /// A pool of 16x16 IOSurface buffers, like ScreenCaptureKit's queue.
+    private static func makePool(count: Int) -> CVPixelBufferPool? {
+        let pixelAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferWidthKey: 16,
+            kCVPixelBufferHeightKey: 16,
+            kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]() as CFDictionary,
+        ]
+        let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: count]
+        var pool: CVPixelBufferPool?
+        guard CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary,
+                                      pixelAttrs as CFDictionary, &pool) == kCVReturnSuccess
+        else { return nil }
+        return pool
+    }
+
+    /// Each frame in its own buffer from a pool of three, as ScreenCaptureKit
+    /// hands them out: 30 is inside the encoder, 31 is parked while the
+    /// handoff waits for 30 to come out, then 32 replaces 31. 31's buffer must
+    /// go back to the pool at once (a third free buffer can be taken while 30
+    /// and 32 are still held), not only when the encoder has room again.
+    private static func surfaceChecks(_ expect: (Bool, String) -> Void) {
+        let surfaces = 3
+        guard let pool = makePool(count: surfaces) else {
+            expect(false, "handoff latest: test buffer pool")
+            return
+        }
+        func take() -> CVPixelBuffer? {
+            var b: CVPixelBuffer?
+            let aux = [kCVPixelBufferPoolAllocationThresholdKey: surfaces] as CFDictionary
+            guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, aux, &b)
+                    == kCVReturnSuccess else { return nil }
+            return b
+        }
+        func takeWithin(_ seconds: Double) -> CVPixelBuffer? {
+            let end = Date().addingTimeInterval(seconds)
+            repeat {
+                if let b = take() { return b }
+                Thread.sleep(forTimeInterval: 0.005)
+            } while Date() < end
+            return nil
+        }
+        /// Takes a buffer and hands it over, keeping no reference to it.
+        func sendNew(_ e: any FrameEncoder, _ id: UInt64) -> Bool {
+            guard let b = take() else { return false }
+            e.encode(pixelBuffer: b, presentationTimeStamp: CMTime(value: Int64(id), timescale: 60), captureNanos: id)
+            return true
+        }
+
+        let d = FakeEncoder(reports: true, deferDone: true)
+        let ld = LatestFrameEncoder(inner: d, maxInFlight: 1, outputTimeout: 2)
+        let sent30 = sendNew(ld, 30)
+        let thirtyIn = d.entered.wait(timeout: .now() + 2) == .success
+        let sent31 = sendNew(ld, 31)
+        Thread.sleep(forTimeInterval: 0.05) // the handoff now waits for 30 to come out
+        let sent32 = sendNew(ld, 32)
+        var spare = takeWithin(0.2) // 31's buffer, back in the pool
+        let reclaimed = spare != nil
+        let limitHolds = take() == nil // 30, 32 and the spare are in use
+        spare = nil
+        d.releaseDone()
+        let thirtyTwoIn = d.entered.wait(timeout: .now() + 2) == .success
+        let cd = ld.counters
+        let wantD: [UInt64] = [30, 32]
+        let countsD: Bool = cd.superseded == 1 && cd.outputTimeouts == 0 && cd.tracksOutput
+        expect(sent30 && thirtyIn && sent31 && sent32 && reclaimed && limitHolds && thirtyTwoIn
+               && d.encoded == wantD && countsD,
+               "handoff latest: a replaced parked frame gives its buffer back while the encoder is busy"
+               + " (got \(d.encoded), reclaimed=\(reclaimed), pool_limit=\(limitHolds))")
+        d.releaseDone()
+        ld.finish()
+    }
+
+    // MARK: - Encode bench
+
+    /// Encoder for the probe check: a frame stays inside until
+    /// `releaseOldest`, or fails inside `encode` when `failNext` is set (as
+    /// when VTCompressionSessionEncodeFrame returns an error).
+    private final class PairingFake: FrameEncoder, @unchecked Sendable {
+        private var handler: (@Sendable (EncoderFrameDone) -> Void)?
+        private var inside: [UInt64] = []
+        var failNext = false
+
+        func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+            if failNext {
+                failNext = false
+                handler?(EncoderFrameDone(captureNanos: captureNanos, delivered: false))
+                return
+            }
+            inside.append(captureNanos)
+        }
+
+        func releaseOldest() {
+            guard !inside.isEmpty else { return }
+            handler?(EncoderFrameDone(captureNanos: inside.removeFirst(), delivered: true))
+        }
+
+        func reportUnknown() { handler?(EncoderFrameDone(captureNanos: 0, delivered: true)) }
+
+        func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
+            self.handler = handler
+            return true
+        }
+
+        func finish() {}
+        func statsLine() -> String { "pairing-fake" }
+    }
+
+    private static func benchChecks(_ expect: (Bool, String) -> Void) {
+        var created: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nil, &created)
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let buffer = created, now > 2_000_000_000 else {
+            expect(false, "encode bench: test pixel buffer and clock")
+            return
+        }
+
+        // A is submitted first and is still inside the encoder when B fails
+        // inside `encode`; then A comes out. B's failure counts against B,
+        // and A's latency is A's (about 1 s), not B's (10 ms).
+        let a = now - 1_000_000_000
+        let b = now - 10_000_000
+        let fake = PairingFake()
+        let probe = EncoderProbe(inner: fake)
+        probe.startWindow(nowNs: a)
+        probe.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: 1, timescale: 60), captureNanos: a)
+        fake.failNext = true
+        probe.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: 2, timescale: 60), captureNanos: b)
+        fake.releaseOldest()
+        let r = probe.report
+        let outA = r.output.first ?? 0
+        let pairedA: Bool = r.submitted == 2 && r.encoded == 1 && r.dropped == 1 && r.unmatched == 0 && outA >= 1000
+        expect(probe.tracksOutput && pairedA,
+               "encode bench: A in the encoder, B fails first: B is the drop, A keeps its own latency"
+               + " (got encoded=\(r.encoded) dropped=\(r.dropped) out=\(String(format: "%.1f", outA))ms)")
+        fake.reportUnknown()
+        let afterUnknown = probe.report
+        expect(afterUnknown.unmatched == 1 && EncodeBench.caseProblem(afterUnknown) != nil,
+               "encode bench: a report that names no frame in the encoder is counted and fails the case")
+        probe.finish()
+
+        // No frame out of the encoder (or none in) is a failure, not 0.0 ms.
+        let none = EncoderProbe.Report(submitted: 180, encoded: 0, dropped: 180, unmatched: 0,
+                                       wait: [1], call: [1], output: [])
+        let idle = EncoderProbe.Report(submitted: 0, encoded: 0, dropped: 0, unmatched: 0,
+                                       wait: [], call: [], output: [])
+        let good = EncoderProbe.Report(submitted: 180, encoded: 179, dropped: 1, unmatched: 0,
+                                       wait: [1], call: [1], output: [20])
+        let problems: Bool = EncodeBench.caseProblem(none) != nil && EncodeBench.caseProblem(idle) != nil
+            && EncodeBench.caseProblem(good) == nil
+        expect(problems, "encode bench: a case with no frame submitted or none out of the encoder fails")
+
+        // queue5 and latest5x1 need a sample for every size/codec/speed.
+        let all = EncodeBench.cases()
+        var full: [String: [String: Double]] = [:]
+        for c in all { full[c.key, default: [:]][c.plan] = 20 }
+        var lacking = full
+        lacking[all[0].key]?["latest5x1"] = nil
+        let missingNone = EncodeBench.missingComparisons(full, cases: all)
+        let missingOne = EncodeBench.missingComparisons(lacking, cases: all)
+        expect(missingNone.isEmpty && missingOne.count == 1 && (missingOne.first ?? "").contains("latest5x1"),
+               "encode bench: a size/codec/speed without the latest5x1 sample is reported (got \(missingOne))")
+        let exits: [Int32] = [
+            EncodeBench.exitCode(ran: 36, failed: 0, missingComparisons: 0),
+            EncodeBench.exitCode(ran: 35, failed: 1, missingComparisons: 0),
+            EncodeBench.exitCode(ran: 36, failed: 0, missingComparisons: 1),
+            EncodeBench.exitCode(ran: 0, failed: 0, missingComparisons: 0),
+        ]
+        expect(exits == [0, 1, 1, 1], "encode bench: exits 1 on a failed case, a missing comparison or nothing run (got \(exits))")
     }
 }

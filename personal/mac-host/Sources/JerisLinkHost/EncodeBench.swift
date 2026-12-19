@@ -6,13 +6,17 @@ import VideoToolbox
 /// Bench: sits right in front of the encoder and times every frame captured
 /// inside the measuring window: capture -> `encode` call (time spent in the
 /// capture queue or the handoff), the `encode` call itself, and capture ->
-/// frame out of the encoder. VideoToolbox returns frames in submit order (no
-/// reordering), so the capture times are a FIFO.
+/// frame out of the encoder. Each report names its frame (its capture
+/// time), so a frame that fails inside `encode` while an earlier one is
+/// still in VideoToolbox is counted against itself, not the earlier one.
 final class EncoderProbe: FrameEncoder, @unchecked Sendable {
     private let inner: any FrameEncoder
     private let lock = NSLock()
-    private var pendingCaptures: [UInt64] = []
-    private var downstream: (@Sendable (Bool) -> Void)?
+    /// Capture time -> frames with that capture time inside the encoder.
+    private var pendingCaptures: [UInt64: Int] = [:]
+    /// Reports that named no frame inside the encoder (a bug: never paired).
+    private var unmatched = 0
+    private var downstream: (@Sendable (EncoderFrameDone) -> Void)?
     private var windowStart = UInt64.max
     private var windowEnd = UInt64.max
     private var waitMS: [Double] = []
@@ -24,7 +28,7 @@ final class EncoderProbe: FrameEncoder, @unchecked Sendable {
 
     init(inner: any FrameEncoder) {
         self.inner = inner
-        tracksOutput = inner.setFrameDoneHandler { [weak self] delivered in self?.frameLeftEncoder(delivered) }
+        tracksOutput = inner.setFrameDoneHandler { [weak self] done in self?.frameLeftEncoder(done) }
     }
 
     private func inWindow(_ captureNanos: UInt64) -> Bool {
@@ -47,7 +51,7 @@ final class EncoderProbe: FrameEncoder, @unchecked Sendable {
             submitted += 1
             waitMS.append(CaptureClock.elapsedMS(since: captureNanos, now: entry))
         }
-        if tracksOutput { pendingCaptures.append(captureNanos) }
+        if tracksOutput { pendingCaptures[captureNanos, default: 0] += 1 }
         lock.unlock()
         inner.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp,
                      captureNanos: captureNanos)
@@ -57,19 +61,24 @@ final class EncoderProbe: FrameEncoder, @unchecked Sendable {
         }
     }
 
-    private func frameLeftEncoder(_ delivered: Bool) {
+    private func frameLeftEncoder(_ done: EncoderFrameDone) {
         let now = DispatchTime.now().uptimeNanoseconds
+        let capture = done.captureNanos
         lock.lock()
-        let capture = pendingCaptures.isEmpty ? 0 : pendingCaptures.removeFirst()
-        if capture > 0, inWindow(capture) {
-            if delivered { outputMS.append(CaptureClock.elapsedMS(since: capture, now: now)) } else { dropped += 1 }
+        if let n = pendingCaptures[capture] {
+            if n > 1 { pendingCaptures[capture] = n - 1 } else { pendingCaptures.removeValue(forKey: capture) }
+            if inWindow(capture) {
+                if done.delivered { outputMS.append(CaptureClock.elapsedMS(since: capture, now: now)) } else { dropped += 1 }
+            }
+        } else {
+            unmatched += 1
         }
         let next = downstream
         lock.unlock()
-        next?(delivered)
+        next?(done)
     }
 
-    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool {
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
         lock.lock(); downstream = handler; lock.unlock()
         return tracksOutput
     }
@@ -86,6 +95,7 @@ final class EncoderProbe: FrameEncoder, @unchecked Sendable {
         var submitted: Int
         var encoded: Int
         var dropped: Int
+        var unmatched: Int
         var wait: [Double]
         var call: [Double]
         var output: [Double]
@@ -93,7 +103,7 @@ final class EncoderProbe: FrameEncoder, @unchecked Sendable {
 
     var report: Report {
         lock.lock(); defer { lock.unlock() }
-        return Report(submitted: submitted, encoded: outputMS.count, dropped: dropped,
+        return Report(submitted: submitted, encoded: outputMS.count, dropped: dropped, unmatched: unmatched,
                       wait: waitMS.sorted(), call: callMS.sorted(), output: outputMS.sorted())
     }
 
@@ -226,6 +236,8 @@ private final class BenchSource: @unchecked Sendable {
 /// encoded size. No screen capture, no network, no settings change.
 /// `hardware` fails a case without a hardware encoder; `any` (default, for
 /// CI runners) falls back to the software encoder and says so on each line.
+/// Exits 1 when any case could not run or measured no frame, or when a
+/// size/codec/speed lacks either the queue5 or the latest5x1 sample.
 enum EncodeBench {
     struct Case {
         let width: Int
@@ -289,9 +301,10 @@ enum EncodeBench {
                 print(line)
                 ran += 1
                 p50[c.key, default: [:]][c.plan] = outP50
-            case .skipped(let why):
-                print("encode-bench \(hardwareOnly ? "FAIL" : "SKIP") size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) speed=\(c.speed ? "on" : "off") plan=\(c.plan): \(why)")
-                if hardwareOnly { failed += 1 }
+            case .failed(let why, let line):
+                if let line { print(line) }
+                print("encode-bench FAIL size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) speed=\(c.speed ? "on" : "off") plan=\(c.plan): \(why)")
+                failed += 1
             }
             fflush(stdout)
         }
@@ -301,13 +314,40 @@ enum EncodeBench {
             let fields = plans.map { "\($0)=\(String(format: "%.1f", row[$0]!))ms" }.joined(separator: " ")
             print("encode-bench summary \(key) cap_out_p50 \(fields)")
         }
-        print("encode-bench done ran=\(ran) failed=\(failed)")
-        return ran > 0 && failed == 0 ? 0 : 1
+        let missing = missingComparisons(p50, cases: cases())
+        for m in missing { print("encode-bench FAIL compare \(m)") }
+        print("encode-bench done ran=\(ran) failed=\(failed) compare_missing=\(missing.count)")
+        return exitCode(ran: ran, failed: failed, missingComparisons: missing.count)
+    }
+
+    /// The bench passes only when every case measured something and every
+    /// size/codec/speed has both production queue depth 5 and latest.
+    static func exitCode(ran: Int, failed: Int, missingComparisons: Int) -> Int32 {
+        ran > 0 && failed == 0 && missingComparisons == 0 ? 0 : 1
+    }
+
+    /// Why a case that ran is not a measurement, or nil when it is one.
+    static func caseProblem(_ r: EncoderProbe.Report) -> String? {
+        if r.submitted == 0 { return "no frame was submitted in the window" }
+        if r.encoded == 0 { return "no frame came out of the encoder in the window" }
+        if r.unmatched > 0 { return "\(r.unmatched) encoder reports named no frame inside the encoder" }
+        return nil
+    }
+
+    /// Size/codec/speed keys of `cases` without a sample for queue5 or
+    /// latest5x1, the pair the bench compares.
+    static func missingComparisons(_ p50: [String: [String: Double]], cases: [Case]) -> [String] {
+        Set(cases.map(\.key)).sorted().compactMap { key in
+            let row = p50[key] ?? [:]
+            let lacking = ["queue5", "latest5x1"].filter { row[$0] == nil }
+            return lacking.isEmpty ? nil : "\(key): no sample for \(lacking.joined(separator: ", "))"
+        }
     }
 
     private enum Outcome {
         case ran(String, Double)
-        case skipped(String)
+        /// Why, and the measurement line when the case ran.
+        case failed(String, String?)
     }
 
     private static func makeEncoder(_ c: Case, hardware: Bool) throws -> (any FrameEncoder, Bool?) {
@@ -331,19 +371,29 @@ enum EncodeBench {
         if let hw = try? makeEncoder(c, hardware: true) {
             made = hw
         } else if hardwareOnly {
-            return .skipped("no hardware encoder")
+            return .failed("no hardware encoder", nil)
         } else {
-            do { made = try makeEncoder(c, hardware: false) } catch { return .skipped("no encoder: \(error.localizedDescription)") }
+            do { made = try makeEncoder(c, hardware: false) } catch {
+                return .failed("no encoder: \(error.localizedDescription)", nil)
+            }
         }
         let (encoder, usingHardware) = made
+        if hardwareOnly && usingHardware == false {
+            encoder.finish()
+            return .failed("VideoToolbox reports a software encoder", nil)
+        }
         let probe = EncoderProbe(inner: encoder)
+        guard probe.tracksOutput else {
+            probe.finish()
+            return .failed("encoder does not report finished frames", nil)
+        }
         let latest = c.handoff == .latest ? LatestFrameEncoder(inner: probe, maxInFlight: c.inFlight) : nil
         let top: any FrameEncoder
         if let latest { top = latest } else { top = probe }
         guard let source = BenchSource(width: c.width, height: c.height, depth: c.depth, fps: fps,
                                        pictures: pictures, target: top) else {
             top.finish()
-            return .skipped("could not make the capture buffer pool")
+            return .failed("could not make the capture buffer pool", nil)
         }
         source.start()
         Thread.sleep(forTimeInterval: warmupSeconds)
@@ -368,13 +418,13 @@ enum EncodeBench {
         var line = "encode-bench size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) encoder=\(encoderName)"
         line += " speed=\(c.speed ? "on" : "off") plan=\(c.plan) handoff=\(c.handoff.rawValue) depth=\(c.depth)"
         line += " seconds=\(String(format: "%.2f", elapsed)) source_frames=\(counts.ticks) skipped=\(counts.skipped)"
-        line += " superseded=\(superseded) submitted=\(r.submitted) encoded=\(r.encoded) dropped=\(r.dropped)"
+        line += " superseded=\(superseded) submitted=\(r.submitted) encoded=\(r.encoded) dropped=\(r.dropped) unmatched=\(r.unmatched)"
         line += " out_fps=\(String(format: "%.1f", elapsed > 0 ? Double(r.encoded) / elapsed : 0))"
         line += " wait_p50=\(f(pct(r.wait, 0.5))) wait_p95=\(f(pct(r.wait, 0.95)))"
         line += " call_p50=\(f(pct(r.call, 0.5))) call_p95=\(f(pct(r.call, 0.95)))"
         line += " cap_out_p50=\(f(pct(r.output, 0.5))) cap_out_p95=\(f(pct(r.output, 0.95))) cap_out_max=\(f(r.output.last ?? 0))"
         if let after { line += " output_timeouts=\(after.outputTimeouts) tracks_output=\(after.tracksOutput ? 1 : 0)" }
-        guard probe.tracksOutput else { return .skipped("encoder does not report finished frames") }
+        if let why = caseProblem(r) { return .failed(why, line) }
         return .ran(line, pct(r.output, 0.5))
     }
 
