@@ -26,6 +26,43 @@ jobs:
           JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
           JERISLINK_SELFTEST_KEYCHAIN: '1'
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
+      - name: Encode latency bench (capture handoff, queue depth; names the encoder VideoToolbox picked)
+        timeout-minutes: 15
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --encode-bench 3 any no-speed'
+      - name: Encode bench speed comparison (a refused speed setting is marked, not measured, and fails the comparison)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/encode-bench-speed.log"
+          set +e
+          "$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --encode-bench 1 any speed > "$log" 2>&1
+          code=$?
+          set -e
+          cat "$log"
+          head_line=$(grep '^encode-bench seconds=' "$log" || true)
+          done_line=$(grep '^encode-bench done ' "$log" || true)
+          field() { sed -n "s/.* $2=\([0-9]*\).*/\1/p" <<<"$1"; }
+          refused=$(grep -c '^encode-bench UNSUPPORTED ' "$log" || true)
+          measured_on=$(grep '^encode-bench size=' "$log" | grep -c ' speed=on ' || true)
+          speed_on=$(( $(field "$head_line" cases) / 2 ))
+          echo "exit=$code unsupported_lines=$refused measured_speed_on=$measured_on speed_on_cases=$speed_on"
+          if [ -z "$done_line" ] || [ "$(field "$done_line" failed)" != 0 ] || [ "$(field "$done_line" compare_missing)" != 0 ] \
+             || [ $((refused + measured_on)) != "$speed_on" ]; then
+            echo "speed bench: a case failed, a pair is missing, or a speed=on case is neither measured nor unsupported"
+            exit 1
+          fi
+          if [ "$refused" -gt 0 ]; then
+            if [ "$code" != 1 ] || [ "$(field "$done_line" unsupported)" != "$refused" ] \
+               || [ "$(field "$done_line" speed_compare_missing)" != "$refused" ] \
+               || ! grep -q '^encode-bench summary .* unsupported=' "$log"; then
+              echo "speed bench: refused speed=on cases must be counted, marked in the summary and fail the comparison"
+              exit 1
+            fi
+            echo "speed bench: VideoToolbox refused the speed setting on $refused cases; marked, not measured, comparison failed as it must"
+          elif [ "$code" != 0 ] || [ "$(field "$done_line" speed_compare_missing)" != 0 ]; then
+            echo "speed bench: every speed=on case was measured, so the comparison must pass"
+            exit 1
+          fi
       - name: Input helper self-test (status throttle, display bounds cache)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
       - name: Send helper self-test (Finder Service checks, alerts)

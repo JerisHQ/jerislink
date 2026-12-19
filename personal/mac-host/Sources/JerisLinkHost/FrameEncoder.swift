@@ -21,12 +21,30 @@ protocol FrameEncoder: AnyObject {
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int)
     /// Counts an ABR change for the stats line (no log line per change).
     func noteAbrChange(_ change: AbrChange)
+    /// Called once for every frame that leaves the encoder, on the encoder's
+    /// thread (or inside `encode` when VideoToolbox refuses the frame), with
+    /// the frame's capture time and whether it was sent. Set it before the
+    /// first encode. Returns false when the encoder cannot report this (then
+    /// nothing is called).
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool
+}
+
+/// One frame leaving the encoder (FrameEncoder.setFrameDoneHandler).
+struct EncoderFrameDone: Sendable {
+    /// The `captureNanos` passed to `encode` for this frame. It names the
+    /// frame, so a listener pairs each report with its own frame even when a
+    /// later frame fails inside `encode` before an earlier one comes out of
+    /// VideoToolbox. 0 when the encoder lost the frame's context.
+    let captureNanos: UInt64
+    /// true when the frame was sent, false when it was dropped or failed.
+    let delivered: Bool
 }
 
 extension FrameEncoder {
     func requestKeyframe() {}
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {}
     func noteAbrChange(_ change: AbrChange) {}
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool { false }
 }
 
 /// Pending ABR rate change for a VT session (set from any thread, applied on
@@ -179,5 +197,56 @@ struct WireFrameNumbering {
     /// Stats fields: wire = last id sent, vt_dropped, kf_dropped.
     var fields: String {
         "wire=\(lastID) vt_dropped=\(dropped) kf_dropped=\(droppedForcedKeyframes)"
+    }
+}
+
+/// What VideoToolbox did with PrioritizeEncodingSpeedOverQuality on one
+/// compression session. Not every encoder takes the key: the low-latency
+/// encoder (EnableLowLatencyRateControl) refuses it with
+/// kVTPropertyNotSupportedErr (-12900), so asking is no proof it applies.
+enum SpeedPriority: Equatable, CustomStringConvertible {
+    /// Not asked for.
+    case notRequested
+    /// Asked for, and VideoToolbox took it.
+    case applied
+    /// Asked for, and VideoToolbox refused it with this status.
+    case refused(OSStatus)
+
+    /// From the VTSessionSetProperty status of the request.
+    init(setStatus: OSStatus) {
+        self = setStatus == noErr ? .applied : .refused(setStatus)
+    }
+
+    var description: String {
+        switch self {
+        case .notRequested: return "not-requested"
+        case .applied: return "applied"
+        case .refused(let status): return "refused(status=\(status))"
+        }
+    }
+}
+
+/// Read-only facts VideoToolbox gives about a compression session.
+enum EncoderSessionInfo {
+    /// kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder; nil
+    /// when the encoder does not answer (the low-latency encoder does not
+    /// support the key).
+    static func usingHardware(_ session: VTCompressionSession) -> Bool? {
+        var value: CFTypeRef?
+        let status = VTSessionCopyProperty(session,
+                                           key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                           allocator: kCFAllocatorDefault, valueOut: &value)
+        guard status == noErr, let flag = value as? Bool else { return nil }
+        return flag
+    }
+
+    /// kVTCompressionPropertyKey_EncoderID, the encoder VideoToolbox picked
+    /// (as listed by VTCopyVideoEncoderList); nil when it does not say.
+    static func encoderID(_ session: VTCompressionSession) -> String? {
+        var value: CFTypeRef?
+        let status = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_EncoderID,
+                                           allocator: kCFAllocatorDefault, valueOut: &value)
+        guard status == noErr, let id = value as? String, !id.isEmpty else { return nil }
+        return id
     }
 }
