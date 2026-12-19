@@ -21,12 +21,18 @@ protocol FrameEncoder: AnyObject {
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int)
     /// Counts an ABR change for the stats line (no log line per change).
     func noteAbrChange(_ change: AbrChange)
+    /// Called once for every frame that leaves the encoder, on the encoder's
+    /// thread: true when it was sent, false when it was dropped or failed.
+    /// Set it before the first encode. Returns false when the encoder cannot
+    /// report this (then nothing is called).
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool
 }
 
 extension FrameEncoder {
     func requestKeyframe() {}
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {}
     func noteAbrChange(_ change: AbrChange) {}
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool { false }
 }
 
 /// Pending ABR rate change for a VT session (set from any thread, applied on

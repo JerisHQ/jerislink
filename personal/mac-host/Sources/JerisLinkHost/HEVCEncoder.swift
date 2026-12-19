@@ -58,9 +58,13 @@ final class HEVCEncoder: FrameEncoder {
     private var forceKeyframesMissed: UInt64 = 0
     private var statsTicker = StatsTicker()
     private let formatLog: EncodedFormatLog
+    /// FrameEncoder.setFrameDoneHandler (under statsLock).
+    private var frameDoneHandler: (@Sendable (Bool) -> Void)?
 
     init(width: Int32, height: Int32, fps: Int32, bitrate: Int,
          keyframeInterval: Int32? = nil,
+         hardware: Bool = true,
+         prioritizeSpeed: Bool = false,
          outputURL: URL, udpSender: UDPFrameSender? = nil) throws {
         self.fps = fps
         self.udpSender = udpSender
@@ -68,10 +72,15 @@ final class HEVCEncoder: FrameEncoder {
         self.formatLog = EncodedFormatLog(codec: "hevc", sessionWidth: Int(width), sessionHeight: Int(height))
 
         var createdSession: VTCompressionSession?
-        let encoderSpecification = [
-            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true as CFBoolean,
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true as CFBoolean
-        ] as CFDictionary
+        // hardware: false is only for the encode bench on machines without a
+        // hardware encoder (CI): any encoder, as in the self-test round trip.
+        // The host always uses the hardware, low-latency encoder.
+        var spec: [CFString: Any] = [:]
+        if hardware {
+            spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true as CFBoolean
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true as CFBoolean
+        }
+        let encoderSpecification = spec as CFDictionary
 
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -116,6 +125,13 @@ final class HEVCEncoder: FrameEncoder {
                         effectiveKeyframeInterval as CFNumber)
         print("encoder.keyframe_interval=\(effectiveKeyframeInterval)")
         try setProperty(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)
+        if prioritizeSpeed {
+            // Not every encoder takes it: log the status, never fail.
+            let status = VTSessionSetProperty(createdSession,
+                                              key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                              value: kCFBooleanTrue)
+            print("encoder.prioritize_speed=1 status=\(status)")
+        }
 
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(createdSession)
         guard prepareStatus == noErr else {
@@ -127,7 +143,7 @@ final class HEVCEncoder: FrameEncoder {
         }
 
         print("encoder.codec=hevc")
-        print("encoder.hardware=required")
+        print(hardware ? "encoder.hardware=required" : "encoder.hardware=any")
     }
 
     deinit {
@@ -185,7 +201,29 @@ final class HEVCEncoder: FrameEncoder {
                 keyframeRequestLock.unlock()
             }
             fputs("HEVC encode failed: \(status)\n", stderr)
+            statsLock.lock()
+            let frameDone = frameDoneHandler
+            statsLock.unlock()
+            frameDone?(false)
         }
+    }
+
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool {
+        statsLock.lock()
+        frameDoneHandler = handler
+        statsLock.unlock()
+        return true
+    }
+
+    /// kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder; nil when unknown.
+    var usingHardware: Bool? {
+        guard let session else { return nil }
+        var value: CFTypeRef?
+        let status = VTSessionCopyProperty(session,
+                                           key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                           allocator: kCFAllocatorDefault, valueOut: &value)
+        guard status == noErr, let flag = value as? Bool else { return nil }
+        return flag
     }
 
     func finish() {
@@ -266,6 +304,11 @@ final class HEVCEncoder: FrameEncoder {
         let context: HEVCFrameContext? = sourceFrameRefCon.map {
             Unmanaged<HEVCFrameContext>.fromOpaque($0).takeRetainedValue()
         }
+        statsLock.lock()
+        let frameDone = frameDoneHandler
+        statsLock.unlock()
+        var delivered = false
+        defer { frameDone?(delivered) }
 
         guard status == noErr,
               !infoFlags.contains(.frameDropped),
@@ -301,6 +344,7 @@ final class HEVCEncoder: FrameEncoder {
         if let context {
             let sendStartNanos = DispatchTime.now().uptimeNanoseconds
             udpSender?.send(frameID: context.frameID, data: encoded.data, keyFrame: encoded.keyFrame)
+            delivered = true
             let now = DispatchTime.now().uptimeNanoseconds
             let latencyMS = Double(now - context.submitNanos) / 1_000_000.0
             let callbackLatencyMS = Double(callbackNanos &- context.submitNanos) / 1_000_000.0

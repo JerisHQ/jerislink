@@ -47,6 +47,8 @@ final class H264Encoder: FrameEncoder {
     private let formatLog: EncodedFormatLog
     /// Per-frame slice/NAL lines; nil unless JERISLINK_DEBUG=1.
     private let sliceLog: H264SliceLog?
+    /// FrameEncoder.setFrameDoneHandler (under statsLock).
+    private var frameDoneHandler: (@Sendable (Bool) -> Void)?
 
     init(width: Int32, height: Int32, fps: Int32, bitrate: Int,
          keyframeInterval: Int32? = nil,
@@ -54,6 +56,8 @@ final class H264Encoder: FrameEncoder {
          inputQueueMaxCount: Int? = nil,
          maxFrameDelayCount: Int? = nil,
          profile: String = "constrained-high",
+         hardware: Bool = true,
+         prioritizeSpeed: Bool = false,
          outputURL: URL, udpSender: UDPFrameSender? = nil) throws {
         self.fps = fps
         self.udpSender = udpSender
@@ -62,10 +66,15 @@ final class H264Encoder: FrameEncoder {
         self.sliceLog = VideoDebug.enabled ? H264SliceLog() : nil
 
         var createdSession: VTCompressionSession?
-        let encoderSpecification = [
-            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true as CFBoolean,
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true as CFBoolean
-        ] as CFDictionary
+        // hardware: false is only for the encode bench on machines without a
+        // hardware encoder (CI): any encoder, as in the self-test round trip.
+        // The host always uses the hardware, low-latency encoder.
+        var spec: [CFString: Any] = [:]
+        if hardware {
+            spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true as CFBoolean
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true as CFBoolean
+        }
+        let encoderSpecification = spec as CFDictionary
 
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -145,6 +154,13 @@ final class H264Encoder: FrameEncoder {
         }
         try setProperty(kVTCompressionPropertyKey_ProfileLevel, profileLevel)
         print("encoder.h264_profile=\(profile)")
+        if prioritizeSpeed {
+            // Not every encoder takes it: log the status, never fail.
+            let status = VTSessionSetProperty(createdSession,
+                                              key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                              value: kCFBooleanTrue)
+            print("encoder.prioritize_speed=1 status=\(status)")
+        }
 
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(createdSession)
         guard prepareStatus == noErr else {
@@ -208,7 +224,29 @@ final class H264Encoder: FrameEncoder {
                 keyframeRequestLock.unlock()
             }
             fputs("encode failed: \(status)\n", stderr)
+            statsLock.lock()
+            let frameDone = frameDoneHandler
+            statsLock.unlock()
+            frameDone?(false)
         }
+    }
+
+    func setFrameDoneHandler(_ handler: @escaping @Sendable (Bool) -> Void) -> Bool {
+        statsLock.lock()
+        frameDoneHandler = handler
+        statsLock.unlock()
+        return true
+    }
+
+    /// kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder; nil when unknown.
+    var usingHardware: Bool? {
+        guard let session else { return nil }
+        var value: CFTypeRef?
+        let status = VTSessionCopyProperty(session,
+                                           key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                           allocator: kCFAllocatorDefault, valueOut: &value)
+        guard status == noErr, let flag = value as? Bool else { return nil }
+        return flag
     }
 
     func finish() {
@@ -288,6 +326,11 @@ final class H264Encoder: FrameEncoder {
         let context: FrameContext? = sourceFrameRefCon.map {
             Unmanaged<FrameContext>.fromOpaque($0).takeRetainedValue()
         }
+        statsLock.lock()
+        let frameDone = frameDoneHandler
+        statsLock.unlock()
+        var delivered = false
+        defer { frameDone?(delivered) }
 
         guard status == noErr,
               !infoFlags.contains(.frameDropped),
@@ -320,6 +363,7 @@ final class H264Encoder: FrameEncoder {
         let prepLatencyMS = Double(sendStartNanos - callbackNanos) / 1_000_000.0
 
         udpSender?.send(frameID: context.frameID, data: encoded.data, keyFrame: encoded.keyFrame)
+        delivered = true
         let sendEndNanos = DispatchTime.now().uptimeNanoseconds
         let sendLatencyMS = Double(sendEndNanos - sendStartNanos) / 1_000_000.0
         let totalLatencyMS = Double(sendEndNanos - context.submitNanos) / 1_000_000.0

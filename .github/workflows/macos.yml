@@ -26,6 +26,9 @@ jobs:
           JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
           JERISLINK_SELFTEST_KEYCHAIN: '1'
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
+      - name: Encode latency bench (capture handoff, queue depth, encoder speed; says encoder=software without video hardware)
+        timeout-minutes: 15
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --encode-bench 3 any'
       - name: Input helper self-test (status throttle, display bounds cache)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
       - name: Send helper self-test (Finder Service checks, alerts)

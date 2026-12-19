@@ -15,6 +15,12 @@ struct Options {
     var inputQueueMaxCount: Int?
     var maxFrameDelayCount: Int?
     var captureQueueDepth: Int = 3
+    /// How captured frames reach the encoder (CaptureHandoff). Default: queue, as before.
+    var captureHandoff: CaptureHandoff = .queue
+    /// `latest` handoff: frames inside the encoder at once (LatestFrameEncoder).
+    var handoffMaxInFlight: Int = 1
+    /// kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality. Default off, as before.
+    var prioritizeSpeed = false
     var h264Profile: String = "constrained-high"
     var outputPath: String = "output.h264"
     var bindIP: String?
@@ -142,6 +148,12 @@ struct Options {
                 if let parsed = Int(value), parsed >= 0 { o.maxFrameDelayCount = parsed }
             case "--capture-queue-depth":
                 if let parsed = Int(value), parsed >= 1 && parsed <= 8 { o.captureQueueDepth = parsed }
+            case "--capture-handoff":
+                if let parsed = CaptureHandoff(rawValue: value.lowercased()) { o.captureHandoff = parsed }
+            case "--handoff-max-in-flight":
+                if let parsed = Int(value), parsed >= 1 && parsed <= 4 { o.handoffMaxInFlight = parsed }
+            case "--prioritize-speed":
+                if value == "on" { o.prioritizeSpeed = true } else if value == "off" { o.prioritizeSpeed = false }
             case "--h264-profile":
                 let normalized = value.lowercased()
                 if ["constrained-high", "constrained-baseline", "main", "high"].contains(normalized) {
@@ -208,8 +220,9 @@ struct JerisLinkHostMain {
             let auth = AuthSelfTest.run()
             let udpAuth = UDPAuthSelfTest.run()
             let connSettings = ConnectionSettingsSelfTest.run()
+            let handoff = CaptureHandoffSelfTest.run()
             let bundle = JerisLinkBundle.selfTest()
-            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && bundle == 0 ? 0 : 1)
+            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && bundle == 0 ? 0 : 1)
         }
         // PR-C: the 連線設定 window on its own (also a button in the launcher).
         if rawArgs.count == 2, rawArgs[1] == "--connection-settings" {
@@ -226,6 +239,12 @@ struct JerisLinkHostMain {
         if rawArgs.count >= 2, rawArgs[1] == "--udp-tag-bench" {
             let rates = rawArgs.dropFirst(2).compactMap { Int($0) }
             exit(UDPAuthSelfTest.bench(mbps: rates.isEmpty ? [50, 80, 150] : rates))
+        }
+        // Capture -> encoded latency of the VideoToolbox encoders for each capture
+        // handoff, queue depth and speed setting, fed like ScreenCaptureKit.
+        // No screen capture, no network, no settings change.
+        if rawArgs.count >= 2, rawArgs[1] == "--encode-bench" {
+            exit(EncodeBench.run(arguments: Array(rawArgs.dropFirst(2))))
         }
         // H.264 encode -> decode check on the hardware encoder at the capped
         // sizes. No screen capture, no network, no settings change.
@@ -366,6 +385,8 @@ struct JerisLinkHostMain {
             print("Max frame delay count: \(maxFrameDelayCount)")
         }
         print("Capture queue depth: \(o.captureQueueDepth)")
+        print("Capture handoff: \(o.captureHandoff.rawValue)\(o.captureHandoff == .latest ? " max_in_flight=\(o.handoffMaxInFlight)" : "")")
+        print("Prioritize encoding speed: \(o.prioritizeSpeed ? "on" : "off")")
         print("H264 profile: \(o.h264Profile)")
         print("Duration: \(o.durationSeconds) s")
 
@@ -526,22 +547,32 @@ struct JerisLinkHostMain {
 
                 print("Capture session \(sessionIndex): \(target.summary) target=\(targetWidth)x\(targetHeight)\(capped ? " (capped from \(target.pixelWidth)x\(target.pixelHeight))" : "") refresh=\(String(format: "%.2f", target.refreshRate))Hz")
 
-                let encoder: any FrameEncoder
+                let baseEncoder: any FrameEncoder
                 switch o.codec {
                 case .h264:
-                    encoder = try H264Encoder(width: targetWidth, height: targetHeight, fps: o.fps,
+                    baseEncoder = try H264Encoder(width: targetWidth, height: targetHeight, fps: o.fps,
                                               bitrate: videoBps(o.bitrateMbps * 1000),
                                               keyframeInterval: o.keyframeInterval ?? o.fps,
                                               requestedMaxEncoderLatency: o.requestedMaxEncoderLatency,
                                               inputQueueMaxCount: o.inputQueueMaxCount,
                                               maxFrameDelayCount: o.maxFrameDelayCount,
                                               profile: o.h264Profile,
+                                              prioritizeSpeed: o.prioritizeSpeed,
                                               outputURL: outputURL, udpSender: sender)
                 case .hevc:
-                    encoder = try HEVCEncoder(width: targetWidth, height: targetHeight, fps: o.fps,
+                    baseEncoder = try HEVCEncoder(width: targetWidth, height: targetHeight, fps: o.fps,
                                               bitrate: videoBps(o.bitrateMbps * 1000),
                                               keyframeInterval: o.keyframeInterval ?? o.fps,
+                                              prioritizeSpeed: o.prioritizeSpeed,
                                               outputURL: outputURL, udpSender: sender)
+                }
+                // Everything below (capture, keyframe requests, ABR, stats)
+                // goes through the handoff; it forwards all but encode.
+                let encoder: any FrameEncoder
+                if o.captureHandoff == .latest {
+                    encoder = LatestFrameEncoder(inner: baseEncoder, maxInFlight: o.handoffMaxInFlight)
+                } else {
+                    encoder = baseEncoder
                 }
 
                 let capture = ScreenCaptureHost(encoder: encoder)

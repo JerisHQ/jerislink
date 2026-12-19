@@ -267,7 +267,8 @@ enum VideoDiagSelfTest {
     ]
 
     /// Fills a 4:2:0 bi-planar buffer with `pattern` at motion step `frame`.
-    private static func fill(_ buffer: CVPixelBuffer, pattern: Pattern, frame: Int) -> Bool {
+    /// Also used by the encode bench (EncodeBench).
+    static func fill(_ buffer: CVPixelBuffer, pattern: Pattern, frame: Int) -> Bool {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)?.assumingMemoryBound(to: UInt8.self),

@@ -1,0 +1,223 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+
+/// How a captured frame reaches the encoder.
+///
+/// `queue` (default, as before): the ScreenCaptureKit callback calls
+/// `encode` itself. When one encode takes longer than the frame interval
+/// (4K at 60 fps on some encoders), frames wait in the capture queue until
+/// ScreenCaptureKit runs out of surfaces: the wait is about
+/// (queueDepth - 1) encodes, before the encoder even starts.
+///
+/// `latest`: the callback parks the frame and returns at once; one encode
+/// thread takes the newest parked frame. A frame that a newer one replaces
+/// before it is encoded is released at once (counted as superseded), so a
+/// frame waits at most for the encode in progress, whatever the queue depth.
+enum CaptureHandoff: String {
+    case queue
+    case latest
+}
+
+/// The `latest` handoff around any encoder. With an encoder that reports
+/// finished frames (`setFrameDoneHandler`), at most `maxInFlight` frames are
+/// inside the encoder, so the backlog cannot move into VideoToolbox either.
+/// If a frame is not reported within `outputTimeout` (an encoder that holds a
+/// frame until the next one arrives), it stops waiting for reports for the
+/// rest of the session and only waits for `encode` to return.
+final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
+    private struct Parked {
+        let buffer: CVPixelBuffer
+        let pts: CMTime
+        let captureNanos: UInt64
+    }
+
+    private let inner: any FrameEncoder
+    private let queue = DispatchQueue(label: "jerislink.encode-handoff", qos: .userInteractive)
+    private let cond = NSCondition()
+    private let maxInFlight: Int
+    private let outputTimeout: TimeInterval
+    private var tracksOutput = false
+    private var parked: Parked?
+    private var draining = false
+    private var stopped = false
+    private var inFlight = 0
+    private var handedOff: UInt64 = 0
+    private var superseded: UInt64 = 0
+    private var outputTimeouts: UInt64 = 0
+
+    /// `outputTimeout`: a frame the encoder never reports stops counting as in
+    /// flight after this long, so a lost callback cannot stop the stream.
+    init(inner: any FrameEncoder, maxInFlight: Int = 1, outputTimeout: TimeInterval = 0.25) {
+        self.inner = inner
+        self.maxInFlight = max(1, maxInFlight)
+        self.outputTimeout = outputTimeout
+        tracksOutput = inner.setFrameDoneHandler { [weak self] _ in self?.frameLeftEncoder() }
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+        cond.lock()
+        guard !stopped else { cond.unlock(); return }
+        if parked != nil { superseded &+= 1 }
+        parked = Parked(buffer: pixelBuffer, pts: presentationTimeStamp, captureNanos: captureNanos)
+        let schedule = !draining
+        if schedule { draining = true }
+        cond.broadcast()
+        cond.unlock()
+        if schedule { queue.async { [self] in drain() } }
+    }
+
+    private func frameLeftEncoder() {
+        cond.lock()
+        if inFlight > 0 { inFlight -= 1 }
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    /// Runs on `queue` while frames are parked; returns when none is left.
+    /// It waits for the encoder only while a frame is parked, so an idle
+    /// screen (no new frames) never trips the output timeout.
+    private func drain() {
+        cond.lock()
+        while !stopped, let frame = parked {
+            if tracksOutput && inFlight >= maxInFlight {
+                let deadline = Date().addingTimeInterval(outputTimeout)
+                while tracksOutput && inFlight >= maxInFlight && !stopped {
+                    if !cond.wait(until: deadline) && inFlight >= maxInFlight {
+                        inFlight = 0
+                        outputTimeouts &+= 1
+                        tracksOutput = false
+                    }
+                }
+                continue // a newer frame may have been parked meanwhile
+            }
+            parked = nil
+            if tracksOutput { inFlight += 1 }
+            handedOff &+= 1
+            cond.unlock()
+            inner.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts,
+                         captureNanos: frame.captureNanos)
+            cond.lock()
+        }
+        draining = false
+        cond.unlock()
+    }
+
+    func requestKeyframe() { inner.requestKeyframe() }
+
+    func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {
+        inner.setRateTarget(bitrateBps: bitrateBps, idrCapFrames: idrCapFrames)
+    }
+
+    func noteAbrChange(_ change: AbrChange) { inner.noteAbrChange(change) }
+
+    struct Counters {
+        var handedOff: UInt64
+        var superseded: UInt64
+        var outputTimeouts: UInt64
+        var tracksOutput: Bool
+    }
+
+    var counters: Counters {
+        cond.lock(); defer { cond.unlock() }
+        return Counters(handedOff: handedOff, superseded: superseded,
+                        outputTimeouts: outputTimeouts, tracksOutput: tracksOutput)
+    }
+
+    var handoffFields: String {
+        let c = counters
+        return "handoff=latest handed_off=\(c.handedOff) superseded=\(c.superseded) output_timeouts=\(c.outputTimeouts)"
+            + " tracks_output=\(c.tracksOutput ? 1 : 0)"
+    }
+
+    func statsLine() -> String { inner.statsLine() + " " + handoffFields }
+
+    /// Drops a parked frame, waits for the encode in progress, then finishes
+    /// the encoder. Frames that arrive later are ignored.
+    func finish() {
+        cond.lock()
+        stopped = true
+        parked = nil
+        cond.broadcast()
+        cond.unlock()
+        queue.sync {}
+        inner.finish()
+    }
+}
+
+/// Discrete model of the two handoffs, used by the self-test. Frames arrive
+/// every `periodMS`; ScreenCaptureKit has `depth` surfaces and skips a frame
+/// when all are in use; `encode` blocks for `encodeMS` and keeps its surface
+/// until it returns. Latency is capture -> encoded.
+enum CaptureHandoffModel {
+    struct Result {
+        var p50: Double
+        var p95: Double
+        var encoded: Int
+        /// Frames ScreenCaptureKit could not deliver (no free surface).
+        var skipped: Int
+        /// Frames replaced in the `latest` slot before they were encoded.
+        var superseded: Int
+    }
+
+    static func run(_ handoff: CaptureHandoff, depth: Int, periodMS: Double, encodeMS: Double,
+                    frames: Int, warmup: Int = 30) -> Result {
+        var free = depth
+        var fifo: [Double] = []
+        var slot: Double?
+        var current: (capture: Double, done: Double)?
+        var encoderFreeAt = 0.0
+        var latencies: [Double] = []
+        var skipped = 0
+        var superseded = 0
+
+        func take() -> Double? {
+            switch handoff {
+            case .latest:
+                defer { slot = nil }
+                return slot
+            case .queue:
+                return fifo.isEmpty ? nil : fifo.removeFirst()
+            }
+        }
+        func advance(to now: Double) {
+            while true {
+                if let c = current, c.done <= now {
+                    latencies.append(c.done - c.capture)
+                    free += 1
+                    encoderFreeAt = c.done
+                    current = nil
+                }
+                if current == nil, let next = take() {
+                    current = (capture: next, done: max(encoderFreeAt, next) + encodeMS)
+                    continue
+                }
+                return
+            }
+        }
+
+        for k in 0..<frames {
+            let t = Double(k) * periodMS
+            advance(to: t)
+            guard free > 0 else { skipped += 1; continue }
+            free -= 1
+            switch handoff {
+            case .latest:
+                if slot != nil { superseded += 1; free += 1 }
+                slot = t
+            case .queue:
+                fifo.append(t)
+            }
+            advance(to: t)
+        }
+        advance(to: .infinity)
+        let measured = Array(latencies.dropFirst(min(warmup, latencies.count))).sorted()
+        func pct(_ p: Double) -> Double {
+            guard !measured.isEmpty else { return 0 }
+            let rank = max(1, Int((p * Double(measured.count)).rounded(.up)))
+            return measured[rank - 1]
+        }
+        return Result(p50: pct(0.50), p95: pct(0.95), encoded: latencies.count,
+                      skipped: skipped, superseded: superseded)
+    }
+}
