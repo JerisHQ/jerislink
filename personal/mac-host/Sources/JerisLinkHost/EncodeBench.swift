@@ -230,14 +230,25 @@ private final class BenchSource: @unchecked Sendable {
     }
 }
 
-/// `JerisLinkHost --encode-bench [seconds] [hardware|any]`: capture -> encoded
-/// latency of the real VideoToolbox encoders, fed like ScreenCaptureKit at
-/// 60 fps, for the capture handoff, queue depth, encoder speed setting and
-/// encoded size. No screen capture, no network, no settings change.
+/// `JerisLinkHost --encode-bench [seconds] [hardware|any] [speed|no-speed]`:
+/// capture -> encoded latency of the real VideoToolbox encoders, fed like
+/// ScreenCaptureKit at 60 fps, for the capture handoff, queue depth, encoder
+/// speed setting and encoded size. No screen capture, no network, no
+/// settings change.
 /// `hardware` fails a case without a hardware encoder; `any` (default, for
-/// CI runners) falls back to the software encoder and says so on each line.
-/// Exits 1 when any case could not run or measured no frame, or when a
-/// size/codec/speed lacks either the queue5 or the latest5x1 sample.
+/// CI runners) falls back to the software encoder. Each line names the
+/// encoder VideoToolbox picked (encoder_id), whether it says it is hardware
+/// (encoder=hardware|software, unknown when it does not answer) and whether
+/// the session required a hardware encoder (hw_required).
+/// `speed` (default) also runs every case with
+/// PrioritizeEncodingSpeedOverQuality and compares it with the same case
+/// without; `no-speed` runs only speed=off. A speed=on case whose encoder
+/// refuses the setting is UNSUPPORTED: not measured, left out of every
+/// comparison.
+/// Exits 1 when any case could not run or measured no frame, when a
+/// size/codec/speed lacks the queue5 or the latest5x1 sample (unsupported
+/// cases aside), or, with `speed`, when a size/codec/plan lacks a valid
+/// speed=off or speed=on sample.
 enum EncodeBench {
     struct Case {
         let width: Int
@@ -251,14 +262,21 @@ enum EncodeBench {
 
         var plan: String { handoff == .latest ? "latest\(depth)x\(inFlight)" : "queue\(depth)" }
         var key: String { "\(width)x\(height) \(codec.rawValue) speed=\(speed ? "on" : "off")" }
+        /// The same case with the speed setting off.
+        var speedOff: Case {
+            Case(width: width, height: height, codec: codec, speed: false, handoff: handoff, depth: depth,
+                 inFlight: inFlight)
+        }
     }
 
     static let fps: Int32 = 60
     static let bitrateBps = 18_000_000
     static let warmupSeconds = 0.5
     static let pictureCount = 8
+    static let planOrder = ["queue5", "queue3", "queue2", "latest5x1", "latest5x2"]
 
-    static func cases() -> [Case] {
+    /// Every case; with `speed: false` only the speed=off ones.
+    static func cases(speed: Bool = true) -> [Case] {
         var out: [Case] = []
         for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080)] {
             // Production at 60 fps is queue depth 5 (VideoSettingsController).
@@ -266,9 +284,9 @@ enum EncodeBench {
                 ? [(.queue, 5, 0), (.queue, 3, 0), (.queue, 2, 0), (.latest, 5, 1), (.latest, 5, 2)]
                 : [(.queue, 5, 0), (.latest, 5, 1)]
             for codec in [VideoCodec.h264, .hevc] {
-                for speed in [false, true] {
+                for on in speed ? [false, true] : [false] {
                     for (handoff, depth, inFlight) in plans {
-                        out.append(Case(width: w, height: h, codec: codec, speed: speed, handoff: handoff,
+                        out.append(Case(width: w, height: h, codec: codec, speed: on, handoff: handoff,
                                         depth: depth, inFlight: inFlight))
                     }
                 }
@@ -280,50 +298,55 @@ enum EncodeBench {
     static func run(arguments: [String]) -> Int32 {
         let seconds: Double = arguments.first.flatMap { Double($0) }.map { max(1, min(60, $0)) } ?? 3
         let hardwareOnly = arguments.dropFirst().first == "hardware"
-        print("encode-bench seconds=\(seconds) mode=\(hardwareOnly ? "hardware" : "any") fps=\(fps) bitrate_mbps=\(bitrateBps / 1_000_000) pictures=detail")
-        var ran = 0
-        var failed = 0
-        var p50: [String: [String: Double]] = [:]
+        let speedCompare = arguments.dropFirst(2).first != "no-speed"
+        let all = cases(speed: speedCompare)
+        print("encode-bench seconds=\(seconds) mode=\(hardwareOnly ? "hardware" : "any") speed_compare=\(speedCompare ? "on" : "off") cases=\(all.count) fps=\(fps) bitrate_mbps=\(bitrateBps / 1_000_000) pictures=detail")
+        var tally = Tally()
         var picturesFor: (w: Int, h: Int, pictures: [CVPixelBuffer])?
-        for c in cases() {
+        for c in all {
             if picturesFor?.w != c.width || picturesFor?.h != c.height {
                 picturesFor = nil
                 guard let made = makePictures(width: c.width, height: c.height) else {
                     print("encode-bench FAIL \(c.width)x\(c.height): could not make test pictures")
-                    failed += 1
+                    tally.failed += 1
                     continue
                 }
                 picturesFor = (c.width, c.height, made)
             }
             guard let pictures = picturesFor?.pictures else { continue }
-            switch runOne(c, pictures: pictures, seconds: seconds, hardwareOnly: hardwareOnly) {
-            case .ran(let line, let outP50):
+            let outcome = runOne(c, pictures: pictures, seconds: seconds, hardwareOnly: hardwareOnly)
+            switch outcome {
+            case .ran(let line, _):
                 print(line)
-                ran += 1
-                p50[c.key, default: [:]][c.plan] = outP50
             case .failed(let why, let line):
                 if let line { print(line) }
                 print("encode-bench FAIL size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) speed=\(c.speed ? "on" : "off") plan=\(c.plan): \(why)")
-                failed += 1
+            case .unsupported(_, let line):
+                print(line)
             }
+            tally.add(c, outcome)
             fflush(stdout)
         }
-        for key in p50.keys.sorted() {
-            guard let row = p50[key] else { continue }
-            let plans = ["queue5", "queue3", "queue2", "latest5x1", "latest5x2"].filter { row[$0] != nil }
-            let fields = plans.map { "\($0)=\(String(format: "%.1f", row[$0]!))ms" }.joined(separator: " ")
-            print("encode-bench summary \(key) cap_out_p50 \(fields)")
-        }
-        let missing = missingComparisons(p50, cases: cases())
+        for line in tally.summaryLines() { print(line) }
+        let missing = missingComparisons(tally, cases: all)
         for m in missing { print("encode-bench FAIL compare \(m)") }
-        print("encode-bench done ran=\(ran) failed=\(failed) compare_missing=\(missing.count)")
-        return exitCode(ran: ran, failed: failed, missingComparisons: missing.count)
+        var speedMissing: [String] = []
+        if speedCompare {
+            for line in speedLines(tally, cases: all) { print(line) }
+            speedMissing = missingSpeedComparisons(tally, cases: all)
+            for m in speedMissing { print("encode-bench FAIL speed-compare \(m)") }
+        }
+        print("encode-bench done ran=\(tally.ran) failed=\(tally.failed) unsupported=\(tally.unsupportedCount) compare_missing=\(missing.count) speed_compare=\(speedCompare ? "on" : "off") speed_compare_missing=\(speedMissing.count)")
+        return exitCode(ran: tally.ran, failed: tally.failed, missingComparisons: missing.count,
+                        missingSpeedComparisons: speedMissing.count)
     }
 
-    /// The bench passes only when every case measured something and every
-    /// size/codec/speed has both production queue depth 5 and latest.
-    static func exitCode(ran: Int, failed: Int, missingComparisons: Int) -> Int32 {
-        ran > 0 && failed == 0 && missingComparisons == 0 ? 0 : 1
+    /// The bench passes only when every case measured something or was an
+    /// unsupported speed=on case, every size/codec/speed has both production
+    /// queue depth 5 and latest, and every requested speed comparison has a
+    /// valid sample on both sides.
+    static func exitCode(ran: Int, failed: Int, missingComparisons: Int, missingSpeedComparisons: Int) -> Int32 {
+        ran > 0 && failed == 0 && missingComparisons == 0 && missingSpeedComparisons == 0 ? 0 : 1
     }
 
     /// Why a case that ran is not a measurement, or nil when it is one.
@@ -334,40 +357,160 @@ enum EncodeBench {
         return nil
     }
 
+    enum SpeedCheck: Equatable {
+        /// The encoder did what the case asks: measure it.
+        case measure
+        /// speed=on asked for, VideoToolbox refused it with this status.
+        case unsupported(OSStatus)
+        /// The encoder did not do what the case asks (a bug).
+        case mismatch(String)
+    }
+
+    /// Whether a case can be measured for its speed setting, from what the
+    /// encoder says VideoToolbox did with PrioritizeEncodingSpeedOverQuality.
+    static func speedCheck(requested: Bool, _ speed: SpeedPriority) -> SpeedCheck {
+        switch (requested, speed) {
+        case (false, .notRequested), (true, .applied):
+            return .measure
+        case (true, .refused(let status)):
+            return .unsupported(status)
+        default:
+            return .mismatch("case asks for speed=\(requested ? "on" : "off"), encoder reports speed \(speed)")
+        }
+    }
+
+    enum Outcome {
+        case ran(String, Double)
+        /// Why, and the measurement line when the case ran.
+        case failed(String, String?)
+        /// speed=on asked for, VideoToolbox refused it (status); the line
+        /// says so. Not measured.
+        case unsupported(OSStatus, String)
+    }
+
+    /// What the cases gave: counts, cap -> out p50 by size/codec/speed and
+    /// plan, and the speed=on cases whose encoder refused the setting
+    /// (size/codec/speed -> plan -> status).
+    struct Tally {
+        var ran = 0
+        var failed = 0
+        var p50: [String: [String: Double]] = [:]
+        var unsupported: [String: [String: OSStatus]] = [:]
+
+        var unsupportedCount: Int { unsupported.values.reduce(0) { $0 + $1.count } }
+
+        mutating func add(_ c: Case, _ outcome: Outcome) {
+            switch outcome {
+            case .ran(_, let value):
+                ran += 1
+                p50[c.key, default: [:]][c.plan] = value
+            case .failed:
+                failed += 1
+            case .unsupported(let status, _):
+                unsupported[c.key, default: [:]][c.plan] = status
+            }
+        }
+
+        /// One line per size/codec/speed: the measured plans, then the
+        /// unsupported ones, which have no sample.
+        func summaryLines() -> [String] {
+            Set(p50.keys).union(unsupported.keys).sorted().map { key in
+                let row = p50[key] ?? [:]
+                let measured = EncodeBench.planOrder.filter { row[$0] != nil }
+                var line = "encode-bench summary \(key) cap_out_p50 "
+                line += measured.isEmpty ? "-" : measured.map { "\($0)=\(String(format: "%.1f", row[$0]!))ms" }
+                    .joined(separator: " ")
+                let refused = EncodeBench.planOrder.filter { unsupported[key]?[$0] != nil }
+                if !refused.isEmpty { line += " unsupported=\(refused.joined(separator: ",")) (not measured)" }
+                return line
+            }
+        }
+    }
+
     /// Size/codec/speed keys of `cases` without a sample for queue5 or
-    /// latest5x1, the pair the bench compares.
-    static func missingComparisons(_ p50: [String: [String: Double]], cases: [Case]) -> [String] {
+    /// latest5x1, the pair the bench compares. An unsupported speed=on case
+    /// is left out of the pair (the speed comparison reports it).
+    static func missingComparisons(_ t: Tally, cases: [Case]) -> [String] {
         Set(cases.map(\.key)).sorted().compactMap { key in
-            let row = p50[key] ?? [:]
-            let lacking = ["queue5", "latest5x1"].filter { row[$0] == nil }
+            let row = t.p50[key] ?? [:]
+            let refused = t.unsupported[key] ?? [:]
+            let lacking = ["queue5", "latest5x1"].filter { row[$0] == nil && refused[$0] == nil }
             return lacking.isEmpty ? nil : "\(key): no sample for \(lacking.joined(separator: ", "))"
         }
     }
 
-    private enum Outcome {
-        case ran(String, Double)
-        /// Why, and the measurement line when the case ran.
-        case failed(String, String?)
+    /// Each speed=on case of `cases` whose size/codec/plan lacks a valid
+    /// speed=on sample (unsupported or failed) or the speed=off sample.
+    static func missingSpeedComparisons(_ t: Tally, cases: [Case]) -> [String] {
+        cases.filter(\.speed).compactMap { on in
+            var why: [String] = []
+            if t.p50[on.speedOff.key]?[on.plan] == nil { why.append("no speed=off sample") }
+            if t.p50[on.key]?[on.plan] == nil {
+                if let status = t.unsupported[on.key]?[on.plan] {
+                    why.append("no valid speed=on sample: VideoToolbox refused PrioritizeEncodingSpeedOverQuality (status=\(status))")
+                } else {
+                    why.append("no speed=on sample")
+                }
+            }
+            return why.isEmpty ? nil : "\(on.width)x\(on.height) \(on.codec.rawValue) plan=\(on.plan): \(why.joined(separator: "; "))"
+        }
     }
 
-    private static func makeEncoder(_ c: Case, hardware: Bool) throws -> (any FrameEncoder, Bool?) {
+    /// cap -> out p50 off and on, for each speed=on case with both samples.
+    static func speedLines(_ t: Tally, cases: [Case]) -> [String] {
+        cases.filter(\.speed).compactMap { on in
+            guard let offValue = t.p50[on.speedOff.key]?[on.plan], let onValue = t.p50[on.key]?[on.plan] else {
+                return nil
+            }
+            return "encode-bench speed \(on.width)x\(on.height) \(on.codec.rawValue) plan=\(on.plan) cap_out_p50"
+                + " off=\(String(format: "%.1f", offValue))ms on=\(String(format: "%.1f", onValue))ms"
+        }
+    }
+
+    /// What VideoToolbox says about the encoder a case got.
+    struct EncoderFacts {
+        let usingHardware: Bool?
+        let encoderID: String?
+        let hardwareRequired: Bool
+        let speed: SpeedPriority
+
+        /// encoder=hardware|software from UsingHardwareAcceleratedVideoEncoder
+        /// (unknown when the encoder does not answer, as the low-latency one
+        /// does not); encoder_id is EncoderID without the common prefix;
+        /// hw_required=1 when the session was created with
+        /// RequireHardwareAcceleratedVideoEncoder.
+        var fields: String {
+            let name = usingHardware.map { $0 ? "hardware" : "software" } ?? "unknown"
+            return "encoder=\(name) encoder_id=\(Self.shortID(encoderID)) hw_required=\(hardwareRequired ? 1 : 0)"
+        }
+
+        static func shortID(_ id: String?) -> String {
+            guard let id else { return "unknown" }
+            let prefix = "com.apple.videotoolbox.videoencoder."
+            return id.hasPrefix(prefix) ? String(id.dropFirst(prefix.count)) : id
+        }
+    }
+
+    private static func makeEncoder(_ c: Case, hardware: Bool) throws -> (any FrameEncoder, EncoderFacts) {
         let url = URL(fileURLWithPath: "/dev/null")
         switch c.codec {
         case .h264:
             let e = try H264Encoder(width: Int32(c.width), height: Int32(c.height), fps: fps, bitrate: bitrateBps,
                                     keyframeInterval: 600, hardware: hardware, prioritizeSpeed: c.speed,
                                     outputURL: url)
-            return (e, e.usingHardware)
+            return (e, EncoderFacts(usingHardware: e.usingHardware, encoderID: e.encoderID,
+                                    hardwareRequired: e.hardwareRequired, speed: e.speedPriority))
         case .hevc:
             let e = try HEVCEncoder(width: Int32(c.width), height: Int32(c.height), fps: fps, bitrate: bitrateBps,
                                     keyframeInterval: 600, hardware: hardware, prioritizeSpeed: c.speed,
                                     outputURL: url)
-            return (e, e.usingHardware)
+            return (e, EncoderFacts(usingHardware: e.usingHardware, encoderID: e.encoderID,
+                                    hardwareRequired: e.hardwareRequired, speed: e.speedPriority))
         }
     }
 
     private static func runOne(_ c: Case, pictures: [CVPixelBuffer], seconds: Double, hardwareOnly: Bool) -> Outcome {
-        let made: (any FrameEncoder, Bool?)
+        let made: (any FrameEncoder, EncoderFacts)
         if let hw = try? makeEncoder(c, hardware: true) {
             made = hw
         } else if hardwareOnly {
@@ -377,10 +520,23 @@ enum EncodeBench {
                 return .failed("no encoder: \(error.localizedDescription)", nil)
             }
         }
-        let (encoder, usingHardware) = made
-        if hardwareOnly && usingHardware == false {
+        let (encoder, facts) = made
+        if hardwareOnly && facts.usingHardware == false {
             encoder.finish()
-            return .failed("VideoToolbox reports a software encoder", nil)
+            return .failed("VideoToolbox reports a software encoder (\(facts.fields))", nil)
+        }
+        switch speedCheck(requested: c.speed, facts.speed) {
+        case .measure:
+            break
+        case .unsupported(let status):
+            encoder.finish()
+            var line = "encode-bench UNSUPPORTED size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) \(facts.fields)"
+            line += " speed=on plan=\(c.plan): VideoToolbox refused PrioritizeEncodingSpeedOverQuality"
+            line += " (status=\(status)); not measured, left out of the comparisons"
+            return .unsupported(status, line)
+        case .mismatch(let why):
+            encoder.finish()
+            return .failed(why, nil)
         }
         let probe = EncoderProbe(inner: encoder)
         guard probe.tracksOutput else {
@@ -414,8 +570,7 @@ enum EncodeBench {
         let superseded = (after?.superseded ?? 0) &- (before?.superseded ?? 0)
         let f = { (v: Double) in String(format: "%.1fms", v) }
         let pct = EncoderProbe.percentile
-        let encoderName = usingHardware.map { $0 ? "hardware" : "software" } ?? "unknown"
-        var line = "encode-bench size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) encoder=\(encoderName)"
+        var line = "encode-bench size=\(c.width)x\(c.height) codec=\(c.codec.rawValue) \(facts.fields)"
         line += " speed=\(c.speed ? "on" : "off") plan=\(c.plan) handoff=\(c.handoff.rawValue) depth=\(c.depth)"
         line += " seconds=\(String(format: "%.2f", elapsed)) source_frames=\(counts.ticks) skipped=\(counts.skipped)"
         line += " superseded=\(superseded) submitted=\(r.submitted) encoded=\(r.encoded) dropped=\(r.dropped) unmatched=\(r.unmatched)"

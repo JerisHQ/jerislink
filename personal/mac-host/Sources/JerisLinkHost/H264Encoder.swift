@@ -53,6 +53,10 @@ final class H264Encoder: FrameEncoder {
     private let sliceLog: H264SliceLog?
     /// FrameEncoder.setFrameDoneHandler (under statsLock).
     private var frameDoneHandler: (@Sendable (EncoderFrameDone) -> Void)?
+    /// What VideoToolbox did with prioritizeSpeed (set once in init).
+    private(set) var speedPriority: SpeedPriority = .notRequested
+    /// The session was created with RequireHardwareAcceleratedVideoEncoder.
+    let hardwareRequired: Bool
 
     init(width: Int32, height: Int32, fps: Int32, bitrate: Int,
          keyframeInterval: Int32? = nil,
@@ -64,6 +68,7 @@ final class H264Encoder: FrameEncoder {
          prioritizeSpeed: Bool = false,
          outputURL: URL, udpSender: UDPFrameSender? = nil) throws {
         self.fps = fps
+        self.hardwareRequired = hardware
         self.udpSender = udpSender
         self.writer = try H264AnnexBWriter(url: outputURL)
         self.formatLog = EncodedFormatLog(codec: "h264", sessionWidth: Int(width), sessionHeight: Int(height))
@@ -159,10 +164,12 @@ final class H264Encoder: FrameEncoder {
         try setProperty(kVTCompressionPropertyKey_ProfileLevel, profileLevel)
         print("encoder.h264_profile=\(profile)")
         if prioritizeSpeed {
-            // Not every encoder takes it: log the status, never fail.
+            // Not every encoder takes it (the low-latency one refuses it with
+            // -12900): log the status, never fail, keep it for the bench.
             let status = VTSessionSetProperty(createdSession,
                                               key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                                               value: kCFBooleanTrue)
+            speedPriority = SpeedPriority(setStatus: status)
             print("encoder.prioritize_speed=1 status=\(status)")
         }
 
@@ -247,13 +254,12 @@ final class H264Encoder: FrameEncoder {
 
     /// kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder; nil when unknown.
     var usingHardware: Bool? {
-        guard let session else { return nil }
-        var value: CFTypeRef?
-        let status = VTSessionCopyProperty(session,
-                                           key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                                           allocator: kCFAllocatorDefault, valueOut: &value)
-        guard status == noErr, let flag = value as? Bool else { return nil }
-        return flag
+        session.flatMap { EncoderSessionInfo.usingHardware($0) }
+    }
+
+    /// kVTCompressionPropertyKey_EncoderID; nil when unknown.
+    var encoderID: String? {
+        session.flatMap { EncoderSessionInfo.encoderID($0) }
     }
 
     func finish() {

@@ -174,6 +174,7 @@ enum VideoDiagSelfTest {
         expect(none.width == 0 && none.height == 0, "negotiation: no display -> no remote_size")
 
         failures += Int(roundTrip(hardware: false))
+        failures += Int(speedPriorityChecks())
         print("video diag self-test: \(failures == 0 ? "ok" : "\(failures) failed")")
         return failures == 0 ? 0 : 1
     }
@@ -230,6 +231,74 @@ enum VideoDiagSelfTest {
             }
         }
         return failures
+    }
+
+    /// The encoders hand back what VideoToolbox did with
+    /// PrioritizeEncodingSpeedOverQuality (the encode bench relies on it):
+    /// nothing when not asked, else the answer a bare session with the same
+    /// encoder specification gives. No hardware encoder is a SKIP for the
+    /// hardware, low-latency specification; no encoder at all is a failure.
+    static func speedPriorityChecks() -> Int32 {
+        var failures: Int32 = 0
+        let url = URL(fileURLWithPath: "/dev/null")
+        for codec in [VideoCodec.h264, .hevc] {
+            for hardware in [true, false] {
+                let name = "encoder speed setting \(codec.rawValue) "
+                    + (hardware ? "hardware-low-latency" : "any-encoder")
+                let got: (off: SpeedPriority, on: SpeedPriority, id: String?)
+                do {
+                    switch codec {
+                    case .h264:
+                        let off = try H264Encoder(width: 1280, height: 720, fps: 60, bitrate: 8_000_000,
+                                                  hardware: hardware, prioritizeSpeed: false, outputURL: url)
+                        let on = try H264Encoder(width: 1280, height: 720, fps: 60, bitrate: 8_000_000,
+                                                 hardware: hardware, prioritizeSpeed: true, outputURL: url)
+                        got = (off.speedPriority, on.speedPriority, on.encoderID)
+                        off.finish()
+                        on.finish()
+                    case .hevc:
+                        let off = try HEVCEncoder(width: 1280, height: 720, fps: 60, bitrate: 8_000_000,
+                                                  hardware: hardware, prioritizeSpeed: false, outputURL: url)
+                        let on = try HEVCEncoder(width: 1280, height: 720, fps: 60, bitrate: 8_000_000,
+                                                 hardware: hardware, prioritizeSpeed: true, outputURL: url)
+                        got = (off.speedPriority, on.speedPriority, on.encoderID)
+                        off.finish()
+                        on.finish()
+                    }
+                } catch {
+                    print("\(hardware ? "SKIP" : "FAIL") \(name): no encoder: \(error.localizedDescription)")
+                    if !hardware { failures += 1 }
+                    continue
+                }
+                let bare = bareSpeedStatus(codec: codec, hardware: hardware)
+                let ok = got.off == .notRequested && bare.map { got.on == SpeedPriority(setStatus: $0) } == true
+                print("\(ok ? "PASS" : "FAIL") \(name): off=\(got.off) on=\(got.on)"
+                      + " bare_status=\(bare.map { "\($0)" } ?? "no-session") encoder_id=\(got.id ?? "unknown")")
+                if !ok { failures += 1 }
+            }
+        }
+        return failures
+    }
+
+    /// VTSessionSetProperty(PrioritizeEncodingSpeedOverQuality) on a bare
+    /// session with the encoder specification the encoders use; nil when no
+    /// session could be made.
+    private static func bareSpeedStatus(codec: VideoCodec, hardware: Bool) -> OSStatus? {
+        var spec: [CFString: Any] = [:]
+        if hardware {
+            spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true as CFBoolean
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true as CFBoolean
+        }
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault, width: 1280, height: 720,
+            codecType: codec == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
+            encoderSpecification: spec as CFDictionary, imageBufferAttributes: nil,
+            compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+        guard status == noErr, let session else { return nil }
+        defer { VTCompressionSessionInvalidate(session) }
+        return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                    value: kCFBooleanTrue)
     }
 
     private enum Outcome {

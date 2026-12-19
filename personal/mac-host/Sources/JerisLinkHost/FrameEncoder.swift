@@ -199,3 +199,54 @@ struct WireFrameNumbering {
         "wire=\(lastID) vt_dropped=\(dropped) kf_dropped=\(droppedForcedKeyframes)"
     }
 }
+
+/// What VideoToolbox did with PrioritizeEncodingSpeedOverQuality on one
+/// compression session. Not every encoder takes the key: the low-latency
+/// encoder (EnableLowLatencyRateControl) refuses it with
+/// kVTPropertyNotSupportedErr (-12900), so asking is no proof it applies.
+enum SpeedPriority: Equatable, CustomStringConvertible {
+    /// Not asked for.
+    case notRequested
+    /// Asked for, and VideoToolbox took it.
+    case applied
+    /// Asked for, and VideoToolbox refused it with this status.
+    case refused(OSStatus)
+
+    /// From the VTSessionSetProperty status of the request.
+    init(setStatus: OSStatus) {
+        self = setStatus == noErr ? .applied : .refused(setStatus)
+    }
+
+    var description: String {
+        switch self {
+        case .notRequested: return "not-requested"
+        case .applied: return "applied"
+        case .refused(let status): return "refused(status=\(status))"
+        }
+    }
+}
+
+/// Read-only facts VideoToolbox gives about a compression session.
+enum EncoderSessionInfo {
+    /// kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder; nil
+    /// when the encoder does not answer (the low-latency encoder does not
+    /// support the key).
+    static func usingHardware(_ session: VTCompressionSession) -> Bool? {
+        var value: CFTypeRef?
+        let status = VTSessionCopyProperty(session,
+                                           key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                           allocator: kCFAllocatorDefault, valueOut: &value)
+        guard status == noErr, let flag = value as? Bool else { return nil }
+        return flag
+    }
+
+    /// kVTCompressionPropertyKey_EncoderID, the encoder VideoToolbox picked
+    /// (as listed by VTCopyVideoEncoderList); nil when it does not say.
+    static func encoderID(_ session: VTCompressionSession) -> String? {
+        var value: CFTypeRef?
+        let status = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_EncoderID,
+                                           allocator: kCFAllocatorDefault, valueOut: &value)
+        guard status == noErr, let id = value as? String, !id.isEmpty else { return nil }
+        return id
+    }
+}

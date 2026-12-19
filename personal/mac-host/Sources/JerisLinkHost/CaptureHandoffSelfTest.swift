@@ -361,20 +361,106 @@ enum CaptureHandoffSelfTest {
 
         // queue5 and latest5x1 need a sample for every size/codec/speed.
         let all = EncodeBench.cases()
-        var full: [String: [String: Double]] = [:]
-        for c in all { full[c.key, default: [:]][c.plan] = 20 }
+        var full = EncodeBench.Tally()
+        for c in all { full.add(c, .ran("", 20)) }
         var lacking = full
-        lacking[all[0].key]?["latest5x1"] = nil
+        lacking.p50[all[0].key]?["latest5x1"] = nil
         let missingNone = EncodeBench.missingComparisons(full, cases: all)
         let missingOne = EncodeBench.missingComparisons(lacking, cases: all)
         expect(missingNone.isEmpty && missingOne.count == 1 && (missingOne.first ?? "").contains("latest5x1"),
                "encode bench: a size/codec/speed without the latest5x1 sample is reported (got \(missingOne))")
         let exits: [Int32] = [
-            EncodeBench.exitCode(ran: 36, failed: 0, missingComparisons: 0),
-            EncodeBench.exitCode(ran: 35, failed: 1, missingComparisons: 0),
-            EncodeBench.exitCode(ran: 36, failed: 0, missingComparisons: 1),
-            EncodeBench.exitCode(ran: 0, failed: 0, missingComparisons: 0),
+            EncodeBench.exitCode(ran: 36, failed: 0, missingComparisons: 0, missingSpeedComparisons: 0),
+            EncodeBench.exitCode(ran: 35, failed: 1, missingComparisons: 0, missingSpeedComparisons: 0),
+            EncodeBench.exitCode(ran: 36, failed: 0, missingComparisons: 1, missingSpeedComparisons: 0),
+            EncodeBench.exitCode(ran: 0, failed: 0, missingComparisons: 0, missingSpeedComparisons: 0),
+            EncodeBench.exitCode(ran: 18, failed: 0, missingComparisons: 0, missingSpeedComparisons: 18),
         ]
-        expect(exits == [0, 1, 1, 1], "encode bench: exits 1 on a failed case, a missing comparison or nothing run (got \(exits))")
+        expect(exits == [0, 1, 1, 1, 1],
+               "encode bench: exits 1 on a failed case, a missing comparison, a missing speed comparison or nothing run (got \(exits))")
+
+        speedChecks(expect, all: all, full: full)
+    }
+
+    /// The speed setting: what VideoToolbox did with
+    /// PrioritizeEncodingSpeedOverQuality decides whether a speed=on case is
+    /// measured; refused cases are marked and left out of the comparisons,
+    /// and a speed comparison without a valid sample fails the bench.
+    private static func speedChecks(_ expect: (Bool, String) -> Void, all: [EncodeBench.Case],
+                                    full: EncodeBench.Tally) {
+        let notSupported: OSStatus = -12900  // kVTPropertyNotSupportedErr
+        let checks = [
+            EncodeBench.speedCheck(requested: false, .notRequested),
+            EncodeBench.speedCheck(requested: true, SpeedPriority(setStatus: noErr)),
+            EncodeBench.speedCheck(requested: true, SpeedPriority(setStatus: notSupported)),
+        ]
+        expect(checks == [.measure, .measure, .unsupported(notSupported)]
+               && SpeedPriority(setStatus: noErr) == .applied
+               && SpeedPriority(setStatus: notSupported) == .refused(notSupported),
+               "encode bench: speed=on is measured only when VideoToolbox took the setting; -12900 is unsupported (got \(checks))")
+        var mismatches = 0
+        for check in [EncodeBench.speedCheck(requested: true, .notRequested),
+                      EncodeBench.speedCheck(requested: false, .applied),
+                      EncodeBench.speedCheck(requested: false, .refused(notSupported))] {
+            if case .mismatch = check { mismatches += 1 }
+        }
+        expect(mismatches == 3, "encode bench: an encoder that did not do what the case asked fails the case (got \(mismatches) of 3)")
+
+        // Every speed=on case refused, as the low-latency encoder does.
+        let speedOn = all.filter(\.speed).count
+        var refused = EncodeBench.Tally()
+        for c in all { refused.add(c, c.speed ? .unsupported(notSupported, "") : .ran("", 20)) }
+        let summary = refused.summaryLines()
+        let onSummary = summary.filter { $0.contains("speed=on") }
+        let pair = EncodeBench.missingComparisons(refused, cases: all)
+        let speed = EncodeBench.missingSpeedComparisons(refused, cases: all)
+        expect(refused.ran == all.count - speedOn && refused.unsupportedCount == speedOn && refused.failed == 0
+               && refused.p50.keys.allSatisfy { !$0.contains("speed=on") }
+               && !onSummary.isEmpty
+               && onSummary.allSatisfy { $0.contains("cap_out_p50 - unsupported=") && !$0.contains("=20.0ms") }
+               && pair.isEmpty && EncodeBench.speedLines(refused, cases: all).isEmpty,
+               "encode bench: refused speed=on cases are marked unsupported, have no sample and stay out of the queue5/latest5x1 pair (got \(onSummary.first ?? "no speed=on summary"))")
+        let refusedExit = EncodeBench.exitCode(ran: refused.ran, failed: refused.failed,
+                                               missingComparisons: pair.count, missingSpeedComparisons: speed.count)
+        expect(speed.count == speedOn && speed.allSatisfy { $0.contains("no valid speed=on sample") && $0.contains("status=-12900") }
+               && refusedExit == 1,
+               "encode bench: a speed comparison without a valid speed=on sample fails the bench (got \(speed.count) of \(speedOn), exit \(refusedExit))")
+
+        // One speed=on case refused: only that size/codec/plan fails.
+        guard let victim = all.first(where: { $0.speed && $0.plan == "latest5x2" }) else {
+            expect(false, "encode bench: a 4K speed=on latest5x2 case")
+            return
+        }
+        var one = EncodeBench.Tally()
+        for c in all {
+            let hit = c.key == victim.key && c.plan == victim.plan
+            one.add(c, hit ? .unsupported(notSupported, "") : .ran("", 20))
+        }
+        let oneSpeed = EncodeBench.missingSpeedComparisons(one, cases: all)
+        expect(oneSpeed.count == 1 && (oneSpeed.first ?? "").contains("plan=latest5x2")
+               && EncodeBench.missingComparisons(one, cases: all).isEmpty
+               && EncodeBench.speedLines(one, cases: all).count == speedOn - 1,
+               "encode bench: one refused speed=on case fails only its own speed comparison (got \(oneSpeed))")
+
+        // A failed speed=off case also leaves its speed comparison without a sample.
+        var offFailed = EncodeBench.Tally()
+        for c in all {
+            let hit = !c.speed && c.key == victim.speedOff.key && c.plan == victim.plan
+            offFailed.add(c, hit ? .failed("test", nil) : .ran("", 20))
+        }
+        let offSpeed = EncodeBench.missingSpeedComparisons(offFailed, cases: all)
+        expect(offSpeed.count == 1 && (offSpeed.first ?? "").contains("no speed=off sample"),
+               "encode bench: a speed comparison without the speed=off sample is reported (got \(offSpeed))")
+
+        // Valid samples on both sides pass; no-speed runs only speed=off and compares no speed.
+        let fullSpeed = EncodeBench.missingSpeedComparisons(full, cases: all)
+        let offOnly = EncodeBench.cases(speed: false)
+        var offTally = EncodeBench.Tally()
+        for c in offOnly { offTally.add(c, .ran("", 20)) }
+        expect(fullSpeed.isEmpty && EncodeBench.speedLines(full, cases: all).count == speedOn
+               && offOnly.count == all.count - speedOn && offOnly.allSatisfy { !$0.speed }
+               && EncodeBench.missingSpeedComparisons(offTally, cases: offOnly).isEmpty
+               && EncodeBench.missingComparisons(offTally, cases: offOnly).isEmpty,
+               "encode bench: valid speed=off and speed=on samples pass; no-speed runs only speed=off cases")
     }
 }
