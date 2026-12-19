@@ -165,3 +165,37 @@ enum CaptureClock {
         return Double(now - captureNanos) / 1_000_000.0
     }
 }
+
+/// Wire frame ids (the MR02 frame id), numbered when a frame comes out of the
+/// encoder. They used to be taken when a picture went into VideoToolbox, so a
+/// frame that rate control dropped (.frameDropped) left a hole in the ids.
+/// The viewer reads a hole as a lost frame: it NACKs the whole frame, the
+/// host has nothing to resend (nack_miss) and asks for a keyframe, and the
+/// viewer's hold runs out first, so it resets and waits for that keyframe.
+/// At the bitrate floor with a 4K picture rate control dropped most frames,
+/// every keyframe was followed by such a hole, and only keyframes reached
+/// the screen. Only frames that are sent get an id, so a dropped frame
+/// leaves no hole. Not thread safe: the encoder holds its stats lock.
+struct WireFrameNumbering {
+    private(set) var lastID: UInt64 = 0
+    /// Frames rate control dropped, and of those, frames that carried a
+    /// forced keyframe request.
+    private(set) var dropped: UInt64 = 0
+    private(set) var droppedForcedKeyframes: UInt64 = 0
+
+    /// The id of a frame that is about to be sent.
+    mutating func next() -> UInt64 {
+        lastID &+= 1
+        return lastID
+    }
+
+    mutating func noteDropped(forcedKeyframe: Bool) {
+        dropped &+= 1
+        if forcedKeyframe { droppedForcedKeyframes &+= 1 }
+    }
+
+    /// Stats fields: wire = last id sent, vt_dropped, kf_dropped.
+    var fields: String {
+        "wire=\(lastID) vt_dropped=\(dropped) kf_dropped=\(droppedForcedKeyframes)"
+    }
+}

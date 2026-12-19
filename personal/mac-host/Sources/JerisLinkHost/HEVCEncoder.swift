@@ -24,7 +24,10 @@ final class HEVCEncoder: FrameEncoder {
     private let fps: Int32
     private let rateTarget = EncoderRateTarget()
     private let udpSender: UDPFrameSender?
+    // Pictures handed to VideoToolbox (stats); the wire id comes from
+    // wireNumbering when a frame is sent.
     private var frameID: UInt64 = 0
+    private var wireNumbering = WireFrameNumbering()
     private var encodedFrames: UInt64 = 0
     // Capture (SCStreamFrameInfo.displayTime) -> encoded frame out of VT:
     // window since the previous stats line, and the whole session.
@@ -272,7 +275,8 @@ final class HEVCEncoder: FrameEncoder {
                              pFrames, pFrames > 0 ? pEncodeSumMS / Double(pFrames) : 0, pEncodeMaxMS)
         // cap_enc_*: capture -> encoded, since the previous stats line;
         // cap_enc_all_*: the same over the whole session.
-        let capture = " " + captureEncodeWindow.fields("cap_enc") + " " + captureEncodeSession.fields("cap_enc_all")
+        let capture = " wire=\(wireNumbering.lastID) kf_dropped=\(wireNumbering.droppedForcedKeyframes) "
+            + captureEncodeWindow.fields("cap_enc") + " " + captureEncodeSession.fields("cap_enc_all")
         captureEncodeWindow.reset()
         if let udpSender { return base + metrics + capture + keyframes + " " + rateTarget.statsFields + " " + udpSender.statsLine() }
         return base + metrics + capture + keyframes
@@ -316,7 +320,12 @@ final class HEVCEncoder: FrameEncoder {
               CMSampleBufferDataIsReady(sampleBuffer)
         else {
             statsLock.lock()
-            if status != noErr { encodeErrors &+= 1 } else { vtDroppedFrames &+= 1 }
+            if status != noErr {
+                encodeErrors &+= 1
+            } else {
+                vtDroppedFrames &+= 1
+                wireNumbering.noteDropped(forcedKeyframe: context?.forcedKeyframeRequested ?? false)
+            }
             statsLock.unlock()
             // A forced keyframe that VT dropped must not be lost: ask again.
             if let context, context.forcedKeyframeRequested {
@@ -342,8 +351,11 @@ final class HEVCEncoder: FrameEncoder {
         }
         writer.write(data: encoded.data)
         if let context {
+            statsLock.lock()
+            let wireID = wireNumbering.next()
+            statsLock.unlock()
             let sendStartNanos = DispatchTime.now().uptimeNanoseconds
-            udpSender?.send(frameID: context.frameID, data: encoded.data, keyFrame: encoded.keyFrame)
+            udpSender?.send(frameID: wireID, data: encoded.data, keyFrame: encoded.keyFrame)
             delivered = true
             let now = DispatchTime.now().uptimeNanoseconds
             let latencyMS = Double(now - context.submitNanos) / 1_000_000.0
