@@ -124,6 +124,16 @@ enum MRI1Session {
     static let end: UInt8 = 0x51
 }
 
+/// MRI1 0x26 POINTER_AT (nx, ny big-endian, the 0x24 scale): where the next
+/// message, a button or a scroll, was made. The control service sends it in
+/// the same write as that message when the viewer put a 0x24 in front of it.
+/// The button or scroll is posted there, not at the cursor: a late move from
+/// the loopback relay may have moved the cursor in between. Pins the next
+/// message only; older control services never send it.
+enum MRI1Pointer {
+    static let at: UInt8 = 0x26
+}
+
 /// MRI1 0x60 FORCE_QUIT_OPEN: open the Force Quit Applications window.
 /// A synthetic Command+Option+Escape reaches loginwindow but does not open it
 /// (JerisLink hand tests r1/r2, 2026-11-17), so this presses
@@ -240,6 +250,13 @@ final class InputHelper {
     private let debug: Bool
     private let openForceQuit: () -> Void
     private(set) var forceQuitRequests: UInt64 = 0
+    private let readDisplayBounds: () -> CGRect
+    /// POINTER_AT for the next message (MRI1Pointer); cleared by every message.
+    private var pinned: CGPoint?
+    /// Where the last move this helper posted went (nil: none yet on this
+    /// connection). A pinned button moves the cursor first only when it is
+    /// somewhere else, so the common case posts no extra event.
+    private(set) var lastPostedTarget: CGPoint?
 
     init(preflight: @escaping () -> Bool = { CGPreflightPostEventAccess() },
          postEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
@@ -252,7 +269,9 @@ final class InputHelper {
              DispatchQueue.global(qos: .userInitiated).async {
                  FileHandle.standardError.write(Data("force_quit=\(ForceQuitMenu.open())\n".utf8))
              }
-         }) {
+         },
+         readDisplayBounds: @escaping () -> CGRect = { CGDisplayBounds(CGMainDisplayID()) }) {
+        self.readDisplayBounds = readDisplayBounds
         self.debug = debug
         self.openForceQuit = openForceQuit
         self.preflight = preflight
@@ -347,7 +366,7 @@ final class InputHelper {
     }
 
     private func mainDisplayBounds() -> CGRect {
-        displayBounds.get(nowNs: monotonicNs()) { CGDisplayBounds(CGMainDisplayID()) }
+        displayBounds.get(nowNs: monotonicNs(), read: readDisplayBounds)
     }
 
     private func packet(type: UInt8, payload: [UInt8]) -> [UInt8] {
@@ -440,15 +459,18 @@ final class InputHelper {
         updateStatus()
     }
 
+    /// A 0x24 / POINTER_AT position on the main display.
+    private func normalizedTarget(nx: UInt16, ny: UInt16, in bounds: CGRect) -> CGPoint {
+        let fx = CGFloat(nx) / 65535.0
+        let fy = CGFloat(ny) / 65535.0
+        return CGPoint(x: bounds.minX + fx * max(0, bounds.width - 1),
+                       y: bounds.minY + fy * max(0, bounds.height - 1))
+    }
+
     private func postMouseMoveNormalized(nx: UInt16, ny: UInt16) {
         mouseEvents += 1
         let bounds = mainDisplayBounds()
-        let fx = CGFloat(nx) / 65535.0
-        let fy = CGFloat(ny) / 65535.0
-        let tx = bounds.minX + fx * max(0, bounds.width - 1)
-        let ty = bounds.minY + fy * max(0, bounds.height - 1)
-        let target = CGPoint(x: tx, y: ty)
-        postMouseMoveEvent(target: target)
+        postMouseMoveEvent(target: normalizedTarget(nx: nx, ny: ny, in: bounds))
         updateStatus(extra: "bounds=\(Int(bounds.width))x\(Int(bounds.height))")
     }
 
@@ -461,11 +483,28 @@ final class InputHelper {
         if let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: target, mouseButton: button) {
             postEvent(e)
         }
+        lastPostedTarget = target
     }
 
-    private func postMouseButton(button code: UInt8, down: Bool, clickCount: UInt8 = 1) {
+    /// A pinned button or scroll: the cursor goes to `pin` first when the
+    /// last move this helper posted went elsewhere (a relayed move came in
+    /// between). Otherwise nothing extra is posted.
+    private func moveToPin(_ pin: CGPoint) {
+        if lastPostedTarget != pin { postMouseMoveEvent(target: pin) }
+    }
+
+    private func postMouseButton(button code: UInt8, down: Bool, clickCount: UInt8 = 1, at pin: CGPoint? = nil) {
         mouseEvents += 1
-        guard let pos = mouseLocation() else { return }
+        let pos: CGPoint
+        if let pin, code <= 2 {
+            // Where the viewer made the click, not where the cursor is now
+            // (MRI1Pointer). No cursor query.
+            moveToPin(pin)
+            pos = pin
+        } else {
+            guard let here = mouseLocation() else { return }
+            pos = here
+        }
         let type: CGEventType
         let button: CGMouseButton
         switch code {
@@ -494,14 +533,17 @@ final class InputHelper {
         updateStatus()
     }
 
-    private func postScroll(dx: Int16, dy: Int16) {
+    private func postScroll(dx: Int16, dy: Int16, at pin: CGPoint? = nil) {
         mouseEvents += 1
+        // Pinned: scroll where the viewer scrolled (MRI1Pointer).
+        if let pin { moveToPin(pin) }
         if let e = CGEvent(scrollWheelEvent2Source: nil,
                            units: .pixel,
                            wheelCount: 2,
                            wheel1: Int32(dy),
                            wheel2: Int32(dx),
                            wheel3: 0) {
+            if let pin { e.location = pin }
             postEvent(e)
         }
         updateStatus()
@@ -535,6 +577,8 @@ final class InputHelper {
         leftDown = false
         rightDown = false
         middleDown = false
+        pinned = nil
+        lastPostedTarget = nil
         activeSessions.removeAll()
         lifecycleNote = "clientClosed=true"
         updateStatus(force: true)
@@ -542,7 +586,15 @@ final class InputHelper {
 
     /// One MRI1 message. Returns the reply to send, if any.
     func handle(type: UInt8, payload p: [UInt8]) -> [UInt8]? {
+        // A POINTER_AT holds for the message right after it only.
+        let pin = pinned
+        pinned = nil
         switch type {
+        case MRI1Pointer.at:
+            guard p.count == 4 else { return nil }
+            let nx = UInt16(p[0]) << 8 | UInt16(p[1])
+            let ny = UInt16(p[2]) << 8 | UInt16(p[3])
+            pinned = normalizedTarget(nx: nx, ny: ny, in: mainDisplayBounds())
         case 0x01:
             return packet(type: 0x02, payload: p)
         case MRI1Session.start:
@@ -561,13 +613,13 @@ final class InputHelper {
             postMouseMove(dx: decodeInt16(p, 0), dy: decodeInt16(p, 2))
         case 0x21:
             guard p.count == 2 else { return nil }
-            postMouseButton(button: p[0], down: p[1] != 0)
+            postMouseButton(button: p[0], down: p[1] != 0, at: pin)
         case 0x25:
             guard p.count == 3 else { return nil }
-            postMouseButton(button: p[0], down: p[1] != 0, clickCount: p[2])
+            postMouseButton(button: p[0], down: p[1] != 0, clickCount: p[2], at: pin)
         case 0x22:
             guard p.count == 4 else { return nil }
-            postScroll(dx: decodeInt16(p, 0), dy: decodeInt16(p, 2))
+            postScroll(dx: decodeInt16(p, 0), dy: decodeInt16(p, 2), at: pin)
         case 0x23:
             guard p.count == 4 else { return nil }
             let x = UInt16(p[0]) << 8 | UInt16(p[1])
@@ -866,6 +918,110 @@ func inputHelperSelfTest() -> Bool {
     _ = fq.handle(type: MRI1Session.end, payload: sid(9))
     _ = fq.handle(type: ForceQuitMenu.type, payload: [])
     check(fqOpens == 1, "FORCE_QUIT_OPEN after the session ends is ignored")
+
+    // MRI1 POINTER_AT (0x26): a button or scroll is posted where the viewer
+    // made it, also when a late relayed move went in between. The cursor
+    // stand-in follows every posted mouse event, as the real cursor does.
+    // P and Q are ControlServiceSelfTest.pointerP and pointerQ.
+    let pinBounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    let pBytes: [UInt8] = [0x40, 0x00, 0x80, 0x00]
+    let qBytes: [UInt8] = [0xc0, 0x00, 0x20, 0x00]
+    func spot(_ b: [UInt8]) -> CGPoint {
+        let fx = CGFloat(UInt16(b[0]) << 8 | UInt16(b[1])) / 65535.0
+        let fy = CGFloat(UInt16(b[2]) << 8 | UInt16(b[3])) / 65535.0
+        return CGPoint(x: fx * (pinBounds.width - 1), y: fy * (pinBounds.height - 1))
+    }
+    let pinP = spot(pBytes), pinQ = spot(qBytes)
+    func near(_ a: CGPoint?, _ b: CGPoint) -> Bool {
+        guard let a else { return false }
+        return abs(a.x - b.x) < 0.01 && abs(a.y - b.y) < 0.01
+    }
+    struct Posted { let type: CGEventType; let at: CGPoint }
+    let pointerTypes: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .leftMouseUp,
+                                       .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+    func replay(_ stream: [(UInt8, [UInt8])]) -> [Posted] {
+        var out: [Posted] = []
+        var cursor = CGPoint(x: 3, y: 3)
+        let r = InputHelper(preflight: { true },
+                            postEvent: { e in
+                                guard e.type != .keyDown, e.type != .keyUp, e.type != .flagsChanged else { return }
+                                out.append(Posted(type: e.type, at: e.location))
+                                if pointerTypes.contains(e.type) { cursor = e.location }
+                            },
+                            mouseLocation: { cursor }, statusURL: nil, debug: false,
+                            readDisplayBounds: { pinBounds })
+        for (type, payload) in stream { _ = r.handle(type: type, payload: payload) }
+        return out
+    }
+    func show(_ events: [Posted]) -> String {
+        events.map { "\($0.type.rawValue)@\(Int($0.at.x)),\(Int($0.at.y))" }.joined(separator: " ")
+    }
+    let lateStream: [(UInt8, [UInt8])] = [
+        (MRI1Session.start, sid(21)),
+        (0x24, pBytes), (0x24, qBytes), (MRI1Pointer.at, pBytes), (0x25, [0, 1, 1]),
+        (0x24, pBytes), (0x24, qBytes), (MRI1Pointer.at, pBytes), (0x25, [0, 0, 1]),
+        (0x24, pBytes), (0x24, qBytes), (MRI1Pointer.at, pBytes), (0x22, [0, 0, 0xff, 0xf6]),
+    ]
+    let late = replay(lateStream)
+    let lateTypes: [CGEventType] = [.mouseMoved, .mouseMoved, .mouseMoved, .leftMouseDown,
+                                    .leftMouseDragged, .leftMouseDragged, .leftMouseDragged, .leftMouseUp,
+                                    .mouseMoved, .mouseMoved, .mouseMoved, .scrollWheel]
+    check(late.map(\.type) == lateTypes, "POINTER_AT after a late move: back to P, then the press, release, scroll (got \(show(late)))")
+    let lateHits = late.filter { [.leftMouseDown, .leftMouseUp, .scrollWheel].contains($0.type) }
+    check(lateHits.count == 3 && lateHits.allSatisfy { near($0.at, pinP) },
+          "POINTER_AT after a late move to Q: press, release and scroll land at P (got \(show(lateHits)))")
+    // The same stream without POINTER_AT, as an older control service sends
+    // it: the press lands at Q. This is what the checks above guard against.
+    let bare = replay(lateStream.filter { $0.0 != MRI1Pointer.at })
+    check(near(bare.first { $0.type == .leftMouseDown }?.at, pinQ),
+          "without POINTER_AT the press lands at the late Q (the old behaviour; got \(show(bare)))")
+    // Relay refused: no relayed move at all. The pin equals the last move,
+    // so no extra event is posted.
+    let refused = replay([(MRI1Session.start, sid(22)),
+                          (0x24, pBytes), (MRI1Pointer.at, pBytes), (0x25, [0, 1, 1]),
+                          (0x24, pBytes), (MRI1Pointer.at, pBytes), (0x25, [0, 0, 1])])
+    check(refused.map(\.type) == [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+          && refused.allSatisfy { near($0.at, pinP) },
+          "POINTER_AT with the relay refused: one move per 0x24, press and release at P, nothing extra (got \(show(refused)))")
+    // One message only; a bad payload pins nothing.
+    let oneShot = replay([(MRI1Session.start, sid(23)), (0x24, qBytes), (MRI1Pointer.at, pBytes),
+                          (0x10, [1, 0, 56]), (0x21, [0, 1])])
+    check(oneShot.last?.type == .leftMouseDown && near(oneShot.last?.at, pinQ),
+          "POINTER_AT pins the next message only (got \(show(oneShot)))")
+    let badPin = replay([(MRI1Session.start, sid(24)), (0x24, qBytes), (MRI1Pointer.at, [0x40, 0x00]), (0x21, [0, 1])])
+    check(badPin.map(\.type) == [.mouseMoved, .leftMouseDown] && near(badPin.last?.at, pinQ),
+          "a POINTER_AT with a bad payload pins nothing (got \(show(badPin)))")
+
+    // The helper streams the host self-test recorded through the real
+    // ControlService (JERISLINK_SELFTEST_MRI1_DIR, set in CI for both).
+    if let dir = ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_MRI1_DIR"], !dir.isEmpty {
+        for (name, hits) in [("relay-refused", 2), ("late-relay-move", 3)] {
+            guard let data = FileManager.default.contents(atPath: dir + "/" + name + ".mri1") else {
+                check(false, "replay: \(name).mri1 from the host self-test is there")
+                continue
+            }
+            let bytes = [UInt8](data)
+            var stream: [(UInt8, [UInt8])] = []
+            var i = 0
+            while i + 8 <= bytes.count, bytes[i] == 0x4d, bytes[i + 1] == 0x52, bytes[i + 2] == 0x49, bytes[i + 3] == 0x31 {
+                let n = Int(bytes[i + 6]) << 8 | Int(bytes[i + 7])
+                guard i + 8 + n <= bytes.count else { break }
+                stream.append((bytes[i + 5], Array(bytes[(i + 8)..<(i + 8 + n)])))
+                i += 8 + n
+            }
+            check(i == bytes.count && !stream.isEmpty, "replay: \(name).mri1 parses (\(stream.count) messages)")
+            let got = replay(stream)
+            let left = got.filter { [.leftMouseDown, .leftMouseUp, .scrollWheel].contains($0.type) }
+            check(left.count == hits && left.allSatisfy { near($0.at, pinP) },
+                  "replay \(name): every left press, release and scroll lands at P (got \(show(left)))")
+            if name == "late-relay-move" {
+                let old = replay(stream.filter { $0.0 != MRI1Pointer.at })
+                check(near(old.first { $0.type == .leftMouseDown }?.at, pinQ),
+                      "replay \(name) without POINTER_AT: the press lands at Q (got \(show(old)))")
+            }
+            print("input helper replay \(name): \(stream.count) messages, \(left.count) presses/releases/scrolls checked at P")
+        }
+    }
 
     print(ok ? "input helper self-test: ok" : "input helper self-test: FAILED")
     return ok

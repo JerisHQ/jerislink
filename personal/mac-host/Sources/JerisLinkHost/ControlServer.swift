@@ -591,6 +591,14 @@ final class ControlServer: @unchecked Sendable {
         defer { if sessionStarted { endInputSession(sessionID) } }
         var firstHeader: [UInt8]? = pending
         var connectionMessages = 0
+        // A button or scroll right behind a 0x24 on this connection is
+        // posted at that 0x24, not wherever the cursor is when the helper
+        // gets it (POINTER_AT, see InputHelperClient). A viewer writes the
+        // position and the button in one send, but the cursor also moves by
+        // the loopback relay, another connection, and a late relayed move
+        // could reach the helper between the two. Kept for the next message
+        // only; the relay never sets it.
+        var pointerAhead: InputHelperClient.NormalizedPoint?
         while true {
             let next: [UInt8]?
             if let firstHeader { next = firstHeader } else { next = recvExact(fd, count: 8, wake: wake) }
@@ -603,6 +611,9 @@ final class ControlServer: @unchecked Sendable {
             let type = header[5]
             let length = Int(UInt16(header[6]) << 8 | UInt16(header[7]))
             guard length <= Self.maxClipboardBytes, let payload = recvExact(fd, count: length, wake: wake) else { return }
+            // The 0x24 right before this message, if that was the last one.
+            let pointerAt = pointerAhead
+            pointerAhead = nil
             // r12: a newer login took over: nothing this connection read is
             // acted on.
             if life?.isRevoked == true { return }
@@ -701,17 +712,17 @@ final class ControlServer: @unchecked Sendable {
                 }
             case 0x21: // MOUSE_BUTTON
                 if payload.count == 2 {
-                    handleMouseButton(button: payload[0], down: payload[1] != 0)
+                    handleMouseButton(button: payload[0], down: payload[1] != 0, at: pointerAt)
                 }
             case 0x25: // MOUSE_BUTTON_EXT (button, down, clickCount)
                 if payload.count == 3 {
-                    handleMouseButtonExtended(button: payload[0], down: payload[1] != 0, clickCount: payload[2])
+                    handleMouseButtonExtended(button: payload[0], down: payload[1] != 0, clickCount: payload[2], at: pointerAt)
                 }
             case 0x22: // MOUSE_SCROLL
                 if payload.count == 4 {
                     let dx = Int16(bitPattern: UInt16(payload[0]) << 8 | UInt16(payload[1]))
                     let dy = Int16(bitPattern: UInt16(payload[2]) << 8 | UInt16(payload[3]))
-                    handleScroll(dx: dx, dy: dy)
+                    handleScroll(dx: dx, dy: dy, at: pointerAt)
                 }
             case 0x23: // MOUSE_MOVE_ABS (legacy pixel coordinates)
                 if payload.count == 4 {
@@ -724,6 +735,7 @@ final class ControlServer: @unchecked Sendable {
                     let nx = UInt16(payload[0]) << 8 | UInt16(payload[1])
                     let ny = UInt16(payload[2]) << 8 | UInt16(payload[3])
                     handleMouseMoveNormalized(nx: nx, ny: ny)
+                    if !relayMouseOnly { pointerAhead = .init(nx: nx, ny: ny) }
                 }
             case 0x60: // FORCE_QUIT_OPEN, empty payload
                 if payload.isEmpty, sensitiveAllowed(type: type, peer: peer, authenticated: authenticated) { handleForceQuitOpen() }
@@ -1319,18 +1331,18 @@ final class ControlServer: @unchecked Sendable {
         }
     }
 
-    private func handleMouseButton(button: UInt8, down: Bool) {
+    private func handleMouseButton(button: UInt8, down: Bool, at: InputHelperClient.NormalizedPoint?) {
         mouseEvents += 1
         guard injectRequested, let helper = inputHelper else { return }
-        if !helper.sendMouseButton(button: button, down: down) {
+        if !helper.sendMouseButton(button: button, down: down, at: at) {
             warnSendFailed("mouse-button")
         }
     }
 
-    private func handleMouseButtonExtended(button: UInt8, down: Bool, clickCount: UInt8) {
+    private func handleMouseButtonExtended(button: UInt8, down: Bool, clickCount: UInt8, at: InputHelperClient.NormalizedPoint?) {
         mouseEvents += 1
         guard injectRequested, let helper = inputHelper else { return }
-        if !helper.sendMouseButtonExtended(button: button, down: down, clickCount: clickCount) {
+        if !helper.sendMouseButtonExtended(button: button, down: down, clickCount: clickCount, at: at) {
             warnSendFailed("extended mouse-button")
         }
     }
@@ -1345,10 +1357,10 @@ final class ControlServer: @unchecked Sendable {
         if !ok { warnSendFailed("force-quit") }
     }
 
-    private func handleScroll(dx: Int16, dy: Int16) {
+    private func handleScroll(dx: Int16, dy: Int16, at: InputHelperClient.NormalizedPoint?) {
         mouseEvents += 1
         guard injectRequested, let helper = inputHelper else { return }
-        if !helper.sendScroll(dx: dx, dy: dy) {
+        if !helper.sendScroll(dx: dx, dy: dy, at: at) {
             warnSendFailed("scroll")
         }
     }

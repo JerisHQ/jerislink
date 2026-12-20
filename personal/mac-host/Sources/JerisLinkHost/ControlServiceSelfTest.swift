@@ -218,7 +218,120 @@ enum ControlServiceSelfTest {
         failures += legacyListenerUsesItsClientIP(expect)
         failures += relayCallerDecisions(expect)
         failures += clickPathBench(expect)
+        failures += pointerAtEndToEnd(expect)
         return failures == 0 ? 0 : 1
+    }
+
+    /// The viewer's position (P) and a stale relayed move (Q) in the
+    /// pointer-at test, in the 0x24 scale. The input helper's self-test
+    /// replays the streams below with the same two points.
+    static let pointerP: [UInt8] = [0x40, 0x00, 0x80, 0x00]
+    static let pointerQ: [UInt8] = [0xc0, 0x00, 0x20, 0x00]
+
+    /// A button or scroll lands where the viewer made it, through the real
+    /// direct listener, loopback relay, ControlServer and InputHelperClient.
+    /// (a) The relay refuses its caller: no relayed move reaches the helper;
+    /// the 0x24 in front of each button does, and the button carries it.
+    /// (b) A late relayed move reaches the helper between the viewer's 0x24
+    /// and its button (or scroll): the button still carries P, as a
+    /// POINTER_AT (0x26) in the same helper write, never Q. A button with no
+    /// 0x24 right before it carries nothing. With JERISLINK_SELFTEST_MRI1_DIR
+    /// set, both helper streams are written there; the input helper's
+    /// self-test replays them through the real InputHelper and checks where
+    /// the button and scroll are posted.
+    private static func pointerAtEndToEnd(_ expect: (Bool, String) -> Void) -> Int {
+        let p = pointerP, q = pointerQ
+        let qx = UInt16(q[0]) << 8 | UInt16(q[1]), qy = UInt16(q[2]) << 8 | UInt16(q[3])
+        typealias Event = FakeInputHelper.Event
+        func frame(_ type: UInt8, _ payload: [UInt8]) -> [UInt8] {
+            [0x4d, 0x52, 0x43, 0x31, 1, type, 0, UInt8(payload.count)] + payload
+        }
+        func input(_ helper: FakeInputHelper) -> [Event] {
+            helper.snapshot().filter { $0.type != InputHelperClient.sessionStartType && $0.type != InputHelperClient.sessionEndType }
+        }
+        func times(_ helper: FakeInputHelper, _ e: Event) -> Int { input(helper).filter { $0 == e }.count }
+        func show(_ ev: [Event]) -> String { ev.map { "\(String($0.type, radix: 16)):\($0.payload)" }.joined(separator: " ") }
+        func dump(_ name: String, _ helper: FakeInputHelper) {
+            guard let dir = ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_MRI1_DIR"], !dir.isEmpty else { return }
+            var bytes: [UInt8] = []
+            for e in helper.snapshot() {
+                bytes += [0x4d, 0x52, 0x49, 0x31, 1, e.type, UInt8(e.payload.count >> 8), UInt8(e.payload.count & 0xff)] + e.payload
+            }
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            expect(FileManager.default.createFile(atPath: dir + "/" + name + ".mri1", contents: Data(bytes)),
+                   "pointer at: \(name) helper stream written for the input helper replay")
+        }
+        func start(_ helper: FakeInputHelper, relayCaller: @escaping (UInt16, UInt16) -> RelayCaller.Decision)
+            -> (servers: [ControlServer], direct: UInt16, relay: UInt16)? {
+            guard let d = freeLoopbackPort(), let r = freeLoopbackPort(), d != r,
+                  let servers = try? ControlService.startServers(bindIP: ListenConfig.loopbackIP, clientIP: ListenConfig.loopbackIP,
+                                                                  port: d, relayPort: r, inject: true,
+                                                                  helper: InputHelperClient(port: helper.port),
+                                                                  relayCaller: relayCaller) else { return nil }
+            guard servers.count == 2 else { servers.forEach { $0.stop() }; return nil }
+            return (servers, d, r)
+        }
+        let atP = Event(type: InputHelperClient.pointerAtType, payload: p)
+        let moveP = Event(type: 0x24, payload: p), moveQ = Event(type: 0x24, payload: q)
+
+        // (a) Relay refused.
+        guard let helperA = FakeInputHelper.start() else { expect(false, "pointer at: fake input helper listens"); return 0 }
+        defer { helperA.stop() }
+        guard let a = start(helperA, relayCaller: { _, _ in .reject("self-test refuses the relay caller") }),
+              let viewerA = MRC1Client(port: a.direct) else {
+            expect(false, "pointer at (relay refused): listeners and viewer start")
+            return 0
+        }
+        defer { viewerA.close(); a.servers.forEach { $0.stop() } }
+        let relayA = LocalControlMouseClient(port: a.relay)
+        _ = relayA.sendMouseMoveNormalized(nx: qx, ny: qy)
+        _ = viewerA.sendRaw(frame(0x24, p) + frame(0x25, [0, 1, 1]))
+        _ = relayA.sendMouseMoveNormalized(nx: qx, ny: qy)
+        _ = viewerA.sendRaw(frame(0x24, p) + frame(0x25, [0, 0, 1]))
+        wait(until: { helperA.count(type: 0x25) >= 2 && a.servers[1].relayRejected >= 1 })
+        usleep(200_000)  // a relayed move that got through would be in by now
+        let wantA = [moveP, atP, Event(type: 0x25, payload: [0, 1, 1]), moveP, atP, Event(type: 0x25, payload: [0, 0, 1])]
+        expect(a.servers[1].relayRejected >= 1, "pointer at (relay refused): the relay refused its caller")
+        expect(input(helperA) == wantA,
+               "pointer at (relay refused): helper gets 0x24 P, then POINTER_AT P with each button, never Q (got \(show(input(helperA))))")
+        dump("relay-refused", helperA)
+
+        // (b) A late relayed move between the viewer's 0x24 and its button.
+        // The viewer's 0x24 and button go in one TCP write; the host reads
+        // them as two messages and hands each to the helper on its own. The
+        // test sends them as two writes so the relayed move lands between
+        // them every time: the same message order on the connection.
+        guard let helperB = FakeInputHelper.start() else { expect(false, "pointer at: second fake input helper listens"); return 0 }
+        defer { helperB.stop() }
+        guard let b = start(helperB, relayCaller: RelayCaller.check), let viewerB = MRC1Client(port: b.direct) else {
+            expect(false, "pointer at (late relay move): listeners and viewer start")
+            return 0
+        }
+        defer { viewerB.close(); b.servers.forEach { $0.stop() } }
+        let relayB = LocalControlMouseClient(port: b.relay)
+        let late: [(String, [UInt8], Event)] = [
+            ("press", frame(0x25, [0, 1, 1]), Event(type: 0x25, payload: [0, 1, 1])),
+            ("release", frame(0x25, [0, 0, 1]), Event(type: 0x25, payload: [0, 0, 1])),
+            ("scroll", frame(0x22, [0, 0, 0xff, 0xf6]), Event(type: 0x22, payload: [0, 0, 0xff, 0xf6])),
+        ]
+        var wantB: [Event] = []
+        for (i, step) in late.enumerated() {
+            _ = viewerB.sendRaw(frame(0x24, p))
+            wait(until: { times(helperB, moveP) > i })
+            _ = relayB.sendMouseMoveNormalized(nx: qx, ny: qy)
+            wait(until: { times(helperB, moveQ) > i })
+            _ = viewerB.sendRaw(step.1)
+            wait(until: { times(helperB, step.2) >= 1 })
+            wantB += [moveP, moveQ, atP, step.2]
+        }
+        // A button with no 0x24 right before it: nothing pinned.
+        _ = viewerB.sendRaw(frame(0x21, [1, 1]) + frame(0x21, [1, 0]))
+        wait(until: { helperB.count(type: 0x21) >= 2 })
+        wantB += [Event(type: 0x21, payload: [1, 1]), Event(type: 0x21, payload: [1, 0])]
+        expect(input(helperB) == wantB,
+               "pointer at (late relay move): press, release and scroll carry POINTER_AT P behind the late Q; a bare button carries none (got \(show(input(helperB))))")
+        dump("late-relay-move", helperB)
+        return 0
     }
 
     /// A live click from a viewer that puts the pointer position in front of
@@ -226,8 +339,9 @@ enum ControlServiceSelfTest {
     /// button alone: timed from the viewer's send to the helper reading the
     /// button event, through the real direct listener, ControlServer and
     /// InputHelperClient. Clicks alternate between the two forms, one at a
-    /// time. The 0x24 costs the host one more helper packet (one send()) per
-    /// button event; nothing on the video side. Numbers are printed for the
+    /// time. The 0x24 costs the host one more helper packet (one send(),
+    /// the move) per button; its POINTER_AT (0x26) rides in the button's
+    /// own send(). Nothing on the video side. Numbers are printed for the
     /// record; the check only fails on a gap far beyond loopback noise.
     private static func clickPathBench(_ expect: (Bool, String) -> Void) -> Int {
         guard let helper = FakeInputHelper.start() else { expect(false, "click bench: fake input helper listens"); return 0 }
@@ -261,7 +375,7 @@ enum ControlServiceSelfTest {
             for positioned in (i % 2 == 0 ? [false, true] : [true, false]) {
                 let bytes = (positioned ? frame(0x24, [0x40, 0x00, 0x80, 0x00]) : []) + frame(0x21, [0, down])
                 let before = helper.eventCount()
-                let want = before + (positioned ? 2 : 1)
+                let want = before + (positioned ? 3 : 1)
                 let t0 = DispatchTime.now().uptimeNanoseconds
                 guard viewer.sendRaw(bytes) else { complete = false; break }
                 let deadline = t0 + 2_000_000_000
@@ -270,7 +384,10 @@ enum ControlServiceSelfTest {
                     complete = false
                     break
                 }
-                if positioned, let (move, _) = helper.timedEvent(want - 2), move.type == 0x24 { positions += 1 }
+                if positioned, let (move, _) = helper.timedEvent(want - 3), move.type == 0x24,
+                   let (pin, _) = helper.timedEvent(want - 2), pin.type == InputHelperClient.pointerAtType, pin.payload == move.payload {
+                    positions += 1
+                }
                 if i < warm { continue }
                 let us = Double(at &- t0) / 1000
                 if positioned { withPos.append(us) } else { alone.append(us) }
@@ -291,7 +408,7 @@ enum ControlServiceSelfTest {
         print(String(format: "BENCH host click path: difference p50 %+.1f us, p95 %+.1f us, p99 %+.1f us (%ld clicks each, interleaved)",
                      w.0 - a.0, w.1 - a.1, w.2 - a.2, runs))
         expect(complete && alone.count == runs && withPos.count == runs && positions == warm + runs,
-               "click bench: \(runs) timed clicks of each form reached the helper, each 0x24 as its own move first (\(positions))")
+               "click bench: \(runs) timed clicks of each form reached the helper, each 0x24 as its own move first, then POINTER_AT with the button (\(positions))")
         expect(complete && w.0 - a.0 < 200,
                "click bench: the 0x24 in front adds well under 200 us at the median (\(String(format: "%.1f", w.0 - a.0)) us)")
         return 0
