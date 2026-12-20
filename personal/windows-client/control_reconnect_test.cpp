@@ -60,9 +60,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -1807,15 +1809,38 @@ void prcR2Tests() {
 
 
 // A split "replaced" notice (the two tests below): the fake host sends the
-// notice's tail this long after the UI thread's failed send returned. The
-// worker waits up to ControlChannel::kNoticeWaitMs (250 ms) for it from
-// about then, so the tail comes part way into that wait with ~150 ms to
-// spare. The tail used to go 200 ms after the first part, about 180 ms
-// after the failed send: ~70 ms to spare for this thread's sleep, which a
-// loaded macOS CI runner overshot once (#115 CI), so the worker gave up
-// and reconnected. A tail later than the wait stays covered by "prc r4
-// notice tail > 250 ms late".
-constexpr int kNoticeTailAfterMs = 100;
+// notice's tail this long after the UI thread's failed call returned. It
+// wakes on that return at once (CallReturned, no sleep-and-check loop) and
+// sleeps once. The worker waits up to ControlChannel::kNoticeWaitMs
+// (250 ms) for the tail from about then, so the tail comes part way into
+// that wait. A sleep on a loaded macOS CI runner can end tens of ms late (a
+// 10 ms poll ended 46-72 ms late in #115 CI), so the delay is kept short:
+// the tail used to go on a 200 ms sleep after the first part (~70 ms to
+// spare; the worker gave up once), then 100 ms after a 5 ms poll loop
+// (measured 179-183 ms on macOS, ~67 ms to spare). The tail only goes after
+// the call returned, so a UI thread that waited for it would wait the full
+// 250 ms ("returns at once" fails). A tail later than the wait stays
+// covered by "prc r4 notice tail > 250 ms late".
+constexpr int kNoticeTailAfterMs = 50;
+
+// Set by the UI thread once its failed call returned; the fake host's
+// thread wakes on it with no polling delay.
+struct CallReturned {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    void set() {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            done = true;
+        }
+        cv.notify_all();
+    }
+    void waitMs(int ms) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+    }
+};
 
 // r3 (Pepper's r2 review, item 1): the "replaced" notice arrives in two
 // parts and the input send in between fails. The viewer reads the rest of
@@ -1868,7 +1893,8 @@ void prcR3Tests() {
     control.setIoTimeoutMs(100);
     control.setBackgroundReconnect(true);
     bool auth = false;
-    std::atomic<bool> go{false}, partSent{false}, restSent{false}, failedSend{false};
+    std::atomic<bool> go{false}, partSent{false}, restSent{false};
+    CallReturned failed;
     std::atomic<int> terminalsAtTail{-1}, tailAfterMs{-1};
     std::atomic<Clock::rep> failedAt{0};
     std::thread host([&] {
@@ -1880,7 +1906,7 @@ void prcR3Tests() {
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
         // The viewer's send fails in this gap (r5: the tail comes well
         // after it returned, kNoticeTailAfterMs).
-        for (int i = 0; i < 600 && !failedSend; ++i) sleepMs(5);
+        failed.waitMs(6000);
         sleepMs(kNoticeTailAfterMs);
         terminalsAtTail = terminals.load();
         tailAfterMs = int(msSince(Clock::time_point(Clock::duration(failedAt.load()))));
@@ -1901,7 +1927,7 @@ void prcR3Tests() {
     const bool sent = control.sendKey(true, 0x0041);
     const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     failedAt = Clock::now().time_since_epoch().count();
-    failedSend = true;
+    failed.set();
     // r5 (Pepper's r4 review, item 1): the UI thread does not wait for the
     // tail (kNoticeTailAfterMs later here); the worker reads it.
     const bool notYet = terminals == 0;
@@ -2375,7 +2401,8 @@ void prcR5DiscardNoticeTest() {
     control.setBackgroundReconnect(true);
     const uint8_t notice[ControlChannel::kHostNoticeBytes] = {'M', 'R', 'C', '1', 1, kTypeResult, 0, 1, 6};
     bool auth = false;
-    std::atomic<bool> go{false}, partSent{false}, restSent{false}, gotKey{false}, failedSend{false};
+    std::atomic<bool> go{false}, partSent{false}, restSent{false}, gotKey{false};
+    CallReturned failed;
     std::atomic<int> terminalsAtTail{-1}, tailAfterMs{-1};
     std::atomic<Clock::rep> failedAt{0};
     std::vector<std::pair<uint8_t, Bytes>> keys;
@@ -2389,7 +2416,7 @@ void prcR5DiscardNoticeTest() {
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
         // The tail: kNoticeTailAfterMs after the failed release returned.
-        for (int i = 0; i < 600 && !failedSend; ++i) sleepMs(5);
+        failed.waitMs(6000);
         sleepMs(kNoticeTailAfterMs);
         terminalsAtTail = terminals.load();
         tailAfterMs = int(msSince(Clock::time_point(Clock::duration(failedAt.load()))));
@@ -2410,7 +2437,7 @@ void prcR5DiscardNoticeTest() {
     control.discardQueuedInput();  // focus lost: the release of 0x41 is owed, its send fails
     const double waited = msSince(t0);
     failedAt = Clock::now().time_since_epoch().count();
-    failedSend = true;
+    failed.set();
     const bool notYet = terminals == 0;
     for (int i = 0; i < 300 && terminals == 0; ++i) sleepMs(10);
     const auto st = control.reconnectStats();
