@@ -962,12 +962,13 @@ func inputHelperSelfTest() -> Bool {
         (0x24, pBytes), (0x24, qBytes), (MRI1Pointer.at, pBytes), (0x25, [0, 0, 1]),
         (0x24, pBytes), (0x24, qBytes), (MRI1Pointer.at, pBytes), (0x22, [0, 0, 0xff, 0xf6]),
     ]
-    let late = replay(lateStream)
+    let lateRun = replay(lateStream)
     let lateTypes: [CGEventType] = [.mouseMoved, .mouseMoved, .mouseMoved, .leftMouseDown,
                                     .leftMouseDragged, .leftMouseDragged, .leftMouseDragged, .leftMouseUp,
                                     .mouseMoved, .mouseMoved, .mouseMoved, .scrollWheel]
-    check(late.map(\.type) == lateTypes, "POINTER_AT after a late move: back to P, then the press, release, scroll (got \(show(late)))")
-    let lateHits = late.filter { [.leftMouseDown, .leftMouseUp, .scrollWheel].contains($0.type) }
+    check(lateRun.map(\.type) == lateTypes, "POINTER_AT after a late move: back to P, then the press, release, scroll (got \(show(lateRun)))")
+    let hitTypes: [CGEventType] = [.leftMouseDown, .leftMouseUp, .scrollWheel]
+    let lateHits = lateRun.filter { hitTypes.contains($0.type) }
     check(lateHits.count == 3 && lateHits.allSatisfy { near($0.at, pinP) },
           "POINTER_AT after a late move to Q: press, release and scroll land at P (got \(show(lateHits)))")
     // The same stream without POINTER_AT, as an older control service sends
@@ -1011,7 +1012,7 @@ func inputHelperSelfTest() -> Bool {
             }
             check(i == bytes.count && !stream.isEmpty, "replay: \(name).mri1 parses (\(stream.count) messages)")
             let got = replay(stream)
-            let left = got.filter { [.leftMouseDown, .leftMouseUp, .scrollWheel].contains($0.type) }
+            let left = got.filter { hitTypes.contains($0.type) }
             check(left.count == hits && left.allSatisfy { near($0.at, pinP) },
                   "replay \(name): every left press, release and scroll lands at P (got \(show(left)))")
             if name == "late-relay-move" {
