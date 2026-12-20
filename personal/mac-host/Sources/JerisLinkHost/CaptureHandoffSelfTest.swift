@@ -131,6 +131,14 @@ enum CaptureHandoffSelfTest {
         func statsLine() -> String { "fake" }
     }
 
+    /// Collects the handoff's one-time log lines.
+    private final class LogLines: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [String] = []
+        func add(_ line: String) { lock.lock(); stored.append(line); lock.unlock() }
+        var lines: [String] { lock.lock(); defer { lock.unlock() }; return stored }
+    }
+
     private static func latestChecks(_ expect: (Bool, String) -> Void) {
         var created: CVPixelBuffer?
         CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nil, &created)
@@ -146,7 +154,11 @@ enum CaptureHandoffSelfTest {
         // 1. Encoder without frame reports, one slow encode: frames that come
         //    meanwhile replace each other; only the newest is encoded next.
         let a = FakeEncoder(reports: false, deferDone: false)
-        let la = LatestFrameEncoder(inner: a)
+        let logA = LogLines()
+        let la = LatestFrameEncoder(inner: a, log: logA.add)
+        let linesA = logA.lines
+        expect(linesA.count == 1 && linesA[0].contains("in_flight_limit=off reason=encoder_reports_no_frames"),
+               "handoff latest: an encoder without frame reports is logged once at start (got \(linesA))")
         let gate = a.blockNext()
         send(la, 1)
         let firstIn = entered(a)
@@ -167,7 +179,8 @@ enum CaptureHandoffSelfTest {
         // 2. Encoder with frame reports: the next frame waits until the frame
         //    in the encoder comes out, so no backlog builds inside it either.
         let b = FakeEncoder(reports: true, deferDone: true)
-        let lb = LatestFrameEncoder(inner: b, maxInFlight: 1, outputTimeout: 2)
+        let logB = LogLines()
+        let lb = LatestFrameEncoder(inner: b, maxInFlight: 1, outputTimeout: 2, log: logB.add)
         send(lb, 10)
         let tenIn = entered(b)
         send(lb, 11); send(lb, 12)
@@ -183,11 +196,13 @@ enum CaptureHandoffSelfTest {
                "handoff latest: waits for frame 10 to leave the encoder, then encodes 12 (got \(b.encoded))")
         b.releaseDone()
         lb.finish()
+        expect(logB.lines.isEmpty, "handoff latest: nothing is logged while the encoder reports in time (got \(logB.lines))")
 
         // 3. A frame that is never reported: after the timeout the handoff
         //    stops waiting for reports, and the stream goes on.
         let c = FakeEncoder(reports: true, deferDone: true)
-        let lc = LatestFrameEncoder(inner: c, maxInFlight: 1, outputTimeout: 0.05)
+        let logC = LogLines()
+        let lc = LatestFrameEncoder(inner: c, maxInFlight: 1, outputTimeout: 0.05, log: logC.add)
         send(lc, 20)
         let twentyIn = entered(c)
         send(lc, 21)
@@ -203,6 +218,12 @@ enum CaptureHandoffSelfTest {
         let stats = lc.statsLine()
         expect(stats.contains("handoff=latest") && stats.contains("output_timeouts=1"),
                "handoff latest: stats line shows the handoff counters")
+        // The fallback (frames may wait inside the encoder again, as with
+        // queue) is logged once, when it happens, not only in the counters.
+        let linesC = logC.lines
+        expect(linesC.count == 1 && linesC[0].contains("in_flight_limit=off reason=output_timeout")
+               && linesC[0].contains("timeout_ms=50") && linesC[0].contains("handed_off=1"),
+               "handoff latest: the output timeout is logged once (got \(linesC))")
     }
 
     // MARK: - Capture surfaces

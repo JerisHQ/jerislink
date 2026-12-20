@@ -4,16 +4,17 @@ import Foundation
 
 /// How a captured frame reaches the encoder.
 ///
-/// `queue` (default, as before): the ScreenCaptureKit callback calls
-/// `encode` itself. When one encode takes longer than the frame interval
-/// (4K at 60 fps on some encoders), frames wait in the capture queue until
-/// ScreenCaptureKit runs out of surfaces: the wait is about
-/// (queueDepth - 1) encodes, before the encoder even starts.
+/// `latest` (default): the callback parks the frame and returns at once; one
+/// encode thread takes the newest parked frame. A frame that a newer one
+/// replaces before it is encoded is released at once (counted as
+/// superseded), so a frame waits at most for the encode in progress, whatever
+/// the queue depth.
 ///
-/// `latest`: the callback parks the frame and returns at once; one encode
-/// thread takes the newest parked frame. A frame that a newer one replaces
-/// before it is encoded is released at once (counted as superseded), so a
-/// frame waits at most for the encode in progress, whatever the queue depth.
+/// `queue` (the default before; `--capture-handoff queue`): the
+/// ScreenCaptureKit callback calls `encode` itself. When one encode takes
+/// longer than the frame interval (4K at 60 fps on some encoders), frames
+/// wait in the capture queue until ScreenCaptureKit runs out of surfaces: the
+/// wait is about (queueDepth - 1) encodes, before the encoder even starts.
 enum CaptureHandoff: String {
     case queue
     case latest
@@ -24,7 +25,10 @@ enum CaptureHandoff: String {
 /// inside the encoder, so the backlog cannot move into VideoToolbox either.
 /// If a frame is not reported within `outputTimeout` (an encoder that holds a
 /// frame until the next one arrives), it stops waiting for reports for the
-/// rest of the session and only waits for `encode` to return.
+/// rest of the session and only waits for `encode` to return. From then on
+/// frames can wait inside the encoder again, as with `queue`. That switch is
+/// logged once (`capture.handoff=latest in_flight_limit=off`), and so is an
+/// encoder that never reports finished frames.
 final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     private struct Parked {
         let buffer: CVPixelBuffer
@@ -45,14 +49,28 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     private var handedOff: UInt64 = 0
     private var superseded: UInt64 = 0
     private var outputTimeouts: UInt64 = 0
+    private let log: (String) -> Void
+
+    /// Writes one line to the host log (stdout) at once.
+    static func printLine(_ line: String) {
+        print(line)
+        fflush(stdout)
+    }
 
     /// `outputTimeout`: a frame the encoder never reports stops counting as in
     /// flight after this long, so a lost callback cannot stop the stream.
-    init(inner: any FrameEncoder, maxInFlight: Int = 1, outputTimeout: TimeInterval = 0.25) {
+    /// `log` gets the one-time lines about the in-flight limit.
+    init(inner: any FrameEncoder, maxInFlight: Int = 1, outputTimeout: TimeInterval = 0.25,
+         log: @escaping (String) -> Void = LatestFrameEncoder.printLine) {
         self.inner = inner
         self.maxInFlight = max(1, maxInFlight)
         self.outputTimeout = outputTimeout
+        self.log = log
         tracksOutput = inner.setFrameDoneHandler { [weak self] _ in self?.frameLeftEncoder() }
+        if !tracksOutput {
+            log("capture.handoff=latest in_flight_limit=off reason=encoder_reports_no_frames"
+                + " (frames can wait inside the encoder, as with queue)")
+        }
     }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
@@ -87,12 +105,25 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
         while !stopped, parked != nil {
             if tracksOutput && inFlight >= maxInFlight {
                 let deadline = Date().addingTimeInterval(outputTimeout)
+                var timedOut = false
                 while tracksOutput && inFlight >= maxInFlight && !stopped {
                     if !cond.wait(until: deadline) && inFlight >= maxInFlight {
                         inFlight = 0
                         outputTimeouts &+= 1
                         tracksOutput = false
+                        timedOut = true
                     }
+                }
+                if timedOut {
+                    // Logged outside the lock; tracksOutput stays false, so
+                    // this runs at most once per session.
+                    let line = "capture.handoff=latest in_flight_limit=off reason=output_timeout"
+                        + " timeout_ms=\(Int((outputTimeout * 1000).rounded())) handed_off=\(handedOff)"
+                        + " (no frame report in time; for the rest of this session frames can wait"
+                        + " inside the encoder, as with queue)"
+                    cond.unlock()
+                    log(line)
+                    cond.lock()
                 }
                 continue // a newer frame may have been parked meanwhile
             }

@@ -15,8 +15,11 @@ struct Options {
     var inputQueueMaxCount: Int?
     var maxFrameDelayCount: Int?
     var captureQueueDepth: Int = 3
-    /// How captured frames reach the encoder (CaptureHandoff). Default: queue, as before.
-    var captureHandoff: CaptureHandoff = .queue
+    /// How captured frames reach the encoder (CaptureHandoff). Default: latest
+    /// (4K HEVC on a real host: capture -> encoded p50 about 84 ms with queue
+    /// depth 5, about 23 ms with latest). `--capture-handoff queue` keeps the
+    /// old path.
+    var captureHandoff: CaptureHandoff = .latest
     /// `latest` handoff: frames inside the encoder at once (LatestFrameEncoder).
     var handoffMaxInFlight: Int = 1
     /// kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality. Default off, as before.
