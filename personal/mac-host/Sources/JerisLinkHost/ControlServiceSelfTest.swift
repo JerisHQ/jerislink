@@ -217,7 +217,84 @@ enum ControlServiceSelfTest {
         failures += finderPasteRefused(expect)
         failures += legacyListenerUsesItsClientIP(expect)
         failures += relayCallerDecisions(expect)
+        failures += clickPathBench(expect)
         return failures == 0 ? 0 : 1
+    }
+
+    /// A live click from a viewer that puts the pointer position in front of
+    /// each button (MRC1 0x24, then the button, in one send), against the
+    /// button alone: timed from the viewer's send to the helper reading the
+    /// button event, through the real direct listener, ControlServer and
+    /// InputHelperClient. Clicks alternate between the two forms, one at a
+    /// time. The 0x24 costs the host one more helper packet (one send()) per
+    /// button event; nothing on the video side. Numbers are printed for the
+    /// record; the check only fails on a gap far beyond loopback noise.
+    private static func clickPathBench(_ expect: (Bool, String) -> Void) -> Int {
+        guard let helper = FakeInputHelper.start() else { expect(false, "click bench: fake input helper listens"); return 0 }
+        defer { helper.stop() }
+        let cache = InputSourceCache(backend: FakeInputSource(id: "com.apple.keylayout.US"),
+                                     notification: "io.jerislink.selftest.clickbench.\(getpid())")
+        guard let (server, port) = startServer(inject: true, helperPort: helper.port, clipboard: FakeClipboard(text: nil),
+                                               inputSources: cache),
+              let viewer = MRC1Client(port: port) else {
+            expect(false, "click bench: server and viewer start")
+            return 0
+        }
+        defer { viewer.close(); server.stop() }
+        func frame(_ type: UInt8, _ payload: [UInt8]) -> [UInt8] {
+            [0x4d, 0x52, 0x43, 0x31, 1, type, 0, UInt8(payload.count)] + payload
+        }
+        spinMain(until: { cache.refreshes >= 1 })
+        // A key first, so the input session is announced to the helper
+        // (SESSION_START) before any timed click.
+        _ = viewer.send(type: 0x10, payload: [1, 0, 65])
+        _ = viewer.send(type: 0x10, payload: [0, 0, 65])
+        wait(until: { helper.received(FakeInputHelper.Event(type: 0x10, payload: [0, 0, 0])) })
+        usleep(100_000)
+        let warm = 200, runs = 2000
+        var alone: [Double] = [], withPos: [Double] = []
+        var complete = true
+        var positions = 0
+        for i in 0..<(warm + runs) {
+            let down: UInt8 = i % 2 == 0 ? 1 : 0
+            // Alternating order, so neither form always follows the other.
+            for positioned in (i % 2 == 0 ? [false, true] : [true, false]) {
+                let bytes = (positioned ? frame(0x24, [0x40, 0x00, 0x80, 0x00]) : []) + frame(0x21, [0, down])
+                let before = helper.eventCount()
+                let want = before + (positioned ? 2 : 1)
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                guard viewer.sendRaw(bytes) else { complete = false; break }
+                let deadline = t0 + 2_000_000_000
+                while helper.eventCount() < want, DispatchTime.now().uptimeNanoseconds < deadline { sched_yield() }
+                guard let (event, at) = helper.timedEvent(want - 1), event.type == 0x21, event.payload == [0, down] else {
+                    complete = false
+                    break
+                }
+                if positioned, let (move, _) = helper.timedEvent(want - 2), move.type == 0x24 { positions += 1 }
+                if i < warm { continue }
+                let us = Double(at &- t0) / 1000
+                if positioned { withPos.append(us) } else { alone.append(us) }
+            }
+            if !complete { break }
+        }
+        func pct(_ v: [Double], _ p: Double) -> Double {
+            guard !v.isEmpty else { return 0 }
+            let s = v.sorted()
+            return s[min(s.count - 1, Int(p * Double(s.count)))]
+        }
+        let a = (pct(alone, 0.5), pct(alone, 0.95), pct(alone, 0.99))
+        let w = (pct(withPos, 0.5), pct(withPos, 0.95), pct(withPos, 0.99))
+        print(String(format: "BENCH host click path: button alone: viewer send to helper read p50 %.1f us, p95 %.1f us, p99 %.1f us",
+                     a.0, a.1, a.2))
+        print(String(format: "BENCH host click path: 0x24 + button: viewer send to helper read p50 %.1f us, p95 %.1f us, p99 %.1f us",
+                     w.0, w.1, w.2))
+        print(String(format: "BENCH host click path: difference p50 %+.1f us, p95 %+.1f us, p99 %+.1f us (%ld clicks each, interleaved)",
+                     w.0 - a.0, w.1 - a.1, w.2 - a.2, runs))
+        expect(complete && alone.count == runs && withPos.count == runs && positions == warm + runs,
+               "click bench: \(runs) timed clicks of each form reached the helper, each 0x24 as its own move first (\(positions))")
+        expect(complete && w.0 - a.0 < 200,
+               "click bench: the 0x24 in front adds well under 200 us at the median (\(String(format: "%.1f", w.0 - a.0)) us)")
+        return 0
     }
 
     /// #60 r3: who may use the relay, decided on a played process table.
@@ -1573,6 +1650,8 @@ private final class FakeInputHelper: @unchecked Sendable {
     private let listenFD: Int32
     private let lock = NSLock()
     private var events: [Event] = []
+    /// When each event was read (uptime ns), in the order of `events`.
+    private var times: [UInt64] = []
     private var active = 0
     private var accepted = 0
     private var current: Int32 = -1
@@ -1651,6 +1730,18 @@ private final class FakeInputHelper: @unchecked Sendable {
         return events
     }
 
+    func eventCount() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return events.count
+    }
+
+    /// Event `i` and when the helper read it (uptime ns).
+    func timedEvent(_ i: Int) -> (Event, UInt64)? {
+        lock.lock(); defer { lock.unlock() }
+        guard i >= 0, i < events.count else { return nil }
+        return (events[i], times[i])
+    }
+
     /// Connections accepted so far.
     var connections: Int {
         lock.lock(); defer { lock.unlock() }
@@ -1710,7 +1801,8 @@ private final class FakeInputHelper: @unchecked Sendable {
                 _ = reply.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, reply.count, 0) }
                 continue
             }
-            lock.lock(); events.append(Event(type: header[5], payload: payload)); lock.unlock()
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock(); events.append(Event(type: header[5], payload: payload)); times.append(now); lock.unlock()
         }
     }
 

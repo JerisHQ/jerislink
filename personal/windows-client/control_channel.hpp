@@ -1761,9 +1761,15 @@ private:
             if (!a->connecting && a->queue.empty()) live = a->s;
             if (live != kNoSocket) {
                 // H2: on the live connection a button goes behind a
-                // POINTER_SYNC when it has one, on its own otherwise (the
-                // pointer went by UDP just before).
-                if (!click.empty() && a->pointerSync) b = withPointerSync(click, udp);
+                // POINTER_SYNC when it has one. Without it (a Mac host) it
+                // goes behind its 0x24 position, the same bytes as a queued
+                // click: a Mac host presses wherever its cursor is, and the
+                // pointer moves only by UDP, through the video agent and the
+                // host's control relay. When that path is down (the relay
+                // refuses the agent, a datagram is lost) the button alone
+                // would press where the cursor last stopped. Same send call:
+                // 12 more bytes per button frame, no extra syscall.
+                if (!click.empty()) b = a->pointerSync ? withPointerSync(click, udp) : click;
                 // Only this thread uses or closes a->s while no reconnect
                 // runs, so what the Mac has down is noted here, before the
                 // send. r6: ups still owed go first.

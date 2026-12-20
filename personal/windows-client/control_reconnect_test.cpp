@@ -57,6 +57,7 @@
 #include "wait_status.hpp"
 #include "../windows-host/host_protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1286,7 +1287,8 @@ void r7Tests() {
     }
 
     // (p) Item 2: the left button went down live with the pointer known
-    // (notePointer, as the viewer does for its UDP moves), the connection
+    // (notePointer, as the viewer does for its UDP moves), behind its 0x24
+    // position (no POINTER_SYNC: a Mac host), the connection
     // dropped, and focus left: the button up is owed. The viewer's own
     // button up (releaseRemoteButtons) is queued as a positioned click.
     // After the reconnect the Mac gets the owed up, and neither that later
@@ -1302,7 +1304,7 @@ void r7Tests() {
             Socket s = l.accept(5000);
             if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
-            if (auth1) first = readFrames(s, 3, 2000);
+            if (auth1) first = readFrames(s, 4, 2000);
             firstIn = true;
             Socket s2 = l.accept(5000);
             net::closeSocket(s);
@@ -1315,7 +1317,7 @@ void r7Tests() {
         control.sendKey(false, 0x0050);
         for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         control.notePointer(0x5555, 0x6666);
-        control.sendMouseButton(0, true);   // live: the Mac has it down
+        control.sendMouseButton(0, true);   // live, behind its 0x24: the Mac has it down
         for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
         control.close();                    // the connection dropped
         control.discardQueuedInput();       // focus leaves: button up owed
@@ -1331,8 +1333,10 @@ void r7Tests() {
         const bool paired = pairedOnly(got, {0x10000}, why);
         const bool btnUp = !got.empty() && got[0].first == 0x21 && got[0].second.size() == 2 && got[0].second[0] == 0 &&
                            got[0].second[1] == 0;
-        expect(auth1 && first.size() == 3 && first[2].first == 0x21 && st.positioned == 1,
-               "r7 position: left button down went out live; its later up was queued with the pointer position");
+        const Bytes livePos{0x55, 0x55, 0x66, 0x66};
+        expect(auth1 && first.size() == 4 && first[2].first == 0x24 && first[2].second == livePos &&
+                   first[3].first == 0x21 && st.positioned == 1,
+               "r7 position: left button down went out live behind its 0x24; its later up was queued with the pointer position");
         expect(auth2 && got.size() == 3 && btnUp && positions == 0 && isKey(got[1], 1, 0x42) && isKey(got[2], 0, 0x42) && paired,
                "  after the reconnect: the owed button up, then B; no 0x24, the Mac cursor did not move (" +
                    std::to_string(got.size()) + " frames, " + why + ")");
@@ -2958,7 +2962,10 @@ void h2HostInfoTest() {
 // (Pepper's review of 8f8a33b, item 5b), so even the click queued before
 // the platform was known goes behind a 0x27. Each button then goes behind
 // a 0x27 with the position the viewer last showed, its MRM1 seq and the
-// UDP socket's port, live and queued. Off again: no 0x27. A button up
+// UDP socket's port, live and queued. Off again (a Mac host): no 0x27;
+// the live button goes behind its 0x24 position, as a queued click does,
+// so a Mac whose UDP pointer path is down still presses where the viewer
+// showed the pointer (it used to go alone). A button up
 // released on focus loss and its later (swallowed) up leave no stray 0x27.
 void h2InteractiveTest() {
     const Secret sec = h2Secret();
@@ -2991,7 +2998,7 @@ void h2InteractiveTest() {
         auth1 = hostAuth(s, sec, Answer::Ok, 50);
         f3 = readInput(s, 2, 5000, &pings[2]);
         step = 2;
-        f4 = readInput(s, 1, 3000, &pings[3]);
+        f4 = readInput(s, 2, 3000, &pings[3]);
         step = 3;
         f5 = readInput(s, 3, 3000, &pings[3]);
         step = 4;
@@ -3040,7 +3047,9 @@ void h2InteractiveTest() {
            "h2 interactive: POINTER_SYNC on, live: 0x27 (position, seq 42, UDP port) right in front of the button");
     expect(auth1 && f3.size() == 2 && isFrame(f3[0], 0x27, syncPayload(5000, 6000, 43)) && isFrame(f3[1], 0x25, down),
            "h2 interactive: queued for the reconnect: 0x27 then the button, and no VIDEO_CONFIG once the platform is known");
-    expect(f4.size() == 1 && isFrame(f4[0], 0x25, up), "h2 interactive: POINTER_SYNC off: the button alone");
+    expect(f4.size() == 2 && isFrame(f4[0], 0x24, Bytes{0x13, 0x88, 0x17, 0x70}) && isFrame(f4[1], 0x25, up),
+           "h2 interactive: POINTER_SYNC off (a Mac host), live: the button behind its 0x24 position (5000, 6000), "
+           "the same bytes as a queued click");
     expect(f5.size() == 3 && isFrame(f5[0], 0x27, syncPayload(7000, 8000, 44)) && isFrame(f5[1], 0x25, down) &&
                isFrame(f5[2], 0x25, up) && f6.empty(),
            "h2 interactive: released on focus loss; the later up and its 0x27 are not sent (" +
@@ -3819,6 +3828,144 @@ void h7bFrameShownCheckRaceTest() {
     clearKnownModesForTest();
 }
 
+// A live click to a Mac host (no POINTER_SYNC) goes behind its 0x24
+// position. What that costs, on loopback, against the old wire (the button
+// alone): two live channels to one fake Mac host, one with the pointer
+// noted (0x24 + button, 22 bytes) and one never noted (the button alone, 10
+// bytes, what a Mac host got before). Clicks alternate between them, in
+// alternating order, one at a time; each is timed from the UI call to the
+// host reading the button frame, and the UI call on its own. Both go out in
+// one send call. Numbers are printed for the record; the check only fails
+// on a gap far beyond loopback noise.
+struct ClickReader {
+    Socket s = net::kInvalidSocket;
+    std::vector<int64_t> atNs;           // when the host read each button frame
+    std::atomic<size_t> buttons{0};
+    std::atomic<size_t> positions{0};
+    std::atomic<bool> failed{false};
+    Bytes lastPos;
+};
+
+int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+
+void readClicks(ClickReader& r, size_t want) {
+    while (r.buttons.load(std::memory_order_relaxed) < want) {
+        uint8_t type = 0;
+        Bytes p;
+        if (recvFrame(r.s, Clock::now() + std::chrono::seconds(5), type, p) != Io::Ok) {
+            r.failed = true;
+            return;
+        }
+        const int64_t now = steadyNs();
+        if (type == 0x24) {
+            r.lastPos = p;
+            r.positions.fetch_add(1, std::memory_order_relaxed);
+        } else if (type == 0x21) {
+            const size_t i = r.buttons.load(std::memory_order_relaxed);
+            if (i < r.atNs.size()) r.atNs[i] = now;
+            r.buttons.store(i + 1, std::memory_order_release);
+        }
+    }
+}
+
+double percentileUs(std::vector<double> v, double p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t i = std::min(v.size() - 1, size_t(p * double(v.size())));
+    return v[i];
+}
+
+void macClickWireBench() {
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    constexpr size_t kWarm = 200, kRuns = 2000, kTotal = kWarm + kRuns;
+    ControlChannel withPos("127.0.0.1", "127.0.0.1", l.port);  // the pointer noted: 0x24 + button
+    ControlChannel alone("127.0.0.1", "127.0.0.1", l.port);    // never noted: the button alone
+    ClickReader rPos, rAlone;
+    rPos.atNs.assign(kTotal, 0);
+    rAlone.atNs.assign(kTotal, 0);
+    bool authed[2] = {false, false};
+    // Connects one channel (a key starts it, as in the other tests) and
+    // reads its key frames, so only clicks follow on that socket.
+    auto bringUp = [&](ControlChannel& c, ClickReader& r, int i) {
+        c.setIoTimeoutMs(100);
+        c.setBackgroundReconnect(true);
+        std::thread host([&] {
+            r.s = l.accept(8000);
+            if (r.s == net::kInvalidSocket) return;
+            authed[i] = hostAuth(r.s, sec, Answer::Ok, 20);
+            if (authed[i]) authed[i] = readFrames(r.s, 2, 3000).size() == 2;
+        });
+        c.sendKey(true, 0x0050);
+        c.sendKey(false, 0x0050);
+        host.join();
+        waitFor([&] { const auto rs = c.reconnectStats(); return rs.live && !rs.connecting; }, 3000);
+    };
+    bringUp(withPos, rPos, 0);
+    bringUp(alone, rAlone, 1);
+    withPos.notePointer(0x4000, 0x8000);
+    std::thread readPos([&] { if (authed[0]) readClicks(rPos, kTotal); });
+    std::thread readAlone([&] { if (authed[1]) readClicks(rAlone, kTotal); });
+    std::vector<double> latPos, latAlone, uiPos, uiAlone;
+    bool timedOut = false;
+    auto click = [&](ControlChannel& c, ClickReader& r, size_t i, std::vector<double>& lat, std::vector<double>& ui) {
+        const int64_t t0 = steadyNs();
+        c.sendMouseButton(0, i % 2 == 0);
+        const int64_t tCall = steadyNs();
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        while (r.buttons.load(std::memory_order_acquire) <= i) {
+            if (r.failed || Clock::now() > deadline) { timedOut = true; return; }
+            std::this_thread::yield();
+        }
+        if (i < kWarm) return;
+        lat.push_back(double(r.atNs[i] - t0) / 1000.0);
+        ui.push_back(double(tCall - t0) / 1000.0);
+    };
+    if (authed[0] && authed[1]) {
+        for (size_t i = 0; i < kTotal && !timedOut; ++i) {
+            if (i % 2 == 0) { click(withPos, rPos, i, latPos, uiPos); click(alone, rAlone, i, latAlone, uiAlone); }
+            else { click(alone, rAlone, i, latAlone, uiAlone); click(withPos, rPos, i, latPos, uiPos); }
+        }
+    }
+    net::shutdownBoth(rPos.s);
+    net::shutdownBoth(rAlone.s);
+    readPos.join();
+    readAlone.join();
+    const bool complete = !timedOut && latPos.size() == kRuns && latAlone.size() == kRuns;
+    expect(authed[0] && authed[1] && complete,
+           "mac click bench: " + std::to_string(kRuns) + " timed clicks on each channel (after " + std::to_string(kWarm) +
+               " warm-up)");
+    expect(rPos.positions.load() == kTotal && rPos.lastPos == Bytes{0x40, 0x00, 0x80, 0x00} &&
+               rAlone.positions.load() == 0,
+           "mac click bench: each live click went behind its 0x24 (" + std::to_string(rPos.positions.load()) +
+               "), the old wire had none (" + std::to_string(rAlone.positions.load()) + ")");
+    const double p50a = percentileUs(latAlone, 0.50), p95a = percentileUs(latAlone, 0.95), p99a = percentileUs(latAlone, 0.99);
+    const double p50p = percentileUs(latPos, 0.50), p95p = percentileUs(latPos, 0.95), p99p = percentileUs(latPos, 0.99);
+    const double u50a = percentileUs(uiAlone, 0.50), u99a = percentileUs(uiAlone, 0.99);
+    const double u50p = percentileUs(uiPos, 0.50), u99p = percentileUs(uiPos, 0.99);
+    std::printf("BENCH mac click wire: button alone (10 B/frame): UI call to host read p50 %.1f us, p95 %.1f us, "
+                "p99 %.1f us; UI call p50 %.1f us, p99 %.1f us\n", p50a, p95a, p99a, u50a, u99a);
+    std::printf("BENCH mac click wire: 0x24 + button (22 B/frame): UI call to host read p50 %.1f us, p95 %.1f us, "
+                "p99 %.1f us; UI call p50 %.1f us, p99 %.1f us\n", p50p, p95p, p99p, u50p, u99p);
+    std::printf("BENCH mac click wire: difference p50 %+.1f us, p95 %+.1f us, p99 %+.1f us; UI call p50 %+.1f us "
+                "(%zu clicks each, interleaved)\n", p50p - p50a, p95p - p95a, p99p - p99a, u50p - u50a, kRuns);
+    expect(complete && p50p - p50a < 100.0 && u50p - u50a < 50.0,
+           "mac click bench: the 0x24 adds well under 100 us at the median (" + std::to_string(p50p - p50a) +
+               " us; UI call " + std::to_string(u50p - u50a) + " us)");
+    withPos.stop();
+    alone.stop();
+    net::closeSocket(rPos.s);
+    net::closeSocket(rAlone.s);
+    setCurrent(nullptr);
+    clearKnownModesForTest();
+}
+
 // The viewer window before its first picture (wait_status.hpp).
 void waitStatusTests() {
     using jl::viewer::WaitStatus;
@@ -3870,6 +4017,7 @@ int main() {
     h7bFrameShownTest();
     h7bFrameShownGenerationTest();
     h7bFrameShownCheckRaceTest();
+    macClickWireBench();
     net::cleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
