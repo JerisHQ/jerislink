@@ -66,7 +66,9 @@
   session in it differs, no rule is added. The program is that app's
   running process in that session. This script rewrites <A|B>-outage.csv in
   <Run>-runner after each outage and writes <stamp>.end (code, program,
-  note) when done; the probe keeps a copy of the CSV in <Run>, and this
+  note) when done (the CSV holds the header only from before the probe
+  starts, so no row of an earlier call of the run is read again); the
+  probe keeps a copy of the CSV in <Run>, and this
   script checks that the copy has the same bytes. It runs no further outage
   once the probe has ended (the probe stops at the first outage that did
   not freeze the picture), after a block that did not happen, or after a
@@ -267,6 +269,13 @@ $base = $(if ($elev) { $Root } else { '' })
 try { Write-JlsFile -Path $argsPath -Text ($h | ConvertTo-Json) -Base $base -Owner $me }
 catch { Write-Host ('refused: ' + $_.Exception.Message); exit 2 }
 if ($elev) { Set-JlsAdminOwner -Path $argsPath }
+# Outage: the outage CSV holds the header only before the probe task starts
+# (jlsmooth-outage.ps1 Reset-JlsOutageCsv), so no row of an earlier call of
+# this run is checked again.
+if ($outage) {
+    try { & $om { param($p, $b, $o) Reset-JlsOutageCsv -CsvPath $p -Base $b -Owner $o } $outageCsv $base $me }
+    catch { Write-Host ('refused: ' + $_.Exception.Message); exit 2 }
+}
 
 # From the system folder Windows reports, not from SystemRoot (the caller
 # sets that).
