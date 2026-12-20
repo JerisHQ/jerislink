@@ -429,7 +429,14 @@ final class ControlServer: @unchecked Sendable {
         if relayMouseOnly {
             if case .reject(let reason) = relayCaller(tcpPeerPort, port) {
                 relayRejected += 1
-                print("Control relay reject peer=\(tcpPeerIP):\(tcpPeerPort) on \(bindIP):\(port) reason=\(reason); connection closed")
+                // The relay client's only refusal signal (MouseRelayRefusal):
+                // without it this close looks like any other lost
+                // connection. 9 bytes into an empty send buffer; the end of
+                // stream follows them.
+                let notice = MouseRelayRefusal.notice(MouseRelayRefusal.callerRefused)
+                _ = notice.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+                Darwin.shutdown(fd, SHUT_WR)
+                print("Control relay reject peer=\(tcpPeerIP):\(tcpPeerPort) on \(bindIP):\(port) reason=\(reason); refusal notice sent, connection closed")
                 return
             }
         }
