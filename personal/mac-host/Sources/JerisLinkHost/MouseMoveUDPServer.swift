@@ -66,29 +66,100 @@ private final class CursorShapeDetector {
     }
 }
 
+/// The control service's answer to a mouse relay caller it refuses: one
+/// MRC1 message, type 0x7A, one reason byte, written right before it closes
+/// the connection. Nothing else is ever written on a relay connection, so
+/// the relay client can tell a refusal from any other close.
+enum MouseRelayRefusal {
+    static let messageType: UInt8 = 0x7A
+    /// The caller check refused the connecting process.
+    static let callerRefused: UInt8 = 1
+    /// The notice without its reason byte.
+    static let header: [UInt8] = [0x4d, 0x52, 0x43, 0x31, 1, 0x7A, 0, 1]
+    static let noticeLength = 9
+    static func notice(_ reason: UInt8) -> [UInt8] { header + [reason] }
+}
+
 /// The video service's mouse relay into the control service's loopback
 /// listener (127.0.0.1:38411). Internal so the control self-test drives it.
 ///
-/// The control service checks the caller right after it accepts and, when
-/// it refuses, closes the connection without reading a byte. Sends into
-/// that socket still succeed (they only fill the kernel buffer), so moves
-/// used to be counted as forwarded although none reached the input helper,
-/// and nothing was logged. Now each new connection starts unconfirmed: for
-/// its first `confirmWindowNs`, every send is preceded by a non-blocking
-/// peek. End of stream or a reset means the control service closed it: the
-/// moves sent on it are counted as refused (handed back to the caller by
-/// `takeRefusedMoves()`), one line is logged, and the move goes out on a
-/// new connection as before. A peek that finds the socket open after the
-/// window confirms the connection; from then on a send is exactly what it
-/// was (one send(), no peek). A send that fails while unconfirmed counts as
-/// a refusal too; two failed tries for one move count as a failed send.
+/// The control service checks the caller right after it accepts. When it
+/// refuses, it writes a refusal notice (`MouseRelayRefusal`) and closes the
+/// connection without reading a byte. Sends into that socket still succeed
+/// (they only fill the kernel buffer), so moves used to be counted as
+/// forwarded although none reached the input helper, and nothing was
+/// logged. Each new connection starts unconfirmed: for its first
+/// `confirmWindowNs`, every send is preceded by a non-blocking peek.
+///   - The refusal notice is the only refusal signal. The moves sent on
+///     that connection are counted as refused and handed back to the caller
+///     (`takeRefusedMoves()`), which takes them off what it counted as
+///     forwarded.
+///   - End of stream, a reset or a failed send without the notice is a
+///     disconnect whose cause is unknown: counted (`disconnects`) and
+///     logged, nothing taken back. The control service may have read and
+///     delivered some or all of those moves.
+/// Either way the move goes out on a new connection as before. A peek that
+/// finds the socket open after the window confirms the connection; from
+/// then on a send is exactly what it was (one send(), no peek). Two failed
+/// tries for one move count as a failed send.
 /// Logs are rate-limited: the first problem at once, then at most one line
-/// per `logIntervalNs`, carrying the running totals.
+/// per `logIntervalNs`, carrying the running totals. This client runs on
+/// the UDP receive queue, so it only copies a few counters and hands them
+/// to `LogOutput.queue`; the line is formatted and written there, and a
+/// stalled stdout never holds up the moves, pings and NACKs behind it.
 final class LocalControlMouseClient {
+    /// Where log lines go. `write` runs on `queue`, never on the caller's.
+    struct LogOutput: Sendable {
+        let queue: DispatchQueue
+        let write: @Sendable (String) -> Void
+
+        static let standard = LogOutput(
+            queue: DispatchQueue(label: "JerisLink.MouseRelayLog", qos: .utility),
+            write: { line in
+                print(line)
+                fflush(stdout)
+            })
+    }
+
+    /// One log line's facts: copied on the receive queue, formatted on the
+    /// log queue.
+    struct LogEntry: Sendable {
+        enum How: String, Sendable {
+            case closed, reset
+            case sendFailed = "send failed"
+        }
+        enum What: Sendable {
+            case refused(lostMoves: UInt64)
+            case disconnected(how: How, errno: Int32)
+            case sendFailed
+        }
+        let what: What
+        let refusedConnections: UInt64
+        let refusedMoves: UInt64
+        let disconnects: UInt64
+        let failedSends: UInt64
+        let port: UInt16
+        let intervalSeconds: UInt64
+
+        var text: String {
+            let head: String
+            switch what {
+            case .refused(let lost):
+                head = "connection refused (refusal notice from the control service): \(lost) move(s) on it not delivered"
+            case .disconnected(let how, let e):
+                head = "connection lost (\(how.rawValue)\(e != 0 ? " errno=\(e)" : "")) without a refusal notice: cause unknown, its moves stay counted as forwarded"
+            case .sendFailed:
+                head = "send failed: move dropped (control service not reachable)"
+            }
+            return "MouseMove relay \(head) refused_total=\(refusedConnections) refused_moves_total=\(refusedMoves) disconnects_total=\(disconnects) send_failed_total=\(failedSends) port=\(port) (at most one line per \(intervalSeconds) s)"
+        }
+    }
+
     private let host = "127.0.0.1"
     private let port: UInt16
     private let confirmWindowNs: UInt64
     private let logIntervalNs: UInt64
+    private let logOutput: LogOutput
     private var fd: Int32 = -1
     private var connectedAtNs: UInt64 = 0
     private var confirmed = false
@@ -98,10 +169,13 @@ final class LocalControlMouseClient {
     private var pendingTakeBack: UInt64 = 0
     private var lastLogNs: UInt64 = 0
 
-    /// Connections the control service closed before they were confirmed.
+    /// Connections the control service refused (its refusal notice).
     private(set) var refusedConnections: UInt64 = 0
     /// Moves sent on those connections: none reached the input helper.
     private(set) var refusedMoves: UInt64 = 0
+    /// Connections that ended without a refusal notice (end of stream, a
+    /// reset, a failed send). Cause unknown; nothing is taken back.
+    private(set) var disconnects: UInt64 = 0
     /// Moves dropped because both tries (send, reconnect and send) failed.
     private(set) var failedSends: UInt64 = 0
     /// Non-blocking peeks made (self-test: none once confirmed).
@@ -110,16 +184,16 @@ final class LocalControlMouseClient {
     private(set) var logLines: UInt64 = 0
 
     init(port: UInt16 = 38411, confirmWindowNs: UInt64 = 2_000_000_000,
-         logIntervalNs: UInt64 = 10_000_000_000) {
+         logIntervalNs: UInt64 = 10_000_000_000, logOutput: LogOutput = .standard) {
         self.port = port
         self.confirmWindowNs = confirmWindowNs
         self.logIntervalNs = logIntervalNs
+        self.logOutput = logOutput
     }
 
     deinit { closeConnection() }
 
-    /// Closes without counting anything as refused (stop, input off, a
-    /// confirmed connection that failed).
+    /// Closes without counting anything (stop, input off).
     func closeConnection() {
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
@@ -138,6 +212,10 @@ final class LocalControlMouseClient {
         pendingTakeBack = 0
         return n
     }
+
+    /// Waits until the lines handed to the log queue so far are written
+    /// (self-test).
+    func flushLog() { logOutput.queue.sync {} }
 
     private static func nowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
@@ -186,58 +264,115 @@ final class LocalControlMouseClient {
         return true
     }
 
-    /// Unconfirmed connection only: has the control service closed it?
-    private func checkStillOpen() {
+    /// What one peek found on the connection.
+    private enum PeerSaid: Equatable {
+        case nothing        // open, nothing to read
+        case refusal        // the whole refusal notice
+        case partOfRefusal  // the notice's first bytes so far
+        case otherBytes     // something else: the control service read on
+        case closed         // end of stream, no notice
+        case reset          // a socket error, no notice
+    }
+
+    /// One non-blocking peek at what the control service left on the
+    /// connection: at most the notice's 9 bytes, into a stack buffer.
+    private func peekPeer() -> (said: PeerSaid, errno: Int32) {
         peeks &+= 1
-        var byte: UInt8 = 0
-        let n = Darwin.recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
-        if n == 0 {
-            noteRefused("closed")
-        } else if n < 0 {
+        var buf: (UInt64, UInt64) = (0, 0)
+        let s = fd
+        let n = withUnsafeMutableBytes(of: &buf) { raw in
+            Darwin.recv(s, raw.baseAddress, MouseRelayRefusal.noticeLength, MSG_PEEK | MSG_DONTWAIT)
+        }
+        if n < 0 {
             let e = errno
-            if e == EAGAIN || e == EWOULDBLOCK || e == EINTR {
-                if Self.nowNs() &- connectedAtNs >= confirmWindowNs {
-                    confirmed = true
-                    unconfirmedSent = 0
-                }
-            } else {
-                noteRefused("reset errno=\(e)")
-            }
-        } else {
-            // The control service never writes on this connection; bytes
-            // at least mean it did not close it.
-            confirmed = true
-            unconfirmedSent = 0
+            if e == EAGAIN || e == EWOULDBLOCK || e == EINTR { return (.nothing, 0) }
+            return (.reset, e)
+        }
+        if n == 0 { return (.closed, 0) }
+        let header = MouseRelayRefusal.header
+        let matches = withUnsafeBytes(of: buf) { raw -> Bool in
+            for i in 0..<min(n, header.count) where raw[i] != header[i] { return false }
+            return true
+        }
+        if !matches { return (.otherBytes, 0) }
+        return (n >= MouseRelayRefusal.noticeLength ? .refusal : .partOfRefusal, 0)
+    }
+
+    private func confirm() {
+        confirmed = true
+        unconfirmedSent = 0
+    }
+
+    /// Unconfirmed connection only: did the control service refuse it, or
+    /// did it end some other way?
+    private func checkStillOpen() {
+        let (said, e) = peekPeer()
+        switch said {
+        case .nothing:
+            if Self.nowNs() &- connectedAtNs >= confirmWindowNs { confirm() }
+        case .refusal:
+            noteRefused()
+        case .partOfRefusal:
+            break  // the rest of the notice is on its way: stay unconfirmed
+        case .otherBytes:
+            // The control service writes nothing else on this connection;
+            // bytes at least mean it did not refuse it.
+            confirm()
+        case .closed:
+            noteDisconnected(.closed, errno: 0)
+        case .reset:
+            noteDisconnected(.reset, errno: e)
         }
     }
 
-    private func noteRefused(_ how: String) {
+    /// The control service refused the caller: nothing sent on this
+    /// connection reached the input helper.
+    private func noteRefused() {
         let lost = unconfirmedSent
         refusedConnections &+= 1
         refusedMoves &+= lost
         pendingTakeBack &+= lost
         closeConnection()
-        log("connection refused (\(how)): the control service closed it before accepting; \(lost) move(s) on it not delivered")
+        log(.refused(lostMoves: lost))
     }
 
-    private func log(_ what: String) {
+    /// Ended without a refusal notice: the cause is unknown and the moves
+    /// already sent may have been delivered, so none is taken back.
+    private func noteDisconnected(_ how: LogEntry.How, errno e: Int32) {
+        disconnects &+= 1
+        closeConnection()
+        log(.disconnected(how: how, errno: e))
+    }
+
+    /// Rate limit and a counter copy here; formatting and the write happen
+    /// on the log queue.
+    private func log(_ what: LogEntry.What) {
         let now = Self.nowNs()
         guard logLines == 0 || now &- lastLogNs >= logIntervalNs else { return }
         lastLogNs = now
         logLines &+= 1
-        print("MouseMove relay \(what) refused_total=\(refusedConnections) refused_moves_total=\(refusedMoves) send_failed_total=\(failedSends) port=\(port) (at most one line per \(logIntervalNs / 1_000_000_000) s)")
-        fflush(stdout)
+        let entry = LogEntry(what: what, refusedConnections: refusedConnections, refusedMoves: refusedMoves,
+                             disconnects: disconnects, failedSends: failedSends, port: port,
+                             intervalSeconds: logIntervalNs / 1_000_000_000)
+        let write = logOutput.write
+        logOutput.queue.async { write(entry.text) }
     }
 
     /// One try: connect when needed, then send. A failure closes the
-    /// connection, counted as refused while it was unconfirmed.
+    /// connection: a refusal if the notice is there to read, otherwise a
+    /// disconnect of unknown cause.
     private func sendOnce(_ packet: [UInt8]) -> Bool {
         guard ensureConnected() else { return false }
         if sendAll(packet) {
             if !confirmed { unconfirmedSent &+= 1 }
             return true
         }
-        if confirmed { closeConnection() } else { noteRefused("send failed errno=\(errno)") }
+        let e = errno
+        if peekPeer().said == .refusal {
+            noteRefused()
+        } else {
+            noteDisconnected(.sendFailed, errno: e)
+        }
         return false
     }
 
@@ -256,7 +391,7 @@ final class LocalControlMouseClient {
         if sendOnce(packet) { return true }
         if sendOnce(packet) { return true }
         failedSends &+= 1
-        log("send failed: move dropped (control service not reachable)")
+        log(.sendFailed)
         return false
     }
 }
@@ -508,7 +643,7 @@ final class MouseMoveUDPServer: @unchecked Sendable {
     }
 
     func statsLine() -> String {
-        return "mouse_udp_rx=\(received) mouse_udp_forwarded=\(forwarded) mouse_udp_rejected=\(rejected) mouse_udp_no_session=\(noSession) mouse_udp_bad_tag=\(badTags.total) mouse_udp_stale=\(staleDropped) mouse_udp_late_ok=\(lateAccepted) mouse_udp_replay=\(replayDropped) mouse_udp_bad=\(badPackets) keyframe_requests=\(keyframeRequests) cursor_updates=\(cursorUpdates) cursor_update_drops=\(cursorUpdateDrops) nack_rx=\(nackRx) ping_rx=\(pingRx) pong_drops=\(pongDrops) abr_reports_rx=\(receiverReportRx) abr_reports_rejected=\(receiverReportRejected) audio_requests_rx=\(audioRequestRx) mouse_relay_refused=\(controlRelay.refusedConnections) mouse_relay_refused_moves=\(controlRelay.refusedMoves) mouse_relay_send_failed=\(controlRelay.failedSends)"
+        return "mouse_udp_rx=\(received) mouse_udp_forwarded=\(forwarded) mouse_udp_rejected=\(rejected) mouse_udp_no_session=\(noSession) mouse_udp_bad_tag=\(badTags.total) mouse_udp_stale=\(staleDropped) mouse_udp_late_ok=\(lateAccepted) mouse_udp_replay=\(replayDropped) mouse_udp_bad=\(badPackets) keyframe_requests=\(keyframeRequests) cursor_updates=\(cursorUpdates) cursor_update_drops=\(cursorUpdateDrops) nack_rx=\(nackRx) ping_rx=\(pingRx) pong_drops=\(pongDrops) abr_reports_rx=\(receiverReportRx) abr_reports_rejected=\(receiverReportRejected) audio_requests_rx=\(audioRequestRx) mouse_relay_refused=\(controlRelay.refusedConnections) mouse_relay_refused_moves=\(controlRelay.refusedMoves) mouse_relay_send_failed=\(controlRelay.failedSends) mouse_relay_disconnects=\(controlRelay.disconnects)"
     }
 
     /// Coalesce cursor-shape checks onto a separate queue. There is no periodic
@@ -782,9 +917,10 @@ final class MouseMoveUDPServer: @unchecked Sendable {
                     forwarded &+= 1
                     scheduleCursorShapeProbe(peer: peer)
                 }
-                // Moves the control service refused (it closed the relay
-                // connection before accepting it) were counted above when
-                // they went out; take them back. 0 on a healthy connection.
+                // Moves the control service refused (its refusal notice on
+                // the relay connection) were counted above when they went
+                // out; take them back. A connection lost without the notice
+                // takes nothing back. 0 on a healthy connection.
                 let refused = controlRelay.takeRefusedMoves()
                 if refused > 0 { forwarded &-= min(refused, forwarded) }
             case 0x40:

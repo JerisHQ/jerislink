@@ -204,6 +204,10 @@ enum ControlServiceSelfTest {
         failures += interleavedReconnect(expect)
         failures += relayRefusalCounted(expect)
         failures += relayRefusalNotForwarded(expect)
+        failures += relayDisconnectNotRefusal(expect)
+        failures += relaySendFailureNotRefusal(expect)
+        failures += relayDisconnectStaysForwarded(expect)
+        failures += relayLogOffReceiveQueue(expect)
         failures += relayAcceptedConfirms(expect)
         failures += relayMoveBench(expect)
         failures += helperRecovers(expect)
@@ -1341,10 +1345,11 @@ enum ControlServiceSelfTest {
         return (server, port)
     }
 
-    /// The control service refuses the relay caller: it closes each relay
-    /// connection without reading. The client used to report every move as
-    /// sent; now the next move finds the connection closed, counts the moves
-    /// sent on it as refused, logs once, and the moves never reach the helper.
+    /// The control service refuses the relay caller: it writes the refusal
+    /// notice and closes each relay connection without reading. The client
+    /// used to report every move as sent; now the next move finds the
+    /// notice, counts the moves sent on that connection as refused, logs
+    /// once, and the moves never reach the helper.
     private static func relayRefusalCounted(_ expect: (Bool, String) -> Void) -> Int {
         guard let helper = FakeInputHelper.start() else {
             expect(false, "relay refusal: fake input helper listens"); return 0
@@ -1355,7 +1360,8 @@ enum ControlServiceSelfTest {
             expect(false, "relay refusal: refusing relay listener starts"); return 0
         }
         defer { relay.server.stop() }
-        let client = LocalControlMouseClient(port: relay.port)
+        let log = RelayLogCapture()
+        let client = LocalControlMouseClient(port: relay.port, logOutput: log.output)
         defer { client.closeConnection() }
 
         let moves = 8
@@ -1368,11 +1374,14 @@ enum ControlServiceSelfTest {
             wait(until: { relay.server.relayRejected >= UInt64(i + 1) })
             usleep(50_000)
         }
-        // Each move after the first found the previous connection closed.
+        // Each move after the first found the previous connection refused.
         expect(allSent && client.refusedConnections == UInt64(moves - 1) && client.refusedMoves == UInt64(moves - 1)
-               && taken == UInt64(moves - 1),
+               && taken == UInt64(moves - 1) && client.disconnects == 0,
                "relay refusal: \(moves - 1) refused connections and moves found and handed back (sent=\(allSent) refused=\(client.refusedConnections) moves=\(client.refusedMoves) taken=\(taken))")
-        expect(client.logLines == 1, "relay refusal: logged once, then rate-limited (lines=\(client.logLines))")
+        client.flushLog()
+        let lines = log.lines
+        expect(client.logLines == 1 && lines.count == 1 && lines[0].contains("connection refused (refusal notice"),
+               "relay refusal: logged once, then rate-limited: \(lines.first ?? "none")")
         expect(client.failedSends == 0, "relay refusal: no failed sends counted (failed=\(client.failedSends))")
         expect(helper.count(type: 0x24) == 0 && relay.server.relayRejected == UInt64(moves),
                "relay refusal: no move reached the input helper, the relay refused \(relay.server.relayRejected) connections")
@@ -1418,9 +1427,270 @@ enum ControlServiceSelfTest {
         let refused = UInt64(moves - 1)
         let stats = udp.statsLine()
         expect(udp.received == UInt64(moves) && udp.forwarded == 1
-               && stats.contains("mouse_relay_refused=\(refused) mouse_relay_refused_moves=\(refused) mouse_relay_send_failed=0"),
+               && stats.contains("mouse_relay_refused=\(refused) mouse_relay_refused_moves=\(refused) mouse_relay_send_failed=0 mouse_relay_disconnects=0"),
                "relay refusal udp: forwarded \(udp.forwarded) of \(moves) refused moves (was \(moves)); \(stats.split(separator: " ").filter { $0.hasPrefix("mouse_") }.joined(separator: " "))")
         expect(helper.count(type: 0x24) == 0, "relay refusal udp: no move reached the input helper")
+        return 0
+    }
+
+    /// What the refusing relay writes: the 9-byte notice, then end of stream.
+    private static func relayNoticeOnWire(_ expect: (Bool, String) -> Void, port: UInt16) {
+        let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { expect(false, "relay notice: socket"); return }
+        defer { Darwin.close(s) }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = loopbackAddress(port: port)
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard rc == 0 else { expect(false, "relay notice: connect"); return }
+        var got: [UInt8] = []
+        var buf = [UInt8](repeating: 0, count: 64)
+        var ended = false
+        while got.count <= 64 {
+            let n = buf.withUnsafeMutableBytes { Darwin.recv(s, $0.baseAddress!, $0.count, 0) }
+            if n == 0 { ended = true; break }
+            if n < 0 { break }
+            got += buf[0..<n]
+        }
+        let want = MouseRelayRefusal.notice(MouseRelayRefusal.callerRefused)
+        expect(got == want && ended,
+               "relay notice: a refused caller reads MRC1 0x7A reason 1, then end of stream (got \(got.map { String(format: "%02x", $0) }.joined()), ended=\(ended))")
+    }
+
+    /// Collects relay log lines. With `gate`, each write waits for a signal
+    /// (at most 10 s): a stalled stdout.
+    private final class RelayLogCapture: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [String] = []
+        private let gate: DispatchSemaphore?
+        let queue = DispatchQueue(label: "io.jerislink.selftest.relaylog")
+        init(gate: DispatchSemaphore? = nil) { self.gate = gate }
+
+        var lines: [String] { lock.lock(); defer { lock.unlock() }; return stored }
+
+        private func write(_ line: String) {
+            if let gate { _ = gate.wait(timeout: .now() + 10) }
+            lock.lock(); stored.append(line); lock.unlock()
+        }
+
+        var output: LocalControlMouseClient.LogOutput {
+            LocalControlMouseClient.LogOutput(queue: queue, write: { line in self.write(line) })
+        }
+    }
+
+    /// A relay stand-in that never writes the refusal notice. It reads each
+    /// connection's first move, then ends it with a plain close (the client
+    /// sees end of stream) or an abortive one (SO_LINGER 0: a reset). With
+    /// `hold`, connections stay open until `endAll()`.
+    private final class NoNoticeRelay: @unchecked Sendable {
+        enum End { case close, reset }
+        let port: UInt16
+        private let fd: Int32
+        private let end: End
+        private let hold: Bool
+        private let lock = NSLock()
+        private var held: [Int32] = []
+        private var acceptedCount: UInt64 = 0
+        private var endedCount: UInt64 = 0
+
+        var accepted: UInt64 { lock.lock(); defer { lock.unlock() }; return acceptedCount }
+        var ended: UInt64 { lock.lock(); defer { lock.unlock() }; return endedCount }
+
+        private init(fd: Int32, port: UInt16, end: End, hold: Bool) {
+            self.fd = fd; self.port = port; self.end = end; self.hold = hold
+        }
+
+        static func start(end: End, hold: Bool = false) -> NoNoticeRelay? {
+            guard let port = ControlServiceSelfTest.freeLoopbackPort() else { return nil }
+            let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard s >= 0 else { return nil }
+            var addr = ControlServiceSelfTest.loopbackAddress(port: port)
+            let rc = withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            guard rc == 0, Darwin.listen(s, 8) == 0 else { Darwin.close(s); return nil }
+            let relay = NoNoticeRelay(fd: s, port: port, end: end, hold: hold)
+            Thread.detachNewThread { relay.acceptLoop() }
+            return relay
+        }
+
+        private func acceptLoop() {
+            while true {
+                let c = Darwin.accept(fd, nil, nil)
+                if c < 0 { return }
+                // Read the first move, so a plain close leaves nothing
+                // unread (end of stream, not a reset).
+                var buf = [UInt8](repeating: 0, count: 64)
+                _ = buf.withUnsafeMutableBytes { Darwin.recv(c, $0.baseAddress!, $0.count, 0) }
+                lock.lock(); acceptedCount += 1; if hold { held.append(c) }; lock.unlock()
+                if !hold { finish(c) }
+            }
+        }
+
+        private func finish(_ c: Int32) {
+            if end == .reset {
+                var lg = linger(l_onoff: 1, l_linger: 0)
+                setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, socklen_t(MemoryLayout<linger>.size))
+            }
+            Darwin.close(c)
+            lock.lock(); endedCount += 1; lock.unlock()
+        }
+
+        func endAll() {
+            lock.lock(); let all = held; held.removeAll(); lock.unlock()
+            for c in all { finish(c) }
+        }
+
+        func stop() { endAll(); Darwin.shutdown(fd, SHUT_RDWR); Darwin.close(fd) }
+    }
+
+    /// The relay connection ends without the refusal notice, by end of
+    /// stream and then by a reset: a disconnect of unknown cause. Counted
+    /// and logged, never counted or taken back as refused.
+    private static func relayDisconnectNotRefusal(_ expect: (Bool, String) -> Void) -> Int {
+        for end in [NoNoticeRelay.End.close, .reset] {
+            let name = end == .close ? "end of stream" : "reset"
+            guard let relay = NoNoticeRelay.start(end: end) else {
+                expect(false, "relay disconnect (\(name)): listener starts"); continue
+            }
+            defer { relay.stop() }
+            let log = RelayLogCapture()
+            let client = LocalControlMouseClient(port: relay.port, logOutput: log.output)
+            defer { client.closeConnection() }
+            let moves = 6
+            var allSent = true
+            var taken: UInt64 = 0
+            for i in 0..<moves {
+                allSent = client.sendMouseMoveNormalized(nx: UInt16(i), ny: 9) && allSent
+                taken += client.takeRefusedMoves()
+                wait(until: { relay.ended >= UInt64(i + 1) })
+                usleep(50_000)
+            }
+            client.flushLog()
+            let lines = log.lines
+            expect(allSent && client.disconnects == UInt64(moves - 1) && client.refusedConnections == 0
+                   && client.refusedMoves == 0 && taken == 0 && client.failedSends == 0,
+                   "relay disconnect (\(name)): \(moves - 1) disconnects of unknown cause, nothing refused or taken back (sent=\(allSent) disconnects=\(client.disconnects) refused=\(client.refusedConnections) taken=\(taken))")
+            expect(client.logLines == 1 && lines.count == 1 && lines[0].contains("without a refusal notice")
+                   && lines[0].contains(end == .close ? "(closed)" : "(reset errno="),
+                   "relay disconnect (\(name)): logged once on the log queue: \(lines.first ?? "none")")
+        }
+        return 0
+    }
+
+    /// A confirmed connection reset under the client: the next send fails.
+    /// With no notice to read that is a disconnect of unknown cause, not a
+    /// refusal; the move goes out on a new connection.
+    private static func relaySendFailureNotRefusal(_ expect: (Bool, String) -> Void) -> Int {
+        guard let relay = NoNoticeRelay.start(end: .reset, hold: true) else {
+            expect(false, "relay send failure: listener starts"); return 0
+        }
+        defer { relay.stop() }
+        let log = RelayLogCapture()
+        let client = LocalControlMouseClient(port: relay.port, confirmWindowNs: 0, logOutput: log.output)
+        defer { client.closeConnection() }
+        var ok = client.sendMouseMoveNormalized(nx: 1, ny: 1)       // connects
+        wait(until: { relay.accepted >= 1 })
+        ok = client.sendMouseMoveNormalized(nx: 2, ny: 2) && ok     // peek: open, window 0: confirmed
+        let peeksConfirmed = client.peeks
+        relay.endAll()
+        usleep(100_000)
+        // Confirmed: no peek before a send. A send can still land in the
+        // buffer right after a reset, so allow a second try.
+        var tries = 0
+        while client.disconnects == 0 && tries < 3 {
+            ok = client.sendMouseMoveNormalized(nx: 3, ny: 3) && ok
+            tries += 1
+        }
+        wait(until: { relay.accepted >= 2 })
+        client.flushLog()
+        let lines = log.lines
+        expect(ok && client.disconnects == 1 && client.refusedConnections == 0 && client.takeRefusedMoves() == 0
+               && client.failedSends == 0 && relay.accepted == 2,
+               "relay send failure: one disconnect of unknown cause, nothing refused, the move went out on a new connection (disconnects=\(client.disconnects) refused=\(client.refusedConnections) failed=\(client.failedSends) connections=\(relay.accepted) tries=\(tries))")
+        expect(peeksConfirmed == 1 && client.peeks == peeksConfirmed + 1 && lines.count == 1
+               && lines[0].contains("(send failed errno=") && lines[0].contains("without a refusal notice"),
+               "relay send failure: one peek, only after the failed send, to look for the notice (peeks \(peeksConfirmed) -> \(client.peeks)): \(lines.first ?? "none")")
+        return 0
+    }
+
+    private static func sendUDPMove(_ s: Int32, port: UInt16, seq: UInt8) {
+        var addr = loopbackAddress(port: port)
+        let bytes: [UInt8] = [0x4d, 0x52, 0x4d, 0x31, 1, 0x24, 0, 0, 0, seq, 0x80, 0, 0x80, 0]
+        _ = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bytes.withUnsafeBytes { Darwin.sendto(s, $0.baseAddress!, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+        }
+    }
+
+    /// Through the UDP receive loop: relay connections lost without the
+    /// notice take nothing off `mouse_udp_forwarded`.
+    private static func relayDisconnectStaysForwarded(_ expect: (Bool, String) -> Void) -> Int {
+        guard let relay = NoNoticeRelay.start(end: .close), let udpPort = freeLoopbackPort() else {
+            expect(false, "relay disconnect udp: listener starts"); return 0
+        }
+        defer { relay.stop() }
+        let udp = MouseMoveUDPServer(bindIP: ListenConfig.loopbackIP, allowedClientIP: ListenConfig.loopbackIP,
+                                     port: udpPort, relayPort: relay.port)
+        do { try udp.start() } catch { expect(false, "relay disconnect udp: mouse UDP listener starts"); return 0 }
+        defer { udp.stop() }
+        let s = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard s >= 0 else { expect(false, "relay disconnect udp: sender socket"); return 0 }
+        defer { Darwin.close(s) }
+        let moves = 5
+        for i in 0..<moves {
+            sendUDPMove(s, port: udpPort, seq: UInt8(i + 1))
+            wait(until: { udp.received >= UInt64(i + 1) && relay.ended >= UInt64(i + 1) })
+            usleep(50_000)
+        }
+        let stats = udp.statsLine()
+        expect(udp.received == UInt64(moves) && udp.forwarded == UInt64(moves)
+               && stats.contains("mouse_relay_refused=0 mouse_relay_refused_moves=0 mouse_relay_send_failed=0 mouse_relay_disconnects=\(moves - 1)"),
+               "relay disconnect udp: all \(moves) moves stay forwarded, \(moves - 1) disconnects counted; \(stats.split(separator: " ").filter { $0.hasPrefix("mouse_") }.joined(separator: " "))")
+        return 0
+    }
+
+    /// The log write stalls (a stuck stdout) while the relay keeps refusing.
+    /// Each move still returns at once: the client only hands the line to
+    /// its log queue. The lines come out once the write moves again.
+    private static func relayLogOffReceiveQueue(_ expect: (Bool, String) -> Void) -> Int {
+        guard let helper = FakeInputHelper.start() else {
+            expect(false, "relay log queue: fake input helper listens"); return 0
+        }
+        defer { helper.stop() }
+        guard let relay = mouseRelay(helperPort: helper.port, decision: .reject("other-executable"),
+                                     tag: "relaylogqueue") else {
+            expect(false, "relay log queue: refusing relay listener starts"); return 0
+        }
+        defer { relay.server.stop() }
+        relayNoticeOnWire(expect, port: relay.port)
+        let gate = DispatchSemaphore(value: 0)
+        let log = RelayLogCapture(gate: gate)
+        let client = LocalControlMouseClient(port: relay.port, logIntervalNs: 0, logOutput: log.output)
+        defer { client.closeConnection() }
+        let base = relay.server.relayRejected
+        let moves = 6
+        var slowest: UInt64 = 0
+        for i in 0..<moves {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = client.sendMouseMoveNormalized(nx: UInt16(i), ny: 5)
+            _ = client.takeRefusedMoves()
+            slowest = max(slowest, DispatchTime.now().uptimeNanoseconds - t0)
+            wait(until: { relay.server.relayRejected >= base + UInt64(i + 1) })
+            usleep(50_000)
+        }
+        let writtenWhileStalled = log.lines.count
+        for _ in 0..<moves { gate.signal() }
+        client.flushLog()
+        let lines = log.lines
+        expect(client.refusedConnections == UInt64(moves - 1) && client.logLines == UInt64(moves - 1)
+               && writtenWhileStalled == 0 && slowest < 200_000_000,
+               "relay log queue: \(moves - 1) refusals logged while the write was stalled; slowest move call \(slowest / 1000) us (a write on the caller's queue would wait up to 10 s), \(writtenWhileStalled) line(s) written meanwhile")
+        expect(lines.count == moves - 1 && lines.allSatisfy { $0.contains("connection refused (refusal notice") },
+               "relay log queue: all \(moves - 1) lines written once the write moved (\(lines.count))")
         return 0
     }
 
