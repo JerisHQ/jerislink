@@ -68,22 +68,78 @@ private final class CursorShapeDetector {
 
 /// The video service's mouse relay into the control service's loopback
 /// listener (127.0.0.1:38411). Internal so the control self-test drives it.
+///
+/// The control service checks the caller right after it accepts and, when
+/// it refuses, closes the connection without reading a byte. Sends into
+/// that socket still succeed (they only fill the kernel buffer), so moves
+/// used to be counted as forwarded although none reached the input helper,
+/// and nothing was logged. Now each new connection starts unconfirmed: for
+/// its first `confirmWindowNs`, every send is preceded by a non-blocking
+/// peek. End of stream or a reset means the control service closed it: the
+/// moves sent on it are counted as refused (handed back to the caller by
+/// `takeRefusedMoves()`), one line is logged, and the move goes out on a
+/// new connection as before. A peek that finds the socket open after the
+/// window confirms the connection; from then on a send is exactly what it
+/// was (one send(), no peek). A send that fails while unconfirmed counts as
+/// a refusal too; two failed tries for one move count as a failed send.
+/// Logs are rate-limited: the first problem at once, then at most one line
+/// per `logIntervalNs`, carrying the running totals.
 final class LocalControlMouseClient {
     private let host = "127.0.0.1"
     private let port: UInt16
+    private let confirmWindowNs: UInt64
+    private let logIntervalNs: UInt64
     private var fd: Int32 = -1
+    private var connectedAtNs: UInt64 = 0
+    private var confirmed = false
+    /// Moves sent on the current, still unconfirmed connection.
+    private var unconfirmedSent: UInt64 = 0
+    /// Refused moves not yet taken back by `takeRefusedMoves()`.
+    private var pendingTakeBack: UInt64 = 0
+    private var lastLogNs: UInt64 = 0
 
-    init(port: UInt16 = 38411) { self.port = port }
+    /// Connections the control service closed before they were confirmed.
+    private(set) var refusedConnections: UInt64 = 0
+    /// Moves sent on those connections: none reached the input helper.
+    private(set) var refusedMoves: UInt64 = 0
+    /// Moves dropped because both tries (send, reconnect and send) failed.
+    private(set) var failedSends: UInt64 = 0
+    /// Non-blocking peeks made (self-test: none once confirmed).
+    private(set) var peeks: UInt64 = 0
+    /// Lines logged (self-test: the rate limit).
+    private(set) var logLines: UInt64 = 0
+
+    init(port: UInt16 = 38411, confirmWindowNs: UInt64 = 2_000_000_000,
+         logIntervalNs: UInt64 = 10_000_000_000) {
+        self.port = port
+        self.confirmWindowNs = confirmWindowNs
+        self.logIntervalNs = logIntervalNs
+    }
 
     deinit { closeConnection() }
 
+    /// Closes without counting anything as refused (stop, input off, a
+    /// confirmed connection that failed).
     func closeConnection() {
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
             fd = -1
         }
+        confirmed = false
+        unconfirmedSent = 0
     }
+
+    /// Refused moves since the last call; the caller takes them off what it
+    /// counted as forwarded.
+    func takeRefusedMoves() -> UInt64 {
+        guard pendingTakeBack > 0 else { return 0 }
+        let n = pendingTakeBack
+        pendingTakeBack = 0
+        return n
+    }
+
+    private static func nowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
     private func ensureConnected() -> Bool {
         if fd >= 0 { return true }
@@ -111,23 +167,78 @@ final class LocalControlMouseClient {
             return false
         }
         fd = s
+        connectedAtNs = Self.nowNs()
+        confirmed = false
+        unconfirmedSent = 0
         return true
     }
 
+    /// False on any failure; the caller closes.
     private func sendAll(_ bytes: [UInt8]) -> Bool {
-        guard ensureConnected() else { return false }
         var offset = 0
         while offset < bytes.count {
             let n = bytes.withUnsafeBytes { raw in
                 Darwin.send(fd, raw.baseAddress!.advanced(by: offset), bytes.count - offset, 0)
             }
-            if n <= 0 {
-                closeConnection()
-                return false
-            }
+            if n <= 0 { return false }
             offset += n
         }
         return true
+    }
+
+    /// Unconfirmed connection only: has the control service closed it?
+    private func checkStillOpen() {
+        peeks &+= 1
+        var byte: UInt8 = 0
+        let n = Darwin.recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        if n == 0 {
+            noteRefused("closed")
+        } else if n < 0 {
+            let e = errno
+            if e == EAGAIN || e == EWOULDBLOCK || e == EINTR {
+                if Self.nowNs() &- connectedAtNs >= confirmWindowNs {
+                    confirmed = true
+                    unconfirmedSent = 0
+                }
+            } else {
+                noteRefused("reset errno=\(e)")
+            }
+        } else {
+            // The control service never writes on this connection; bytes
+            // at least mean it did not close it.
+            confirmed = true
+            unconfirmedSent = 0
+        }
+    }
+
+    private func noteRefused(_ how: String) {
+        let lost = unconfirmedSent
+        refusedConnections &+= 1
+        refusedMoves &+= lost
+        pendingTakeBack &+= lost
+        closeConnection()
+        log("connection refused (\(how)): the control service closed it before accepting; \(lost) move(s) on it not delivered")
+    }
+
+    private func log(_ what: String) {
+        let now = Self.nowNs()
+        guard logLines == 0 || now &- lastLogNs >= logIntervalNs else { return }
+        lastLogNs = now
+        logLines &+= 1
+        print("MouseMove relay \(what) refused_total=\(refusedConnections) refused_moves_total=\(refusedMoves) send_failed_total=\(failedSends) port=\(port) (at most one line per \(logIntervalNs / 1_000_000_000) s)")
+        fflush(stdout)
+    }
+
+    /// One try: connect when needed, then send. A failure closes the
+    /// connection, counted as refused while it was unconfirmed.
+    private func sendOnce(_ packet: [UInt8]) -> Bool {
+        guard ensureConnected() else { return false }
+        if sendAll(packet) {
+            if !confirmed { unconfirmedSent &+= 1 }
+            return true
+        }
+        if confirmed { closeConnection() } else { noteRefused("send failed errno=\(errno)") }
+        return false
     }
 
     func sendMouseMoveNormalized(nx: UInt16, ny: UInt16) -> Bool {
@@ -141,9 +252,12 @@ final class LocalControlMouseClient {
             1, 0x24,
             UInt8(n >> 8), UInt8(n & 0xff)
         ] + payload
-        if sendAll(packet) { return true }
-        closeConnection()
-        return sendAll(packet)
+        if fd >= 0 && !confirmed { checkStillOpen() }
+        if sendOnce(packet) { return true }
+        if sendOnce(packet) { return true }
+        failedSends &+= 1
+        log("send failed: move dropped (control service not reachable)")
+        return false
     }
 }
 
@@ -394,7 +508,7 @@ final class MouseMoveUDPServer: @unchecked Sendable {
     }
 
     func statsLine() -> String {
-        return "mouse_udp_rx=\(received) mouse_udp_forwarded=\(forwarded) mouse_udp_rejected=\(rejected) mouse_udp_no_session=\(noSession) mouse_udp_bad_tag=\(badTags.total) mouse_udp_stale=\(staleDropped) mouse_udp_late_ok=\(lateAccepted) mouse_udp_replay=\(replayDropped) mouse_udp_bad=\(badPackets) keyframe_requests=\(keyframeRequests) cursor_updates=\(cursorUpdates) cursor_update_drops=\(cursorUpdateDrops) nack_rx=\(nackRx) ping_rx=\(pingRx) pong_drops=\(pongDrops) abr_reports_rx=\(receiverReportRx) abr_reports_rejected=\(receiverReportRejected) audio_requests_rx=\(audioRequestRx)"
+        return "mouse_udp_rx=\(received) mouse_udp_forwarded=\(forwarded) mouse_udp_rejected=\(rejected) mouse_udp_no_session=\(noSession) mouse_udp_bad_tag=\(badTags.total) mouse_udp_stale=\(staleDropped) mouse_udp_late_ok=\(lateAccepted) mouse_udp_replay=\(replayDropped) mouse_udp_bad=\(badPackets) keyframe_requests=\(keyframeRequests) cursor_updates=\(cursorUpdates) cursor_update_drops=\(cursorUpdateDrops) nack_rx=\(nackRx) ping_rx=\(pingRx) pong_drops=\(pongDrops) abr_reports_rx=\(receiverReportRx) abr_reports_rejected=\(receiverReportRejected) audio_requests_rx=\(audioRequestRx) mouse_relay_refused=\(controlRelay.refusedConnections) mouse_relay_refused_moves=\(controlRelay.refusedMoves) mouse_relay_send_failed=\(controlRelay.failedSends)"
     }
 
     /// Coalesce cursor-shape checks onto a separate queue. There is no periodic
@@ -668,6 +782,11 @@ final class MouseMoveUDPServer: @unchecked Sendable {
                     forwarded &+= 1
                     scheduleCursorShapeProbe(peer: peer)
                 }
+                // Moves the control service refused (it closed the relay
+                // connection before accepting it) were counted above when
+                // they went out; take them back. 0 on a healthy connection.
+                let refused = controlRelay.takeRefusedMoves()
+                if refused > 0 { forwarded &-= min(refused, forwarded) }
             case 0x40:
                 guard n == 10 else {
                     badPackets &+= 1
