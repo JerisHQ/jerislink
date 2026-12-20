@@ -25,6 +25,9 @@ jobs:
         env:
           JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
           JERISLINK_SELFTEST_KEYCHAIN: '1'
+          # The pointer-at test writes its helper streams here; the input
+          # helper self-test below replays them through the real helper.
+          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
       - name: Encode latency bench (capture handoff, queue depth; names the encoder VideoToolbox picked)
         timeout-minutes: 15
@@ -63,7 +66,9 @@ jobs:
             echo "speed bench: every speed=on case was measured, so the comparison must pass"
             exit 1
           fi
-      - name: Input helper self-test (status throttle, display bounds cache)
+      - name: Input helper self-test (status throttle, display bounds cache, pointer-at replay)
+        env:
+          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
       - name: Send helper self-test (Finder Service checks, alerts)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'

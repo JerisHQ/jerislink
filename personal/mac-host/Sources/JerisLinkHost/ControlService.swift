@@ -40,7 +40,8 @@ enum ControlService {
                              gate: AuthGate? = nil,
                              broker: SessionBroker? = nil,
                              admit: (@Sendable () -> Bool)? = nil,
-                             admitMessage: (@Sendable () -> Bool)? = nil) throws -> [ControlServer] {
+                             admitMessage: (@Sendable () -> Bool)? = nil,
+                             relayCaller: @escaping (_ clientPort: UInt16, _ serverPort: UInt16) -> RelayCaller.Decision = RelayCaller.check) throws -> [ControlServer] {
         var servers: [ControlServer] = []
         // r6 (B5): while the pending journal does not read nobody gets in and
         // nothing already open goes on. Every message on both listeners
@@ -83,7 +84,7 @@ enum ControlService {
                                           port: relayPort, inject: inject,
                                           settingsClientIP: { clientIP.isEmpty ? nil : clientIP }, acceptProxy: false,
                                           inputHelper: helper, announceInputSessions: false,
-                                          allowSensitiveControl: false, relayMouseOnly: true,
+                                          allowSensitiveControl: false, relayMouseOnly: true, relayCaller: relayCaller,
                                           admitConnection: relayAdmit, admitMessage: relayMessageOK)
                 try relay.start()
                 servers.append(relay)

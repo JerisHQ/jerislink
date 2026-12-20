@@ -64,4 +64,28 @@ inline bool pointerToPicture(int clientW, int clientH, uint32_t picW, uint32_t p
     return true;
 }
 
+// What the viewer does with a new button down or a wheel notch at window
+// point (px, py) (#115 review r2, items 1 and 2). The host presses or
+// scrolls at the last position the viewer sent it, so:
+//  Drop: no picture coordinate there (a black bar, or the picture size is
+//        not known yet). Nothing goes out; it would land at the last
+//        position on the picture instead.
+//  Move: on the picture, somewhere other than `lastSent` (the channel's
+//        last noted position, 1 << 32 | nx << 16 | ny, 0 when none): the
+//        move to (qx, qy) goes first.
+//  Send: on the picture at `lastSent`: the event goes as it is.
+// The up of a button already held is not gated: it always goes.
+enum class PointerGate { Drop, Move, Send };
+
+inline PointerGate pointerGate(int clientW, int clientH, uint32_t picW, uint32_t picH, int px, int py,
+                               uint64_t lastSent, uint16_t& qx, uint16_t& qy) {
+    if (!pointerToPicture(clientW, clientH, picW, picH, px, py, qx, qy)) return PointerGate::Drop;
+    const uint64_t here = (uint64_t(1) << 32) | (uint64_t(qx) << 16) | uint64_t(qy);
+    return here == lastSent ? PointerGate::Send : PointerGate::Move;
+}
+
+inline const char* pointerGateName(PointerGate g) {
+    return g == PointerGate::Drop ? "drop" : g == PointerGate::Move ? "move" : "send";
+}
+
 }  // namespace jl
