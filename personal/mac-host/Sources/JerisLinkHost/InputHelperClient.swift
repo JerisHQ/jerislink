@@ -257,19 +257,39 @@ final class InputHelperClient: @unchecked Sendable {
         return deliver(bytes)
     }
 
-    func sendMouseButton(button: UInt8, down: Bool) -> Bool {
-        let bytes = packet(type: 0x21, payload: [button, down ? 1 : 0])
-        return deliver(bytes)
+    /// MRI1 POINTER_AT (0x26), payload nx, ny (big-endian, 0...65535, the
+    /// 0x24 scale): the position the next message (a button or a scroll) was
+    /// made at. It goes in the same send() as that message, so nothing (a
+    /// move from the loopback relay) can come between them; the helper posts
+    /// the button or scroll there instead of at the cursor. A helper without
+    /// it ignores the type and posts at the cursor, as before.
+    static let pointerAtType: UInt8 = 0x26
+
+    /// A position in the 0x24 scale.
+    struct NormalizedPoint: Equatable {
+        let nx: UInt16
+        let ny: UInt16
     }
 
-    func sendMouseButtonExtended(button: UInt8, down: Bool, clickCount: UInt8) -> Bool {
-        let bytes = packet(type: 0x25, payload: [button, down ? 1 : 0, max(1, clickCount)])
-        return deliver(bytes)
+    /// `packet(type:payload:)`, behind a POINTER_AT when `at` is set, in
+    /// one buffer (one deliver(), one send()).
+    private func positioned(_ at: NormalizedPoint?, type: UInt8, payload: [UInt8]) -> [UInt8] {
+        guard let at else { return packet(type: type, payload: payload) }
+        var bytes = packet(type: Self.pointerAtType, payload: uint16Bytes(at.nx) + uint16Bytes(at.ny))
+        bytes += packet(type: type, payload: payload)
+        return bytes
     }
 
-    func sendScroll(dx: Int16, dy: Int16) -> Bool {
-        let bytes = packet(type: 0x22, payload: int16Bytes(dx) + int16Bytes(dy))
-        return deliver(bytes)
+    func sendMouseButton(button: UInt8, down: Bool, at: NormalizedPoint? = nil) -> Bool {
+        deliver(positioned(at, type: 0x21, payload: [button, down ? 1 : 0]))
+    }
+
+    func sendMouseButtonExtended(button: UInt8, down: Bool, clickCount: UInt8, at: NormalizedPoint? = nil) -> Bool {
+        deliver(positioned(at, type: 0x25, payload: [button, down ? 1 : 0, max(1, clickCount)]))
+    }
+
+    func sendScroll(dx: Int16, dy: Int16, at: NormalizedPoint? = nil) -> Bool {
+        deliver(positioned(at, type: 0x22, payload: int16Bytes(dx) + int16Bytes(dy)))
     }
 
     /// FORCE_QUIT_OPEN, empty payload: the helper opens the Force Quit

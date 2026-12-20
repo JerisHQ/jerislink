@@ -57,11 +57,14 @@
 #include "wait_status.hpp"
 #include "../windows-host/host_protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -1286,7 +1289,8 @@ void r7Tests() {
     }
 
     // (p) Item 2: the left button went down live with the pointer known
-    // (notePointer, as the viewer does for its UDP moves), the connection
+    // (notePointer, as the viewer does for its UDP moves), behind its 0x24
+    // position (no POINTER_SYNC: a Mac host), the connection
     // dropped, and focus left: the button up is owed. The viewer's own
     // button up (releaseRemoteButtons) is queued as a positioned click.
     // After the reconnect the Mac gets the owed up, and neither that later
@@ -1302,7 +1306,7 @@ void r7Tests() {
             Socket s = l.accept(5000);
             if (s == net::kInvalidSocket) { firstIn = true; return; }
             auth1 = hostAuth(s, sec, Answer::Ok, kFirstAuthMs);
-            if (auth1) first = readFrames(s, 3, 2000);
+            if (auth1) first = readFrames(s, 4, 2000);
             firstIn = true;
             Socket s2 = l.accept(5000);
             net::closeSocket(s);
@@ -1315,7 +1319,7 @@ void r7Tests() {
         control.sendKey(false, 0x0050);
         for (int i = 0; i < 300 && control.reconnectStats().reconnects == 0; ++i) sleepMs(10);
         control.notePointer(0x5555, 0x6666);
-        control.sendMouseButton(0, true);   // live: the Mac has it down
+        control.sendMouseButton(0, true);   // live, behind its 0x24: the Mac has it down
         for (int i = 0; i < 300 && !firstIn; ++i) sleepMs(10);
         control.close();                    // the connection dropped
         control.discardQueuedInput();       // focus leaves: button up owed
@@ -1331,8 +1335,10 @@ void r7Tests() {
         const bool paired = pairedOnly(got, {0x10000}, why);
         const bool btnUp = !got.empty() && got[0].first == 0x21 && got[0].second.size() == 2 && got[0].second[0] == 0 &&
                            got[0].second[1] == 0;
-        expect(auth1 && first.size() == 3 && first[2].first == 0x21 && st.positioned == 1,
-               "r7 position: left button down went out live; its later up was queued with the pointer position");
+        const Bytes livePos{0x55, 0x55, 0x66, 0x66};
+        expect(auth1 && first.size() == 4 && first[2].first == 0x24 && first[2].second == livePos &&
+                   first[3].first == 0x21 && st.positioned == 1,
+               "r7 position: left button down went out live behind its 0x24; its later up was queued with the pointer position");
         expect(auth2 && got.size() == 3 && btnUp && positions == 0 && isKey(got[1], 1, 0x42) && isKey(got[2], 0, 0x42) && paired,
                "  after the reconnect: the owed button up, then B; no 0x24, the Mac cursor did not move (" +
                    std::to_string(got.size()) + " frames, " + why + ")");
@@ -1802,6 +1808,40 @@ void prcR2Tests() {
 }
 
 
+// A split "replaced" notice (the two tests below): the fake host sends the
+// notice's tail this long after the UI thread's failed call returned. It
+// wakes on that return at once (CallReturned, no sleep-and-check loop) and
+// sleeps once. The worker waits up to ControlChannel::kNoticeWaitMs
+// (250 ms) for the tail from about then, so the tail comes part way into
+// that wait. A sleep on a loaded macOS CI runner can end tens of ms late (a
+// 10 ms poll ended 46-72 ms late in #115 CI), so the delay is kept short:
+// the tail used to go on a 200 ms sleep after the first part (~70 ms to
+// spare; the worker gave up once), then 100 ms after a 5 ms poll loop
+// (measured 179-183 ms on macOS, ~67 ms to spare). The tail only goes after
+// the call returned, so a UI thread that waited for it would wait the full
+// 250 ms ("returns at once" fails). A tail later than the wait stays
+// covered by "prc r4 notice tail > 250 ms late".
+constexpr int kNoticeTailAfterMs = 50;
+
+// Set by the UI thread once its failed call returned; the fake host's
+// thread wakes on it with no polling delay.
+struct CallReturned {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    void set() {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            done = true;
+        }
+        cv.notify_all();
+    }
+    void waitMs(int ms) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+    }
+};
+
 // r3 (Pepper's r2 review, item 1): the "replaced" notice arrives in two
 // parts and the input send in between fails. The viewer reads the rest of
 // the notice before closing, so the attempt halts and nothing reconnects.
@@ -1854,6 +1894,9 @@ void prcR3Tests() {
     control.setBackgroundReconnect(true);
     bool auth = false;
     std::atomic<bool> go{false}, partSent{false}, restSent{false};
+    CallReturned failed;
+    std::atomic<int> terminalsAtTail{-1}, tailAfterMs{-1};
+    std::atomic<Clock::rep> failedAt{0};
     std::thread host([&] {
         Socket s = l.accept(5000);
         if (s == net::kInvalidSocket) return;
@@ -1861,7 +1904,12 @@ void prcR3Tests() {
         while (!go) sleepMs(10);
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
-        sleepMs(200);  // the viewer's send fails in this gap (r5: the tail comes well after it returned)
+        // The viewer's send fails in this gap (r5: the tail comes well
+        // after it returned, kNoticeTailAfterMs).
+        failed.waitMs(6000);
+        sleepMs(kNoticeTailAfterMs);
+        terminalsAtTail = terminals.load();
+        tailAfterMs = int(msSince(Clock::time_point(Clock::duration(failedAt.load()))));
         restSent = sendAllBytes(s, Bytes(all.begin() + 4, all.end()));
         net::shutdownSend(s);
         sleepMs(1200);  // like the Mac: FIN, then linger, no RST
@@ -1878,15 +1926,22 @@ void prcR3Tests() {
     const auto t0 = std::chrono::steady_clock::now();
     const bool sent = control.sendKey(true, 0x0041);
     const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    failedAt = Clock::now().time_since_epoch().count();
+    failed.set();
     // r5 (Pepper's r4 review, item 1): the UI thread does not wait for the
-    // tail (about 180 ms later here); the worker reads it.
+    // tail (kNoticeTailAfterMs later here); the worker reads it.
     const bool notYet = terminals == 0;
-    for (int i = 0; i < 100 && (terminals == 0 || control.reconnectStats().connecting); ++i) sleepMs(10);
+    for (int i = 0; i < 300 && (terminals == 0 || control.reconnectStats().connecting); ++i) sleepMs(10);
     const auto stats = control.reconnectStats();
     expect(!sent && waitedMs < 100 && notYet,
            "prc r5 notice: the failed send returns at once (" + std::to_string(waitedMs) + " ms), the UI thread does not wait for the notice");
-    expect(partSent && restSent && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && stats.noticeReads == 1,
-           "prc r3 split notice + failed send: rest of the notice read (r5: by the worker), Replaced, attempt halted");
+    expect(partSent && restSent && terminalsAtTail == 0 && terminals == 1 && lastOutcome == int(Outcome::Replaced) &&
+               !mayConnect() && stats.noticeReads == 1,
+           "prc r3 split notice + failed send: rest of the notice read (r5: by the worker), Replaced, attempt halted (tail " +
+               std::to_string(tailAfterMs.load()) + " ms after the failed send; halted before it: " +
+               std::to_string(terminalsAtTail.load()) + ", after: " + std::to_string(terminals.load()) + ", outcome " +
+               std::to_string(lastOutcome.load()) + ", notice reads " + std::to_string(stats.noticeReads) + ", connections " +
+               std::to_string(stats.reconnects) + ")");
     expect(stats.reconnects == 1 && stats.dropped >= 1, "prc r5 notice: the queued key is dropped, no reconnect was made");
     expect(!control.keepSession() && !control.sendKey(true, 0x0042), "  no reconnect: keepSession and input do nothing");
     expect(l.accept(500) == net::kInvalidSocket, "  no further connection attempt (no AUTH taking the session back)");
@@ -2109,6 +2164,7 @@ void prcR4ReadOnlyTests() {
             if (!control.reconnectStats().pausedNow) control.keepSession();
             sleepMs(10);
         }
+        const double pausedAtMs = msSince(t0);
         const auto mid = control.reconnectStats();
         // Paused: keepSession alone does nothing for 1 s.
         for (int i = 0; i < 40; ++i) {
@@ -2123,11 +2179,20 @@ void prcR4ReadOnlyTests() {
         }
         host.join();
         const auto after = control.reconnectStats();
+        // What each part saw goes in the line, so a failure says which
+        // (#115 CI: this pair failed once on a macOS runner, no values).
         expect(auth1 && mid.paused == 1 && silent == 1 + kNoChallengeRetries && quiet.pausedNow && noiseConns == 0,
-               "  (b) retries spent: paused, and keepSession alone starts no round (" + std::to_string(noiseConns) + " connections)");
+               "  (b) retries spent: paused, and keepSession alone starts no round (" + std::to_string(noiseConns) +
+                   " connections; auth " + std::to_string(auth1) + ", paused " + std::to_string(mid.paused) + " after " +
+                   std::to_string(int(pausedAtMs)) + " ms, silent " + std::to_string(silent.load()) + "/" +
+                   std::to_string(1 + kNoChallengeRetries) + ", retries " + std::to_string(mid.noChallengeRetries) +
+                   ", still paused " + std::to_string(quiet.pausedNow) + ")");
         expect(auth2 && after.resumes == 1 && after.reconnects == 2 && !after.pausedNow && ro.resumes() == 1 &&
                    terms == 0 && !c->halted(),
-               "  (b) after the gap the read-only recovery ends the pause; the next round authenticates");
+               "  (b) after the gap the read-only recovery ends the pause; the next round authenticates (auth " +
+                   std::to_string(auth2) + ", resumes " + std::to_string(after.resumes) + "/" + std::to_string(ro.resumes()) +
+                   ", connections " + std::to_string(after.reconnects) + ", paused " + std::to_string(after.pausedNow) +
+                   ", ends " + std::to_string(terms.load()) + ", halted " + std::to_string(c->halted()) + ")");
         control.stop();
         setCurrent(nullptr);
         clearKnownModesForTest();
@@ -2319,7 +2384,8 @@ void prcR5StopDuringRenegotiateTest() {
 
 // PR-C r5 (item 1): focus loss with a key down whose release send fails:
 // discardQueuedInput returns at once and the worker reads the "replaced"
-// notice (its tail ~180 ms later), so the attempt halts without a reconnect.
+// notice (its tail kNoticeTailAfterMs later), so the attempt halts without a
+// reconnect.
 void prcR5DiscardNoticeTest() {
     Secret sec;
     randomBytes(sec.salt.data(), sec.salt.size());
@@ -2336,6 +2402,9 @@ void prcR5DiscardNoticeTest() {
     const uint8_t notice[ControlChannel::kHostNoticeBytes] = {'M', 'R', 'C', '1', 1, kTypeResult, 0, 1, 6};
     bool auth = false;
     std::atomic<bool> go{false}, partSent{false}, restSent{false}, gotKey{false};
+    CallReturned failed;
+    std::atomic<int> terminalsAtTail{-1}, tailAfterMs{-1};
+    std::atomic<Clock::rep> failedAt{0};
     std::vector<std::pair<uint8_t, Bytes>> keys;
     std::thread host([&] {
         Socket s = l.accept(5000);
@@ -2346,7 +2415,11 @@ void prcR5DiscardNoticeTest() {
         while (!go) sleepMs(10);
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
-        sleepMs(200);
+        // The tail: kNoticeTailAfterMs after the failed release returned.
+        failed.waitMs(6000);
+        sleepMs(kNoticeTailAfterMs);
+        terminalsAtTail = terminals.load();
+        tailAfterMs = int(msSince(Clock::time_point(Clock::duration(failedAt.load()))));
         restSent = sendAllBytes(s, Bytes(all.begin() + 4, all.end()));
         net::shutdownSend(s);
         sleepMs(1200);
@@ -2363,15 +2436,25 @@ void prcR5DiscardNoticeTest() {
     const auto t0 = Clock::now();
     control.discardQueuedInput();  // focus lost: the release of 0x41 is owed, its send fails
     const double waited = msSince(t0);
+    failedAt = Clock::now().time_since_epoch().count();
+    failed.set();
     const bool notYet = terminals == 0;
-    for (int i = 0; i < 100 && terminals == 0; ++i) sleepMs(10);
+    for (int i = 0; i < 300 && terminals == 0; ++i) sleepMs(10);
     const auto st = control.reconnectStats();
     expect(auth && down && keys.size() == 1 && waited < 100 && notYet,
            "prc r5 notice (focus loss): the failed release returns at once (" + std::to_string(int(waited)) + " ms)");
-    expect(restSent && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && st.noticeReads == 1 &&
-               st.reconnects == 1,
-           "  the worker reads the notice: Replaced, attempt halted, no reconnect");
-    expect(!control.keepSession() && l.accept(500) == net::kInvalidSocket, "  no further connection attempt");
+    expect(restSent && terminalsAtTail == 0 && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() &&
+               st.noticeReads == 1 && st.reconnects == 1,
+           "  the worker reads the notice: Replaced, attempt halted, no reconnect (tail " + std::to_string(tailAfterMs.load()) +
+               " ms after the failed release; halted before it: " + std::to_string(terminalsAtTail.load()) + ", after: " +
+               std::to_string(terminals.load()) + ", outcome " + std::to_string(lastOutcome.load()) + ", notice reads " +
+               std::to_string(st.noticeReads) + ", connections " + std::to_string(st.reconnects) + ")");
+    const bool keep = control.keepSession();
+    Socket extra = l.accept(500);
+    const bool another = extra != net::kInvalidSocket;
+    if (another) net::closeSocket(extra);
+    expect(!keep && !another, "  no further connection attempt (keepSession " + std::to_string(keep) + ", another connection " +
+                                  std::to_string(another) + ")");
     host.join();
     control.stop();
     setCurrent(nullptr);
@@ -2688,9 +2771,11 @@ void prcR14RetryCapTests() {
     // The viewer loop (viewer.cpp), every 25 ms here.
     bool stopped = false;
     double stoppedAt = 0;
+    double firstLiveMs = -1;
     for (int i = 0; i < 600 && !stopped; ++i) {
         const double nowMs = msSince(t0);
         const auto rs = control.reconnectStats();
+        if (rs.live && firstLiveMs < 0) firstLiveMs = nowMs;
         control.pollHostNotice();
         if (ro.retryExpired(rs.live, nowMs) && mayConnect()) {
             c->autoRetryStopped(ro.downMs(nowMs));
@@ -2713,11 +2798,16 @@ void prcR14RetryCapTests() {
     const int triedAfter = refusedConns;
     hostDone = true;
     host.join();
+    // What each part saw goes in the line, so a failure says which (#115
+    // CI: this pair failed once on a macOS runner, on main too).
     expect(auth1 && stopped && triedBefore > 0 && stoppedAt >= capMs && stoppedAt < capMs + 3000,
            "prc r14 retry cap (e2e): retried while down (" + std::to_string(triedBefore) + " connections), stopped after the budget (" +
-               std::to_string(int(stoppedAt)) + " ms)");
+               std::to_string(int(stoppedAt)) + " ms; auth " + std::to_string(auth1) + ", stopped " + std::to_string(stopped) +
+               ", first live after " + std::to_string(int(firstLiveMs)) + " ms)");
     expect(terms == 1 && lastO == int(Outcome::RetryCapped) && c->halted() && !mayConnect() && triedAfter == triedBefore,
-           "prc r14 retry cap (e2e): the attempt halts (RetryCapped), no connection after it");
+           "prc r14 retry cap (e2e): the attempt halts (RetryCapped), no connection after it (ends " +
+               std::to_string(terms.load()) + ", outcome " + std::to_string(lastO.load()) + ", halted " +
+               std::to_string(c->halted()) + ", connections after " + std::to_string(triedAfter - triedBefore) + ")");
     control.stop();
     setCurrent(nullptr);
     clearKnownModesForTest();
@@ -2958,7 +3048,10 @@ void h2HostInfoTest() {
 // (Pepper's review of 8f8a33b, item 5b), so even the click queued before
 // the platform was known goes behind a 0x27. Each button then goes behind
 // a 0x27 with the position the viewer last showed, its MRM1 seq and the
-// UDP socket's port, live and queued. Off again: no 0x27. A button up
+// UDP socket's port, live and queued. Off again (a Mac host): no 0x27;
+// the live button goes behind its 0x24 position, as a queued click does,
+// so a Mac whose UDP pointer path is down still presses where the viewer
+// showed the pointer (it used to go alone). A button up
 // released on focus loss and its later (swallowed) up leave no stray 0x27.
 void h2InteractiveTest() {
     const Secret sec = h2Secret();
@@ -2991,7 +3084,7 @@ void h2InteractiveTest() {
         auth1 = hostAuth(s, sec, Answer::Ok, 50);
         f3 = readInput(s, 2, 5000, &pings[2]);
         step = 2;
-        f4 = readInput(s, 1, 3000, &pings[3]);
+        f4 = readInput(s, 2, 3000, &pings[3]);
         step = 3;
         f5 = readInput(s, 3, 3000, &pings[3]);
         step = 4;
@@ -3040,7 +3133,9 @@ void h2InteractiveTest() {
            "h2 interactive: POINTER_SYNC on, live: 0x27 (position, seq 42, UDP port) right in front of the button");
     expect(auth1 && f3.size() == 2 && isFrame(f3[0], 0x27, syncPayload(5000, 6000, 43)) && isFrame(f3[1], 0x25, down),
            "h2 interactive: queued for the reconnect: 0x27 then the button, and no VIDEO_CONFIG once the platform is known");
-    expect(f4.size() == 1 && isFrame(f4[0], 0x25, up), "h2 interactive: POINTER_SYNC off: the button alone");
+    expect(f4.size() == 2 && isFrame(f4[0], 0x24, Bytes{0x13, 0x88, 0x17, 0x70}) && isFrame(f4[1], 0x25, up),
+           "h2 interactive: POINTER_SYNC off (a Mac host), live: the button behind its 0x24 position (5000, 6000), "
+           "the same bytes as a queued click");
     expect(f5.size() == 3 && isFrame(f5[0], 0x27, syncPayload(7000, 8000, 44)) && isFrame(f5[1], 0x25, down) &&
                isFrame(f5[2], 0x25, up) && f6.empty(),
            "h2 interactive: released on focus loss; the later up and its 0x27 are not sent (" +
@@ -3819,6 +3914,260 @@ void h7bFrameShownCheckRaceTest() {
     clearKnownModesForTest();
 }
 
+// A live click to a Mac host (no POINTER_SYNC) goes behind its 0x24
+// position. What that costs, on loopback, against the old wire (the button
+// alone): two live channels to one fake Mac host, one with the pointer
+// noted (0x24 + button, 22 bytes) and one never noted (the button alone, 10
+// bytes, what a Mac host got before). Clicks alternate between them, in
+// alternating order, one at a time; each is timed from the UI call to the
+// host reading the button frame, and the UI call on its own. Both go out in
+// one send call. Numbers are printed for the record; the check only fails
+// on a gap far beyond loopback noise.
+struct ClickReader {
+    Socket s = net::kInvalidSocket;
+    std::vector<int64_t> atNs;           // when the host read each button frame
+    std::atomic<size_t> buttons{0};
+    std::atomic<size_t> positions{0};
+    std::atomic<bool> failed{false};
+    Bytes lastPos;
+};
+
+int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+
+void readClicks(ClickReader& r, size_t want) {
+    while (r.buttons.load(std::memory_order_relaxed) < want) {
+        uint8_t type = 0;
+        Bytes p;
+        if (recvFrame(r.s, Clock::now() + std::chrono::seconds(5), type, p) != Io::Ok) {
+            r.failed = true;
+            return;
+        }
+        const int64_t now = steadyNs();
+        if (type == 0x24) {
+            r.lastPos = p;
+            r.positions.fetch_add(1, std::memory_order_relaxed);
+        } else if (type == 0x21) {
+            const size_t i = r.buttons.load(std::memory_order_relaxed);
+            if (i < r.atNs.size()) r.atNs[i] = now;
+            r.buttons.store(i + 1, std::memory_order_release);
+        }
+    }
+}
+
+double percentileUs(std::vector<double> v, double p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t i = std::min(v.size() - 1, size_t(p * double(v.size())));
+    return v[i];
+}
+
+void macClickWireBench() {
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    constexpr size_t kWarm = 200, kRuns = 2000, kTotal = kWarm + kRuns;
+    ControlChannel withPos("127.0.0.1", "127.0.0.1", l.port);  // the pointer noted: 0x24 + button
+    ControlChannel alone("127.0.0.1", "127.0.0.1", l.port);    // never noted: the button alone
+    ClickReader rPos, rAlone;
+    rPos.atNs.assign(kTotal, 0);
+    rAlone.atNs.assign(kTotal, 0);
+    bool authed[2] = {false, false};
+    // Connects one channel (a key starts it, as in the other tests) and
+    // reads its key frames, so only clicks follow on that socket.
+    auto bringUp = [&](ControlChannel& c, ClickReader& r, int i) {
+        c.setIoTimeoutMs(100);
+        c.setBackgroundReconnect(true);
+        std::thread host([&] {
+            r.s = l.accept(8000);
+            if (r.s == net::kInvalidSocket) return;
+            authed[i] = hostAuth(r.s, sec, Answer::Ok, 20);
+            if (authed[i]) authed[i] = readFrames(r.s, 2, 3000).size() == 2;
+        });
+        c.sendKey(true, 0x0050);
+        c.sendKey(false, 0x0050);
+        host.join();
+        waitFor([&] { const auto rs = c.reconnectStats(); return rs.live && !rs.connecting; }, 3000);
+    };
+    bringUp(withPos, rPos, 0);
+    bringUp(alone, rAlone, 1);
+    withPos.notePointer(0x4000, 0x8000);
+    std::thread readPos([&] { if (authed[0]) readClicks(rPos, kTotal); });
+    std::thread readAlone([&] { if (authed[1]) readClicks(rAlone, kTotal); });
+    std::vector<double> latPos, latAlone, uiPos, uiAlone;
+    bool timedOut = false;
+    auto click = [&](ControlChannel& c, ClickReader& r, size_t i, std::vector<double>& lat, std::vector<double>& ui) {
+        const int64_t t0 = steadyNs();
+        c.sendMouseButton(0, i % 2 == 0);
+        const int64_t tCall = steadyNs();
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        while (r.buttons.load(std::memory_order_acquire) <= i) {
+            if (r.failed || Clock::now() > deadline) { timedOut = true; return; }
+            std::this_thread::yield();
+        }
+        if (i < kWarm) return;
+        lat.push_back(double(r.atNs[i] - t0) / 1000.0);
+        ui.push_back(double(tCall - t0) / 1000.0);
+    };
+    if (authed[0] && authed[1]) {
+        for (size_t i = 0; i < kTotal && !timedOut; ++i) {
+            if (i % 2 == 0) { click(withPos, rPos, i, latPos, uiPos); click(alone, rAlone, i, latAlone, uiAlone); }
+            else { click(alone, rAlone, i, latAlone, uiAlone); click(withPos, rPos, i, latPos, uiPos); }
+        }
+    }
+    net::shutdownBoth(rPos.s);
+    net::shutdownBoth(rAlone.s);
+    readPos.join();
+    readAlone.join();
+    const bool complete = !timedOut && latPos.size() == kRuns && latAlone.size() == kRuns;
+    expect(authed[0] && authed[1] && complete,
+           "mac click bench: " + std::to_string(kRuns) + " timed clicks on each channel (after " + std::to_string(kWarm) +
+               " warm-up)");
+    expect(rPos.positions.load() == kTotal && rPos.lastPos == Bytes{0x40, 0x00, 0x80, 0x00} &&
+               rAlone.positions.load() == 0,
+           "mac click bench: each live click went behind its 0x24 (" + std::to_string(rPos.positions.load()) +
+               "), the old wire had none (" + std::to_string(rAlone.positions.load()) + ")");
+    const double p50a = percentileUs(latAlone, 0.50), p95a = percentileUs(latAlone, 0.95), p99a = percentileUs(latAlone, 0.99);
+    const double p50p = percentileUs(latPos, 0.50), p95p = percentileUs(latPos, 0.95), p99p = percentileUs(latPos, 0.99);
+    const double u50a = percentileUs(uiAlone, 0.50), u99a = percentileUs(uiAlone, 0.99);
+    const double u50p = percentileUs(uiPos, 0.50), u99p = percentileUs(uiPos, 0.99);
+    std::printf("BENCH mac click wire: button alone (10 B/frame): UI call to host read p50 %.1f us, p95 %.1f us, "
+                "p99 %.1f us; UI call p50 %.1f us, p99 %.1f us\n", p50a, p95a, p99a, u50a, u99a);
+    std::printf("BENCH mac click wire: 0x24 + button (22 B/frame): UI call to host read p50 %.1f us, p95 %.1f us, "
+                "p99 %.1f us; UI call p50 %.1f us, p99 %.1f us\n", p50p, p95p, p99p, u50p, u99p);
+    std::printf("BENCH mac click wire: difference p50 %+.1f us, p95 %+.1f us, p99 %+.1f us; UI call p50 %+.1f us "
+                "(%zu clicks each, interleaved)\n", p50p - p50a, p95p - p95a, p99p - p99a, u50p - u50a, kRuns);
+    expect(complete && p50p - p50a < 100.0 && u50p - u50a < 50.0,
+           "mac click bench: the 0x24 adds well under 100 us at the median (" + std::to_string(p50p - p50a) +
+               " us; UI call " + std::to_string(u50p - u50a) + " us)");
+    withPos.stop();
+    alone.stop();
+    net::closeSocket(rPos.s);
+    net::closeSocket(rAlone.s);
+    setCurrent(nullptr);
+    clearKnownModesForTest();
+}
+
+// #115 review, item 2: a Mac host scrolls where its cursor is, and the
+// pointer reaches it by UDP through its control relay. r2 (item 1): every
+// scroll notch to a Mac host goes behind the 0x24 of the position the
+// viewer last noted, live or queued: the host pins only the message right
+// behind a 0x24, and between two notches a late relayed move or the Mac's
+// own mouse can move its cursor. A move between two notches (by UDP or by
+// TCP) gives the next notch the new position. A host with POINTER_SYNC
+// (Windows) gets the scroll alone, live or queued, as before.
+void macScrollPositionTest() {
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+    control.setIoTimeoutMs(100);
+    control.setBackgroundReconnect(true);
+    std::atomic<int> step{0};
+    std::vector<std::pair<uint8_t, Bytes>> f0, f1, f2, f3, f3more;
+    bool auth[3] = {false, false, false};
+    std::thread host([&] {
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
+        auth[0] = hostAuth(s, sec, Answer::Ok, 20);
+        f0 = readFrames(s, 2, 3000);
+        step = 1;
+        f1 = readFrames(s, 19, 5000);
+        net::closeSocket(s);
+        step = 2;
+        s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
+        auth[1] = hostAuth(s, sec, Answer::Ok, 20);
+        f2 = readFrames(s, 4, 5000);
+        net::closeSocket(s);
+        step = 3;
+        s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
+        auth[2] = hostAuth(s, sec, Answer::Ok, 20);
+        f3 = readFrames(s, 1, 5000);
+        f3more = readFrames(s, 1, 300);
+        net::closeSocket(s);
+        step = 4;
+    });
+    UiClock ui;
+    ui.call([&] { control.sendKey(true, 0x0050); return control.sendKey(false, 0x0050); });
+    waitFor([&] { return step >= 1; }, 8000);
+    waitFor([&] { const auto rs = control.reconnectStats(); return rs.live && !rs.connecting; }, 3000);
+    // Live, a Mac host (no POINTER_SYNC).
+    ui.call([&] { control.notePointerUdp(0x4000, 0x8000, 1, kUdpPort); return control.sendScroll(0, 120); });  // A
+    ui.call([&] { return control.sendScroll(0, 120); });                                                       // B
+    // C: a UDP move between two notches.
+    ui.call([&] { control.notePointerUdp(0x5000, 0x6000, 2, kUdpPort); return control.sendScroll(0, -120); });
+    ui.call([&] { return control.sendMouseButton(0, true); });                                                 // D
+    ui.call([&] { return control.sendScroll(3, 0); });
+    ui.call([&] { return control.sendMouseButton(0, false); });
+    control.setPointerSync(true);                                                                              // F
+    ui.call([&] { control.notePointer(0x7000, 0x7000); return control.sendScroll(0, 120); });
+    control.setPointerSync(false);
+    // G: TCP moves (no UDP input), one before a notch and one between two.
+    ui.call([&] { control.notePointer(0x1000, 0x2000); return control.sendMouseMoveNormalized(0x1000, 0x2000); });
+    ui.call([&] { return control.sendScroll(0, 120); });
+    ui.call([&] { control.notePointer(0x3000, 0x7000); return control.sendMouseMoveNormalized(0x3000, 0x7000); });
+    ui.call([&] { return control.sendScroll(0, 120); });
+    waitFor([&] { return step >= 2; }, 8000);
+    sleepMs(150);  // the close has arrived
+    // H: queued while the connection is down, flushed on the next one.
+    ui.call([&] { control.notePointerUdp(0x6000, 0x3000, 4, kUdpPort); return control.sendScroll(0, 120); });
+    waitFor([&] { const auto rs = control.reconnectStats(); return rs.live && !rs.connecting && rs.reconnects >= 2; },
+            8000);
+    ui.call([&] { return control.sendScroll(0, 120); });  // I: a new connection gets the position again
+    waitFor([&] { return step >= 3; }, 8000);
+    sleepMs(150);
+    control.setPointerSync(true);  // J: a Windows host, queued
+    ui.call([&] { control.notePointer(0x2000, 0x2000); return control.sendScroll(0, 120); });
+    waitFor([&] { return step >= 4; }, 8000);
+    host.join();
+    const Bytes p1 = be16x2(0x4000, 0x8000), p2 = be16x2(0x5000, 0x6000), p3 = be16x2(0x1000, 0x2000),
+                p4 = be16x2(0x6000, 0x3000), p5 = be16x2(0x3000, 0x7000);
+    const Bytes up120{0, 0, 0, 120}, down120{0, 0, 0xff, 0x88}, right3{0, 3, 0, 0};
+    const auto& f = f1;
+    expect(auth[0] && f0.size() == 2 && f.size() == 19, "mac scroll: live frames read (" + std::to_string(f.size()) + ")");
+    if (f.size() == 19) {
+        expect(isFrame(f[0], 0x24, p1) && isFrame(f[1], 0x22, up120),
+               "mac scroll: the first scroll goes behind the pointer position it was made at");
+        expect(isFrame(f[2], 0x24, p1) && isFrame(f[3], 0x22, up120),
+               "mac scroll: the next notch in the same place carries its position again");
+        expect(isFrame(f[4], 0x24, p2) && isFrame(f[5], 0x22, down120),
+               "mac scroll: a UDP move between two notches: the second notch carries the new position");
+        expect(isFrame(f[6], 0x24, p2) && isFrame(f[7], 0x21, Bytes{0, 1}) && isFrame(f[8], 0x24, p2) &&
+                   isFrame(f[9], 0x22, right3) && isFrame(f[10], 0x24, p2) && isFrame(f[11], 0x21, Bytes{0, 0}),
+               "mac scroll: a scroll right after a positioned click carries its position too");
+        expect(isFrame(f[12], 0x22, up120), "mac scroll: with POINTER_SYNC (a Windows host) the scroll goes alone");
+        expect(isFrame(f[13], 0x24, p3) && isFrame(f[14], 0x24, p3) && isFrame(f[15], 0x22, up120),
+               "mac scroll: after a TCP move the notch still carries its position");
+        expect(isFrame(f[16], 0x24, p5) && isFrame(f[17], 0x24, p5) && isFrame(f[18], 0x22, up120),
+               "mac scroll: a TCP move between two notches: the second notch carries the new position");
+        int bare = 0;
+        for (size_t i = 0; i < f.size(); ++i)
+            if (f[i].first == 0x22 && i != 12 && !(i > 0 && f[i - 1].first == 0x24)) ++bare;
+        expect(bare == 0, "mac scroll: no notch to the Mac host goes without a 0x24 right in front (" +
+                              std::to_string(bare) + " bare)");
+    }
+    expect(auth[1] && f2.size() == 4 && isFrame(f2[0], 0x24, p4) && isFrame(f2[1], 0x22, up120) &&
+               isFrame(f2[2], 0x24, p4) && isFrame(f2[3], 0x22, up120),
+           "mac scroll: a queued scroll keeps the position it was made at; the next live one on the new connection "
+           "carries it again (" + std::to_string(f2.size()) + " frames)");
+    expect(auth[2] && f3.size() == 1 && isFrame(f3[0], 0x22, up120) && f3more.empty(),
+           "mac scroll: a scroll queued for a host with POINTER_SYNC goes alone at the flush (" +
+               std::to_string(f3.size() + f3more.size()) + " frames)");
+    expect(ui.maxMs < kUiBudgetMs, "mac scroll: the UI thread never waits (max " + std::to_string(int(ui.maxMs)) + " ms)");
+    control.stop();
+    setCurrent(nullptr);
+    clearKnownModesForTest();
+}
+
 // The viewer window before its first picture (wait_status.hpp).
 void waitStatusTests() {
     using jl::viewer::WaitStatus;
@@ -3870,6 +4219,8 @@ int main() {
     h7bFrameShownTest();
     h7bFrameShownGenerationTest();
     h7bFrameShownCheckRaceTest();
+    macClickWireBench();
+    macScrollPositionTest();
     net::cleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
