@@ -3966,6 +3966,112 @@ void macClickWireBench() {
     clearKnownModesForTest();
 }
 
+// #115 review, item 2: a Mac host scrolls where its cursor is, and the
+// pointer reaches it by UDP through its control relay. A scroll to a Mac
+// host goes behind its 0x24 position when the pointer moved since the live
+// connection last got a position by TCP (a positioned click or scroll, a
+// TCP move), and alone after that. A queued scroll keeps the position it
+// was made at. A host with POINTER_SYNC (Windows) gets the scroll alone,
+// live or queued, as before.
+void macScrollPositionTest() {
+    const Secret sec = h2Secret();
+    Listener l;
+    std::atomic<int> terminals{0};
+    std::atomic<int> lastOutcome{-1};
+    auto client = makeClient(terminals, lastOutcome);
+    setCurrent(client);
+    ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
+    control.setIoTimeoutMs(100);
+    control.setBackgroundReconnect(true);
+    std::atomic<int> step{0};
+    std::vector<std::pair<uint8_t, Bytes>> f0, f1, f2, f3, f3more;
+    bool auth[3] = {false, false, false};
+    std::thread host([&] {
+        Socket s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
+        auth[0] = hostAuth(s, sec, Answer::Ok, 20);
+        f0 = readFrames(s, 2, 3000);
+        step = 1;
+        f1 = readFrames(s, 15, 5000);
+        net::closeSocket(s);
+        step = 2;
+        s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
+        auth[1] = hostAuth(s, sec, Answer::Ok, 20);
+        f2 = readFrames(s, 4, 5000);
+        net::closeSocket(s);
+        step = 3;
+        s = l.accept(8000);
+        if (s == net::kInvalidSocket) return;
+        auth[2] = hostAuth(s, sec, Answer::Ok, 20);
+        f3 = readFrames(s, 1, 5000);
+        f3more = readFrames(s, 1, 300);
+        net::closeSocket(s);
+        step = 4;
+    });
+    UiClock ui;
+    ui.call([&] { control.sendKey(true, 0x0050); return control.sendKey(false, 0x0050); });
+    waitFor([&] { return step >= 1; }, 8000);
+    waitFor([&] { const auto rs = control.reconnectStats(); return rs.live && !rs.connecting; }, 3000);
+    // Live, a Mac host (no POINTER_SYNC).
+    ui.call([&] { control.notePointerUdp(0x4000, 0x8000, 1, kUdpPort); return control.sendScroll(0, 120); });  // A
+    ui.call([&] { return control.sendScroll(0, 120); });                                                       // B
+    ui.call([&] { control.notePointerUdp(0x5000, 0x6000, 2, kUdpPort); return control.sendScroll(0, -120); }); // C
+    ui.call([&] { return control.sendMouseButton(0, true); });                                                 // D
+    ui.call([&] { return control.sendScroll(3, 0); });
+    ui.call([&] { return control.sendMouseButton(0, false); });
+    ui.call([&] { control.notePointerUdp(0x5000, 0x6000, 3, kUdpPort); return control.sendScroll(0, 120); });  // E
+    control.setPointerSync(true);                                                                              // F
+    ui.call([&] { control.notePointer(0x7000, 0x7000); return control.sendScroll(0, 120); });
+    control.setPointerSync(false);
+    ui.call([&] { control.notePointer(0x1000, 0x2000); return control.sendMouseMoveNormalized(0x1000, 0x2000); });  // G
+    ui.call([&] { return control.sendScroll(0, 120); });
+    waitFor([&] { return step >= 2; }, 8000);
+    sleepMs(150);  // the close has arrived
+    // H: queued while the connection is down, flushed on the next one.
+    ui.call([&] { control.notePointerUdp(0x6000, 0x3000, 4, kUdpPort); return control.sendScroll(0, 120); });
+    waitFor([&] { const auto rs = control.reconnectStats(); return rs.live && !rs.connecting && rs.reconnects >= 2; },
+            8000);
+    ui.call([&] { return control.sendScroll(0, 120); });  // I: a new connection gets the position again
+    waitFor([&] { return step >= 3; }, 8000);
+    sleepMs(150);
+    control.setPointerSync(true);  // J: a Windows host, queued
+    ui.call([&] { control.notePointer(0x2000, 0x2000); return control.sendScroll(0, 120); });
+    waitFor([&] { return step >= 4; }, 8000);
+    host.join();
+    const Bytes p1 = be16x2(0x4000, 0x8000), p2 = be16x2(0x5000, 0x6000), p3 = be16x2(0x1000, 0x2000),
+                p4 = be16x2(0x6000, 0x3000);
+    const Bytes up120{0, 0, 0, 120}, down120{0, 0, 0xff, 0x88}, right3{0, 3, 0, 0};
+    const auto& f = f1;
+    expect(auth[0] && f0.size() == 2 && f.size() == 15, "mac scroll: live frames read (" + std::to_string(f.size()) + ")");
+    if (f.size() == 15) {
+        expect(isFrame(f[0], 0x24, p1) && isFrame(f[1], 0x22, up120),
+               "mac scroll: the first scroll goes behind the pointer position it was made at");
+        expect(isFrame(f[2], 0x22, up120), "mac scroll: the next notch in the same place goes alone");
+        expect(isFrame(f[3], 0x24, p2) && isFrame(f[4], 0x22, down120),
+               "mac scroll: after the pointer moved by UDP the scroll carries the new position");
+        expect(isFrame(f[5], 0x24, p2) && isFrame(f[6], 0x21, Bytes{0, 1}) && isFrame(f[7], 0x22, right3) &&
+                   isFrame(f[8], 0x24, p2) && isFrame(f[9], 0x21, Bytes{0, 0}),
+               "mac scroll: a scroll right after a positioned click goes alone (the click gave the position)");
+        expect(isFrame(f[10], 0x24, p2) && isFrame(f[11], 0x22, up120),
+               "mac scroll: a newer UDP datagram, even to the same place, gets the position again");
+        expect(isFrame(f[12], 0x22, up120), "mac scroll: with POINTER_SYNC (a Windows host) the scroll goes alone");
+        expect(isFrame(f[13], 0x24, p3) && isFrame(f[14], 0x22, up120),
+               "mac scroll: after a TCP move the scroll goes alone (that move gave the position)");
+    }
+    expect(auth[1] && f2.size() == 4 && isFrame(f2[0], 0x24, p4) && isFrame(f2[1], 0x22, up120) &&
+               isFrame(f2[2], 0x24, p4) && isFrame(f2[3], 0x22, up120),
+           "mac scroll: a queued scroll keeps the position it was made at; the next live one on the new connection "
+           "carries it again (" + std::to_string(f2.size()) + " frames)");
+    expect(auth[2] && f3.size() == 1 && isFrame(f3[0], 0x22, up120) && f3more.empty(),
+           "mac scroll: a scroll queued for a host with POINTER_SYNC goes alone at the flush (" +
+               std::to_string(f3.size() + f3more.size()) + " frames)");
+    expect(ui.maxMs < kUiBudgetMs, "mac scroll: the UI thread never waits (max " + std::to_string(int(ui.maxMs)) + " ms)");
+    control.stop();
+    setCurrent(nullptr);
+    clearKnownModesForTest();
+}
+
 // The viewer window before its first picture (wait_status.hpp).
 void waitStatusTests() {
     using jl::viewer::WaitStatus;
@@ -4018,6 +4124,7 @@ int main() {
     h7bFrameShownGenerationTest();
     h7bFrameShownCheckRaceTest();
     macClickWireBench();
+    macScrollPositionTest();
     net::cleanup();
     std::printf("%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

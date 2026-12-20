@@ -1042,7 +1042,10 @@ private:
     // connection it goes out on has POINTER_SYNC (Async::pointerSync), the
     // 0x24 goes out as a 0x27 with the seq and port kept in `udp`
     // (withPointerSync, at flush time).
-    enum class Kind : uint8_t { Event, Move, PositionedClick, Release };
+    // A scroll is queued the same way behind its position
+    // (PositionedScroll); a host with POINTER_SYNC (Windows) gets the
+    // scroll alone, as before.
+    enum class Kind : uint8_t { Event, Move, PositionedClick, Release, PositionedScroll };
     struct Queued {
         std::vector<uint8_t> bytes;
         std::chrono::steady_clock::time_point at;
@@ -1120,6 +1123,14 @@ private:
         uint64_t shownFid = 0;
         uint64_t shownGen = 0;
         std::chrono::steady_clock::time_point lastFrameShown{};
+        // The pointer position this live connection last got by TCP (a
+        // positioned click or scroll, or a TCP 0x24 move: 1 << 32 | nx << 16
+        // | ny), the MRM1 port << 32 | seq it was noted with, and the
+        // connection (liveGen). A scroll to a Mac host goes behind its 0x24
+        // position only when the pointer moved since (sendQueued).
+        uint64_t tcpPos = 0;
+        uint64_t tcpPosUdp = 0;
+        uint64_t tcpPosGen = 0;
         std::function<void()> beforeRenegotiate;  // tests only (r5)
         ReconnectStats stats;
     };
@@ -1455,6 +1466,8 @@ private:
             // click was queued.
             std::vector<uint8_t> synced;
             if (q.kind == Kind::PositionedClick && a.pointerSync) synced = withPointerSync(q.bytes, q.udp);
+            if (q.kind == Kind::PositionedScroll && a.pointerSync && q.bytes.size() > 12)
+                synced.assign(q.bytes.begin() + 12, q.bytes.end());  // the scroll alone, as before
             const std::vector<uint8_t>& item = synced.empty() ? q.bytes : synced;
             const std::vector<uint8_t> wire =
                 q.kind == Kind::Release ? q.bytes : wireBytesLocked(a, item, &positionsSkipped);
@@ -1506,6 +1519,7 @@ private:
     static bool isMouseButton(const std::vector<uint8_t>& b) {
         return b.size() > 5 && (b[5] == 0x21 || b[5] == 0x25);
     }
+    static bool isScroll(const std::vector<uint8_t>& b) { return b.size() > 5 && b[5] == 0x22; }
 
     static void dropAgedLocked(Async& a, std::chrono::steady_clock::time_point now) {
         while (!a.queue.empty() && now - a.queue.front().at > std::chrono::milliseconds(kQueueMaxAgeMs)) {
@@ -1750,6 +1764,15 @@ private:
             click = packet(0x24, {uint8_t(ptr >> 24), uint8_t(ptr >> 16), uint8_t(ptr >> 8), uint8_t(ptr)});
             click.insert(click.end(), b.begin(), b.end());
         }
+        // A scroll, the same way to a Mac host: it scrolls where its cursor
+        // is (#115 review, item 2).
+        const bool scroll = isScroll(b) && (ptr >> 32);
+        auto atPointer = [&](const std::vector<uint8_t>& frame) {
+            std::vector<uint8_t> out =
+                packet(0x24, {uint8_t(ptr >> 24), uint8_t(ptr >> 16), uint8_t(ptr >> 8), uint8_t(ptr)});
+            out.insert(out.end(), frame.begin(), frame.end());
+            return out;
+        };
         Socket live = kNoSocket;
         std::vector<uint8_t> wire;
         Owed owed;
@@ -1770,12 +1793,25 @@ private:
                 // would press where the cursor last stopped. Same send call:
                 // 12 more bytes per button frame, no extra syscall.
                 if (!click.empty()) b = a->pointerSync ? withPointerSync(click, udp) : click;
+                // A scroll to a Mac host goes behind its 0x24 only when the
+                // pointer moved since this connection last got a position by
+                // TCP: a run of wheel notches in one place goes alone after
+                // the first. A Windows host (POINTER_SYNC) gets it alone.
+                if (scroll && !a->pointerSync &&
+                    !(a->tcpPosGen == a->liveGen && a->tcpPos == ptr && a->tcpPosUdp == udp))
+                    b = atPointer(b);
                 // Only this thread uses or closes a->s while no reconnect
                 // runs, so what the Mac has down is noted here, before the
                 // send. r6: ups still owed go first.
                 if (hasOwedLocked(*a)) owed = takeOwedLocked(*a);
                 wire = owed.bytes;
                 const auto own = wireBytesLocked(*a, b);
+                if (own.size() >= 12 && own[5] == 0x24 && own[6] == 0 && own[7] == 4) {  // a position goes out
+                    a->tcpPos = (uint64_t(1) << 32) | (uint64_t(own[8]) << 24) | (uint64_t(own[9]) << 16) |
+                                (uint64_t(own[10]) << 8) | uint64_t(own[11]);
+                    a->tcpPosUdp = udp;
+                    a->tcpPosGen = a->liveGen;
+                }
                 wire.insert(wire.end(), own.begin(), own.end());
                 held = heldLocked(*a);
                 noteWireLocked(*a, b);
@@ -1833,6 +1869,10 @@ private:
             kind = Kind::PositionedClick;
             itemUdp = udp;
             ++a->stats.positioned;
+        } else if (scroll) {
+            if (b[5] == 0x22) b = atPointer(b);  // not yet given its position on the live path
+            // A host with POINTER_SYNC gets the scroll alone (flush).
+            kind = Kind::PositionedScroll;
         }
         enqueueLocked(*a, std::move(b), kind, now, itemUdp);
         if (!a->connecting && now >= a->nextTry) {
