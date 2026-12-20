@@ -3967,12 +3967,13 @@ void macClickWireBench() {
 }
 
 // #115 review, item 2: a Mac host scrolls where its cursor is, and the
-// pointer reaches it by UDP through its control relay. A scroll to a Mac
-// host goes behind its 0x24 position when the pointer moved since the live
-// connection last got a position by TCP (a positioned click or scroll, a
-// TCP move), and alone after that. A queued scroll keeps the position it
-// was made at. A host with POINTER_SYNC (Windows) gets the scroll alone,
-// live or queued, as before.
+// pointer reaches it by UDP through its control relay. r2 (item 1): every
+// scroll notch to a Mac host goes behind the 0x24 of the position the
+// viewer last noted, live or queued: the host pins only the message right
+// behind a 0x24, and between two notches a late relayed move or the Mac's
+// own mouse can move its cursor. A move between two notches (by UDP or by
+// TCP) gives the next notch the new position. A host with POINTER_SYNC
+// (Windows) gets the scroll alone, live or queued, as before.
 void macScrollPositionTest() {
     const Secret sec = h2Secret();
     Listener l;
@@ -3992,7 +3993,7 @@ void macScrollPositionTest() {
         auth[0] = hostAuth(s, sec, Answer::Ok, 20);
         f0 = readFrames(s, 2, 3000);
         step = 1;
-        f1 = readFrames(s, 15, 5000);
+        f1 = readFrames(s, 19, 5000);
         net::closeSocket(s);
         step = 2;
         s = l.accept(8000);
@@ -4016,15 +4017,18 @@ void macScrollPositionTest() {
     // Live, a Mac host (no POINTER_SYNC).
     ui.call([&] { control.notePointerUdp(0x4000, 0x8000, 1, kUdpPort); return control.sendScroll(0, 120); });  // A
     ui.call([&] { return control.sendScroll(0, 120); });                                                       // B
-    ui.call([&] { control.notePointerUdp(0x5000, 0x6000, 2, kUdpPort); return control.sendScroll(0, -120); }); // C
+    // C: a UDP move between two notches.
+    ui.call([&] { control.notePointerUdp(0x5000, 0x6000, 2, kUdpPort); return control.sendScroll(0, -120); });
     ui.call([&] { return control.sendMouseButton(0, true); });                                                 // D
     ui.call([&] { return control.sendScroll(3, 0); });
     ui.call([&] { return control.sendMouseButton(0, false); });
-    ui.call([&] { control.notePointerUdp(0x5000, 0x6000, 3, kUdpPort); return control.sendScroll(0, 120); });  // E
     control.setPointerSync(true);                                                                              // F
     ui.call([&] { control.notePointer(0x7000, 0x7000); return control.sendScroll(0, 120); });
     control.setPointerSync(false);
-    ui.call([&] { control.notePointer(0x1000, 0x2000); return control.sendMouseMoveNormalized(0x1000, 0x2000); });  // G
+    // G: TCP moves (no UDP input), one before a notch and one between two.
+    ui.call([&] { control.notePointer(0x1000, 0x2000); return control.sendMouseMoveNormalized(0x1000, 0x2000); });
+    ui.call([&] { return control.sendScroll(0, 120); });
+    ui.call([&] { control.notePointer(0x3000, 0x7000); return control.sendMouseMoveNormalized(0x3000, 0x7000); });
     ui.call([&] { return control.sendScroll(0, 120); });
     waitFor([&] { return step >= 2; }, 8000);
     sleepMs(150);  // the close has arrived
@@ -4040,24 +4044,30 @@ void macScrollPositionTest() {
     waitFor([&] { return step >= 4; }, 8000);
     host.join();
     const Bytes p1 = be16x2(0x4000, 0x8000), p2 = be16x2(0x5000, 0x6000), p3 = be16x2(0x1000, 0x2000),
-                p4 = be16x2(0x6000, 0x3000);
+                p4 = be16x2(0x6000, 0x3000), p5 = be16x2(0x3000, 0x7000);
     const Bytes up120{0, 0, 0, 120}, down120{0, 0, 0xff, 0x88}, right3{0, 3, 0, 0};
     const auto& f = f1;
-    expect(auth[0] && f0.size() == 2 && f.size() == 15, "mac scroll: live frames read (" + std::to_string(f.size()) + ")");
-    if (f.size() == 15) {
+    expect(auth[0] && f0.size() == 2 && f.size() == 19, "mac scroll: live frames read (" + std::to_string(f.size()) + ")");
+    if (f.size() == 19) {
         expect(isFrame(f[0], 0x24, p1) && isFrame(f[1], 0x22, up120),
                "mac scroll: the first scroll goes behind the pointer position it was made at");
-        expect(isFrame(f[2], 0x22, up120), "mac scroll: the next notch in the same place goes alone");
-        expect(isFrame(f[3], 0x24, p2) && isFrame(f[4], 0x22, down120),
-               "mac scroll: after the pointer moved by UDP the scroll carries the new position");
-        expect(isFrame(f[5], 0x24, p2) && isFrame(f[6], 0x21, Bytes{0, 1}) && isFrame(f[7], 0x22, right3) &&
-                   isFrame(f[8], 0x24, p2) && isFrame(f[9], 0x21, Bytes{0, 0}),
-               "mac scroll: a scroll right after a positioned click goes alone (the click gave the position)");
-        expect(isFrame(f[10], 0x24, p2) && isFrame(f[11], 0x22, up120),
-               "mac scroll: a newer UDP datagram, even to the same place, gets the position again");
+        expect(isFrame(f[2], 0x24, p1) && isFrame(f[3], 0x22, up120),
+               "mac scroll: the next notch in the same place carries its position again");
+        expect(isFrame(f[4], 0x24, p2) && isFrame(f[5], 0x22, down120),
+               "mac scroll: a UDP move between two notches: the second notch carries the new position");
+        expect(isFrame(f[6], 0x24, p2) && isFrame(f[7], 0x21, Bytes{0, 1}) && isFrame(f[8], 0x24, p2) &&
+                   isFrame(f[9], 0x22, right3) && isFrame(f[10], 0x24, p2) && isFrame(f[11], 0x21, Bytes{0, 0}),
+               "mac scroll: a scroll right after a positioned click carries its position too");
         expect(isFrame(f[12], 0x22, up120), "mac scroll: with POINTER_SYNC (a Windows host) the scroll goes alone");
-        expect(isFrame(f[13], 0x24, p3) && isFrame(f[14], 0x22, up120),
-               "mac scroll: after a TCP move the scroll goes alone (that move gave the position)");
+        expect(isFrame(f[13], 0x24, p3) && isFrame(f[14], 0x24, p3) && isFrame(f[15], 0x22, up120),
+               "mac scroll: after a TCP move the notch still carries its position");
+        expect(isFrame(f[16], 0x24, p5) && isFrame(f[17], 0x24, p5) && isFrame(f[18], 0x22, up120),
+               "mac scroll: a TCP move between two notches: the second notch carries the new position");
+        int bare = 0;
+        for (size_t i = 0; i < f.size(); ++i)
+            if (f[i].first == 0x22 && i != 12 && !(i > 0 && f[i - 1].first == 0x24)) ++bare;
+        expect(bare == 0, "mac scroll: no notch to the Mac host goes without a 0x24 right in front (" +
+                              std::to_string(bare) + " bare)");
     }
     expect(auth[1] && f2.size() == 4 && isFrame(f2[0], 0x24, p4) && isFrame(f2[1], 0x22, up120) &&
                isFrame(f2[2], 0x24, p4) && isFrame(f2[3], 0x22, up120),

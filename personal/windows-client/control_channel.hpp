@@ -313,6 +313,8 @@ public:
         lastPointer_.store((uint64_t(1) << 32) | (uint64_t(nx) << 16) | uint64_t(ny), std::memory_order_relaxed);
         lastPointerUdp_.store((uint64_t(port) << 32) | seq, std::memory_order_relaxed);
     }
+    // What notePointer last stored (1 << 32 | nx << 16 | ny; 0: nothing yet).
+    uint64_t lastPointer() const { return lastPointer_.load(std::memory_order_relaxed); }
     // H2 (Pepper's H2 review, item 5): the host takes MRC1 0x27
     // POINTER_SYNC (HOST_INFO cap 0x20, a Windows host). Each button frame
     // then goes behind one, in the same write: the position the viewer
@@ -1123,14 +1125,6 @@ private:
         uint64_t shownFid = 0;
         uint64_t shownGen = 0;
         std::chrono::steady_clock::time_point lastFrameShown{};
-        // The pointer position this live connection last got by TCP (a
-        // positioned click or scroll, or a TCP 0x24 move: 1 << 32 | nx << 16
-        // | ny), the MRM1 port << 32 | seq it was noted with, and the
-        // connection (liveGen). A scroll to a Mac host goes behind its 0x24
-        // position only when the pointer moved since (sendQueued).
-        uint64_t tcpPos = 0;
-        uint64_t tcpPosUdp = 0;
-        uint64_t tcpPosGen = 0;
         std::function<void()> beforeRenegotiate;  // tests only (r5)
         ReconnectStats stats;
     };
@@ -1793,25 +1787,20 @@ private:
                 // would press where the cursor last stopped. Same send call:
                 // 12 more bytes per button frame, no extra syscall.
                 if (!click.empty()) b = a->pointerSync ? withPointerSync(click, udp) : click;
-                // A scroll to a Mac host goes behind its 0x24 only when the
-                // pointer moved since this connection last got a position by
-                // TCP: a run of wheel notches in one place goes alone after
-                // the first. A Windows host (POINTER_SYNC) gets it alone.
-                if (scroll && !a->pointerSync &&
-                    !(a->tcpPosGen == a->liveGen && a->tcpPos == ptr && a->tcpPosUdp == udp))
-                    b = atPointer(b);
+                // A scroll to a Mac host goes behind its 0x24 too, every
+                // notch (#115 review r2, item 1): the host pins only the
+                // message right behind a 0x24 (POINTER_AT), and between two
+                // notches a late relayed move, or the Mac's own mouse, can
+                // move its cursor. Same send call: 12 more bytes per notch,
+                // no extra syscall. A Windows host (POINTER_SYNC) gets the
+                // scroll alone, as before.
+                if (scroll && !a->pointerSync) b = atPointer(b);
                 // Only this thread uses or closes a->s while no reconnect
                 // runs, so what the Mac has down is noted here, before the
                 // send. r6: ups still owed go first.
                 if (hasOwedLocked(*a)) owed = takeOwedLocked(*a);
                 wire = owed.bytes;
                 const auto own = wireBytesLocked(*a, b);
-                if (own.size() >= 12 && own[5] == 0x24 && own[6] == 0 && own[7] == 4) {  // a position goes out
-                    a->tcpPos = (uint64_t(1) << 32) | (uint64_t(own[8]) << 24) | (uint64_t(own[9]) << 16) |
-                                (uint64_t(own[10]) << 8) | uint64_t(own[11]);
-                    a->tcpPosUdp = udp;
-                    a->tcpPosGen = a->liveGen;
-                }
                 wire.insert(wire.end(), own.begin(), own.end());
                 held = heldLocked(*a);
                 noteWireLocked(*a, b);
@@ -1870,7 +1859,7 @@ private:
             itemUdp = udp;
             ++a->stats.positioned;
         } else if (scroll) {
-            if (b[5] == 0x22) b = atPointer(b);  // not yet given its position on the live path
+            if (b[5] == 0x22) b = atPointer(b);  // bare: no live try, or a Windows host's
             // A host with POINTER_SYNC gets the scroll alone (flush).
             kind = Kind::PositionedScroll;
         }

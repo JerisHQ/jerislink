@@ -936,21 +936,28 @@ func inputHelperSelfTest() -> Bool {
         guard let a else { return false }
         return abs(a.x - b.x) < 0.01 && abs(a.y - b.y) < 0.01
     }
-    struct Posted { let type: CGEventType; let at: CGPoint }
+    // `cursor`: where the cursor stand-in was when the event was posted.
+    struct Posted { let type: CGEventType; let at: CGPoint; let cursor: CGPoint }
     let pointerTypes: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .leftMouseUp,
                                        .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+    // Type 0xff in a stream is not MRI1: it moves the cursor stand-in the
+    // way the Mac's own mouse does, without the helper posting anything.
+    let handMove: UInt8 = 0xff
     func replay(_ stream: [(UInt8, [UInt8])]) -> [Posted] {
         var out: [Posted] = []
         var cursor = CGPoint(x: 3, y: 3)
         let r = InputHelper(preflight: { true },
                             postEvent: { e in
                                 guard e.type != .keyDown, e.type != .keyUp, e.type != .flagsChanged else { return }
-                                out.append(Posted(type: e.type, at: e.location))
+                                out.append(Posted(type: e.type, at: e.location, cursor: cursor))
                                 if pointerTypes.contains(e.type) { cursor = e.location }
                             },
                             mouseLocation: { cursor }, statusURL: nil, debug: false,
                             readDisplayBounds: { pinBounds })
-        for (type, payload) in stream { _ = r.handle(type: type, payload: payload) }
+        for (type, payload) in stream {
+            if type == handMove { cursor = spot(payload); continue }
+            _ = r.handle(type: type, payload: payload)
+        }
         return out
     }
     func show(_ events: [Posted]) -> String {
@@ -992,11 +999,37 @@ func inputHelperSelfTest() -> Bool {
     let badPin = replay([(MRI1Session.start, sid(24)), (0x24, qBytes), (MRI1Pointer.at, [0x40, 0x00]), (0x21, [0, 1])])
     check(badPin.map(\.type) == [.mouseMoved, .leftMouseDown] && near(badPin.last?.at, pinQ),
           "a POINTER_AT with a bad payload pins nothing (got \(show(badPin)))")
+    // #115 review r2, item 1: wheel notches, each behind its own 0x24 P and
+    // POINTER_AT P (as the control service hands on a viewer's notch). In
+    // between, a late relayed move Q, or the Mac's own mouse moving the
+    // cursor to Q (nothing posted, so the helper's last move is still P).
+    // Every notch is posted at P with the cursor at P.
+    let notch: (UInt8, [UInt8]) = (0x22, [0, 0, 0, 120])
+    let notchRun = replay([(MRI1Session.start, sid(25)),
+                           (0x24, pBytes), (MRI1Pointer.at, pBytes), notch,
+                           (0x24, qBytes),
+                           (0x24, pBytes), (MRI1Pointer.at, pBytes), notch,
+                           (handMove, qBytes),
+                           (0x24, pBytes), (MRI1Pointer.at, pBytes), notch])
+    let notchTypes: [CGEventType] = [.mouseMoved, .scrollWheel, .mouseMoved, .mouseMoved, .scrollWheel, .mouseMoved, .scrollWheel]
+    let notches = notchRun.filter { $0.type == .scrollWheel }
+    let notchesAtP = notches.count == 3 && notches.allSatisfy { near($0.at, pinP) && near($0.cursor, pinP) }
+    check(notchRun.map(\.type) == notchTypes && notchesAtP,
+          "wheel notches behind 0x24 P: each lands at P with the cursor at P, after a late move or a hand move to Q (got \(show(notchRun)))")
+    // The same notches pinned but without their own 0x24 (a viewer that put
+    // the position in front of the first notch only): after the hand move the
+    // helper posts no move, so the cursor is left at Q under the notch.
+    let pinOnly = replay([(MRI1Session.start, sid(26)),
+                          (0x24, pBytes), (MRI1Pointer.at, pBytes), notch,
+                          (handMove, qBytes),
+                          (MRI1Pointer.at, pBytes), notch])
+    check(near(pinOnly.last?.cursor, pinQ),
+          "a notch pinned without its own 0x24 after a hand move: the cursor stays at Q (the case the 0x24 per notch fixes; got \(show(pinOnly)))")
 
     // The helper streams the host self-test recorded through the real
     // ControlService (JERISLINK_SELFTEST_MRI1_DIR, set in CI for both).
     if let dir = ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_MRI1_DIR"], !dir.isEmpty {
-        for (name, hits) in [("relay-refused", 2), ("late-relay-move", 3)] {
+        for (name, hits) in [("relay-refused", 2), ("late-relay-move", 5)] {
             guard let data = FileManager.default.contents(atPath: dir + "/" + name + ".mri1") else {
                 check(false, "replay: \(name).mri1 from the host self-test is there")
                 continue

@@ -234,8 +234,9 @@ enum ControlServiceSelfTest {
     /// the 0x24 in front of each button does, and the button carries it.
     /// (b) A late relayed move reaches the helper between the viewer's 0x24
     /// and its button (or scroll): the button still carries P, as a
-    /// POINTER_AT (0x26) in the same helper write, never Q. A button with no
-    /// 0x24 right before it carries nothing. With JERISLINK_SELFTEST_MRI1_DIR
+    /// POINTER_AT (0x26) in the same helper write, never Q. Two wheel
+    /// notches, each behind its own 0x24, with a late move between them:
+    /// both carry P. A button with no 0x24 right before it carries nothing. With JERISLINK_SELFTEST_MRI1_DIR
     /// set, both helper streams are written there; the input helper's
     /// self-test replays them through the real InputHelper and checks where
     /// the button and scroll are posted.
@@ -324,12 +325,28 @@ enum ControlServiceSelfTest {
             wait(until: { times(helperB, step.2) >= 1 })
             wantB += [moveP, moveQ, atP, step.2]
         }
+        // #115 review r2, item 1: two wheel notches, each behind its own
+        // 0x24 P in one write (the viewer sends every notch to a Mac host
+        // that way), with a late relayed move Q in between. Both notches
+        // carry POINTER_AT P; the second one's 0x24 also moves the cursor
+        // back from Q before it.
+        let notch = Event(type: 0x22, payload: [0, 0, 0, 120])
+        for n in 0..<2 {
+            if n == 1 {
+                _ = relayB.sendMouseMoveNormalized(nx: qx, ny: qy)
+                wait(until: { times(helperB, moveQ) > late.count })
+                wantB += [moveQ]
+            }
+            _ = viewerB.sendRaw(frame(0x24, p) + frame(0x22, notch.payload))
+            wait(until: { times(helperB, notch) > n })
+            wantB += [moveP, atP, notch]
+        }
         // A button with no 0x24 right before it: nothing pinned.
         _ = viewerB.sendRaw(frame(0x21, [1, 1]) + frame(0x21, [1, 0]))
         wait(until: { helperB.count(type: 0x21) >= 2 })
         wantB += [Event(type: 0x21, payload: [1, 1]), Event(type: 0x21, payload: [1, 0])]
         expect(input(helperB) == wantB,
-               "pointer at (late relay move): press, release and scroll carry POINTER_AT P behind the late Q; a bare button carries none (got \(show(input(helperB))))")
+               "pointer at (late relay move): press, release and scroll carry POINTER_AT P behind the late Q; two notches with Q between both carry P; a bare button carries none (got \(show(input(helperB))))")
         dump("late-relay-move", helperB)
         return 0
     }
@@ -341,8 +358,10 @@ enum ControlServiceSelfTest {
     /// InputHelperClient. Clicks alternate between the two forms, one at a
     /// time. The 0x24 costs the host one more helper packet (one send(),
     /// the move) per button; its POINTER_AT (0x26) rides in the button's
-    /// own send(). Nothing on the video side. Numbers are printed for the
-    /// record; the check only fails on a gap far beyond loopback noise.
+    /// own send(). Nothing on the video side. A wheel notch (MRC1 0x22) is
+    /// timed the same way, with and without its 0x24. Numbers are printed
+    /// for the record; the checks only fail on a gap far beyond loopback
+    /// noise.
     private static func clickPathBench(_ expect: (Bool, String) -> Void) -> Int {
         guard let helper = FakeInputHelper.start() else { expect(false, "click bench: fake input helper listens"); return 0 }
         defer { helper.stop() }
@@ -366,51 +385,75 @@ enum ControlServiceSelfTest {
         wait(until: { helper.received(FakeInputHelper.Event(type: 0x10, payload: [0, 0, 0])) })
         usleep(100_000)
         let warm = 200, runs = 2000
-        var alone: [Double] = [], withPos: [Double] = []
-        var complete = true
-        var positions = 0
-        for i in 0..<(warm + runs) {
-            let down: UInt8 = i % 2 == 0 ? 1 : 0
-            // Alternating order, so neither form always follows the other.
-            for positioned in (i % 2 == 0 ? [false, true] : [true, false]) {
-                let bytes = (positioned ? frame(0x24, [0x40, 0x00, 0x80, 0x00]) : []) + frame(0x21, [0, down])
-                let before = helper.eventCount()
-                let want = before + (positioned ? 3 : 1)
-                let t0 = DispatchTime.now().uptimeNanoseconds
-                guard viewer.sendRaw(bytes) else { complete = false; break }
-                let deadline = t0 + 2_000_000_000
-                while helper.eventCount() < want, DispatchTime.now().uptimeNanoseconds < deadline { sched_yield() }
-                guard let (event, at) = helper.timedEvent(want - 1), event.type == 0x21, event.payload == [0, down] else {
-                    complete = false
-                    break
-                }
-                if positioned, let (move, _) = helper.timedEvent(want - 3), move.type == 0x24,
-                   let (pin, _) = helper.timedEvent(want - 2), pin.type == InputHelperClient.pointerAtType, pin.payload == move.payload {
-                    positions += 1
-                }
-                if i < warm { continue }
-                let us = Double(at &- t0) / 1000
-                if positioned { withPos.append(us) } else { alone.append(us) }
-            }
-            if !complete { break }
-        }
         func pct(_ v: [Double], _ p: Double) -> Double {
             guard !v.isEmpty else { return 0 }
             let s = v.sorted()
             return s[min(s.count - 1, Int(p * Double(s.count)))]
         }
-        let a = (pct(alone, 0.5), pct(alone, 0.95), pct(alone, 0.99))
-        let w = (pct(withPos, 0.5), pct(withPos, 0.95), pct(withPos, 0.99))
+        // One timed pass of `type` messages: alone against 0x24 + the
+        // message, alternating order, so neither form always follows the
+        // other. `positions` counts the 0x24s that reached the helper as
+        // their own move first, then as POINTER_AT with the message.
+        func measure(_ type: UInt8, _ payload: (Int) -> [UInt8])
+            -> (alone: [Double], withPos: [Double], complete: Bool, positions: Int) {
+            var alone: [Double] = [], withPos: [Double] = []
+            var complete = true
+            var positions = 0
+            for i in 0..<(warm + runs) {
+                let body = payload(i)
+                for positioned in (i % 2 == 0 ? [false, true] : [true, false]) {
+                    let bytes = (positioned ? frame(0x24, [0x40, 0x00, 0x80, 0x00]) : []) + frame(type, body)
+                    let before = helper.eventCount()
+                    let want = before + (positioned ? 3 : 1)
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    guard viewer.sendRaw(bytes) else { complete = false; break }
+                    let deadline = t0 + 2_000_000_000
+                    while helper.eventCount() < want, DispatchTime.now().uptimeNanoseconds < deadline { sched_yield() }
+                    guard let (event, at) = helper.timedEvent(want - 1), event.type == type, event.payload == body else {
+                        complete = false
+                        break
+                    }
+                    if positioned, let (move, _) = helper.timedEvent(want - 3), move.type == 0x24,
+                       let (pin, _) = helper.timedEvent(want - 2), pin.type == InputHelperClient.pointerAtType, pin.payload == move.payload {
+                        positions += 1
+                    }
+                    if i < warm { continue }
+                    let us = Double(at &- t0) / 1000
+                    if positioned { withPos.append(us) } else { alone.append(us) }
+                }
+                if !complete { break }
+            }
+            return (alone: alone, withPos: withPos, complete: complete, positions: positions)
+        }
+        let click = measure(0x21) { i in [0, i % 2 == 0 ? 1 : 0] }
+        let a = (pct(click.alone, 0.5), pct(click.alone, 0.95), pct(click.alone, 0.99))
+        let w = (pct(click.withPos, 0.5), pct(click.withPos, 0.95), pct(click.withPos, 0.99))
         print(String(format: "BENCH host click path: button alone: viewer send to helper read p50 %.1f us, p95 %.1f us, p99 %.1f us",
                      a.0, a.1, a.2))
         print(String(format: "BENCH host click path: 0x24 + button: viewer send to helper read p50 %.1f us, p95 %.1f us, p99 %.1f us",
                      w.0, w.1, w.2))
         print(String(format: "BENCH host click path: difference p50 %+.1f us, p95 %+.1f us, p99 %+.1f us (%ld clicks each, interleaved)",
                      w.0 - a.0, w.1 - a.1, w.2 - a.2, runs))
-        expect(complete && alone.count == runs && withPos.count == runs && positions == warm + runs,
-               "click bench: \(runs) timed clicks of each form reached the helper, each 0x24 as its own move first, then POINTER_AT with the button (\(positions))")
-        expect(complete && w.0 - a.0 < 200,
+        expect(click.complete && click.alone.count == runs && click.withPos.count == runs && click.positions == warm + runs,
+               "click bench: \(runs) timed clicks of each form reached the helper, each 0x24 as its own move first, then POINTER_AT with the button (\(click.positions))")
+        expect(click.complete && w.0 - a.0 < 200,
                "click bench: the 0x24 in front adds well under 200 us at the median (\(String(format: "%.1f", w.0 - a.0)) us)")
+        // #115 review r2, item 1: a viewer now puts the 0x24 in front of
+        // every wheel notch to a Mac host. The same host path as a click;
+        // notches alternate up and down.
+        let scroll = measure(0x22) { i in i % 2 == 0 ? [0, 0, 0, 120] : [0, 0, 0xff, 0x88] }
+        let sa = (pct(scroll.alone, 0.5), pct(scroll.alone, 0.95), pct(scroll.alone, 0.99))
+        let sw = (pct(scroll.withPos, 0.5), pct(scroll.withPos, 0.95), pct(scroll.withPos, 0.99))
+        print(String(format: "BENCH host scroll path: notch alone: viewer send to helper read p50 %.1f us, p95 %.1f us, p99 %.1f us",
+                     sa.0, sa.1, sa.2))
+        print(String(format: "BENCH host scroll path: 0x24 + notch: viewer send to helper read p50 %.1f us, p95 %.1f us, p99 %.1f us",
+                     sw.0, sw.1, sw.2))
+        print(String(format: "BENCH host scroll path: difference p50 %+.1f us, p95 %+.1f us, p99 %+.1f us (%ld notches each, interleaved)",
+                     sw.0 - sa.0, sw.1 - sa.1, sw.2 - sa.2, runs))
+        expect(scroll.complete && scroll.alone.count == runs && scroll.withPos.count == runs && scroll.positions == warm + runs,
+               "scroll bench: \(runs) timed notches of each form reached the helper, each 0x24 as its own move first, then POINTER_AT with the notch (\(scroll.positions))")
+        expect(scroll.complete && sw.0 - sa.0 < 200,
+               "scroll bench: the 0x24 in front adds well under 200 us at the median (\(String(format: "%.1f", sw.0 - sa.0)) us)")
         return 0
     }
 

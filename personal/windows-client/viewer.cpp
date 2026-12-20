@@ -749,20 +749,12 @@ static LRESULT CALLBACK ViewerKeyboardHook(int code, WPARAM wParam, LPARAM lPara
     return r;
 }
 
-static bool sendAbsolutePointer(HWND hwnd, POINT p) {
+// Sends the pointer at picture position (qx, qy), 0x24 units, and notes it
+// on the control channel.
+static bool sendPicturePointer(uint16_t qx, uint16_t qy) {
     // r3: a read-only view has the MRM1 channel but sends no pointer moves.
     const bool udpInput = gMouseMoveUdp && gMouseMoveUdp->inputEnabled();
-    if ((!gControl && !udpInput) || gRemoteWidth == 0 || gRemoteHeight == 0) return false;
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    // The rectangle the picture is drawn in (CpuPresenter::paintToDc uses the
-    // same jl::fitPicture), with the size the video thread last reported: a
-    // host that turns its display mid-session sends a new size, and the
-    // pointer follows it (review of #100).
-    uint16_t qx = 0, qy = 0;
-    if (!jl::pointerToPicture(client.right - client.left, client.bottom - client.top, gRemoteWidth, gRemoteHeight,
-                              p.x, p.y, qx, qy))
-        return false;
+    if (!gControl && !udpInput) return false;
     // A click that waits for a control reconnect is queued with this. H2:
     // with the seq of its datagram, for the POINTER_SYNC of a Windows host.
     // H2 r9 (Pepper's review of 0d74abe, item 2): a Windows host takes these
@@ -775,6 +767,45 @@ static bool sendAbsolutePointer(HWND hwnd, POINT p) {
     }
     gControl->notePointer(qx, qy);
     return gControl->sendMouseMoveNormalized(qx, qy);
+}
+
+static bool sendAbsolutePointer(HWND hwnd, POINT p) {
+    const bool udpInput = gMouseMoveUdp && gMouseMoveUdp->inputEnabled();
+    if ((!gControl && !udpInput) || gRemoteWidth == 0 || gRemoteHeight == 0) return false;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    // The rectangle the picture is drawn in (CpuPresenter::paintToDc uses the
+    // same jl::fitPicture), with the size the video thread last reported: a
+    // host that turns its display mid-session sends a new size, and the
+    // pointer follows it (review of #100).
+    uint16_t qx = 0, qy = 0;
+    if (!jl::pointerToPicture(client.right - client.left, client.bottom - client.top, gRemoteWidth, gRemoteHeight,
+                              p.x, p.y, qx, qy))
+        return false;
+    return sendPicturePointer(qx, qy);
+}
+
+// What a new button down or a wheel notch at window point p does
+// (jl::pointerGate, #115 review r2), through the same rectangle and picture
+// size as sendAbsolutePointer. (qx, qy): the picture position there.
+static jl::PointerGate pointerGateAt(HWND hwnd, POINT p, uint16_t& qx, uint16_t& qy) {
+    if (!gControl) return jl::PointerGate::Drop;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    return jl::pointerGate(client.right - client.left, client.bottom - client.top, gRemoteWidth, gRemoteHeight, p.x,
+                           p.y, gControl->lastPointer(), qx, qy);
+}
+
+// A new button down or wheel notch with no picture under it (a black bar,
+// or the picture size not known yet) is not sent: the host would press or
+// scroll at the last position on the picture. Logged the first time and
+// then every 100th.
+static uint64_t gPointerDrops = 0;
+static void logPointerDrop(const char* what, POINT p) {
+    if (++gPointerDrops % 100 != 1) return;
+    logLine(std::string("input.pointer_drop what=") + what + " x=" + std::to_string(p.x) + " y=" +
+            std::to_string(p.y) + " picture=" + std::to_string(gRemoteWidth) + "x" + std::to_string(gRemoteHeight) +
+            " count=" + std::to_string(gPointerDrops));
 }
 
 // Focus left the viewer: keys and clicks still waiting for a control
@@ -4487,7 +4518,14 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         if (viewerHasInteractiveFocus(hwnd) && gControl) {
             POINT p{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            sendAbsolutePointer(hwnd, p);
+            // #115 review r2, item 2: no picture under it, no down (and so
+            // no up). A button already held is released as before.
+            uint16_t qx = 0, qy = 0;
+            if (pointerGateAt(hwnd, p, qx, qy) == jl::PointerGate::Drop) {
+                logPointerDrop("left", p);
+                return 0;
+            }
+            sendPicturePointer(qx, qy);
             if (holdBackButton("button")) return 0;  // H2 (item 4a): its up is not sent either
             gLeftClickCount = msg == WM_LBUTTONDBLCLK ? 2 : 1;
             SetCapture(hwnd);
@@ -4505,7 +4543,12 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (viewerHasInteractiveFocus(hwnd) && gControl) {
             const uint8_t button = msg == WM_RBUTTONDOWN ? 1 : 2;
             POINT p{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            sendAbsolutePointer(hwnd, p);
+            uint16_t qx = 0, qy = 0;
+            if (pointerGateAt(hwnd, p, qx, qy) == jl::PointerGate::Drop) {  // as the left button
+                logPointerDrop(button == 1 ? "right" : "middle", p);
+                return 0;
+            }
+            sendPicturePointer(qx, qy);
             if (holdBackButton("button")) return 0;  // H2 (item 4a): its up is not sent either
             SetCapture(hwnd);
             gControl->sendMouseButton(button, true);
@@ -4532,20 +4575,27 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (!gRemoteButtons.anyHeld() && GetCapture() == hwnd) ReleaseCapture();
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        if (viewerHasInteractiveFocus(hwnd) && gControl) {
-            int delta = static_cast<short>(HIWORD(wParam));
-            delta = std::clamp(static_cast<int>(std::lround(delta * gScrollScale)), -32767, 32767);
-            gControl->sendScroll(0, static_cast<int16_t>(delta));
-            return 0;
-        }
-        break;
-    }
+    case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
         if (viewerHasInteractiveFocus(hwnd) && gControl) {
+            // #115 review r2, item 1: each notch goes where the wheel turned
+            // (its own point, in screen coordinates): nowhere off the
+            // picture, and after a move there when the last position sent
+            // is elsewhere. The channel puts that position in front of the
+            // notch for a Mac host.
+            POINT p{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            ScreenToClient(hwnd, &p);
+            uint16_t qx = 0, qy = 0;
+            const jl::PointerGate gate = pointerGateAt(hwnd, p, qx, qy);
+            if (gate == jl::PointerGate::Drop) {
+                logPointerDrop("wheel", p);
+                return 0;
+            }
+            if (gate == jl::PointerGate::Move) sendPicturePointer(qx, qy);
             int delta = static_cast<short>(HIWORD(wParam));
             delta = std::clamp(static_cast<int>(std::lround(delta * gScrollScale)), -32767, 32767);
-            gControl->sendScroll(static_cast<int16_t>(delta), 0);
+            if (msg == WM_MOUSEWHEEL) gControl->sendScroll(0, static_cast<int16_t>(delta));
+            else gControl->sendScroll(static_cast<int16_t>(delta), 0);
             return 0;
         }
         break;
