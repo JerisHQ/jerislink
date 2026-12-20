@@ -1806,6 +1806,17 @@ void prcR2Tests() {
 }
 
 
+// A split "replaced" notice (the two tests below): the fake host sends the
+// notice's tail this long after the UI thread's failed send returned. The
+// worker waits up to ControlChannel::kNoticeWaitMs (250 ms) for it from
+// about then, so the tail comes part way into that wait with ~150 ms to
+// spare. The tail used to go 200 ms after the first part, about 180 ms
+// after the failed send: ~70 ms to spare for this thread's sleep, which a
+// loaded macOS CI runner overshot once (#115 CI), so the worker gave up
+// and reconnected. A tail later than the wait stays covered by "prc r4
+// notice tail > 250 ms late".
+constexpr int kNoticeTailAfterMs = 100;
+
 // r3 (Pepper's r2 review, item 1): the "replaced" notice arrives in two
 // parts and the input send in between fails. The viewer reads the rest of
 // the notice before closing, so the attempt halts and nothing reconnects.
@@ -1857,7 +1868,9 @@ void prcR3Tests() {
     control.setIoTimeoutMs(100);
     control.setBackgroundReconnect(true);
     bool auth = false;
-    std::atomic<bool> go{false}, partSent{false}, restSent{false};
+    std::atomic<bool> go{false}, partSent{false}, restSent{false}, failedSend{false};
+    std::atomic<int> terminalsAtTail{-1}, tailAfterMs{-1};
+    std::atomic<Clock::rep> failedAt{0};
     std::thread host([&] {
         Socket s = l.accept(5000);
         if (s == net::kInvalidSocket) return;
@@ -1865,7 +1878,12 @@ void prcR3Tests() {
         while (!go) sleepMs(10);
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
-        sleepMs(200);  // the viewer's send fails in this gap (r5: the tail comes well after it returned)
+        // The viewer's send fails in this gap (r5: the tail comes well
+        // after it returned, kNoticeTailAfterMs).
+        for (int i = 0; i < 600 && !failedSend; ++i) sleepMs(5);
+        sleepMs(kNoticeTailAfterMs);
+        terminalsAtTail = terminals.load();
+        tailAfterMs = int(msSince(Clock::time_point(Clock::duration(failedAt.load()))));
         restSent = sendAllBytes(s, Bytes(all.begin() + 4, all.end()));
         net::shutdownSend(s);
         sleepMs(1200);  // like the Mac: FIN, then linger, no RST
@@ -1882,15 +1900,22 @@ void prcR3Tests() {
     const auto t0 = std::chrono::steady_clock::now();
     const bool sent = control.sendKey(true, 0x0041);
     const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    failedAt = Clock::now().time_since_epoch().count();
+    failedSend = true;
     // r5 (Pepper's r4 review, item 1): the UI thread does not wait for the
-    // tail (about 180 ms later here); the worker reads it.
+    // tail (kNoticeTailAfterMs later here); the worker reads it.
     const bool notYet = terminals == 0;
-    for (int i = 0; i < 100 && (terminals == 0 || control.reconnectStats().connecting); ++i) sleepMs(10);
+    for (int i = 0; i < 300 && (terminals == 0 || control.reconnectStats().connecting); ++i) sleepMs(10);
     const auto stats = control.reconnectStats();
     expect(!sent && waitedMs < 100 && notYet,
            "prc r5 notice: the failed send returns at once (" + std::to_string(waitedMs) + " ms), the UI thread does not wait for the notice");
-    expect(partSent && restSent && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && stats.noticeReads == 1,
-           "prc r3 split notice + failed send: rest of the notice read (r5: by the worker), Replaced, attempt halted");
+    expect(partSent && restSent && terminalsAtTail == 0 && terminals == 1 && lastOutcome == int(Outcome::Replaced) &&
+               !mayConnect() && stats.noticeReads == 1,
+           "prc r3 split notice + failed send: rest of the notice read (r5: by the worker), Replaced, attempt halted (tail " +
+               std::to_string(tailAfterMs.load()) + " ms after the failed send; halted before it: " +
+               std::to_string(terminalsAtTail.load()) + ", after: " + std::to_string(terminals.load()) + ", outcome " +
+               std::to_string(lastOutcome.load()) + ", notice reads " + std::to_string(stats.noticeReads) + ", connections " +
+               std::to_string(stats.reconnects) + ")");
     expect(stats.reconnects == 1 && stats.dropped >= 1, "prc r5 notice: the queued key is dropped, no reconnect was made");
     expect(!control.keepSession() && !control.sendKey(true, 0x0042), "  no reconnect: keepSession and input do nothing");
     expect(l.accept(500) == net::kInvalidSocket, "  no further connection attempt (no AUTH taking the session back)");
@@ -2113,6 +2138,7 @@ void prcR4ReadOnlyTests() {
             if (!control.reconnectStats().pausedNow) control.keepSession();
             sleepMs(10);
         }
+        const double pausedAtMs = msSince(t0);
         const auto mid = control.reconnectStats();
         // Paused: keepSession alone does nothing for 1 s.
         for (int i = 0; i < 40; ++i) {
@@ -2127,11 +2153,20 @@ void prcR4ReadOnlyTests() {
         }
         host.join();
         const auto after = control.reconnectStats();
+        // What each part saw goes in the line, so a failure says which
+        // (#115 CI: this pair failed once on a macOS runner, no values).
         expect(auth1 && mid.paused == 1 && silent == 1 + kNoChallengeRetries && quiet.pausedNow && noiseConns == 0,
-               "  (b) retries spent: paused, and keepSession alone starts no round (" + std::to_string(noiseConns) + " connections)");
+               "  (b) retries spent: paused, and keepSession alone starts no round (" + std::to_string(noiseConns) +
+                   " connections; auth " + std::to_string(auth1) + ", paused " + std::to_string(mid.paused) + " after " +
+                   std::to_string(int(pausedAtMs)) + " ms, silent " + std::to_string(silent.load()) + "/" +
+                   std::to_string(1 + kNoChallengeRetries) + ", retries " + std::to_string(mid.noChallengeRetries) +
+                   ", still paused " + std::to_string(quiet.pausedNow) + ")");
         expect(auth2 && after.resumes == 1 && after.reconnects == 2 && !after.pausedNow && ro.resumes() == 1 &&
                    terms == 0 && !c->halted(),
-               "  (b) after the gap the read-only recovery ends the pause; the next round authenticates");
+               "  (b) after the gap the read-only recovery ends the pause; the next round authenticates (auth " +
+                   std::to_string(auth2) + ", resumes " + std::to_string(after.resumes) + "/" + std::to_string(ro.resumes()) +
+                   ", connections " + std::to_string(after.reconnects) + ", paused " + std::to_string(after.pausedNow) +
+                   ", ends " + std::to_string(terms.load()) + ", halted " + std::to_string(c->halted()) + ")");
         control.stop();
         setCurrent(nullptr);
         clearKnownModesForTest();
@@ -2323,7 +2358,8 @@ void prcR5StopDuringRenegotiateTest() {
 
 // PR-C r5 (item 1): focus loss with a key down whose release send fails:
 // discardQueuedInput returns at once and the worker reads the "replaced"
-// notice (its tail ~180 ms later), so the attempt halts without a reconnect.
+// notice (its tail kNoticeTailAfterMs later), so the attempt halts without a
+// reconnect.
 void prcR5DiscardNoticeTest() {
     Secret sec;
     randomBytes(sec.salt.data(), sec.salt.size());
@@ -2339,7 +2375,9 @@ void prcR5DiscardNoticeTest() {
     control.setBackgroundReconnect(true);
     const uint8_t notice[ControlChannel::kHostNoticeBytes] = {'M', 'R', 'C', '1', 1, kTypeResult, 0, 1, 6};
     bool auth = false;
-    std::atomic<bool> go{false}, partSent{false}, restSent{false}, gotKey{false};
+    std::atomic<bool> go{false}, partSent{false}, restSent{false}, gotKey{false}, failedSend{false};
+    std::atomic<int> terminalsAtTail{-1}, tailAfterMs{-1};
+    std::atomic<Clock::rep> failedAt{0};
     std::vector<std::pair<uint8_t, Bytes>> keys;
     std::thread host([&] {
         Socket s = l.accept(5000);
@@ -2350,7 +2388,11 @@ void prcR5DiscardNoticeTest() {
         while (!go) sleepMs(10);
         const Bytes all(notice, notice + sizeof(notice));
         partSent = sendAllBytes(s, Bytes(all.begin(), all.begin() + 4));
-        sleepMs(200);
+        // The tail: kNoticeTailAfterMs after the failed release returned.
+        for (int i = 0; i < 600 && !failedSend; ++i) sleepMs(5);
+        sleepMs(kNoticeTailAfterMs);
+        terminalsAtTail = terminals.load();
+        tailAfterMs = int(msSince(Clock::time_point(Clock::duration(failedAt.load()))));
         restSent = sendAllBytes(s, Bytes(all.begin() + 4, all.end()));
         net::shutdownSend(s);
         sleepMs(1200);
@@ -2367,15 +2409,25 @@ void prcR5DiscardNoticeTest() {
     const auto t0 = Clock::now();
     control.discardQueuedInput();  // focus lost: the release of 0x41 is owed, its send fails
     const double waited = msSince(t0);
+    failedAt = Clock::now().time_since_epoch().count();
+    failedSend = true;
     const bool notYet = terminals == 0;
-    for (int i = 0; i < 100 && terminals == 0; ++i) sleepMs(10);
+    for (int i = 0; i < 300 && terminals == 0; ++i) sleepMs(10);
     const auto st = control.reconnectStats();
     expect(auth && down && keys.size() == 1 && waited < 100 && notYet,
            "prc r5 notice (focus loss): the failed release returns at once (" + std::to_string(int(waited)) + " ms)");
-    expect(restSent && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() && st.noticeReads == 1 &&
-               st.reconnects == 1,
-           "  the worker reads the notice: Replaced, attempt halted, no reconnect");
-    expect(!control.keepSession() && l.accept(500) == net::kInvalidSocket, "  no further connection attempt");
+    expect(restSent && terminalsAtTail == 0 && terminals == 1 && lastOutcome == int(Outcome::Replaced) && !mayConnect() &&
+               st.noticeReads == 1 && st.reconnects == 1,
+           "  the worker reads the notice: Replaced, attempt halted, no reconnect (tail " + std::to_string(tailAfterMs.load()) +
+               " ms after the failed release; halted before it: " + std::to_string(terminalsAtTail.load()) + ", after: " +
+               std::to_string(terminals.load()) + ", outcome " + std::to_string(lastOutcome.load()) + ", notice reads " +
+               std::to_string(st.noticeReads) + ", connections " + std::to_string(st.reconnects) + ")");
+    const bool keep = control.keepSession();
+    Socket extra = l.accept(500);
+    const bool another = extra != net::kInvalidSocket;
+    if (another) net::closeSocket(extra);
+    expect(!keep && !another, "  no further connection attempt (keepSession " + std::to_string(keep) + ", another connection " +
+                                  std::to_string(another) + ")");
     host.join();
     control.stop();
     setCurrent(nullptr);
@@ -2692,9 +2744,11 @@ void prcR14RetryCapTests() {
     // The viewer loop (viewer.cpp), every 25 ms here.
     bool stopped = false;
     double stoppedAt = 0;
+    double firstLiveMs = -1;
     for (int i = 0; i < 600 && !stopped; ++i) {
         const double nowMs = msSince(t0);
         const auto rs = control.reconnectStats();
+        if (rs.live && firstLiveMs < 0) firstLiveMs = nowMs;
         control.pollHostNotice();
         if (ro.retryExpired(rs.live, nowMs) && mayConnect()) {
             c->autoRetryStopped(ro.downMs(nowMs));
@@ -2717,11 +2771,16 @@ void prcR14RetryCapTests() {
     const int triedAfter = refusedConns;
     hostDone = true;
     host.join();
+    // What each part saw goes in the line, so a failure says which (#115
+    // CI: this pair failed once on a macOS runner, on main too).
     expect(auth1 && stopped && triedBefore > 0 && stoppedAt >= capMs && stoppedAt < capMs + 3000,
            "prc r14 retry cap (e2e): retried while down (" + std::to_string(triedBefore) + " connections), stopped after the budget (" +
-               std::to_string(int(stoppedAt)) + " ms)");
+               std::to_string(int(stoppedAt)) + " ms; auth " + std::to_string(auth1) + ", stopped " + std::to_string(stopped) +
+               ", first live after " + std::to_string(int(firstLiveMs)) + " ms)");
     expect(terms == 1 && lastO == int(Outcome::RetryCapped) && c->halted() && !mayConnect() && triedAfter == triedBefore,
-           "prc r14 retry cap (e2e): the attempt halts (RetryCapped), no connection after it");
+           "prc r14 retry cap (e2e): the attempt halts (RetryCapped), no connection after it (ends " +
+               std::to_string(terms.load()) + ", outcome " + std::to_string(lastO.load()) + ", halted " +
+               std::to_string(c->halted()) + ", connections after " + std::to_string(triedAfter - triedBefore) + ")");
     control.stop();
     setCurrent(nullptr);
     clearKnownModesForTest();
