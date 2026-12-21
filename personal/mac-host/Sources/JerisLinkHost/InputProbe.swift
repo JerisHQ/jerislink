@@ -16,12 +16,15 @@ import notify
 /// captured frame and on a 20 ms poll timer (a still screen gets no frames).
 /// Both processes read the same clock (mach absolute time), so the video
 /// service can log, per 10 s window and for the whole session:
-/// - `cap_cb`: ScreenCaptureKit displayTime to the capture callback (every frame).
+/// - `cap_cb`: ScreenCaptureKit displayTime to the capture callback (every
+///   frame), timed as the callback arrives, before any wait for the lock.
 /// - `in_cap`: input sent to the helper, to the displayTime of the first frame
-///   handed to the encoder after it (helper post, app redraw, compositing and
-///   capture cadence together).
-/// - `in_sub`: input sent, to that frame handed to the encoder (`in_cap` plus
-///   the callback delay and any hold in the capture gate).
+///   captured after it, if that came within 500 ms (helper post, app redraw,
+///   compositing and capture cadence together). It counts even when a newer
+///   frame replaces that one in the capture gate.
+/// - `in_sub`: input sent, to the frame that shows it (that first frame, or
+///   the newer one that replaced it in the gate) being handed to the encoder
+///   (`in_cap` plus the callback delay and any hold in the capture gate).
 /// - `in_noframe`: inputs that got no new frame within 500 ms, judged by
 ///   capture time: the first frame captured after the input came later than
 ///   that, or none came at all (counted 750 ms after the input, allowing
@@ -313,10 +316,13 @@ struct CapturePacer {
     }
 }
 
-/// Pairs an input with the first frame handed to the encoder after it.
+/// Pairs an input with the first frame captured after it (in_cap) and the
+/// frame that carries it to the encoder (in_sub): that one, or a newer one
+/// that replaced it in the gate.
 /// Whether an input got a frame is judged by capture time, not by when the
 /// frame reached the encoder: a frame captured within `maxWaitNs` answers
-/// it even when its callback or a gate hold makes it late.
+/// it even when its callback or a gate hold makes it late, or a newer
+/// frame replaces it in the gate.
 struct InputFrameMatcher {
     /// An input with no frame captured for this long changed nothing on screen.
     static let maxWaitNs: UInt64 = 500_000_000
@@ -371,14 +377,31 @@ struct InputFrameMatcher {
         return true
     }
 
-    /// The frame captured at `captureNs` went to the encoder: returns the
-    /// stamp of the input it answers and ends the wait, or nil.
-    mutating func frameSubmitted(captureNs: UInt64) -> UInt64? {
-        guard pending(at: captureNs) else { return nil }
-        let ns = pendingNs
+    /// An input and the frame that showed it in time.
+    struct Answer: Equatable {
+        /// The input's stamp.
+        let inputNs: UInt64
+        /// Capture time of the first frame captured after it, within
+        /// `maxWaitNs` (in_cap ends here).
+        let captureNs: UInt64
+    }
+
+    /// The frame captured at `captureNs` went to the encoder. When it was
+    /// captured after the waiting input and a frame captured in time was
+    /// seen (`frameCaptured`), returns the answer and ends the wait; else nil.
+    /// The answer's capture time is always that in-time frame's, never the
+    /// submitted one's: a frame captured in time may be replaced in the gate
+    /// by a newer one (captured past the deadline, say) that then carries the
+    /// picture to the encoder; the input still got its frame in time, and
+    /// in_cap is that frame's. Callers note every frame with
+    /// `frameCaptured` before submitting it, so a late frame with no in-time
+    /// one before it has already ended the wait (in_noframe).
+    mutating func frameSubmitted(captureNs: UInt64) -> Answer? {
+        guard pending(at: captureNs), capturedNs != 0 else { return nil }
+        let answer = Answer(inputNs: pendingNs, captureNs: capturedNs)
         pendingNs = 0
         capturedNs = 0
-        return ns
+        return answer
     }
 
     /// Ends a wait that can no longer be answered. True (count it in
@@ -520,17 +543,21 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
     private var earlyRelease: Bool { stamper == true }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+        // cap_cb is ScreenCaptureKit's own delay: timed as the callback
+        // arrives, before the lock, so time spent waiting for a flush or a
+        // timer that holds the lock is not counted in it.
+        let callbackNs = now()
         lock.lock()
-        let line = encodeLocked(pixelBuffer, presentationTimeStamp, captureNanos)
+        let line = encodeLocked(pixelBuffer, presentationTimeStamp, captureNanos, callbackNs: callbackNs)
         lock.unlock()
         if let line { log(line) }
     }
 
-    private func encodeLocked(_ buffer: CVPixelBuffer, _ pts: CMTime, _ captureNanos: UInt64) -> String? {
+    private func encodeLocked(_ buffer: CVPixelBuffer, _ pts: CMTime, _ captureNanos: UInt64,
+                              callbackNs: UInt64) -> String? {
         guard !finished else { return nil }
-        let callbackNs = now()
         stats.noteCallback(ms: CaptureClock.elapsedMS(since: captureNanos, now: callbackNs))
-        let line = pollLocked(nowNs: callbackNs, captureNs: captureNanos)
+        let line = pollLocked(nowNs: now(), captureNs: captureNanos)
         // The poll reads notifyd and may block: the pacer decides on the time
         // the frame actually goes out, read after it, so a slow read cannot
         // let the next frame out closer than minGapNs or above the rate.
@@ -647,9 +674,13 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
     }
 
     private func submitLocked(_ buffer: CVPixelBuffer, _ pts: CMTime, _ captureNanos: UInt64, nowNs: UInt64) {
-        if let input = matcher.frameSubmitted(captureNs: captureNanos) {
-            stats.noteAnswered(captureMS: Double(captureNanos - input) / 1_000_000.0,
-                               submitMS: CaptureClock.elapsedMS(since: input, now: nowNs))
+        // Every frame is noted before it goes out (a no-op when it already
+        // was): a late first frame ends the wait here as in_noframe instead
+        // of answering it.
+        noteCapturedLocked(captureNanos)
+        if let answer = matcher.frameSubmitted(captureNs: captureNanos) {
+            stats.noteAnswered(captureMS: Double(answer.captureNs - answer.inputNs) / 1_000_000.0,
+                               submitMS: CaptureClock.elapsedMS(since: answer.inputNs, now: nowNs))
         }
         inner.encode(pixelBuffer: buffer, presentationTimeStamp: pts, captureNanos: captureNanos)
     }

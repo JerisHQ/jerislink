@@ -96,7 +96,11 @@ enum InputProbeSelfTest {
         expect(!m.pending(at: first - 1) && m.pending(at: first + 2 * ms),
                "input match: only a frame captured after the input can answer it")
         expect(m.frameSubmitted(captureNs: first - 1) == nil, "input match: an earlier frame does not answer")
-        expect(m.frameSubmitted(captureNs: first + 2 * ms) == first && m.pendingNs == 0,
+        expect(m.frameSubmitted(captureNs: first + 2 * ms) == nil && m.pendingNs == first,
+               "input match: a frame not noted as captured does not answer")
+        _ = m.frameCaptured(captureNs: first + 2 * ms)
+        expect(m.frameSubmitted(captureNs: first + 2 * ms) == InputFrameMatcher.Answer(inputNs: first, captureNs: first + 2 * ms)
+                && m.pendingNs == 0,
                "input match: the first later frame answers and ends the wait")
 
         var stale = InputFrameMatcher()
@@ -122,7 +126,8 @@ enum InputProbeSelfTest {
                "input match: a frame captured within 500 ms is noted")
         expect(!late.expire(nowNs: now + 900 * ms) && late.pendingNs == now,
                "input match: a wait whose frame was captured in time is not in_noframe, however late the frame is handed on")
-        expect(late.frameSubmitted(captureNs: now + 495 * ms) == now && late.pendingNs == 0 && late.capturedNs == 0,
+        expect(late.frameSubmitted(captureNs: now + 495 * ms) == InputFrameMatcher.Answer(inputNs: now, captureNs: now + 495 * ms)
+                && late.pendingNs == 0 && late.capturedNs == 0,
                "input match: that frame answers the input when it reaches the encoder")
 
         var tooLate = InputFrameMatcher()
@@ -130,6 +135,19 @@ enum InputProbeSelfTest {
         expect(tooLate.frameCaptured(captureNs: now + 600 * ms) && tooLate.pendingNs == 0,
                "input match: a first frame captured more than 500 ms after the input ends the wait as in_noframe")
         expect(tooLate.frameSubmitted(captureNs: now + 600 * ms) == nil, "input match: that frame does not answer")
+
+        // Replaced in the gate: a frame captured in time is held and a newer
+        // one captured past 500 ms replaces it and goes to the encoder. The
+        // input still got a frame in time; the answer keeps that capture.
+        var replaced = InputFrameMatcher()
+        _ = replaced.noteInput(now, nowNs: now)
+        _ = replaced.frameCaptured(captureNs: now + 497 * ms)
+        expect(!replaced.frameCaptured(captureNs: now + 505 * ms) && replaced.capturedNs == now + 497 * ms
+                && replaced.pendingNs == now,
+               "input match: a newer frame after the one captured in time changes nothing")
+        expect(replaced.frameSubmitted(captureNs: now + 505 * ms) == InputFrameMatcher.Answer(inputNs: now, captureNs: now + 497 * ms)
+                && replaced.pendingNs == 0,
+               "input match: the newer frame that replaced it answers with the in-time capture (497 ms, not 505)")
 
         var lost = InputFrameMatcher()
         _ = lost.noteInput(now, nowNs: now)
@@ -164,10 +182,13 @@ enum InputProbeSelfTest {
         private var lateNs: UInt64 = 0
         private var seq: UInt64 = 0
         private var timers: [Pending] = []
+        private var readCount = 0
 
         init(_ startNs: UInt64) { nowNs = startNs }
 
-        var now: UInt64 { lock.lock(); defer { lock.unlock() }; return nowNs }
+        var now: UInt64 { lock.lock(); defer { lock.unlock() }; readCount += 1; return nowNs }
+        /// How many times `now` was read.
+        var reads: Int { lock.lock(); defer { lock.unlock() }; return readCount }
         var pendingTimers: Int { lock.lock(); defer { lock.unlock() }; return timers.count }
         func setLate(_ ns: UInt64) { lock.lock(); lateNs = ns; lock.unlock() }
 
@@ -208,13 +229,23 @@ enum InputProbeSelfTest {
         private var captures: [UInt64] = []
         private var times: [UInt64] = []
         private var finished = false
+        private var hook: (@Sendable () -> Void)?
 
         init(_ time: FakeTime) { self.time = time }
 
         func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
             let at = time.now
-            lock.lock(); captures.append(captureNanos); times.append(at); lock.unlock()
+            lock.lock()
+            captures.append(captureNanos); times.append(at)
+            let run = hook
+            hook = nil
+            lock.unlock()
+            run?()
         }
+
+        /// `work` runs once, at the end of the next encode (inside the
+        /// caller, so under InputProbeEncoder's lock).
+        func onNextEncode(_ work: @escaping @Sendable () -> Void) { lock.lock(); hook = work; lock.unlock() }
 
         /// Capture times of the frames encoded, in order.
         var encoded: [UInt64] { lock.lock(); defer { lock.unlock() }; return captures }
@@ -266,6 +297,12 @@ enum InputProbeSelfTest {
         var source: InputStampSource {
             InputStampSource(latest: { self.take() }, stamperRunning: { self.running })
         }
+    }
+
+    /// Hands the test pixel buffer to another thread.
+    private final class BufferBox: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+        init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
     }
 
     private final class Lines: @unchecked Sendable {
@@ -374,6 +411,43 @@ enum InputProbeSelfTest {
             let window = maxInWindow(sends, span: second)
             expect((590...602).contains(sends.count) && window <= 62 && r.fake.encoded.last == last,
                    "input encoder: frames every \(Double(c.period) / 1e6) ms with timers \(c.late / ms) ms late stay at 60 fps (\(sends.count) in 10 s, at most \(window) in any 1 s)")
+            r.encoder.finish()
+        }
+
+        // A capture callback that comes while a flush holds the lock: cap_cb
+        // is timed as the callback arrives, so the 6 ms it then waits for
+        // the lock is not in it (2.0 ms, not 8.0 ms).
+        do {
+            let r = rig(gate: true, stamper: true)
+            frame(r, at: t0)
+            frame(r, at: t0 + 3 * ms)
+            _ = r.stats.fields()
+            let box = BufferBox(buffer)
+            let done = DispatchSemaphore(value: 0)
+            let time = r.time
+            let encoder = r.encoder
+            let callbackDelay: UInt64 = 2 * ms
+            let lockWait: UInt64 = 6 * ms
+            r.fake.onNextEncode {
+                // Inside the flush, under InputProbeEncoder's lock.
+                let at = time.now
+                let before = time.reads
+                Thread.detachNewThread {
+                    encoder.encode(pixelBuffer: box.buffer, presentationTimeStamp: CMTime(value: 1, timescale: 1000),
+                                   captureNanos: at - callbackDelay)
+                    done.signal()
+                }
+                // Hold the lock until that callback has read the clock (or
+                // 2 s, when it only reads it after taking the lock).
+                let limit = Date().addingTimeInterval(2)
+                while time.reads == before && Date() < limit { usleep(1_000) }
+                time.skip(lockWait)
+            }
+            r.time.advance(to: t0 + 30 * ms)
+            let returned = done.wait(timeout: .now() + 5) == .success
+            let line = r.stats.fields()
+            expect(returned && r.fake.encoded.count >= 2 && line.contains("cap_cb_p50=2.0ms") && line.contains("cap_cb_max=2.0ms"),
+                   "input encoder: a callback that waits for a flush holding the lock does not count the wait in cap_cb (\(line))")
             r.encoder.finish()
         }
 
@@ -568,6 +642,46 @@ enum InputProbeSelfTest {
             expect(r.fake.encoded == [s - 2 * ms, s + 497 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 in_all_n=1 ")
                     && line.contains("in_cap_p50=497.0ms") && line.contains("gate_flushed=1 "),
                    "input encoder: the held frame flushed after the deadline answers the input (\(line))")
+            r.encoder.finish()
+        }
+
+        // Replaced in the gate: the frame captured 497 ms after the input is
+        // held by the minimum gap and a newer frame captured at 505 ms
+        // replaces it (held too, then flushed). The input still got a frame
+        // in time: in_cap is the 497 ms capture, not the 505 ms one handed
+        // on; in_sub is when that newer frame went out.
+        do {
+            let r = rig(gate: true, stamper: true)
+            let s = t0 + 10 * ms
+            r.time.advance(to: s)
+            r.stamps?.set(s)
+            frame(r, at: s + 500 * ms, delay: 502 * ms)
+            frame(r, at: s + 502 * ms, delay: 5 * ms)
+            frame(r, at: s + 506 * ms, delay: 1 * ms)
+            expect(r.fake.encoded == [s - 2 * ms],
+                   "input encoder: the frames captured at 497 and 505 ms are held, the newer replacing the older")
+            r.time.advance(to: s + 1_000 * ms)
+            let line = r.stats.fields()
+            expect(r.fake.encoded == [s - 2 * ms, s + 505 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 ")
+                    && line.contains("in_cap_p50=497.0ms") && line.contains("in_sub_p50=507.5ms")
+                    && line.contains("gate_held=2 gate_flushed=1 gate_superseded=1 "),
+                   "input encoder: a held in-time frame replaced by a later held one keeps in_cap at the in-time capture (\(line))")
+            r.encoder.finish()
+        }
+        // The same, but the newer frame has credit and goes out at once.
+        do {
+            let r = rig(gate: true, stamper: true, late: 60 * ms)
+            let s = t0 + 10 * ms
+            r.time.advance(to: s)
+            r.stamps?.set(s)
+            frame(r, at: s + 493 * ms, delay: 495 * ms)
+            frame(r, at: s + 498 * ms, delay: 1 * ms)
+            frame(r, at: s + 506 * ms, delay: 1 * ms)
+            let line = r.stats.fields()
+            expect(r.fake.encoded == [s - 2 * ms, s + 505 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 ")
+                    && line.contains("in_cap_p50=497.0ms") && line.contains("in_sub_p50=506.0ms")
+                    && line.contains("gate_held=1 gate_flushed=0 gate_superseded=1 "),
+                   "input encoder: a held in-time frame replaced by a later one sent at once keeps in_cap at the in-time capture (\(line))")
             r.encoder.finish()
         }
 
