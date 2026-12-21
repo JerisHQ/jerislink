@@ -7,6 +7,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
+#include <dxgi1_5.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -70,6 +71,11 @@ struct HardwareVideoPipeline::Impl {
 
     ComPtr<IDXGISwapChain1> swapChain;
     std::string presentMode = "waitable";
+    // Prototype (--fullscreen-proto tearing). allowTearing: asked for;
+    // tearing: the swap chain has DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, so
+    // presents pass DXGI_PRESENT_ALLOW_TEARING. Both false by default.
+    bool allowTearing = false;
+    bool tearing = false;
     UINT swapFlags = 0;
     HANDLE latencyHandle = nullptr;  // owned; closed in abandonD3DSafely()
     // Newest decoded frame. Held so it can be presented after a busy
@@ -163,9 +169,10 @@ struct HardwareVideoPipeline::Impl {
     std::vector<float> displaySamples;  // taken by the owner (worker thread)
 
     Impl(HWND inHwnd, UINT32 inW, UINT32 inH, UINT32 inFps,
-         JerisVideoCodec inCodec, Logger inLogger, std::string inPresentMode)
+         JerisVideoCodec inCodec, Logger inLogger, std::string inPresentMode, bool inAllowTearing)
         : hwnd(inHwnd), width(inW), height(inH), fps(inFps), codec(inCodec),
-          logger(std::move(inLogger)), presentMode(std::move(inPresentMode)) {
+          logger(std::move(inLogger)), presentMode(std::move(inPresentMode)),
+          allowTearing(inAllowTearing) {
         activeSourceW = inW;
         activeSourceH = inH;
         jl::PresentOps ops;
@@ -328,14 +335,39 @@ struct HardwareVideoPipeline::Impl {
         sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         const bool wantWaitable = presentMode != "nowait";
         sd.Flags = wantWaitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
+        // Prototype (--fullscreen-proto tearing): ask for tearing presents
+        // only where DXGI says the system has them (DXGI 1.5, a recent
+        // driver). Windows tears only while the window gets independent
+        // flip (or an overlay plane); composed by DWM it still waits for a
+        // vblank.
+        if (allowTearing) {
+            ComPtr<IDXGIFactory5> factory5;
+            BOOL supported = FALSE;
+            if (SUCCEEDED(factory.As(&factory5)) &&
+                SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supported,
+                                                        sizeof(supported))) &&
+                supported) {
+                sd.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            } else {
+                log("present.tearing=unsupported");
+            }
+        }
         HRESULT createHr = factory->CreateSwapChainForHwnd(device.Get(), hwnd, &sd, nullptr, nullptr, &swapChain);
-        if (FAILED(createHr) && sd.Flags) {
+        if (FAILED(createHr) && (sd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
+            // The prototype flag never costs the session its picture.
+            log("present.tearing=create_failed fallback=off");
+            sd.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+            createHr = factory->CreateSwapChainForHwnd(device.Get(), hwnd, &sd, nullptr, nullptr, &swapChain);
+        }
+        if (FAILED(createHr) && (sd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
             log("present.waitable=create_failed fallback=nowait");
-            sd.Flags = 0;
+            sd.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
             createHr = factory->CreateSwapChainForHwnd(device.Get(), hwnd, &sd, nullptr, nullptr, &swapChain);
         }
         checkHr(createHr, "CreateSwapChainForHwnd");
         swapFlags = sd.Flags;
+        // ResizeBuffers passes swapFlags on, so the flag stays with the swap chain.
+        tearing = (swapFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
         if (swapFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
             // Latency 2 (default): two frames may be queued for the screen,
             // so a burst of two decoded frames inside one refresh (network
@@ -360,6 +392,7 @@ struct HardwareVideoPipeline::Impl {
             os << "present.swapchain buffers=3 mode=" << (latencyHandle ? "waitable" : "nowait")
                << " max_frame_latency=" << maxFrameLatency
                << " requested=" << presentMode;
+            if (allowTearing) os << " tearing=" << (tearing ? "on" : "off");
             log(os.str());
         }
     }
@@ -647,8 +680,11 @@ struct HardwareVideoPipeline::Impl {
         // must not hand this window to GDI (flipPresented()).
         double t2 = t1;
         bool busy = false;
+        // Sync interval 0, as always; the prototype's tearing swap chain may
+        // then show the frame without waiting for a vblank.
+        const UINT presentFlags = DXGI_PRESENT_DO_NOT_WAIT | (tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
         const HRESULT presentHr = jl::presentAndMark(
-            flipMark, [&] { return swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT); },
+            flipMark, [&] { return swapChain->Present(0, presentFlags); },
             [&](HRESULT hr) {
                 t2 = steadyNowMs();
                 if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -988,8 +1024,9 @@ struct HardwareVideoPipeline::Impl {
 
 HardwareVideoPipeline::HardwareVideoPipeline(
     HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
-    JerisVideoCodec codec, Logger logger, const std::string& presentMode)
-    : impl_(std::make_unique<Impl>(hwnd, width, height, fps, codec, std::move(logger), presentMode)) {}
+    JerisVideoCodec codec, Logger logger, const std::string& presentMode, bool allowTearing)
+    : impl_(std::make_unique<Impl>(hwnd, width, height, fps, codec, std::move(logger), presentMode,
+                                   allowTearing)) {}
 
 HardwareVideoPipeline::~HardwareVideoPipeline() = default;
 

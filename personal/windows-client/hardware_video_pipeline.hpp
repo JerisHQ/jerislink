@@ -19,9 +19,13 @@ public:
     // waitable object with max frame latency 2; "waitable1" uses latency 1
     // (the G2 behaviour); "nowait" skips the object. All use 3 buffers and
     // keep a busy frame pending instead of dropping it.
+    // allowTearing (prototype, --fullscreen-proto tearing): create the swap
+    // chain with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING and present with
+    // DXGI_PRESENT_ALLOW_TEARING, when DXGI says the system supports it.
     HardwareVideoPipeline(HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
                           JerisVideoCodec codec, Logger logger,
-                          const std::string& presentMode = "waitable");
+                          const std::string& presentMode = "waitable",
+                          bool allowTearing = false);
     ~HardwareVideoPipeline();
 
     HardwareVideoPipeline(const HardwareVideoPipeline&) = delete;

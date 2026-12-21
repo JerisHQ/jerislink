@@ -4336,6 +4336,63 @@ static void overlayHoverTick() {
     else if (now >= gOverlayHideAtMs) overlayHide("auto");
 }
 
+// --fullscreen-proto (prototype, off by default). The usual window is
+// maximized with a caption, so DWM composes its swap chain with the rest of
+// the desktop before the picture reaches the screen. A borderless window
+// over its whole monitor is what DWM needs before it can hand the swap chain
+// to the display directly instead (independent flip). Nothing more is asked
+// for: no exclusive fullscreen, no display mode change. DWM decides, frame by
+// frame, and anything drawn over the window (the overlay, the waiting card,
+// another window, a notification) can make it compose again. PresentMon's
+// PresentMode column says which one each present got.
+static bool gFullscreenProto = false;
+
+// Moves and sizes the window to cover its monitor. False (window unchanged)
+// when the monitor cannot be read.
+static bool fullscreenProtoFit(HWND hwnd, const char* why) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        logLine(std::string("window.fullscreen_proto=fit_failed why=") + why +
+                " error=" + std::to_string(GetLastError()));
+        return false;
+    }
+    const RECT m = mi.rcMonitor;
+    SetWindowPos(hwnd, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top,
+                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "window.fullscreen_proto=fit why=%s monitor=%ld,%ld,%ld,%ld client=%ldx%ld",
+                  why, m.left, m.top, m.right, m.bottom, client.right - client.left,
+                  client.bottom - client.top);
+    logLine(buf);
+    return true;
+}
+
+// Turns the (not yet shown) viewer window into the prototype's borderless
+// window. False: the window is left as it was.
+static bool fullscreenProtoEnter(HWND hwnd, const std::string& mode) {
+    const LONG_PTR oldStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    // No caption and no sizing frame. WS_MINIMIZEBOX keeps minimize from
+    // the taskbar button.
+    SetWindowLongPtrW(hwnd, GWL_STYLE, (oldStyle & WS_VISIBLE) | WS_POPUP | WS_MINIMIZEBOX);
+    if (!fullscreenProtoFit(hwnd, "start")) {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, oldStyle);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        return false;
+    }
+    // applyModernWindowChrome asked DWM for rounded corners and a coloured
+    // border; neither may be drawn over a window meant to skip composition.
+    const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+    const COLORREF border = DWMWA_COLOR_NONE;
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    logLine("window.fullscreen_proto=on mode=" + mode);
+    return true;
+}
+
 static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     const ModalScope modal(msg);
     switch (msg) {
@@ -4358,6 +4415,10 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         overlayReposition();
         fileUiReposition();
         waitCardReposition();
+        break;
+    case WM_DISPLAYCHANGE:
+        // Prototype: a new resolution or monitor layout; cover the monitor again.
+        if (gFullscreenProto && !IsIconic(hwnd)) fullscreenProtoFit(hwnd, "display_change");
         break;
     case WM_MR_FILE_UPLOAD_DONE:
         onFileUploadDone();
@@ -5631,7 +5692,8 @@ public:
     VideoPipeline(HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
                   const std::string& requestedBackend, const std::string& codecName,
                   const std::string& presentMode,
-                  const std::string& cpuScale = "area")
+                  const std::string& cpuScale = "area",
+                  bool allowTearing = false)
         : hwnd_(hwnd), width_(width), height_(height), fps_(fps), cpuScale_(cpuScaleModeFromString(cpuScale)),
           requestedBackend_(requestedBackend), codec_(jerisVideoCodecFromString(codecName)) {
         logLine("video.backend.requested=" + requestedBackend_);
@@ -5641,7 +5703,7 @@ public:
                 logLine("gpu.init=attempt");
                 hardware_ = std::make_unique<HardwareVideoPipeline>(
                     hwnd_, width_, height_, fps_, codec_,
-                    [](const std::string& message) { logLine(message); }, presentMode);
+                    [](const std::string& message) { logLine(message); }, presentMode, allowTearing);
                 adapterName_ = hardware_->adapterName();
                 gHardwarePresenterActive = true;
                 logLine("video.backend.active=hardware-d3d11-video-processor");
@@ -7028,9 +7090,21 @@ static int appMain(int argc, char** argv) {
         HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
         waitStatusReset(o.sourceIp);
         const double waitStartMs = steadyMsNow();
-        ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
+        gFullscreenProto = o.fullscreenProto != "off" && fullscreenProtoEnter(hwnd, o.fullscreenProto);
+        if (gFullscreenProto) {
+            ShowWindow(hwnd, SW_SHOW);
+            // A shortcut set to start maximized can turn this first show
+            // into a maximize: put the window back over the whole monitor.
+            if (IsZoomed(hwnd)) {
+                ShowWindow(hwnd, SW_RESTORE);
+                fullscreenProtoFit(hwnd, "restore");
+            }
+        } else {
+            ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
+        }
         UpdateWindow(hwnd);
-        logLine(o.startMaximized ? "window.start=maximized" : "window.start=normal");
+        logLine(gFullscreenProto ? "window.start=fullscreen-proto"
+                : o.startMaximized ? "window.start=maximized" : "window.start=normal");
         waitStatusTick(hwnd, 0, false, false, 0.0);
         // r2 (Pepper's PR-C review, item 5): --no-control is a read-only
         // view, not a session without control. The control connection is
@@ -7201,7 +7275,8 @@ static int appMain(int argc, char** argv) {
         std::unique_ptr<VideoPipeline> video;
         try {
             video = std::make_unique<VideoPipeline>(
-                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale);
+                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale,
+                o.fullscreenProto == "tearing");
         } catch (const std::exception& e) {
             if (effectiveCodec != "hevc" || !control) throw;
             logLine(std::string("video.hevc_init_failed reason=") + e.what());
@@ -7216,7 +7291,8 @@ static int appMain(int argc, char** argv) {
             logLine("video.fallback_selected codec=h264 bitrate_mbps=" +
                     std::to_string(effectiveBitrateMbps));
             video = std::make_unique<VideoPipeline>(
-                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale);
+                hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale,
+                o.fullscreenProto == "tearing");
         }
 
         // From here a lost control connection (and its AUTH) is re-made off
