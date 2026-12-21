@@ -34,6 +34,8 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
         let buffer: CVPixelBuffer
         let pts: CMTime
         let captureNanos: UInt64
+        /// The submit tag handed on with it, passed on to the encoder.
+        let tag: UInt64
     }
 
     private let inner: any FrameEncoder
@@ -74,10 +76,15 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+        encode(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, captureNanos: captureNanos,
+               submitTag: 0)
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64, submitTag: UInt64) {
         cond.lock()
         guard !stopped else { cond.unlock(); return }
         if parked != nil { superseded &+= 1 }
-        parked = Parked(buffer: pixelBuffer, pts: presentationTimeStamp, captureNanos: captureNanos)
+        parked = Parked(buffer: pixelBuffer, pts: presentationTimeStamp, captureNanos: captureNanos, tag: submitTag)
         let schedule = !draining
         if schedule { draining = true }
         cond.broadcast()
@@ -86,10 +93,11 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     }
 
     /// Frames parked here reach `inner` later, or not at all when a newer
-    /// one replaces them. The encoder below reports each one it accepts
-    /// (after its own setup, on this handoff's encode thread); a frame
-    /// replaced here never reaches it, so it is never reported.
-    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+    /// one replaces them. Each goes on with the submit tag it was handed on
+    /// with, and the encoder below reports it (on this handoff's encode
+    /// thread); a frame replaced here never reaches it, so its tag is never
+    /// reported.
+    func setSubmitHandler(_ handler: @escaping @Sendable (EncoderSubmit) -> Void) -> Bool {
         inner.setSubmitHandler(handler)
     }
 
@@ -141,7 +149,7 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
             handedOff &+= 1
             cond.unlock()
             inner.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts,
-                         captureNanos: frame.captureNanos)
+                         captureNanos: frame.captureNanos, submitTag: frame.tag)
             cond.lock()
         }
         draining = false

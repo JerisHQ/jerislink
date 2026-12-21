@@ -284,16 +284,18 @@ enum VideoDiagSelfTest {
     /// Submit reports from the encoders (setSubmitHandler), in arrival order.
     private final class SubmitReports: @unchecked Sendable {
         private let lock = NSLock()
-        private var reports: [(capture: UInt64, submit: UInt64)] = []
-        func add(_ capture: UInt64, _ submit: UInt64) { lock.lock(); reports.append((capture, submit)); lock.unlock() }
-        var all: [(capture: UInt64, submit: UInt64)] { lock.lock(); defer { lock.unlock() }; return reports }
+        private var reports: [EncoderSubmit] = []
+        func add(_ s: EncoderSubmit) { lock.lock(); reports.append(s); lock.unlock() }
+        var all: [EncoderSubmit] { lock.lock(); defer { lock.unlock() }; return reports }
     }
 
     /// The real H.264 and HEVC encoders (software, so any runner has them)
-    /// report each frame VideoToolbox accepts (setSubmitHandler, the input
-    /// probe's in_enc) once, from inside `encode`, with a submit stamp taken
-    /// in that call, also when a rate change is pending (applied before the
-    /// stamp); after finish nothing is encoded or reported.
+    /// report each frame going into VideoToolbox (setSubmitHandler, the input
+    /// probe's in_enc) from inside `encode`: `.started` right before the
+    /// call, then `.accepted`, both with the tag the frame came with and one
+    /// submit stamp taken in that call, also when a rate change is pending
+    /// (applied before the stamp); after finish nothing is encoded or
+    /// reported.
     static func submitReportChecks() -> Int32 {
         var failures: Int32 = 0
         func expect(_ ok: Bool, _ name: String) {
@@ -324,25 +326,29 @@ enum VideoDiagSelfTest {
                 continue
             }
             let reports = SubmitReports()
-            let tracks = encoder.setSubmitHandler { reports.add($0, $1) }
+            let tracks = encoder.setSubmitHandler { reports.add($0) }
             var inCall = true
             for (i, capture) in [UInt64(1_000_001), 1_000_002].enumerated() {
                 if i == 1 { encoder.setRateTarget(bitrateBps: 1_500_000, idrCapFrames: 3) }
                 let before = DispatchTime.now().uptimeNanoseconds
+                let tag = UInt64(40 + i)
                 encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: Int64(i), timescale: 60),
-                               captureNanos: capture)
+                               captureNanos: capture, submitTag: tag)
                 let after = DispatchTime.now().uptimeNanoseconds
                 let got = reports.all
-                inCall = inCall && got.count == i + 1 && got[i].capture == capture
-                    && got[i].submit >= before && got[i].submit <= after
+                guard got.count == 2 * (i + 1) else { inCall = false; continue }
+                let start = got[2 * i], end = got[2 * i + 1]
+                inCall = inCall && start.stage == .started && end.stage == .accepted
+                    && start.tag == tag && end.tag == tag && start.captureNanos == capture && end.captureNanos == capture
+                    && start.submitNanos == end.submitNanos && start.submitNanos >= before && start.submitNanos <= after
             }
             let got = reports.all
             expect(tracks && inCall,
-                   "\(name): one report per frame accepted, from inside encode, stamped in that call"
-                    + " (got \(got.map { $0.capture }))")
+                   "\(name): per frame started then accepted, with its tag, from inside encode, one stamp taken in that call"
+                    + " (got \(got.map { ($0.stage, $0.tag, $0.captureNanos) }))")
             encoder.finish()
             encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: 2, timescale: 60),
-                           captureNanos: 1_000_003)
+                           captureNanos: 1_000_003, submitTag: 42)
             expect(reports.all.count == got.count, "\(name): nothing is reported after finish")
         }
         return failures

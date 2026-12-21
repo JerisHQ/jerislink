@@ -64,7 +64,7 @@ final class HEVCEncoder: FrameEncoder {
     /// FrameEncoder.setFrameDoneHandler (under statsLock).
     private var frameDoneHandler: (@Sendable (EncoderFrameDone) -> Void)?
     /// FrameEncoder.setSubmitHandler (under statsLock).
-    private var submitHandler: (@Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void)?
+    private var submitHandler: (@Sendable (EncoderSubmit) -> Void)?
     /// What VideoToolbox did with prioritizeSpeed (set once in init).
     private(set) var speedPriority: SpeedPriority = .notRequested
     /// The session was created with RequireHardwareAcceleratedVideoEncoder.
@@ -170,6 +170,11 @@ final class HEVCEncoder: FrameEncoder {
     }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+        encode(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, captureNanos: captureNanos,
+               submitTag: 0)
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64, submitTag: UInt64) {
         guard let session else { return }
 
         keyframeRequestLock.lock()
@@ -199,6 +204,10 @@ final class HEVCEncoder: FrameEncoder {
             forcedKeyframeRequested: forceKeyframe
         )
         let contextPointer = Unmanaged.passRetained(context).toOpaque()
+        // Reported before the call, so a listener knows the frame is on its
+        // way in however long VideoToolbox takes to return.
+        submitted?(EncoderSubmit(stage: .started, tag: submitTag, captureNanos: captureNanos,
+                                 submitNanos: submitNanos))
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -220,10 +229,12 @@ final class HEVCEncoder: FrameEncoder {
             statsLock.lock()
             let frameDone = frameDoneHandler
             statsLock.unlock()
+            submitted?(EncoderSubmit(stage: .refused, tag: submitTag, captureNanos: captureNanos,
+                                     submitNanos: submitNanos))
             frameDone?(EncoderFrameDone(captureNanos: captureNanos, delivered: false))
         } else {
-            // Reported once VideoToolbox has accepted the frame.
-            submitted?(captureNanos, submitNanos)
+            submitted?(EncoderSubmit(stage: .accepted, tag: submitTag, captureNanos: captureNanos,
+                                     submitNanos: submitNanos))
         }
     }
 
@@ -234,7 +245,7 @@ final class HEVCEncoder: FrameEncoder {
         return true
     }
 
-    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+    func setSubmitHandler(_ handler: @escaping @Sendable (EncoderSubmit) -> Void) -> Bool {
         statsLock.lock()
         submitHandler = handler
         statsLock.unlock()

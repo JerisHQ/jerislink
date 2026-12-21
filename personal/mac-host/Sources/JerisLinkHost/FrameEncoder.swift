@@ -12,6 +12,13 @@ enum VideoCodec: String {
 protocol FrameEncoder: AnyObject {
     /// captureNanos: when the frame was captured, in DispatchTime uptime nanoseconds (0 = unknown).
     func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64)
+    /// The same, with `submitTag` naming this hand-on: the submit handler
+    /// reports it back with the frame (`EncoderSubmit.tag`), so a listener
+    /// knows which frame went in without relying on capture times. 0: none.
+    /// An encoder that reports no submits ignores it (the default calls
+    /// `encode` without it); one that passes frames on passes the tag along
+    /// with the frame.
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64, submitTag: UInt64)
     func requestKeyframe()
     func finish()
     func statsLine() -> String
@@ -27,17 +34,38 @@ protocol FrameEncoder: AnyObject {
     /// first encode. Returns false when the encoder cannot report this (then
     /// nothing is called).
     func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool
-    /// Called once for each frame VideoToolbox accepts, right after
-    /// `VTCompressionSessionEncodeFrame` returns, on the thread that
-    /// submitted it (inside `encode`; with the `latest` capture handoff that
-    /// is its encode thread). `submitNanos` is the uptime the frame went in:
-    /// stamped after the encoder's own setup (a pending ABR change, the frame
-    /// context), right before the VideoToolbox call; `cap_enc` starts from
-    /// the same stamp. A frame VideoToolbox refuses, or that the `latest`
-    /// handoff replaces before it reaches the encoder, is never reported. Set
-    /// it before the first encode. Returns false when the encoder cannot
-    /// report this (then nothing is called).
-    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool
+    /// Called twice for each frame that reaches the VideoToolbox call, on
+    /// the thread that submits it (inside `encode`; with the `latest`
+    /// capture handoff that is its encode thread): `.started` right before
+    /// `VTCompressionSessionEncodeFrame`, then `.accepted` or `.refused` once
+    /// it returns. Both carry the same `submitNanos`, the uptime the frame
+    /// went in: stamped after the encoder's own setup (a pending ABR change,
+    /// the frame context), right before the call; `cap_enc` starts from the
+    /// same stamp. A frame that the `latest` handoff replaces before it
+    /// reaches the encoder is never reported. Set it before the first
+    /// encode. Returns false when the encoder cannot report this (then
+    /// nothing is called).
+    func setSubmitHandler(_ handler: @escaping @Sendable (EncoderSubmit) -> Void) -> Bool
+}
+
+/// A frame going into VideoToolbox (FrameEncoder.setSubmitHandler).
+struct EncoderSubmit: Sendable, Equatable {
+    enum Stage: Sendable, Equatable {
+        /// The VideoToolbox call is about to start.
+        case started
+        /// It returned noErr: VideoToolbox took the frame.
+        case accepted
+        /// It returned an error: the frame did not go in.
+        case refused
+    }
+
+    let stage: Stage
+    /// The `submitTag` passed to `encode` with this frame (0: none).
+    let tag: UInt64
+    /// The `captureNanos` passed to `encode` with this frame.
+    let captureNanos: UInt64
+    /// When the frame went in (the same in every stage).
+    let submitNanos: UInt64
 }
 
 /// One frame leaving the encoder (FrameEncoder.setFrameDoneHandler).
@@ -56,9 +84,10 @@ extension FrameEncoder {
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {}
     func noteAbrChange(_ change: AbrChange) {}
     func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool { false }
-    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
-        false
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64, submitTag: UInt64) {
+        encode(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, captureNanos: captureNanos)
     }
+    func setSubmitHandler(_ handler: @escaping @Sendable (EncoderSubmit) -> Void) -> Bool { false }
 }
 
 /// Pending ABR rate change for a VT session (set from any thread, applied on
