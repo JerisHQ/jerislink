@@ -55,6 +55,13 @@ struct Options {
     var requestPostEventAccess = false
     var requestScreenCaptureAccess = false
     var captureCursor = true
+    /// `--input-probe on`: host input-latency fields (InputSignal, InputProbeStats).
+    /// Control service: MRI1 send times, input stamps. Video service: the
+    /// probe fields on the stats line. Default off; nothing on the wire.
+    var inputProbe = false
+    /// `--input-capture on` (video service): capture up to twice fps and let
+    /// the first frame after an input through early (CaptureGateRule). Default off.
+    var inputCapture = false
     var service: String?
     /// Diagnostics: capture this display instead of the main display while it exists.
     var displayID: UInt32?
@@ -177,6 +184,10 @@ struct Options {
                 if value == "on" { o.nackEnabled = true } else if value == "off" { o.nackEnabled = false }
             case "--abr":
                 if value == "on" { o.abrEnabled = true } else if value == "off" { o.abrEnabled = false }
+            case "--input-probe":
+                if value == "on" { o.inputProbe = true } else if value == "off" { o.inputProbe = false }
+            case "--input-capture":
+                if value == "on" { o.inputCapture = true } else if value == "off" { o.inputCapture = false }
             case "--control-port": o.controlPort = UInt16(value) ?? o.controlPort
             case "--mouse-udp-port": o.mouseUDPPort = UInt16(value)
             case "--relay-port": o.relayPort = UInt16(value) ?? o.relayPort
@@ -221,8 +232,9 @@ struct JerisLinkHostMain {
             let udpAuth = UDPAuthSelfTest.run()
             let connSettings = ConnectionSettingsSelfTest.run()
             let handoff = CaptureHandoffSelfTest.run()
+            let inputProbe = InputProbeSelfTest.run()
             let bundle = JerisLinkBundle.selfTest()
-            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && bundle == 0 ? 0 : 1)
+            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
         }
         // PR-C: the 連線設定 window on its own (also a button in the launcher).
         if rawArgs.count == 2, rawArgs[1] == "--connection-settings" {
@@ -512,7 +524,15 @@ struct JerisLinkHostMain {
             let audioReserveKbps = audio != nil ? MRA1.opusReserveKbps : 0
             let videoBps: @Sendable (Int) -> Int = { totalKbps in max(totalKbps - audioReserveKbps, totalKbps / 2) * 1000 }
             let abr = AbrHost(enabled: o.abrEnabled && sender != nil && mouseUDP != nil, ceilingMbps: o.bitrateMbps)
-            sender?.setStatsSuffix { abr.statsFields() }
+            // --input-probe / --input-capture: one stats object for the process,
+            // a fresh InputProbeEncoder per capture session.
+            let inputSignal: InputSignal.Reader? = (o.inputProbe || o.inputCapture) ? InputSignal.Reader() : nil
+            let inputProbe: InputProbeStats? = inputSignal.map { InputProbeStats(gate: o.inputCapture, signal: $0.available) }
+            let inputStamp: (@Sendable () -> UInt64?)? = inputSignal.map { reader in { @Sendable in reader.latest() } }
+            sender?.setStatsSuffix { abr.statsFields() + (inputProbe.map { " " + $0.fields() } ?? "") }
+            if inputProbe != nil {
+                print("Input probe: on input_capture=\(o.inputCapture ? "on" : "off") signal=\(inputSignal?.available == true ? "notify" : "unavailable")")
+            }
             print("ABR: \(abr.enabled ? "on ceiling=\(o.bitrateMbps)Mbps floor=\(min(6, o.bitrateMbps))Mbps idr_cap=\(AbrHost.idrCapFrames)x pace_follows=\(o.udpPaceAuto)" : "off")")
 
             // nil: run until stopped (the video service). A finite --duration
@@ -575,7 +595,11 @@ struct JerisLinkHostMain {
                     encoder = baseEncoder
                 }
 
-                let capture = ScreenCaptureHost(encoder: encoder)
+                let captureEncoder: any FrameEncoder = inputProbe.map { stats -> any FrameEncoder in
+                    InputProbeEncoder(inner: encoder, stats: stats, signal: inputStamp,
+                                      rule: o.inputCapture ? CaptureGateRule(fps: o.fps) : nil)
+                } ?? encoder
+                let capture = ScreenCaptureHost(encoder: captureEncoder)
                 mouseUDP?.setKeyframeRequestHandler {
                     // The viewer asks again every ~100 ms while it waits, and each
                     // forced IDR is ~250 UDP packets at 4K, so forward at most one
@@ -635,7 +659,7 @@ struct JerisLinkHostMain {
                 try await capture.start(display: target.display,
                                         targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), fps: o.fps,
                                         fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
-                                        queueDepth: o.captureQueueDepth)
+                                        queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
                 print("Capture started. Move windows around to create motion.")
 
                 // Follow display changes (a display added or removed, the main

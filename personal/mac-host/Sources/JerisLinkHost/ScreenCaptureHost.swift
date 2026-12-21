@@ -19,7 +19,8 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
     /// size and the captured display always come from the same lookup.
     func start(display: SCDisplay,
                targetWidth: Int, targetHeight: Int, fps: Int32,
-               fullRange: Bool, showsCursor: Bool = true, queueDepth: Int = 3) async throws {
+               fullRange: Bool, showsCursor: Bool = true, queueDepth: Int = 3,
+               inputCapture: Bool = false) async throws {
         let filter = SCContentFilter(
             display: display,
             excludingApplications: [],
@@ -39,10 +40,21 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = showsCursor
         config.capturesAudio = false
+        if inputCapture {
+            // --input-capture: ScreenCaptureKit may deliver up to twice the
+            // stream rate; InputProbeEncoder keeps the steady rate at fps and
+            // lets the first frame after an input through early. One more
+            // surface for the frame its gate may hold.
+            config.minimumFrameInterval = CMTime(value: 1, timescale: fps * 2)
+            config.queueDepth = min(8, queueDepth + 1)
+        }
 
         geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight)
         print("Display source: id=\(display.displayID) logical=\(display.width)x\(display.height)")
         print("Capture output: \(targetWidth)x\(targetHeight) @ \(fps) fps, \(fullRange ? "420f" : "420v"), cursor=\(showsCursor ? "on" : "off"), queueDepth=\(queueDepth)")
+        if inputCapture {
+            print("Input capture: on (ScreenCaptureKit up to \(fps * 2) fps, gate at \(fps) fps, queueDepth=\(config.queueDepth))")
+        }
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)

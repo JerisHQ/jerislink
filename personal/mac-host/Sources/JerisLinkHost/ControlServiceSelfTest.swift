@@ -28,6 +28,7 @@ enum ControlServiceSelfTest {
         let first = InputHelperClient(port: helper.port)
         let second = InputHelperClient(port: helper.port)
         expect(first.ping(), "control e2e: first helper connection answers ping")
+        expect(first.socketNoDelay == true, "control e2e: MRI1 socket sets TCP_NODELAY (one small send per event)")
         expect(!second.ping(), "control e2e: helper ignores a second concurrent connection (needs one shared client)")
         first.closeConnection()
         second.closeConnection()
@@ -221,6 +222,7 @@ enum ControlServiceSelfTest {
         pushBrokerRouting(expect)
         failures += capsUsesInputSourceCache(expect)
         failures += mainThreadHopCounter(expect)
+        failures += probeStampsOnlyKeysButtonsScrolls(expect)
         failures += fileSessions(expect)
         failures += finderPasteRefused(expect)
         failures += legacyListenerUsesItsClientIP(expect)
@@ -937,6 +939,50 @@ enum ControlServiceSelfTest {
         spinMain(until: { done.wait(timeout: .now()) == .success }, seconds: 5)
         expect(box.afterCounts == before, "main hops: 100 change-count reads off the main thread make 0 hops")
         expect(box.afterRead == before + 1, "main hops: one content read off the main thread makes 1 hop")
+        return 0
+    }
+
+    /// --input-probe: keys, buttons and scrolls stamp the input time for the
+    /// video service, moves never do, and the MRI1 send is timed. The stamp
+    /// reaches a reader through Darwin notify (a name of this test's own).
+    private static func probeStampsOnlyKeysButtonsScrolls(_ expect: (Bool, String) -> Void) -> Int {
+        guard let fake = FakeInputHelper.start() else { expect(false, "input probe: fake input helper listens"); return 0 }
+        defer { fake.stop() }
+        let name = "com.jerislink.host.input-probe.selftest.\(getpid())"
+        let reader = InputSignal.Reader(name: name)
+        _ = reader.latest() // the first check always reports a change
+        let poster = InputSignal.Poster(name: name, minGapNs: 0, log: { _ in })
+        expect(poster.available && reader.available, "input probe: notify name registers")
+        let client = InputHelperClient(port: fake.port, probe: poster)
+        defer { client.closeConnection() }
+
+        let before = DispatchTime.now().uptimeNanoseconds
+        expect(client.sendKey(cgCode: 0, down: true), "input probe: key reaches the helper")
+        let afterKey = DispatchTime.now().uptimeNanoseconds
+        expect(poster.postCount == 1, "input probe: a key stamps the input time")
+        var stamp: UInt64?
+        wait(until: { stamp = reader.latest(); return stamp != nil }, seconds: 2)
+        expect(stamp.map { $0 >= before && $0 <= afterKey } == true, "input probe: the reader gets the key's send time")
+
+        expect(client.sendMouseMove(dx: 1, dy: 1), "input probe: relative move reaches the helper")
+        expect(client.sendMouseMoveNormalized(nx: 100, ny: 100), "input probe: normalized move reaches the helper")
+        expect(poster.postCount == 1, "input probe: moves do not stamp")
+        expect(client.sendMouseButton(button: 0, down: true), "input probe: button reaches the helper")
+        expect(client.sendScroll(dx: 0, dy: -1), "input probe: scroll reaches the helper")
+        expect(client.sendKey(cgCode: 0, down: false), "input probe: key up reaches the helper")
+        expect(poster.postCount == 4, "input probe: button, scroll and key up stamp")
+        wait(until: { fake.snapshot().count == 6 }, seconds: 2)
+        expect(fake.snapshot().count == 6, "input probe: all six events reach the helper")
+
+        // A burst inside minGapNs stamps once (synthetic times).
+        let gapped = InputSignal.Poster(name: name, minGapNs: 2_000_000, log: { _ in })
+        let t0: UInt64 = 1_000_000_000
+        gapped.delivered(startNs: t0, endNs: t0, signal: true)
+        gapped.delivered(startNs: t0 + 1_000_000, endNs: t0 + 1_000_000, signal: true)
+        gapped.delivered(startNs: t0 + 1_500_000, endNs: t0 + 1_500_000, signal: false)
+        expect(gapped.postCount == 1, "input probe: a burst inside 2 ms stamps once")
+        gapped.delivered(startNs: t0 + 2_100_000, endNs: t0 + 2_100_000, signal: true)
+        expect(gapped.postCount == 2, "input probe: the next key after 2 ms stamps again")
         return 0
     }
 
