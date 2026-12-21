@@ -27,6 +27,13 @@ protocol FrameEncoder: AnyObject {
     /// first encode. Returns false when the encoder cannot report this (then
     /// nothing is called).
     func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool
+    /// For an encoder that hands frames on later instead of inside `encode`
+    /// (the `latest` capture handoff): `handler` is called with the frame's
+    /// capture time right before each frame really goes into the encoder
+    /// below, on the thread that submits it. A frame replaced before that is
+    /// never reported. Set it before the first encode. Returns false when
+    /// `encode` itself submits the frame (then nothing is called).
+    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64) -> Void) -> Bool
 }
 
 /// One frame leaving the encoder (FrameEncoder.setFrameDoneHandler).
@@ -45,6 +52,7 @@ extension FrameEncoder {
     func setRateTarget(bitrateBps: Int, idrCapFrames: Int) {}
     func noteAbrChange(_ change: AbrChange) {}
     func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool { false }
+    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64) -> Void) -> Bool { false }
 }
 
 /// Pending ABR rate change for a VT session (set from any thread, applied on

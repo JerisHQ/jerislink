@@ -17,7 +17,10 @@ enum InputProbeSelfTest {
         }
         pacerChecks(expect)
         matcherChecks(expect)
+        submitMatcherChecks(expect)
+        handoffLineChecks(expect)
         encoderChecks(expect)
+        busyEncoderChecks(expect)
         return failures == 0 ? 0 : 1
     }
 
@@ -164,6 +167,48 @@ enum InputProbeSelfTest {
                "input match: a stamp ahead of the clock is ignored and not remembered")
         expect(future.noteInput(now - 1 * ms, nowNs: now) && future.pendingNs == now - 1 * ms,
                "input match: a real stamp after a future one still starts a wait")
+    }
+
+    // MARK: - EncoderSubmitMatcher
+
+    private static func submitMatcherChecks(_ expect: (Bool, String) -> Void) {
+        var m = EncoderSubmitMatcher()
+        expect(m.handedOn(inputNs: t0, frameNs: t0 + 5 * ms) == 0 && m.waiting.count == 1,
+               "encoder submit match: an input handed on waits for the encoder")
+        expect(m.submitted(captureNs: t0 + 1 * ms).isEmpty && m.waiting.count == 1,
+               "encoder submit match: an older frame still on its way to the encoder does not answer it")
+        expect(m.submitted(captureNs: t0 + 9 * ms) == [t0] && m.waiting.isEmpty,
+               "encoder submit match: a newer frame that replaced it in the handoff answers it")
+        _ = m.handedOn(inputNs: t0 + 20 * ms, frameNs: t0 + 25 * ms)
+        _ = m.handedOn(inputNs: t0 + 30 * ms, frameNs: t0 + 35 * ms)
+        expect(m.submitted(captureNs: t0 + 35 * ms) == [t0 + 20 * ms, t0 + 30 * ms] && m.waiting.isEmpty,
+               "encoder submit match: one frame into the encoder answers every input it shows")
+        _ = m.handedOn(inputNs: t0, frameNs: t0 + 1 * ms)
+        expect(m.expire(nowNs: t0 + 2 * second) == 0 && m.expire(nowNs: t0 + 2 * second + 1) == 1 && m.waiting.isEmpty,
+               "encoder submit match: a wait ends as lost 2 s after the input")
+        var full = EncoderSubmitMatcher()
+        var dropped = 0
+        for i in 0..<(EncoderSubmitMatcher.limit + 3) {
+            dropped += full.handedOn(inputNs: t0 + UInt64(i) * ms, frameNs: t0 + UInt64(i) * ms + 1)
+        }
+        expect(dropped == 3 && full.waiting.count == EncoderSubmitMatcher.limit
+                && full.waiting.first?.inputNs == t0 + 3 * ms,
+               "encoder submit match: past the limit the oldest waits are dropped and counted")
+    }
+
+    // MARK: - Capture gate log line
+
+    private static func handoffLineChecks(_ expect: (Bool, String) -> Void) {
+        let rule = CaptureGateRule(fps: 60)
+        let latest = rule.handoffLine(handoff: .latest)
+        expect(latest.hasPrefix("input.capture gate_paces=handoff_enqueue handoff=latest min_handoff_gap_ms=7.5"
+                                + " handoff_interval_ms=16.7 ")
+                && latest.contains("not encoder submits") && latest.contains("in_enc, not in_handoff"),
+               "capture gate line: the minimum interval is labelled as the handoff enqueue interval (\(latest))")
+        let queue = rule.handoffLine(handoff: .queue)
+        expect(queue.hasPrefix("input.capture gate_paces=handoff_enqueue handoff=queue ")
+                && queue.contains("in_enc equals in_handoff"),
+               "capture gate line: with the queue handoff, handed on means into the encoder (\(queue))")
     }
 
     // MARK: - InputProbeEncoder
@@ -520,8 +565,9 @@ enum InputProbeSelfTest {
                    "input encoder: the first frame after an input passes early")
             let line = r.stats.fields()
             expect(line.contains("inputs=1 ") && line.contains("in_n=1 ") && line.contains("in_cap_p50=3.0ms")
-                    && line.contains("in_sub_p50=4.0ms"),
-                   "input encoder: input-to-capture and input-to-encoder times are recorded (\(line))")
+                    && line.contains("in_handoff_p50=4.0ms")
+                    && line.contains("in_enc_p50=4.0ms") && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 "),
+                   "input encoder: input-to-capture, -handoff and -encoder times are recorded; with no handoff behind it in_enc equals in_handoff (\(line))")
             expect(r.stats.fields().contains("in_n=0 in_all_n=1"), "input encoder: the window restarts, the session total stays")
             r.encoder.finish()
         }
@@ -606,7 +652,8 @@ enum InputProbeSelfTest {
             r.time.advance(to: t0 + 1_000 * ms)
             let line = r.stats.fields()
             expect(r.fake.encoded == [t0 + 495 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 ")
-                    && line.contains("in_cap_p50=490.0ms") && line.contains("in_sub_p50=560.0ms"),
+                    && line.contains("in_cap_p50=490.0ms") && line.contains("in_handoff_p50=560.0ms")
+                    && line.contains("in_enc_p50=560.0ms"),
                    "input encoder: a frame captured in time with a late callback answers the input (\(line))")
             r.encoder.finish()
         }
@@ -649,7 +696,9 @@ enum InputProbeSelfTest {
         // held by the minimum gap and a newer frame captured at 505 ms
         // replaces it (held too, then flushed). The input still got a frame
         // in time: in_cap is the 497 ms capture, not the 505 ms one handed
-        // on; in_sub is when that newer frame went out.
+        // on; in_handoff is when that newer frame was handed on (with no
+        // handoff behind the gate it goes into the encoder in the same call,
+        // so in_enc is the same).
         do {
             let r = rig(gate: true, stamper: true)
             let s = t0 + 10 * ms
@@ -663,7 +712,8 @@ enum InputProbeSelfTest {
             r.time.advance(to: s + 1_000 * ms)
             let line = r.stats.fields()
             expect(r.fake.encoded == [s - 2 * ms, s + 505 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 ")
-                    && line.contains("in_cap_p50=497.0ms") && line.contains("in_sub_p50=507.5ms")
+                    && line.contains("in_cap_p50=497.0ms") && line.contains("in_handoff_p50=507.5ms")
+                    && line.contains("in_enc_p50=507.5ms")
                     && line.contains("gate_held=2 gate_flushed=1 gate_superseded=1 "),
                    "input encoder: a held in-time frame replaced by a later held one keeps in_cap at the in-time capture (\(line))")
             r.encoder.finish()
@@ -679,7 +729,8 @@ enum InputProbeSelfTest {
             frame(r, at: s + 506 * ms, delay: 1 * ms)
             let line = r.stats.fields()
             expect(r.fake.encoded == [s - 2 * ms, s + 505 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 ")
-                    && line.contains("in_cap_p50=497.0ms") && line.contains("in_sub_p50=506.0ms")
+                    && line.contains("in_cap_p50=497.0ms") && line.contains("in_handoff_p50=506.0ms")
+                    && line.contains("in_enc_p50=506.0ms")
                     && line.contains("gate_held=1 gate_flushed=0 gate_superseded=1 "),
                    "input encoder: a held in-time frame replaced by a later one sent at once keeps in_cap at the in-time capture (\(line))")
             r.encoder.finish()
@@ -726,6 +777,179 @@ enum InputProbeSelfTest {
             expect(r.fake.encoded.count == 1, "input encoder: nothing is encoded after finish")
             r.time.advance(to: t0 + 200 * ms)
             expect(r.time.pendingTimers == 0, "input encoder: finish stops the poll timer")
+        }
+    }
+
+    // MARK: - InputProbeEncoder over a busy encoder (latest handoff)
+
+    /// VideoToolbox while busy, behind the real `latest` handoff: each frame
+    /// stays inside until `releaseDone`. Records the fake-clock time each
+    /// frame went in.
+    private final class BusyEncoder: FrameEncoder, @unchecked Sendable {
+        private let time: FakeTime
+        private let lock = NSLock()
+        private var handler: (@Sendable (EncoderFrameDone) -> Void)?
+        private var inside: [UInt64] = []
+        private var captures: [UInt64] = []
+        private var times: [UInt64] = []
+        let entered = DispatchSemaphore(value: 0)
+
+        init(_ time: FakeTime) { self.time = time }
+
+        func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+            let at = time.now
+            lock.lock()
+            captures.append(captureNanos); times.append(at); inside.append(captureNanos)
+            lock.unlock()
+            entered.signal()
+        }
+
+        /// The oldest frame inside comes out.
+        func releaseDone() {
+            lock.lock()
+            let h = handler
+            let out = inside.isEmpty ? nil : inside.removeFirst()
+            lock.unlock()
+            if let out { h?(EncoderFrameDone(captureNanos: out, delivered: true)) }
+        }
+
+        func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
+            lock.lock(); self.handler = handler; lock.unlock()
+            return true
+        }
+
+        /// Capture times of the frames that went in, in order.
+        var encoded: [UInt64] { lock.lock(); defer { lock.unlock() }; return captures }
+        /// Clock times they went in at.
+        var sentAt: [UInt64] { lock.lock(); defer { lock.unlock() }; return times }
+        func finish() {}
+        func statsLine() -> String { "busy" }
+    }
+
+    private struct BusyRig {
+        let time: FakeTime
+        let busy: BusyEncoder
+        let latest: LatestFrameEncoder
+        let stats: InputProbeStats
+        let stamps: FakeStamps
+        let encoder: InputProbeEncoder
+    }
+
+    /// InputProbeEncoder -> LatestFrameEncoder (one frame in flight) ->
+    /// BusyEncoder, with a control service that stamps input.
+    private static func busyRig(gate: Bool) -> BusyRig {
+        let time = FakeTime(t0)
+        let busy = BusyEncoder(time)
+        let latest = LatestFrameEncoder(inner: busy, maxInFlight: 1, outputTimeout: 5, log: { _ in })
+        let stats = InputProbeStats(gate: gate)
+        let stamps = FakeStamps(running: true, time: time)
+        let encoder = InputProbeEncoder(
+            inner: latest, stats: stats, signal: stamps.source, rule: gate ? CaptureGateRule(fps: 60) : nil,
+            now: { time.now }, schedule: { deadline, work in time.schedule(deadline, work) }, log: { _ in })
+        return BusyRig(time: time, busy: busy, latest: latest, stats: stats, stamps: stamps, encoder: encoder)
+    }
+
+    /// The frame that answers an input is handed on while the encoder is
+    /// busy (one frame in flight, the limit), a newer frame replaces it in
+    /// the `latest` handoff, and only then does the encoder take a frame:
+    /// in_handoff is the hand-on time, in_enc the time the newer frame goes
+    /// into the encoder. With the gate on, the gate's spacing is the handoff
+    /// enqueue interval, not the encoder submit interval.
+    private static func busyEncoderChecks(_ expect: (Bool, String) -> Void) {
+        var created: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nil, &created)
+        guard let buffer = created else {
+            expect(false, "input encoder, busy: test pixel buffer")
+            return
+        }
+        func frame(_ r: BusyRig, at t: UInt64, delay: UInt64 = 1 * ms) {
+            r.time.advance(to: t)
+            r.encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: Int64(t / ms), timescale: 1000),
+                             captureNanos: t - delay)
+        }
+        func entered(_ r: BusyRig) -> Bool { r.busy.entered.wait(timeout: .now() + 2) == .success }
+
+        // Probe only.
+        do {
+            let r = busyRig(gate: false)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            r.time.advance(to: t0 + 4 * ms)
+            r.stamps.set(t0 + 4 * ms)
+            frame(r, at: t0 + 10 * ms)
+            let parked = r.stats.fields()
+            expect(firstIn && r.busy.encoded == [t0 - 1 * ms] && parked.contains("in_n=1 ")
+                    && parked.contains("in_cap_p50=5.0ms") && parked.contains("in_handoff_p50=6.0ms")
+                    && parked.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=0 "),
+                   "input encoder, busy: the answering frame is handed on (in_handoff) but not yet in the encoder (\(parked))")
+            frame(r, at: t0 + 20 * ms)
+            r.time.advance(to: t0 + 30 * ms)
+            r.busy.releaseDone()
+            let newerIn = entered(r)
+            let line = r.stats.fields()
+            let c = r.latest.counters
+            expect(newerIn && r.busy.encoded == [t0 - 1 * ms, t0 + 19 * ms] && r.busy.sentAt == [t0, t0 + 30 * ms]
+                    && c.superseded == 1 && c.handedOff == 2,
+                   "input encoder, busy: the newer frame replaced the answering one in the handoff and went in at 30 ms"
+                    + " (got \(r.busy.encoded.map { Int64($0 / ms) - Int64(t0 / ms) }))")
+            expect(line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 ") && line.contains("in_enc_p50=26.0ms")
+                    && line.contains("in_cap_all_p50=5.0ms") && line.contains("in_handoff_all_p50=6.0ms")
+                    && line.contains("in_enc_all_p50=26.0ms"),
+                   "input encoder, busy: in_enc is the replacing frame going into the encoder, after in_handoff (\(line))")
+            r.busy.releaseDone()
+            r.encoder.finish()
+        }
+
+        // Gate on: frames are handed on 8 ms apart (at least the minimum
+        // handoff gap) while the encoder takes them 40 ms apart.
+        do {
+            let r = busyRig(gate: true)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            frame(r, at: t0 + 8 * ms)
+            r.time.advance(to: t0 + 12 * ms)
+            r.stamps.set(t0 + 12 * ms)
+            frame(r, at: t0 + 16 * ms)
+            let parked = r.stats.fields()
+            expect(firstIn && r.busy.encoded == [t0 - 1 * ms] && parked.contains("gate_held=0 ")
+                    && parked.contains("in_cap_p50=3.0ms") && parked.contains("in_handoff_p50=4.0ms")
+                    && parked.contains("in_enc_n=0 "),
+                   "input encoder, busy, gate: the gate hands on three frames 8 ms apart, the encoder has taken one (\(parked))")
+            r.time.advance(to: t0 + 40 * ms)
+            r.busy.releaseDone()
+            let newerIn = entered(r)
+            let line = r.stats.fields()
+            let c = r.latest.counters
+            expect(newerIn && r.busy.encoded == [t0 - 1 * ms, t0 + 15 * ms] && r.busy.sentAt == [t0, t0 + 40 * ms]
+                    && c.superseded == 1 && c.handedOff == 2,
+                   "input encoder, busy, gate: the frame handed on at 8 ms is replaced; the encoder takes the 16 ms one at 40 ms"
+                    + " (got \(r.busy.encoded.map { Int64($0 / ms) - Int64(t0 / ms) }))")
+            expect(line.contains("in_enc_n=1 ") && line.contains("in_enc_p50=28.0ms")
+                    && line.contains("in_handoff_all_p50=4.0ms"),
+                   "input encoder, busy, gate: in_handoff stays at the hand-on time, in_enc is when the encoder took it (\(line))")
+            r.busy.releaseDone()
+            r.encoder.finish()
+        }
+
+        // The encoder never takes a frame again (the session ends): the
+        // input handed on is counted lost 2 s after it, not as in_enc.
+        do {
+            let r = busyRig(gate: false)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            r.time.advance(to: t0 + 4 * ms)
+            r.stamps.set(t0 + 4 * ms)
+            frame(r, at: t0 + 10 * ms)
+            r.time.advance(to: t0 + 2_100 * ms)
+            let line = r.stats.fields()
+            expect(firstIn && line.contains("in_all_n=1 ") && line.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=1 "),
+                   "input encoder, busy: an input whose frame never reaches the encoder is in_enc_lost (\(line))")
+            r.busy.releaseDone()
+            let lateIn = entered(r)
+            expect(lateIn && r.stats.fields().contains("in_enc_all_n=0 in_enc_lost=1 "),
+                   "input encoder, busy: a frame going in after that does not count it again")
+            r.busy.releaseDone()
+            r.encoder.finish()
         }
     }
 }

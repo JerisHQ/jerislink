@@ -131,6 +131,14 @@ enum CaptureHandoffSelfTest {
         func statsLine() -> String { "fake" }
     }
 
+    /// Capture times the handoff reports going into the encoder (setSubmitHandler).
+    private final class Submits: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [UInt64] = []
+        func add(_ id: UInt64) { lock.lock(); stored.append(id); lock.unlock() }
+        var ids: [UInt64] { lock.lock(); defer { lock.unlock() }; return stored }
+    }
+
     /// Collects the handoff's one-time log lines.
     private final class LogLines: @unchecked Sendable {
         private let lock = NSLock()
@@ -181,6 +189,8 @@ enum CaptureHandoffSelfTest {
         let b = FakeEncoder(reports: true, deferDone: true)
         let logB = LogLines()
         let lb = LatestFrameEncoder(inner: b, maxInFlight: 1, outputTimeout: 2, log: logB.add)
+        let submitsB = Submits()
+        let reportsSubmits = lb.setSubmitHandler { submitsB.add($0) }
         send(lb, 10)
         let tenIn = entered(b)
         send(lb, 11); send(lb, 12)
@@ -194,6 +204,9 @@ enum CaptureHandoffSelfTest {
         let countsB: Bool = cb.superseded == 1 && cb.outputTimeouts == 0 && cb.tracksOutput
         expect(tenIn && heldBack && twelveIn && b.encoded == wantB && countsB,
                "handoff latest: waits for frame 10 to leave the encoder, then encodes 12 (got \(b.encoded))")
+        expect(reportsSubmits && submitsB.ids == wantB,
+               "handoff latest: frames 10 and 12 are reported as they go into the encoder, the replaced 11 never (got \(submitsB.ids))")
+        expect(!b.setSubmitHandler({ _ in }), "handoff latest: an encoder that submits inside encode reports no submits")
         b.releaseDone()
         lb.finish()
         expect(logB.lines.isEmpty, "handoff latest: nothing is logged while the encoder reports in time (got \(logB.lines))")
