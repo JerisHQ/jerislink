@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import notify
 
 /// `JerisLinkHost --self-test` part for `--service control`, end to end.
 ///
@@ -1013,7 +1014,9 @@ enum ControlServiceSelfTest {
     }
 
     /// The video service sees a control service that stamps only while one
-    /// runs: its pid is in the presence state and that process exists.
+    /// runs: the presence state holds a heartbeat the Poster refreshes, and a
+    /// beat that is old, ahead of the clock or not one at all (a pid left by
+    /// an older build, now used by another process) is not seen.
     private static func probePresence(_ expect: (Bool, String) -> Void) {
         let name = InputSignal.name() + ".presence.\(getpid())"
         let reader = InputSignal.Reader(name: name)
@@ -1025,23 +1028,53 @@ enum ControlServiceSelfTest {
         wait(until: { !reader.stamperRunning() }, seconds: 2)
         expect(!reader.stamperRunning(), "input presence: a control service that stopped is not seen")
 
-        // A control service that died without clearing the state leaves a
-        // pid that no process has: the reader stops seeing it.
-        var dead: pid_t = 0
-        for pid in stride(from: pid_t(99_000), to: pid_t(30_000), by: -1) where Darwin.kill(pid, 0) != 0 && errno == ESRCH {
-            dead = pid
-            break
+        // The heartbeat keeps a live control service fresh: beating every
+        // 20 ms, it is seen by every check over 1 s against a 500 ms limit
+        // (its first beat alone would go stale after 500 ms).
+        let beatName = InputSignal.name() + ".presence-beat.\(getpid())"
+        let beatReader = InputSignal.Reader(name: beatName)
+        let beating = InputSignal.Poster(name: beatName, heartbeatNs: 20_000_000, log: { _ in })
+        var checks = 0
+        var seen = 0
+        let until = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < until {
+            checks += 1
+            if beatReader.stamperRunning(maxAgeNs: 500_000_000) { seen += 1 }
+            usleep(50_000)
         }
+        expect(beating.available && checks >= 10 && seen == checks,
+               "input presence: the heartbeat keeps a live control service seen (\(seen) of \(checks) checks over 1 s, 500 ms limit)")
+        withExtendedLifetime(beating) {}
+
+        // A control service that died without clearing the state leaves its
+        // last beat, which goes stale; an older build left its pid, which
+        // another process may now have (this one, or pid 1, where kill()
+        // answers EPERM). None of these is seen.
         let deadName = InputSignal.name() + ".presence-dead.\(getpid())"
         let deadReader = InputSignal.Reader(name: deadName)
-        let alive = InputSignal.Poster(name: deadName, log: { _ in })
-        wait(until: { deadReader.stamperRunning() }, seconds: 2)
-        expect(deadReader.stamperRunning(), "input presence: this process's pid is seen")
-        let stale = InputSignal.Poster(name: deadName, presencePid: dead, log: { _ in })
-        wait(until: { !deadReader.stamperRunning() }, seconds: 2)
-        expect(dead != 0 && stale.available && !deadReader.stamperRunning(),
-               "input presence: a pid left behind by a dead control service is not seen (pid \(dead))")
-        withExtendedLifetime(alive) {}
+        var raw: Int32 = 0
+        let registered = notify_register_check(InputSignal.presenceName(deadName), &raw) == 0
+        func leave(_ value: UInt64) -> Bool { registered && notify_set_state(raw, value) == 0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        expect(leave(now) && deadReader.stamperRunning(), "input presence: a fresh beat is seen")
+        expect(now > 4_000_000_000 && leave(now - 4_000_000_000) && !deadReader.stamperRunning(),
+               "input presence: a beat 4 s old (a control service that died) is not seen")
+        expect(leave(UInt64(getpid())) && !deadReader.stamperRunning(),
+               "input presence: a pid left in the state is not seen, though a live process has that pid")
+        expect(leave(1) && !deadReader.stamperRunning(),
+               "input presence: a pid kill() answers EPERM for is not seen")
+        expect(leave(DispatchTime.now().uptimeNanoseconds + 10_000_000_000) && !deadReader.stamperRunning(),
+               "input presence: a beat ahead of the clock is not seen")
+        if registered { _ = notify_cancel(raw) }
+
+        let s: UInt64 = 10_000_000_000
+        let limit = InputSignal.presenceMaxAgeNs
+        expect(InputSignal.beatIsFresh(s, nowNs: s + limit, maxAgeNs: limit)
+                && !InputSignal.beatIsFresh(s, nowNs: s + limit + 1, maxAgeNs: limit)
+                && !InputSignal.beatIsFresh(0, nowNs: s, maxAgeNs: limit)
+                && !InputSignal.beatIsFresh(s + 1, nowNs: s, maxAgeNs: limit)
+                && limit == 3 * InputSignal.heartbeatNs,
+               "input presence: a beat is fresh up to 3 s (three beats) old, never 0 or ahead of the clock")
     }
 
     /// Concurrent sends: the time is taken and the stamp published under the

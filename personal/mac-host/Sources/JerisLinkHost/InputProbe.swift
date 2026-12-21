@@ -22,7 +22,11 @@ import notify
 ///   capture cadence together).
 /// - `in_sub`: input sent, to that frame handed to the encoder (`in_cap` plus
 ///   the callback delay and any hold in the capture gate).
-/// - `in_noframe`: inputs that got no new frame within 500 ms.
+/// - `in_noframe`: inputs that got no new frame within 500 ms, judged by
+///   capture time: the first frame captured after the input came later than
+///   that, or none came at all (counted 750 ms after the input, allowing
+///   250 ms for a late capture callback). A frame captured in time counts as
+///   an answer even when it reaches the encoder late; that delay is in `in_sub`.
 /// The encoder and sender fields already on the same line (`cap_enc`,
 /// `callback`, `udp_send`, pacing) cover the rest of the host path. The
 /// control service logs how long each MRI1 send to the helper took.
@@ -32,9 +36,11 @@ import notify
 /// `CapturePacer` keeps the long-run rate at or under fps and lets the first
 /// frame after an input through early instead of at the next capture slot.
 /// It only gains when the display refreshes faster than the stream rate.
-/// The control service stamps input when either flag is on; the video
-/// service checks that one does and turns early release off (and says so)
-/// while none does.
+/// The control service stamps input when either flag is on, and while it
+/// runs it refreshes a heartbeat (its uptime, every second) under a second
+/// name; the video service treats a heartbeat older than 3 s as no control
+/// service (one that died, whatever its pid became), checks once a second,
+/// and turns early release off (and says so) while none stamps.
 ///
 /// Mouse moves never stamp the state: they reach the video service directly
 /// and would keep the gate open; only keys, buttons and scrolls do.
@@ -48,9 +54,22 @@ enum InputSignal {
         "user.uid.\(uid).com.jerislink.host.input-probe"
     }
 
-    /// The control service's presence under `name`: its pid while a Poster
-    /// is alive, 0 after.
+    /// The control service's presence under `name`: a heartbeat, the uptime
+    /// (ns) of its last beat while a Poster is alive, 0 after.
     static func presenceName(_ name: String) -> String { name + ".control" }
+
+    /// How often a live Poster refreshes its heartbeat.
+    static let heartbeatNs: UInt64 = 1_000_000_000
+    /// A heartbeat older than this means no control service runs.
+    static let presenceMaxAgeNs: UInt64 = 3_000_000_000
+
+    /// A heartbeat stamped at `beatNs` is fresh at `nowNs`: set, not ahead of
+    /// the clock (no real beat can be) and at most `maxAgeNs` old. A value left
+    /// by a control service that died goes stale, so a pid reused by another
+    /// process (or any old value) cannot keep it alive.
+    static func beatIsFresh(_ beatNs: UInt64, nowNs: UInt64, maxAgeNs: UInt64) -> Bool {
+        beatNs > 0 && beatNs <= nowNs && nowNs - beatNs <= maxAgeNs
+    }
 
     /// Control service side: times every MRI1 send and stamps input times.
     /// InputHelperClient calls `delivered` under its own lock, right after
@@ -62,6 +81,10 @@ enum InputSignal {
         private let minGapNs: UInt64
         private let log: (String) -> Void
         private let observe: ((UInt64) -> Void)?
+        /// Refreshes the heartbeat. Its handler holds only the presence
+        /// token, never the Poster, so deinit never runs on `beatQueue`.
+        private let beatQueue: DispatchQueue
+        private let beat: DispatchSourceTimer?
         private let lock = NSLock()
         private var lastPostNs: UInt64 = 0
         private var posts: UInt64 = 0
@@ -72,19 +95,32 @@ enum InputSignal {
         /// Stamps at most once per `minGapNs`, so a burst of events costs a
         /// few notifyd calls, not one per event.
         /// `name`: the notify name (self-tests use their own).
-        /// `presencePid`, `observe`: self-test only (the pid published as
-        /// present; every stamp as it is published).
+        /// `heartbeatNs`, `observe`: self-test only (a faster heartbeat;
+        /// every stamp as it is published).
         init(name: String = InputSignal.name(), minGapNs: UInt64 = 2_000_000,
-             presencePid: pid_t = getpid(), observe: ((UInt64) -> Void)? = nil,
+             heartbeatNs: UInt64 = InputSignal.heartbeatNs, observe: ((UInt64) -> Void)? = nil,
              log: @escaping (String) -> Void = { line in print(line); fflush(stdout) }) {
             var t: Int32 = 0
             token = notify_register_check(name, &t) == 0 ? t : nil
             var p: Int32 = 0
             let presence = InputSignal.presenceName(name)
-            presenceToken = notify_register_check(presence, &p) == 0 ? p : nil
+            let presenceToken: Int32? = notify_register_check(presence, &p) == 0 ? p : nil
+            self.presenceToken = presenceToken
+            let queue = DispatchQueue(label: "jerislink.input-probe.presence", qos: .utility)
+            beatQueue = queue
             if let presenceToken {
-                _ = notify_set_state(presenceToken, UInt64(UInt32(bitPattern: presencePid)))
+                _ = notify_set_state(presenceToken, DispatchTime.now().uptimeNanoseconds)
                 _ = notify_post(presence)
+                let period = DispatchTimeInterval.nanoseconds(Int(clamping: max(heartbeatNs, 1_000_000)))
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + period, repeating: period, leeway: .milliseconds(10))
+                timer.setEventHandler {
+                    _ = notify_set_state(presenceToken, DispatchTime.now().uptimeNanoseconds)
+                }
+                timer.resume()
+                beat = timer
+            } else {
+                beat = nil
             }
             self.name = name
             self.minGapNs = minGapNs
@@ -94,6 +130,10 @@ enum InputSignal {
         }
 
         deinit {
+            beat?.cancel()
+            // A beat already running finishes before the state is cleared,
+            // so it cannot set it again after.
+            beatQueue.sync {}
             if let presenceToken {
                 _ = notify_set_state(presenceToken, 0)
                 _ = notify_cancel(presenceToken)
@@ -167,14 +207,14 @@ enum InputSignal {
             return state
         }
 
-        /// True while a control service that stamps input runs: a Poster left
-        /// its pid in the presence state and that process still exists (a
-        /// control service that died leaves its pid behind).
-        func stamperRunning() -> Bool {
+        /// True while a control service that stamps input runs: its heartbeat
+        /// is at most `maxAgeNs` old on this process's clock, read after the
+        /// state (`maxAgeNs`: self-tests pass a shorter one).
+        func stamperRunning(maxAgeNs: UInt64 = InputSignal.presenceMaxAgeNs) -> Bool {
             guard token != nil, let presenceToken else { return false }
             var state: UInt64 = 0
-            guard notify_get_state(presenceToken, &state) == 0, state > 0, state <= UInt64(Int32.max) else { return false }
-            return Darwin.kill(pid_t(state), 0) == 0 || errno == EPERM
+            guard notify_get_state(presenceToken, &state) == 0 else { return false }
+            return InputSignal.beatIsFresh(state, nowNs: DispatchTime.now().uptimeNanoseconds, maxAgeNs: maxAgeNs)
         }
     }
 }
@@ -274,13 +314,25 @@ struct CapturePacer {
 }
 
 /// Pairs an input with the first frame handed to the encoder after it.
+/// Whether an input got a frame is judged by capture time, not by when the
+/// frame reached the encoder: a frame captured within `maxWaitNs` answers
+/// it even when its callback or a gate hold makes it late.
 struct InputFrameMatcher {
-    /// An input with no frame for this long changed nothing on screen.
+    /// An input with no frame captured for this long changed nothing on screen.
     static let maxWaitNs: UInt64 = 500_000_000
+    /// With no frame seen yet, the wait ends this long after `maxWaitNs`: a
+    /// frame captured in time may still be on its way to the capture callback.
+    static let callbackGraceNs: UInt64 = 250_000_000
+    /// A frame captured in time that never reaches the encoder (the capture
+    /// session ended) ends the wait after this long, uncounted.
+    static let answerLimitNs: UInt64 = 2_000_000_000
 
     /// Stamp of the input waiting for a frame; 0 = none.
     private(set) var pendingNs: UInt64 = 0
     private(set) var lastSeenNs: UInt64 = 0
+    /// Capture time of a frame captured within `maxWaitNs` after the waiting
+    /// input, seen in a capture callback; 0 = none yet.
+    private(set) var capturedNs: UInt64 = 0
 
     /// A stamp from `InputSignal.Reader`, checked against `nowNs`, the
     /// uptime right after it was read. True when it starts a wait.
@@ -295,6 +347,7 @@ struct InputFrameMatcher {
         lastSeenNs = ns
         guard pendingNs == 0 else { return false }
         pendingNs = ns
+        capturedNs = 0
         return true
     }
 
@@ -303,18 +356,44 @@ struct InputFrameMatcher {
         pendingNs != 0 && captureNs >= pendingNs
     }
 
+    /// A capture callback (or a held frame) brought a frame captured at
+    /// `captureNs`. The first one captured after the waiting input decides:
+    /// within `maxWaitNs` of it, the input will be answered whenever that
+    /// frame reaches the encoder; later than that, the input got no frame in
+    /// time: the wait ends and this returns true (count it in in_noframe).
+    mutating func frameCaptured(captureNs: UInt64) -> Bool {
+        guard pending(at: captureNs), capturedNs == 0 else { return false }
+        if captureNs - pendingNs <= Self.maxWaitNs {
+            capturedNs = captureNs
+            return false
+        }
+        pendingNs = 0
+        return true
+    }
+
     /// The frame captured at `captureNs` went to the encoder: returns the
     /// stamp of the input it answers and ends the wait, or nil.
     mutating func frameSubmitted(captureNs: UInt64) -> UInt64? {
         guard pending(at: captureNs) else { return nil }
         let ns = pendingNs
         pendingNs = 0
+        capturedNs = 0
         return ns
     }
 
-    /// True (and the wait ends) when the waiting input is older than `maxWaitNs`.
+    /// Ends a wait that can no longer be answered. True (count it in
+    /// in_noframe) when no frame captured after the input has been seen
+    /// `maxWaitNs + callbackGraceNs` after it. A wait whose frame was captured
+    /// in time is left for that frame, however late it reaches the encoder,
+    /// up to `answerLimitNs`.
     mutating func expire(nowNs: UInt64) -> Bool {
-        guard pendingNs != 0, nowNs > pendingNs, nowNs - pendingNs > Self.maxWaitNs else { return false }
+        guard pendingNs != 0, nowNs > pendingNs else { return false }
+        let age = nowNs - pendingNs
+        if capturedNs != 0 {
+            if age > Self.answerLimitNs { pendingNs = 0; capturedNs = 0 }
+            return false
+        }
+        guard age > Self.maxWaitNs + Self.callbackGraceNs else { return false }
         pendingNs = 0
         return true
     }
@@ -449,33 +528,38 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
 
     private func encodeLocked(_ buffer: CVPixelBuffer, _ pts: CMTime, _ captureNanos: UInt64) -> String? {
         guard !finished else { return nil }
-        let nowNs = now()
-        stats.noteCallback(ms: CaptureClock.elapsedMS(since: captureNanos, now: nowNs))
-        let line = pollLocked(nowNs: nowNs)
+        let callbackNs = now()
+        stats.noteCallback(ms: CaptureClock.elapsedMS(since: captureNanos, now: callbackNs))
+        let line = pollLocked(nowNs: callbackNs, captureNs: captureNanos)
+        // The poll reads notifyd and may block: the pacer decides on the time
+        // the frame actually goes out, read after it, so a slow read cannot
+        // let the next frame out closer than minGapNs or above the rate.
+        let sendNs = now()
         guard pacer != nil else {
-            submitLocked(buffer, pts, captureNanos, nowNs: nowNs)
+            submitLocked(buffer, pts, captureNanos, nowNs: sendNs)
             return line
         }
-        if pacer!.admits(at: nowNs, inputPending: earlyRelease && matcher.pending(at: captureNanos)) {
+        if pacer!.admits(at: sendNs, inputPending: earlyRelease && matcher.pending(at: captureNanos)) {
             if held != nil { held = nil; stats.noteSuperseded() }
             heldGeneration &+= 1
-            pacer!.spend(at: nowNs)
-            submitLocked(buffer, pts, captureNanos, nowNs: nowNs)
+            pacer!.spend(at: sendNs)
+            submitLocked(buffer, pts, captureNanos, nowNs: sendNs)
             return line
         }
         if held != nil { stats.noteSuperseded() }
         held = Held(buffer: buffer, pts: pts, captureNanos: captureNanos)
         heldGeneration &+= 1
         stats.noteHeld()
-        scheduleFlushLocked(nowNs: nowNs)
+        scheduleFlushLocked(nowNs: sendNs)
         return line
     }
 
     /// Reads the newest stamp (checked against the clock right after the
-    /// read), ends a wait that got no frame, and once a second checks that a
-    /// control service stamps input. Runs on every frame and on the poll
-    /// timer. Returns a line to log when early release turns on or off.
-    private func pollLocked(nowNs: UInt64) -> String? {
+    /// read), ends a wait that can no longer be answered, and once a second
+    /// checks that a control service stamps input. Runs on every frame
+    /// (`captureNs`: that frame's capture time) and on the poll timer.
+    /// Returns a line to log when early release turns on or off.
+    private func pollLocked(nowNs: UInt64, captureNs: UInt64? = nil) -> String? {
         var line: String?
         if let source, nowNs >= nextPresenceNs {
             nextPresenceNs = nowNs &+ Self.presenceCheckNs
@@ -486,11 +570,17 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
                 line = presenceLine(running)
             }
         }
+        // This frame was captured: an input it can answer gets no in_noframe
+        // however late the frame reaches the encoder.
+        if let captureNs { noteCapturedLocked(captureNs) }
         if matcher.expire(nowNs: nowNs) { stats.noteNoFrame() }
         if let stamp = source?.latest() {
             let readNs = now()
             if matcher.noteInput(stamp, nowNs: readNs) {
                 stats.noteInput()
+                // Frames already captured after this input answer it.
+                if let frame = held { noteCapturedLocked(frame.captureNanos) }
+                if let captureNs { noteCapturedLocked(captureNs) }
                 // A held frame captured after this input now answers it: it
                 // may go out at the input threshold instead of the full one.
                 if let frame = held, earlyRelease, matcher.pending(at: frame.captureNanos) {
@@ -499,6 +589,10 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
             }
         }
         return line
+    }
+
+    private func noteCapturedLocked(_ captureNs: UInt64) {
+        if matcher.frameCaptured(captureNs: captureNs) { stats.noteNoFrame() }
     }
 
     private func presenceLine(_ running: Bool) -> String {

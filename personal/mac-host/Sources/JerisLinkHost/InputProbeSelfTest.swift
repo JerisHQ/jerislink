@@ -106,9 +106,37 @@ enum InputProbeSelfTest {
         var expiring = InputFrameMatcher()
         _ = expiring.noteInput(now, nowNs: now)
         expect(!expiring.expire(nowNs: now + 400 * ms), "input match: a wait under 500 ms does not expire")
-        expect(expiring.expire(nowNs: now + 600 * ms) && expiring.pendingNs == 0,
-               "input match: a wait over 500 ms expires (no frame changed)")
-        expect(!expiring.noteInput(now - 1, nowNs: now + 600 * ms), "input match: an older stamp starts nothing")
+        expect(!expiring.expire(nowNs: now + 700 * ms) && expiring.pendingNs == now,
+               "input match: with no frame seen yet, a wait allows 250 ms past 500 ms for a late capture callback")
+        expect(expiring.expire(nowNs: now + 800 * ms) && expiring.pendingNs == 0,
+               "input match: a wait with no frame 750 ms after the input expires (no frame changed)")
+        expect(!expiring.noteInput(now - 1, nowNs: now + 800 * ms), "input match: an older stamp starts nothing")
+
+        // Judged by capture time: a frame captured within 500 ms answers the
+        // input however late it reaches the encoder.
+        var late = InputFrameMatcher()
+        _ = late.noteInput(now, nowNs: now)
+        expect(!late.frameCaptured(captureNs: now - 1) && late.capturedNs == 0,
+               "input match: a frame captured before the input is not noted")
+        expect(!late.frameCaptured(captureNs: now + 495 * ms) && late.capturedNs == now + 495 * ms,
+               "input match: a frame captured within 500 ms is noted")
+        expect(!late.expire(nowNs: now + 900 * ms) && late.pendingNs == now,
+               "input match: a wait whose frame was captured in time is not in_noframe, however late the frame is handed on")
+        expect(late.frameSubmitted(captureNs: now + 495 * ms) == now && late.pendingNs == 0 && late.capturedNs == 0,
+               "input match: that frame answers the input when it reaches the encoder")
+
+        var tooLate = InputFrameMatcher()
+        _ = tooLate.noteInput(now, nowNs: now)
+        expect(tooLate.frameCaptured(captureNs: now + 600 * ms) && tooLate.pendingNs == 0,
+               "input match: a first frame captured more than 500 ms after the input ends the wait as in_noframe")
+        expect(tooLate.frameSubmitted(captureNs: now + 600 * ms) == nil, "input match: that frame does not answer")
+
+        var lost = InputFrameMatcher()
+        _ = lost.noteInput(now, nowNs: now)
+        _ = lost.frameCaptured(captureNs: now + 10 * ms)
+        expect(!lost.expire(nowNs: now + 1_900 * ms) && lost.pendingNs == now
+                && !lost.expire(nowNs: now + 2_100 * ms) && lost.pendingNs == 0 && lost.capturedNs == 0,
+               "input match: a frame captured in time that never reaches the encoder ends the wait uncounted after 2 s")
 
         // A stamp from the future (no real send can be) is dropped and not
         // remembered: the real stamps after it still count.
@@ -142,6 +170,11 @@ enum InputProbeSelfTest {
         var now: UInt64 { lock.lock(); defer { lock.unlock() }; return nowNs }
         var pendingTimers: Int { lock.lock(); defer { lock.unlock() }; return timers.count }
         func setLate(_ ns: UInt64) { lock.lock(); lateNs = ns; lock.unlock() }
+
+        /// The clock moves on by `ns` without running timers: time spent
+        /// inside a call (it runs under the encoder's lock, so it must not
+        /// fire timers that take that lock).
+        func skip(_ ns: UInt64) { lock.lock(); nowNs &+= ns; lock.unlock() }
 
         func schedule(_ deadlineNs: UInt64, _ work: @escaping @Sendable () -> Void) {
             lock.lock()
@@ -194,16 +227,40 @@ enum InputProbeSelfTest {
 
     /// Stands in for InputSignal.Reader: the next stamp is read once, like
     /// notify_check reporting one change; `running` is the presence check.
+    /// A read can take time on the fake clock, like a notifyd call that blocks.
     private final class FakeStamps: @unchecked Sendable {
         private let lock = NSLock()
+        private let time: FakeTime
         private var next: UInt64?
         private var stamper: Bool
+        private var nextDelay: UInt64 = 0
+        private var pattern: [UInt64] = []
+        private var reads = 0
 
-        init(running: Bool) { stamper = running }
+        init(running: Bool, time: FakeTime) {
+            stamper = running
+            self.time = time
+        }
 
         func set(_ ns: UInt64) { lock.lock(); next = ns; lock.unlock() }
         func setRunning(_ on: Bool) { lock.lock(); stamper = on; lock.unlock() }
-        func take() -> UInt64? { lock.lock(); defer { lock.unlock() }; let v = next; next = nil; return v }
+        /// The next read takes `ns`.
+        func delayNextRead(_ ns: UInt64) { lock.lock(); nextDelay = ns; lock.unlock() }
+        /// Every read takes the next time in `delays`, round and round.
+        func delayReads(_ delays: [UInt64]) { lock.lock(); pattern = delays; reads = 0; lock.unlock() }
+
+        func take() -> UInt64? {
+            lock.lock()
+            let v = next
+            next = nil
+            var delay = nextDelay
+            nextDelay = 0
+            if delay == 0, !pattern.isEmpty { delay = pattern[reads % pattern.count] }
+            reads += 1
+            lock.unlock()
+            if delay > 0 { time.skip(delay) }
+            return v
+        }
         var running: Bool { lock.lock(); defer { lock.unlock() }; return stamper }
 
         var source: InputStampSource {
@@ -237,7 +294,7 @@ enum InputProbeSelfTest {
         time.setLate(late)
         let fake = FakeEncoder(time)
         let stats = InputProbeStats(gate: gate)
-        let stamps = stamper.map { FakeStamps(running: $0) }
+        let stamps = stamper.map { FakeStamps(running: $0, time: time) }
         let lines = Lines()
         let encoder = InputProbeEncoder(
             inner: fake, stats: stats, signal: stamps?.source, rule: gate ? CaptureGateRule(fps: 60) : nil,
@@ -253,9 +310,11 @@ enum InputProbeSelfTest {
             expect(false, "input encoder: test pixel buffer")
             return
         }
-        /// The capture callback runs at `t` for a frame captured `delay` before.
-        func frame(_ r: Rig, at t: UInt64, delay: UInt64 = 1 * ms) {
+        /// The capture callback runs at `t` for a frame captured `delay` before;
+        /// its stamp read takes `readDelay`.
+        func frame(_ r: Rig, at t: UInt64, delay: UInt64 = 1 * ms, readDelay: UInt64 = 0) {
             r.time.advance(to: t)
+            if readDelay > 0 { r.stamps?.delayNextRead(readDelay) }
             r.encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: Int64(t / ms), timescale: 1000),
                              captureNanos: t - delay)
         }
@@ -315,6 +374,31 @@ enum InputProbeSelfTest {
             let window = maxInWindow(sends, span: second)
             expect((590...602).contains(sends.count) && window <= 62 && r.fake.encoded.last == last,
                    "input encoder: frames every \(Double(c.period) / 1e6) ms with timers \(c.late / ms) ms late stay at 60 fps (\(sends.count) in 10 s, at most \(window) in any 1 s)")
+            r.encoder.finish()
+        }
+
+        // A slow notifyd read inside the capture callback: the pacer decides
+        // on the time the frame goes out, after the read. The frame whose
+        // read took 7 ms goes out at t0 + 7 ms; the callback at t0 + 8 ms is
+        // 1 ms after that and is held, not sent at once.
+        do {
+            let r = rig(gate: true, stamper: true)
+            frame(r, at: t0, readDelay: 7 * ms)
+            frame(r, at: t0 + 8 * ms)
+            r.time.advance(to: t0 + 60 * ms)
+            let sends = r.fake.sentAt
+            expect(sends.count == 2 && sends.first == t0 + 7 * ms && minGap(sends) >= CaptureGateRule(fps: 60).minGapNs,
+                   "input encoder: after a slow stamp read the next frame keeps the minimum gap from when that frame went out (sent at \(sends.map { Double($0 - t0) / 1e6 }) ms)")
+            r.encoder.finish()
+        }
+        // The same over a 120 Hz source with every other read 7 ms slow.
+        do {
+            let r = rig(gate: true, stamper: true)
+            r.stamps?.delayReads([7 * ms, 0])
+            let (sends, _) = stream(r, period: 1_000_000_000 / 120, span: 10 * second)
+            let window = maxInWindow(sends, span: second)
+            expect((560...604).contains(sends.count) && window <= 62 && minGap(sends) >= CaptureGateRule(fps: 60).minGapNs,
+                   "input encoder: a 120 Hz source with slow stamp reads stays at 60 fps and the minimum gap (\(sends.count) in 10 s, at most \(window) in any 1 s, min gap \(minGap(sends)) ns)")
             r.encoder.finish()
         }
 
@@ -397,6 +481,18 @@ enum InputProbeSelfTest {
             r.encoder.finish()
         }
 
+        // The control service goes away (its heartbeat goes stale): early
+        // release turns off within the next presence check and says so.
+        do {
+            let r = rig(gate: true, stamper: true)
+            expect(r.lines.has(prefix: "Input capture: early release on"), "input encoder: early release on at start")
+            r.stamps?.setRunning(false)
+            r.time.advance(to: t0 + 1_100 * ms)
+            expect(r.lines.has(prefix: "Input capture: early release off") && r.stats.fields().contains("input_signal=0"),
+                   "input encoder: early release turns off within 1 s of the control service going away")
+            r.encoder.finish()
+        }
+
         // A still screen: ScreenCaptureKit delivers no new frame at all
         // (SCFrameStatus.idle never reaches the encoder). The poll timer
         // still reads the stamp and counts the input as in_noframe.
@@ -405,6 +501,9 @@ enum InputProbeSelfTest {
             r.time.advance(to: t0 + 5 * ms)
             r.stamps?.set(t0 + 5 * ms)
             r.time.advance(to: t0 + 700 * ms)
+            expect(r.stats.fields().contains("inputs=1 in_noframe=0 in_n=0"),
+                   "input encoder: a still screen is not counted before 750 ms (a capture callback may still come)")
+            r.time.advance(to: t0 + 800 * ms)
             let line = r.stats.fields()
             expect(r.fake.encoded.isEmpty && line.contains("inputs=1 in_noframe=1 in_n=0"),
                    "input encoder: an input with no frame at all is counted in in_noframe (\(line))")
@@ -415,10 +514,60 @@ enum InputProbeSelfTest {
             frame(r, at: t0)
             r.time.advance(to: t0 + 20 * ms)
             r.stamps?.set(t0 + 20 * ms)
-            r.time.advance(to: t0 + 700 * ms)
+            r.time.advance(to: t0 + 800 * ms)
             let line = r.stats.fields()
             expect(r.fake.encoded.count == 1 && line.contains("inputs=1 in_noframe=1 in_n=0"),
                    "input encoder: capture on, an input on a still screen is counted in in_noframe (\(line))")
+            r.encoder.finish()
+        }
+
+        // In time by capture time: the frame was captured 490 ms after the
+        // input but its capture callback came 70 ms later, past 500 ms. It
+        // answers the input (in_cap is its capture time); not in_noframe.
+        do {
+            let r = rig(gate: false, stamper: true)
+            r.time.advance(to: t0 + 5 * ms)
+            r.stamps?.set(t0 + 5 * ms)
+            frame(r, at: t0 + 565 * ms, delay: 70 * ms)
+            r.time.advance(to: t0 + 1_000 * ms)
+            let line = r.stats.fields()
+            expect(r.fake.encoded == [t0 + 495 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 ")
+                    && line.contains("in_cap_p50=490.0ms") && line.contains("in_sub_p50=560.0ms"),
+                   "input encoder: a frame captured in time with a late callback answers the input (\(line))")
+            r.encoder.finish()
+        }
+        // A first frame captured after 500 ms is in_noframe, even when its
+        // callback comes before the poll would have ended the wait.
+        do {
+            let r = rig(gate: false, stamper: true)
+            r.time.advance(to: t0 + 5 * ms)
+            r.stamps?.set(t0 + 5 * ms)
+            frame(r, at: t0 + 610 * ms, delay: 1 * ms)
+            let line = r.stats.fields()
+            expect(r.fake.encoded == [t0 + 609 * ms] && line.contains("inputs=1 in_noframe=1 in_n=0 "),
+                   "input encoder: a first frame captured more than 500 ms after the input is in_noframe (\(line))")
+            r.encoder.finish()
+        }
+        // Held across the deadline: the frame captured 497 ms after the input
+        // is held by the minimum gap (the frame before the input came in a
+        // late callback just before it), and the flush timer fires 60 ms late,
+        // after the poll timer passed the 500 ms mark. It answers the input.
+        do {
+            let r = rig(gate: true, stamper: true, late: 60 * ms)
+            let s = t0 + 10 * ms
+            r.time.advance(to: s)
+            r.stamps?.set(s)
+            frame(r, at: s + 493 * ms, delay: 495 * ms)
+            frame(r, at: s + 498 * ms, delay: 1 * ms)
+            expect(r.fake.encoded == [s - 2 * ms], "input encoder: the frame captured in time is held by the minimum gap")
+            r.time.advance(to: s + 555 * ms)
+            expect(r.fake.encoded == [s - 2 * ms] && r.stats.fields().contains("in_noframe=0 "),
+                   "input encoder: a poll past 500 ms with the frame still held does not count in_noframe")
+            r.time.advance(to: s + 1_000 * ms)
+            let line = r.stats.fields()
+            expect(r.fake.encoded == [s - 2 * ms, s + 497 * ms] && line.contains("inputs=1 in_noframe=0 in_n=1 in_all_n=1 ")
+                    && line.contains("in_cap_p50=497.0ms") && line.contains("gate_flushed=1 "),
+                   "input encoder: the held frame flushed after the deadline answers the input (\(line))")
             r.encoder.finish()
         }
 
