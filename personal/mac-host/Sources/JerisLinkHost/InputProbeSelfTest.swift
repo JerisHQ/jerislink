@@ -172,28 +172,129 @@ enum InputProbeSelfTest {
     // MARK: - EncoderSubmitMatcher
 
     private static func submitMatcherChecks(_ expect: (Bool, String) -> Void) {
-        var m = EncoderSubmitMatcher()
-        expect(m.handedOn(inputNs: t0, frameNs: t0 + 5 * ms) == 0 && m.waiting.count == 1,
-               "encoder submit match: an input handed on waits for the encoder")
-        expect(m.submitted(captureNs: t0 + 1 * ms).isEmpty && m.waiting.count == 1,
-               "encoder submit match: an older frame still on its way to the encoder does not answer it")
-        expect(m.submitted(captureNs: t0 + 9 * ms) == [t0] && m.waiting.isEmpty,
-               "encoder submit match: a newer frame that replaced it in the handoff answers it")
-        _ = m.handedOn(inputNs: t0 + 20 * ms, frameNs: t0 + 25 * ms)
-        _ = m.handedOn(inputNs: t0 + 30 * ms, frameNs: t0 + 35 * ms)
-        expect(m.submitted(captureNs: t0 + 35 * ms) == [t0 + 20 * ms, t0 + 30 * ms] && m.waiting.isEmpty,
-               "encoder submit match: one frame into the encoder answers every input it shows")
-        _ = m.handedOn(inputNs: t0, frameNs: t0 + 1 * ms)
-        expect(m.expire(nowNs: t0 + 2 * second) == 0 && m.expire(nowNs: t0 + 2 * second + 1) == 1 && m.waiting.isEmpty,
-               "encoder submit match: a wait ends as lost 2 s after the input")
-        var full = EncoderSubmitMatcher()
-        var dropped = 0
-        for i in 0..<(EncoderSubmitMatcher.limit + 3) {
-            dropped += full.handedOn(inputNs: t0 + UInt64(i) * ms, frameNs: t0 + UInt64(i) * ms + 1)
+        typealias M = EncoderSubmitMatcher
+        func answer(_ inputNs: UInt64, _ captureNs: UInt64) -> InputFrameMatcher.Answer {
+            InputFrameMatcher.Answer(inputNs: inputNs, captureNs: captureNs)
         }
-        expect(dropped == 3 && full.waiting.count == EncoderSubmitMatcher.limit
-                && full.waiting.first?.inputNs == t0 + 3 * ms,
-               "encoder submit match: past the limit the oldest waits are dropped and counted")
+        func wait(_ inputNs: UInt64, _ captureNs: UInt64, _ handoffNs: UInt64, _ seq: UInt64) -> M.Waiting {
+            M.Waiting(inputNs: inputNs, captureNs: captureNs, handoffNs: handoffNs, seq: seq)
+        }
+
+        var idle = M()
+        expect(idle.handedOn(captureNs: t0, handoffNs: t0, answer: nil).isEmpty && idle.keptFrames == 0,
+               "encoder submit match: frames handed on while no input waits are not kept")
+
+        var m = M()
+        let w0 = wait(t0, t0 + 5 * ms, t0 + 6 * ms, 1)
+        expect(m.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms)).isEmpty
+                && m.waiting == [w0],
+               "encoder submit match: an input handed on waits for the encoder")
+        expect(m.submitted(captureNs: t0 + 1 * ms, submitNs: t0 + 7 * ms).isEmpty && m.waiting.count == 1,
+               "encoder submit match: a frame handed on before the input's does not answer it")
+        expect(m.handedOn(captureNs: t0 + 9 * ms, handoffNs: t0 + 10 * ms, answer: nil).isEmpty && m.keptFrames == 2,
+               "encoder submit match: a frame handed on while an input waits is kept in order")
+        expect(m.submitted(captureNs: t0 + 9 * ms, submitNs: t0 + 12 * ms) == [M.Settled(wait: w0, outcome: .submitted(t0 + 12 * ms))]
+                && m.waiting.isEmpty && m.keptFrames == 0,
+               "encoder submit match: a newer frame that replaced it in the handoff answers it, at the encoder's submit time")
+
+        // Handoff order, not capture order: without a displayTime the frame
+        // handed on next can carry an earlier capture time (callback time).
+        var swapped = M()
+        let wA = wait(t0 + 4 * ms, t0 + 10 * ms, t0 + 11 * ms, 1)
+        _ = swapped.handedOn(captureNs: t0 + 10 * ms, handoffNs: t0 + 11 * ms, answer: answer(t0 + 4 * ms, t0 + 10 * ms))
+        _ = swapped.handedOn(captureNs: t0 + 8 * ms, handoffNs: t0 + 13 * ms, answer: nil)
+        expect(swapped.submitted(captureNs: t0 + 8 * ms, submitNs: t0 + 30 * ms)
+                == [M.Settled(wait: wA, outcome: .submitted(t0 + 30 * ms))] && swapped.waiting.isEmpty,
+               "encoder submit match: a replacing frame with an earlier capture time (callback time) still answers the input")
+        var inOrder = M()
+        _ = inOrder.handedOn(captureNs: t0 + 10 * ms, handoffNs: t0 + 11 * ms, answer: answer(t0 + 4 * ms, t0 + 10 * ms))
+        _ = inOrder.handedOn(captureNs: t0 + 8 * ms, handoffNs: t0 + 13 * ms, answer: nil)
+        expect(inOrder.submitted(captureNs: t0 + 10 * ms, submitNs: t0 + 20 * ms).count == 1
+                && inOrder.submitted(captureNs: t0 + 8 * ms, submitNs: t0 + 30 * ms).isEmpty,
+               "encoder submit match: when both frames go in, the first one answers and the later one finds no wait")
+
+        var two = M()
+        _ = two.handedOn(captureNs: t0 + 25 * ms, handoffNs: t0 + 26 * ms, answer: answer(t0 + 20 * ms, t0 + 25 * ms))
+        _ = two.handedOn(captureNs: t0 + 35 * ms, handoffNs: t0 + 36 * ms, answer: answer(t0 + 30 * ms, t0 + 35 * ms))
+        let first = two.submitted(captureNs: t0 + 25 * ms, submitNs: t0 + 40 * ms)
+        expect(first.map(\.wait.inputNs) == [t0 + 20 * ms] && two.waiting.count == 1
+                && two.submitted(captureNs: t0 + 35 * ms, submitNs: t0 + 50 * ms).map(\.wait.inputNs) == [t0 + 30 * ms],
+               "encoder submit match: a frame answers only the inputs handed on with it or before it")
+        var both = M()
+        _ = both.handedOn(captureNs: t0 + 25 * ms, handoffNs: t0 + 26 * ms, answer: answer(t0 + 20 * ms, t0 + 25 * ms))
+        _ = both.handedOn(captureNs: t0 + 35 * ms, handoffNs: t0 + 36 * ms, answer: answer(t0 + 30 * ms, t0 + 35 * ms))
+        expect(both.submitted(captureNs: t0 + 35 * ms, submitNs: t0 + 40 * ms).map(\.wait.inputNs) == [t0 + 20 * ms, t0 + 30 * ms]
+                && both.waiting.isEmpty,
+               "encoder submit match: one frame into the encoder answers every input it shows")
+
+        // Two frames handed on with the same capture time: the older one is
+        // taken, so a later input is never answered early.
+        var dup = M()
+        _ = dup.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        _ = dup.handedOn(captureNs: t0 + 9 * ms, handoffNs: t0 + 10 * ms, answer: answer(t0 + 7 * ms, t0 + 9 * ms))
+        _ = dup.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 11 * ms, answer: nil)
+        expect(dup.submitted(captureNs: t0 + 5 * ms, submitNs: t0 + 12 * ms).map(\.wait.inputNs) == [t0]
+                && dup.waiting.count == 1
+                && dup.submitted(captureNs: t0 + 5 * ms, submitNs: t0 + 14 * ms).map(\.wait.inputNs) == [t0 + 7 * ms],
+               "encoder submit match: with a repeated capture time the older frame is taken first")
+
+        // The 2 s limit is judged by the encoder's submit time.
+        var lateSubmit = M()
+        let wL = wait(t0, t0 + 5 * ms, t0 + 6 * ms, 1)
+        _ = lateSubmit.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        expect(lateSubmit.submitted(captureNs: t0 + 5 * ms, submitNs: t0 + 2 * second + 1)
+                == [M.Settled(wait: wL, outcome: .lost)] && lateSubmit.waiting.isEmpty,
+               "encoder submit match: a frame that goes in more than 2 s after the input is lost, not in_enc")
+        var edge = M()
+        _ = edge.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        expect(edge.submitted(captureNs: t0 + 5 * ms, submitNs: t0 + 2 * second)
+                == [M.Settled(wait: wL, outcome: .submitted(t0 + 2 * second))],
+               "encoder submit match: a frame that goes in exactly 2 s after the input still counts")
+
+        // The poll gives a report a grace period: a frame that went in within
+        // 2 s counts even if its report is read after that.
+        var grace = M()
+        _ = grace.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        expect(grace.expire(nowNs: t0 + 2_100 * ms).isEmpty && grace.waiting.count == 1
+                && grace.submitted(captureNs: t0 + 5 * ms, submitNs: t0 + 1_900 * ms)
+                    == [M.Settled(wait: wL, outcome: .submitted(t0 + 1_900 * ms))],
+               "encoder submit match: a report read after 2 s for a frame that went in before is in_enc")
+        var expired = M()
+        _ = expired.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        let graceEnd = t0 + M.limitNs + M.reportGraceNs
+        expect(expired.expire(nowNs: graceEnd).isEmpty
+                && expired.expire(nowNs: graceEnd + 1) == [M.Settled(wait: wL, outcome: .lost)]
+                && expired.waiting.isEmpty && expired.keptFrames == 0,
+               "encoder submit match: with no report the wait ends as lost 2.25 s after the input")
+
+        var ended = M()
+        _ = ended.handedOn(captureNs: t0 + 5 * ms, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        _ = ended.handedOn(captureNs: t0 + 9 * ms, handoffNs: t0 + 10 * ms, answer: answer(t0 + 7 * ms, t0 + 9 * ms))
+        let left = ended.endAll()
+        expect(left.count == 2 && left.allSatisfy { $0.outcome == .lost } && ended.waiting.isEmpty && ended.keptFrames == 0,
+               "encoder submit match: when the handoff stops every input still waiting is lost")
+
+        var full = M()
+        var dropped: [M.Settled] = []
+        for i in 0..<(M.limit + 3) {
+            let c = t0 + UInt64(i) * ms + 1
+            dropped += full.handedOn(captureNs: c, handoffNs: c, answer: answer(t0 + UInt64(i) * ms, c))
+        }
+        expect(dropped.count == 3 && dropped.allSatisfy { $0.outcome == .lost }
+                && dropped.map(\.wait.inputNs) == [t0, t0 + 1 * ms, t0 + 2 * ms]
+                && full.waiting.count == M.limit && full.waiting.first?.inputNs == t0 + 3 * ms,
+               "encoder submit match: past the limit the oldest waits are dropped as lost")
+
+        var many = M()
+        _ = many.handedOn(captureNs: t0 + 1, handoffNs: t0 + 1, answer: answer(t0, t0 + 1))
+        for i in 1...(M.frameLimit + 10) {
+            _ = many.handedOn(captureNs: t0 + 1 + UInt64(i), handoffNs: t0 + 1 + UInt64(i), answer: nil)
+        }
+        let lastFrame = t0 + 1 + UInt64(M.frameLimit + 10)
+        expect(many.keptFrames == M.frameLimit
+                && many.submitted(captureNs: t0 + 1, submitNs: t0 + 50 * ms).isEmpty
+                && many.submitted(captureNs: lastFrame, submitNs: t0 + 60 * ms).map(\.wait.inputNs) == [t0],
+               "encoder submit match: past the frame limit the oldest frames go and a newer frame still answers")
     }
 
     // MARK: - Capture gate log line
@@ -207,8 +308,8 @@ enum InputProbeSelfTest {
                "capture gate line: the minimum interval is labelled as the handoff enqueue interval (\(latest))")
         let queue = rule.handoffLine(handoff: .queue)
         expect(queue.hasPrefix("input.capture gate_paces=handoff_enqueue handoff=queue ")
-                && queue.contains("in_enc equals in_handoff"),
-               "capture gate line: with the queue handoff, handed on means into the encoder (\(queue))")
+                && queue.contains("not encoder submits") && queue.contains("in_enc, not in_handoff"),
+               "capture gate line: with the queue handoff too, the encoder time is in_enc (\(queue))")
     }
 
     // MARK: - InputProbeEncoder
@@ -268,29 +369,66 @@ enum InputProbeSelfTest {
         }
     }
 
+    /// Encodes nothing. Like H264Encoder/HEVCEncoder it reports each frame
+    /// going into "VideoToolbox" (setSubmitHandler) inside `encode`, at its
+    /// own stamp, taken after its setup time.
     private final class FakeEncoder: FrameEncoder, @unchecked Sendable {
         private let time: FakeTime
+        private let reports: Bool
         private let lock = NSLock()
         private var captures: [UInt64] = []
         private var times: [UInt64] = []
         private var finished = false
         private var hook: (@Sendable () -> Void)?
+        private var beforeSubmit: (@Sendable () -> Void)?
+        private var handler: (@Sendable (UInt64, UInt64) -> Void)?
+        private var setupNs: UInt64 = 0
+        private var refuse = 0
 
-        init(_ time: FakeTime) { self.time = time }
+        /// `reports`: false, an encoder that cannot report submits.
+        init(_ time: FakeTime, reports: Bool = true) {
+            self.time = time
+            self.reports = reports
+        }
 
         func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+            lock.lock()
+            let setup = setupNs
+            let before = beforeSubmit
+            beforeSubmit = nil
+            let refused = refuse > 0
+            if refused { refuse -= 1 }
+            lock.unlock()
+            // ABR change, frame context: the clock moves on before the call.
+            if setup > 0 { time.skip(setup) }
             let at = time.now
+            before?()
             lock.lock()
             captures.append(captureNanos); times.append(at)
+            let submitted = refused ? nil : handler
             let run = hook
             hook = nil
             lock.unlock()
+            submitted?(captureNanos, at)
             run?()
+        }
+
+        func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+            guard reports else { return false }
+            lock.lock(); self.handler = handler; lock.unlock()
+            return true
         }
 
         /// `work` runs once, at the end of the next encode (inside the
         /// caller, so under InputProbeEncoder's lock).
         func onNextEncode(_ work: @escaping @Sendable () -> Void) { lock.lock(); hook = work; lock.unlock() }
+        /// `work` runs once in the next encode, after its setup and before
+        /// it reports the frame.
+        func beforeNextSubmit(_ work: @escaping @Sendable () -> Void) { lock.lock(); beforeSubmit = work; lock.unlock() }
+        /// Every encode spends `ns` on setup before the frame goes in.
+        func setSetup(_ ns: UInt64) { lock.lock(); setupNs = ns; lock.unlock() }
+        /// The next encode fails (VideoToolbox refused it): no report.
+        func refuseNext() { lock.lock(); refuse += 1; lock.unlock() }
 
         /// Capture times of the frames encoded, in order.
         var encoded: [UInt64] { lock.lock(); defer { lock.unlock() }; return captures }
@@ -354,6 +492,7 @@ enum InputProbeSelfTest {
         private let lock = NSLock()
         private var lines: [String] = []
         func add(_ line: String) { lock.lock(); lines.append(line); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
         func has(prefix: String) -> Bool {
             lock.lock(); defer { lock.unlock() }
             return lines.contains(where: { $0.hasPrefix(prefix) })
@@ -371,10 +510,10 @@ enum InputProbeSelfTest {
 
     /// `stamper`: nil = no stamp source (neither flag reads stamps), else
     /// whether a control service that stamps input runs.
-    private static func rig(gate: Bool, stamper: Bool?, late: UInt64 = 0) -> Rig {
+    private static func rig(gate: Bool, stamper: Bool?, late: UInt64 = 0, reports: Bool = true) -> Rig {
         let time = FakeTime(t0)
         time.setLate(late)
-        let fake = FakeEncoder(time)
+        let fake = FakeEncoder(time, reports: reports)
         let stats = InputProbeStats(gate: gate)
         let stamps = stamper.map { FakeStamps(running: $0, time: time) }
         let lines = Lines()
@@ -567,8 +706,101 @@ enum InputProbeSelfTest {
             expect(line.contains("inputs=1 ") && line.contains("in_n=1 ") && line.contains("in_cap_p50=3.0ms")
                     && line.contains("in_handoff_p50=4.0ms")
                     && line.contains("in_enc_p50=4.0ms") && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 "),
-                   "input encoder: input-to-capture, -handoff and -encoder times are recorded; with no handoff behind it in_enc equals in_handoff (\(line))")
+                   "input encoder: input-to-capture, -handoff and -encoder times are recorded; with no encoder setup in_enc equals in_handoff (\(line))")
             expect(r.stats.fields().contains("in_n=0 in_all_n=1"), "input encoder: the window restarts, the session total stays")
+            r.encoder.finish()
+        }
+
+        // The encoder stamps the submit itself, after its setup (ABR change,
+        // frame context): even with queue, where the frame goes in within the
+        // same call, in_enc is that stamp, later than in_handoff.
+        do {
+            let r = rig(gate: true, stamper: true)
+            frame(r, at: t0)
+            frame(r, at: t0 + 8 * ms)
+            r.time.advance(to: t0 + 12 * ms)
+            r.stamps?.set(t0 + 12 * ms)
+            r.fake.setSetup(3 * ms)
+            frame(r, at: t0 + 16 * ms)
+            let line = r.stats.fields()
+            expect(line.contains("in_n=1 ") && line.contains("in_handoff_p50=4.0ms") && line.contains("in_enc_p50=7.0ms")
+                    && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 "),
+                   "input encoder, queue: in_enc is the encoder's own submit stamp after its setup, 3 ms after in_handoff (\(line))")
+            r.encoder.finish()
+        }
+
+        // An encoder that cannot report submits: in_cap and in_handoff are
+        // still recorded, in_enc stays empty and nothing is counted lost.
+        do {
+            let r = rig(gate: true, stamper: true, reports: false)
+            frame(r, at: t0)
+            frame(r, at: t0 + 8 * ms)
+            r.time.advance(to: t0 + 12 * ms)
+            r.stamps?.set(t0 + 12 * ms)
+            frame(r, at: t0 + 16 * ms)
+            r.time.advance(to: t0 + 3 * second)
+            let line = r.stats.fields()
+            expect(line.contains("in_n=1 ") && line.contains("in_handoff_p50=4.0ms")
+                    && line.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=0 "),
+                   "input encoder: with an encoder that does not report submits in_enc stays empty (\(line))")
+            r.encoder.finish()
+        }
+
+        // One input's fields go into the stats in one update: a read between
+        // the handoff and the encoder's report sees none of them, the next
+        // read sees in_cap, in_handoff and in_enc together.
+        do {
+            let r = rig(gate: true, stamper: true)
+            frame(r, at: t0)
+            frame(r, at: t0 + 8 * ms)
+            r.time.advance(to: t0 + 12 * ms)
+            r.stamps?.set(t0 + 12 * ms)
+            _ = r.stats.fields()
+            let stats = r.stats
+            let mid = Lines()
+            r.fake.beforeNextSubmit { mid.add(stats.fields()) }
+            frame(r, at: t0 + 16 * ms)
+            let during = mid.all.first ?? "none"
+            let line = r.stats.fields()
+            expect(during.contains("in_n=0 in_all_n=0 ") && during.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=0 "),
+                   "input encoder, queue: a read while the frame is on its way in sees none of the input's fields (\(during))")
+            expect(line.contains("in_n=1 in_all_n=1 ") && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 ")
+                    && line.contains("in_cap_p50=3.0ms") && line.contains("in_handoff_p50=4.0ms") && line.contains("in_enc_p50=4.0ms"),
+                   "input encoder, queue: the next read has in_cap, in_handoff and in_enc in the same window (\(line))")
+            r.encoder.finish()
+        }
+
+        // A frame the encoder refuses is not reported; the next frame that
+        // goes in shows the input too and answers it.
+        do {
+            let r = rig(gate: false, stamper: true)
+            r.time.advance(to: t0 + 5 * ms)
+            r.stamps?.set(t0 + 5 * ms)
+            r.fake.refuseNext()
+            frame(r, at: t0 + 10 * ms)
+            let refused = r.stats.fields()
+            frame(r, at: t0 + 26 * ms)
+            let line = r.stats.fields()
+            expect(refused.contains("in_n=0 ") && refused.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=0 ")
+                    && line.contains("in_n=1 ") && line.contains("in_handoff_p50=5.0ms") && line.contains("in_enc_p50=21.0ms")
+                    && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 "),
+                   "input encoder: a refused frame answers nothing, the next frame into the encoder does (\(refused) / \(line))")
+            r.encoder.finish()
+        }
+
+        // The 2 s limit is judged by the encoder's submit time, not by when
+        // the probe hears of it: a frame captured in time that only goes in
+        // after 2 s (a long setup) is in_enc_lost.
+        do {
+            let r = rig(gate: false, stamper: true)
+            r.time.advance(to: t0 + 5 * ms)
+            r.stamps?.set(t0 + 5 * ms)
+            r.fake.setSetup(1_500 * ms)
+            frame(r, at: t0 + 565 * ms, delay: 70 * ms)
+            let line = r.stats.fields()
+            expect(line.contains("in_n=1 ") && line.contains("in_handoff_p50=560.0ms")
+                    && line.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=1 "),
+                   "input encoder, queue: a frame that goes in more than 2 s after the input is in_enc_lost (\(line))")
             r.encoder.finish()
         }
 
@@ -784,11 +1016,13 @@ enum InputProbeSelfTest {
 
     /// VideoToolbox while busy, behind the real `latest` handoff: each frame
     /// stays inside until `releaseDone`. Records the fake-clock time each
-    /// frame went in.
+    /// frame went in and, like H264Encoder/HEVCEncoder, reports it
+    /// (setSubmitHandler) inside `encode`.
     private final class BusyEncoder: FrameEncoder, @unchecked Sendable {
         private let time: FakeTime
         private let lock = NSLock()
         private var handler: (@Sendable (EncoderFrameDone) -> Void)?
+        private var submitted: (@Sendable (UInt64, UInt64) -> Void)?
         private var inside: [UInt64] = []
         private var captures: [UInt64] = []
         private var times: [UInt64] = []
@@ -800,7 +1034,9 @@ enum InputProbeSelfTest {
             let at = time.now
             lock.lock()
             captures.append(captureNanos); times.append(at); inside.append(captureNanos)
+            let report = submitted
             lock.unlock()
+            report?(captureNanos, at)
             entered.signal()
         }
 
@@ -815,6 +1051,11 @@ enum InputProbeSelfTest {
 
         func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
             lock.lock(); self.handler = handler; lock.unlock()
+            return true
+        }
+
+        func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+            lock.lock(); submitted = handler; lock.unlock()
             return true
         }
 
@@ -878,10 +1119,9 @@ enum InputProbeSelfTest {
             r.stamps.set(t0 + 4 * ms)
             frame(r, at: t0 + 10 * ms)
             let parked = r.stats.fields()
-            expect(firstIn && r.busy.encoded == [t0 - 1 * ms] && parked.contains("in_n=1 ")
-                    && parked.contains("in_cap_p50=5.0ms") && parked.contains("in_handoff_p50=6.0ms")
+            expect(firstIn && r.busy.encoded == [t0 - 1 * ms] && parked.contains("inputs=1 ") && parked.contains("in_n=0 ")
                     && parked.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=0 "),
-                   "input encoder, busy: the answering frame is handed on (in_handoff) but not yet in the encoder (\(parked))")
+                   "input encoder, busy: the answering frame is handed on but not yet in the encoder: nothing recorded yet (\(parked))")
             frame(r, at: t0 + 20 * ms)
             r.time.advance(to: t0 + 30 * ms)
             r.busy.releaseDone()
@@ -892,10 +1132,36 @@ enum InputProbeSelfTest {
                     && c.superseded == 1 && c.handedOff == 2,
                    "input encoder, busy: the newer frame replaced the answering one in the handoff and went in at 30 ms"
                     + " (got \(r.busy.encoded.map { Int64($0 / ms) - Int64(t0 / ms) }))")
-            expect(line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 ") && line.contains("in_enc_p50=26.0ms")
+            expect(line.contains("in_n=1 in_all_n=1 ") && line.contains("in_cap_p50=5.0ms") && line.contains("in_handoff_p50=6.0ms")
+                    && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 ") && line.contains("in_enc_p50=26.0ms")
                     && line.contains("in_cap_all_p50=5.0ms") && line.contains("in_handoff_all_p50=6.0ms")
                     && line.contains("in_enc_all_p50=26.0ms"),
-                   "input encoder, busy: in_enc is the replacing frame going into the encoder, after in_handoff (\(line))")
+                   "input encoder, busy: in_enc is the replacing frame going into the encoder, after in_handoff, in the same window (\(line))")
+            r.busy.releaseDone()
+            r.encoder.finish()
+        }
+
+        // Without a displayTime the capture time is the callback time: the
+        // frame handed on next can carry an earlier one. It replaces the
+        // answering frame in the handoff and goes in; it still answers the
+        // input (frames are matched in handoff order).
+        do {
+            let r = busyRig(gate: false)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            r.time.advance(to: t0 + 4 * ms)
+            r.stamps.set(t0 + 4 * ms)
+            frame(r, at: t0 + 10 * ms, delay: 0)
+            frame(r, at: t0 + 12 * ms, delay: 4 * ms)
+            r.time.advance(to: t0 + 30 * ms)
+            r.busy.releaseDone()
+            let newerIn = entered(r)
+            let line = r.stats.fields()
+            let c = r.latest.counters
+            expect(firstIn && newerIn && r.busy.encoded == [t0 - 1 * ms, t0 + 8 * ms] && c.superseded == 1
+                    && line.contains("in_n=1 ") && line.contains("in_cap_p50=6.0ms") && line.contains("in_handoff_p50=6.0ms")
+                    && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 ") && line.contains("in_enc_p50=26.0ms"),
+                   "input encoder, busy: a replacing frame with an earlier capture time (8 ms < 10 ms) still answers the input (\(line))")
             r.busy.releaseDone()
             r.encoder.finish()
         }
@@ -912,8 +1178,7 @@ enum InputProbeSelfTest {
             frame(r, at: t0 + 16 * ms)
             let parked = r.stats.fields()
             expect(firstIn && r.busy.encoded == [t0 - 1 * ms] && parked.contains("gate_held=0 ")
-                    && parked.contains("in_cap_p50=3.0ms") && parked.contains("in_handoff_p50=4.0ms")
-                    && parked.contains("in_enc_n=0 "),
+                    && parked.contains("in_n=0 ") && parked.contains("in_enc_n=0 "),
                    "input encoder, busy, gate: the gate hands on three frames 8 ms apart, the encoder has taken one (\(parked))")
             r.time.advance(to: t0 + 40 * ms)
             r.busy.releaseDone()
@@ -924,15 +1189,16 @@ enum InputProbeSelfTest {
                     && c.superseded == 1 && c.handedOff == 2,
                    "input encoder, busy, gate: the frame handed on at 8 ms is replaced; the encoder takes the 16 ms one at 40 ms"
                     + " (got \(r.busy.encoded.map { Int64($0 / ms) - Int64(t0 / ms) }))")
-            expect(line.contains("in_enc_n=1 ") && line.contains("in_enc_p50=28.0ms")
+            expect(line.contains("in_n=1 ") && line.contains("in_cap_p50=3.0ms") && line.contains("in_handoff_p50=4.0ms")
+                    && line.contains("in_enc_n=1 ") && line.contains("in_enc_p50=28.0ms")
                     && line.contains("in_handoff_all_p50=4.0ms"),
                    "input encoder, busy, gate: in_handoff stays at the hand-on time, in_enc is when the encoder took it (\(line))")
             r.busy.releaseDone()
             r.encoder.finish()
         }
 
-        // The encoder never takes a frame again (the session ends): the
-        // input handed on is counted lost 2 s after it, not as in_enc.
+        // The frame goes in after the 2 s limit, before the poll would end
+        // the wait: the encoder's submit time decides, so it is lost.
         do {
             let r = busyRig(gate: false)
             frame(r, at: t0)
@@ -940,7 +1206,31 @@ enum InputProbeSelfTest {
             r.time.advance(to: t0 + 4 * ms)
             r.stamps.set(t0 + 4 * ms)
             frame(r, at: t0 + 10 * ms)
-            r.time.advance(to: t0 + 2_100 * ms)
+            r.time.advance(to: t0 + 2_200 * ms)
+            let waiting = r.stats.fields()
+            r.busy.releaseDone()
+            let lateIn = entered(r)
+            let line = r.stats.fields()
+            expect(firstIn && lateIn && waiting.contains("in_n=0 ") && waiting.contains("in_enc_lost=0 ")
+                    && r.busy.sentAt == [t0, t0 + 2_200 * ms]
+                    && line.contains("in_n=1 ") && line.contains("in_handoff_p50=6.0ms")
+                    && line.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=1 "),
+                   "input encoder, busy: a frame that goes in 2.2 s after the input is in_enc_lost, not in_enc (\(waiting) / \(line))")
+            r.busy.releaseDone()
+            r.encoder.finish()
+        }
+
+        // The encoder never takes a frame again (the session ends): the
+        // input handed on is counted lost once the poll's grace has passed
+        // (2.25 s after it), not as in_enc.
+        do {
+            let r = busyRig(gate: false)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            r.time.advance(to: t0 + 4 * ms)
+            r.stamps.set(t0 + 4 * ms)
+            frame(r, at: t0 + 10 * ms)
+            r.time.advance(to: t0 + 2_300 * ms)
             let line = r.stats.fields()
             expect(firstIn && line.contains("in_all_n=1 ") && line.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=1 "),
                    "input encoder, busy: an input whose frame never reaches the encoder is in_enc_lost (\(line))")
@@ -950,6 +1240,25 @@ enum InputProbeSelfTest {
                    "input encoder, busy: a frame going in after that does not count it again")
             r.busy.releaseDone()
             r.encoder.finish()
+        }
+
+        // The session stops while the answering frame is parked: the handoff
+        // drops it, and once it has stopped the input is counted lost.
+        do {
+            let r = busyRig(gate: false)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            r.time.advance(to: t0 + 4 * ms)
+            r.stamps.set(t0 + 4 * ms)
+            frame(r, at: t0 + 10 * ms)
+            let before = r.stats.fields()
+            r.encoder.finish()
+            let line = r.stats.fields()
+            expect(firstIn && before.contains("in_n=0 ") && before.contains("in_enc_lost=0 ")
+                    && r.busy.encoded == [t0 - 1 * ms]
+                    && line.contains("in_n=1 ") && line.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=1 "),
+                   "input encoder, busy: an input whose frame the handoff dropped at stop is in_enc_lost (\(before) / \(line))")
+            r.busy.releaseDone()
         }
     }
 }

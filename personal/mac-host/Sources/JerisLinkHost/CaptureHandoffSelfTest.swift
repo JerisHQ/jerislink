@@ -72,9 +72,14 @@ enum CaptureHandoffSelfTest {
 
     private final class FakeEncoder: FrameEncoder, @unchecked Sendable {
         private let lock = NSLock()
+        /// What the fake reports as its own submit time: the capture time
+        /// plus this (a real encoder stamps it after its own setup).
+        static let setupNs: UInt64 = 1_000
         private let reports: Bool
         private let deferDone: Bool
+        private let submits: Bool
         private var handler: (@Sendable (EncoderFrameDone) -> Void)?
+        private var submitHandler: (@Sendable (UInt64, UInt64) -> Void)?
         private var gate: DispatchSemaphore?
         /// Frames inside the encoder (deferDone). Like VideoToolbox, it keeps
         /// each frame's buffer until the frame comes out.
@@ -84,10 +89,12 @@ enum CaptureHandoffSelfTest {
         let entered = DispatchSemaphore(value: 0)
 
         /// reports: answers setFrameDoneHandler; deferDone: a frame is only
-        /// reported when `releaseDone` is called.
-        init(reports: Bool, deferDone: Bool) {
+        /// reported when `releaseDone` is called; submits: answers
+        /// setSubmitHandler, reporting each frame inside `encode`.
+        init(reports: Bool, deferDone: Bool, submits: Bool = false) {
             self.reports = reports
             self.deferDone = deferDone
+            self.submits = submits
         }
 
         /// The next encode blocks until the returned semaphore is signalled.
@@ -104,10 +111,18 @@ enum CaptureHandoffSelfTest {
             gate = nil
             let done = reports && !deferDone ? handler : nil
             if reports && deferDone { pending.append((captureNanos, pixelBuffer)) }
+            let submitted = submitHandler
             lock.unlock()
+            submitted?(captureNanos, captureNanos + Self.setupNs)
             entered.signal()
             g?.wait()
             done?(EncoderFrameDone(captureNanos: captureNanos, delivered: true))
+        }
+
+        func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+            guard submits else { return false }
+            lock.lock(); submitHandler = handler; lock.unlock()
+            return true
         }
 
         /// The oldest frame inside the encoder comes out (and its buffer is released).
@@ -131,12 +146,14 @@ enum CaptureHandoffSelfTest {
         func statsLine() -> String { "fake" }
     }
 
-    /// Capture times the handoff reports going into the encoder (setSubmitHandler).
+    /// Frames reported going into the encoder (setSubmitHandler): capture
+    /// time and submit time.
     private final class Submits: @unchecked Sendable {
         private let lock = NSLock()
-        private var stored: [UInt64] = []
-        func add(_ id: UInt64) { lock.lock(); stored.append(id); lock.unlock() }
-        var ids: [UInt64] { lock.lock(); defer { lock.unlock() }; return stored }
+        private var stored: [(id: UInt64, at: UInt64)] = []
+        func add(_ id: UInt64, _ at: UInt64) { lock.lock(); stored.append((id, at)); lock.unlock() }
+        var ids: [UInt64] { lock.lock(); defer { lock.unlock() }; return stored.map { $0.id } }
+        var times: [UInt64] { lock.lock(); defer { lock.unlock() }; return stored.map { $0.at } }
     }
 
     /// Collects the handoff's one-time log lines.
@@ -186,11 +203,11 @@ enum CaptureHandoffSelfTest {
 
         // 2. Encoder with frame reports: the next frame waits until the frame
         //    in the encoder comes out, so no backlog builds inside it either.
-        let b = FakeEncoder(reports: true, deferDone: true)
+        let b = FakeEncoder(reports: true, deferDone: true, submits: true)
         let logB = LogLines()
         let lb = LatestFrameEncoder(inner: b, maxInFlight: 1, outputTimeout: 2, log: logB.add)
         let submitsB = Submits()
-        let reportsSubmits = lb.setSubmitHandler { submitsB.add($0) }
+        let reportsSubmits = lb.setSubmitHandler { submitsB.add($0, $1) }
         send(lb, 10)
         let tenIn = entered(b)
         send(lb, 11); send(lb, 12)
@@ -204,9 +221,15 @@ enum CaptureHandoffSelfTest {
         let countsB: Bool = cb.superseded == 1 && cb.outputTimeouts == 0 && cb.tracksOutput
         expect(tenIn && heldBack && twelveIn && b.encoded == wantB && countsB,
                "handoff latest: waits for frame 10 to leave the encoder, then encodes 12 (got \(b.encoded))")
-        expect(reportsSubmits && submitsB.ids == wantB,
-               "handoff latest: frames 10 and 12 are reported as they go into the encoder, the replaced 11 never (got \(submitsB.ids))")
-        expect(!b.setSubmitHandler({ _ in }), "handoff latest: an encoder that submits inside encode reports no submits")
+        let wantSubmitAt = wantB.map { $0 + FakeEncoder.setupNs }
+        expect(reportsSubmits && submitsB.ids == wantB && submitsB.times == wantSubmitAt,
+               "handoff latest: the encoder below reports frames 10 and 12 with its own submit time, the replaced 11 never"
+                + " (got \(submitsB.ids) at \(submitsB.times))")
+        let quiet = FakeEncoder(reports: true, deferDone: false)
+        let lq = LatestFrameEncoder(inner: quiet, log: { _ in })
+        expect(!lq.setSubmitHandler({ _, _ in }),
+               "handoff latest: over an encoder that reports no submits the handoff reports none (it stamps no time of its own)")
+        lq.finish()
         b.releaseDone()
         lb.finish()
         expect(logB.lines.isEmpty, "handoff latest: nothing is logged while the encoder reports in time (got \(logB.lines))")

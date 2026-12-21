@@ -49,8 +49,6 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     private var handedOff: UInt64 = 0
     private var superseded: UInt64 = 0
     private var outputTimeouts: UInt64 = 0
-    /// setSubmitHandler: told right before a frame goes into `inner`.
-    private var submitHandler: (@Sendable (UInt64) -> Void)?
     private let log: (String) -> Void
 
     /// Writes one line to the host log (stdout) at once.
@@ -88,10 +86,11 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
     }
 
     /// Frames parked here reach `inner` later, or not at all when a newer
-    /// one replaces them: the handler is told when one really goes in.
-    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64) -> Void) -> Bool {
-        cond.lock(); submitHandler = handler; cond.unlock()
-        return true
+    /// one replaces them. The encoder below reports each one it accepts
+    /// (after its own setup, on this handoff's encode thread); a frame
+    /// replaced here never reaches it, so it is never reported.
+    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+        inner.setSubmitHandler(handler)
     }
 
     private func frameLeftEncoder() {
@@ -140,11 +139,7 @@ final class LatestFrameEncoder: FrameEncoder, @unchecked Sendable {
             parked = nil
             if tracksOutput { inFlight += 1 }
             handedOff &+= 1
-            let submitted = submitHandler
             cond.unlock()
-            // The frame goes into the encoder now; a listener (the input
-            // probe's in_enc) stamps this moment, not when it was parked.
-            submitted?(frame.captureNanos)
             inner.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts,
                          captureNanos: frame.captureNanos)
             cond.lock()

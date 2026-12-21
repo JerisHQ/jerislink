@@ -53,6 +53,8 @@ final class H264Encoder: FrameEncoder {
     private let sliceLog: H264SliceLog?
     /// FrameEncoder.setFrameDoneHandler (under statsLock).
     private var frameDoneHandler: (@Sendable (EncoderFrameDone) -> Void)?
+    /// FrameEncoder.setSubmitHandler (under statsLock).
+    private var submitHandler: (@Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void)?
     /// What VideoToolbox did with prioritizeSpeed (set once in init).
     private(set) var speedPriority: SpeedPriority = .notRequested
     /// The session was created with RequireHardwareAcceleratedVideoEncoder.
@@ -206,20 +208,24 @@ final class H264Encoder: FrameEncoder {
         statsLock.lock()
         frameID &+= 1
         let submittedID = frameID
+        let submitted = submitHandler
         statsLock.unlock()
-        let context = FrameContext(
-            frameID: submittedID,
-            captureNanos: captureNanos,
-            submitNanos: DispatchTime.now().uptimeNanoseconds,
-            forcedKeyframeRequested: forceKeyframe
-        )
-        let contextPointer = Unmanaged.passRetained(context).toOpaque()
-
         let frameProperties: CFDictionary? = forceKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
             : nil
         var infoFlags = VTEncodeInfoFlags()
         let duration = CMTime(value: 1, timescale: fps)
+        // The frame goes into VideoToolbox now, after the setup above (ABR,
+        // keyframe request, frame properties): cap_enc starts here, and the
+        // submit handler (the input probe's in_enc) gets this same time.
+        let submitNanos = DispatchTime.now().uptimeNanoseconds
+        let context = FrameContext(
+            frameID: submittedID,
+            captureNanos: captureNanos,
+            submitNanos: submitNanos,
+            forcedKeyframeRequested: forceKeyframe
+        )
+        let contextPointer = Unmanaged.passRetained(context).toOpaque()
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -242,12 +248,22 @@ final class H264Encoder: FrameEncoder {
             let frameDone = frameDoneHandler
             statsLock.unlock()
             frameDone?(EncoderFrameDone(captureNanos: captureNanos, delivered: false))
+        } else {
+            // Reported once VideoToolbox has accepted the frame.
+            submitted?(captureNanos, submitNanos)
         }
     }
 
     func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
         statsLock.lock()
         frameDoneHandler = handler
+        statsLock.unlock()
+        return true
+    }
+
+    func setSubmitHandler(_ handler: @escaping @Sendable (_ captureNanos: UInt64, _ submitNanos: UInt64) -> Void) -> Bool {
+        statsLock.lock()
+        submitHandler = handler
         statsLock.unlock()
         return true
     }

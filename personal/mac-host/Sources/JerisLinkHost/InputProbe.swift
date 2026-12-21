@@ -25,16 +25,28 @@ import notify
 /// - `in_handoff`: input sent, to the frame that shows it (that first frame,
 ///   or the newer one that replaced it in the gate) being handed on to the
 ///   capture handoff (`in_cap` plus the callback delay and any hold in the
-///   capture gate). With `--capture-handoff latest` that frame is only
-///   parked there: it may wait for the encoder, or a newer frame may replace
-///   it while the encoder is busy.
-/// - `in_enc`: input sent, to a frame that shows it really going into the
-///   encoder (VideoToolbox): the frame handed on, or the newer one that
-///   replaced it in the handoff (a newer frame shows the input too). With
-///   `--capture-handoff queue` the handoff is the encoder submit, so
-///   `in_enc` equals `in_handoff`. `in_enc_lost`: inputs handed on whose
-///   frame (or a newer one) did not reach the encoder within 2 s of the
-///   input (the capture session ended).
+///   capture gate). This is the earlier `in_sub`, timed the same way, so it
+///   is the field to compare with runs from before the split. With
+///   `--capture-handoff latest` that frame is only parked there: it may wait
+///   for the encoder, or a newer frame may replace it while the encoder is
+///   busy.
+/// - `in_enc`: input sent, to a frame that shows it really going into
+///   VideoToolbox: the frame handed on, or a newer one handed on after it
+///   (with `latest`, one that replaced it in the handoff; a newer frame shows
+///   the input too). The encoder reports that time itself, after its own
+///   setup (a pending ABR change, the frame context), right before the
+///   VideoToolbox call, with either handoff; so even with `queue` it can be
+///   later than `in_handoff`. Frames are matched in handoff order, not by
+///   capture time (without a displayTime the capture time is the callback
+///   time, which can be later than the next frame's). An encoder that does
+///   not report submits leaves `in_enc` empty. `in_enc_lost`: inputs handed
+///   on whose frame (or a newer one) did not go into the encoder within 2 s
+///   of the input, judged by the encoder's submit time (the capture session
+///   ended, or the handoff dropped the frame when it stopped).
+///   Each input handed on is recorded once, when that wait ends: `in_cap`,
+///   `in_handoff` and `in_enc` (or `in_enc_lost`) in one update, so they
+///   land in the same window and, when the encoder reports submits,
+///   `in_all_n` = `in_enc_all_n` + `in_enc_lost`.
 /// - `in_noframe`: inputs that got no new frame within 500 ms, judged by
 ///   capture time: the first frame captured after the input came later than
 ///   that, or none came at all (counted 750 ms after the input, allowing
@@ -294,8 +306,8 @@ struct CaptureGateRule {
             what = "a frame handed on can still wait there for the encoder, or be replaced by a newer one;"
                 + " the time to the encoder is in_enc, not in_handoff"
         case .queue:
-            what = "with handoff=queue a frame handed on goes into the encoder in the same call,"
-                + " so in_enc equals in_handoff"
+            what = "with handoff=queue a frame handed on goes into the encoder in the same call, after the"
+                + " encoder's own setup; the time to the encoder is in_enc, not in_handoff"
         }
         return "input.capture gate_paces=handoff_enqueue handoff=\(handoff.rawValue)"
             + " min_handoff_gap_ms=\(ms(minGapNs)) handoff_interval_ms=\(ms(intervalNs))"
@@ -463,55 +475,136 @@ struct InputFrameMatcher {
 }
 
 /// Takes an input answered at the capture handoff (in_handoff) on to the
-/// encoder (in_enc). The frame handed on shows the input from its capture
-/// on, and so does every newer frame: with the `latest` handoff the frame
-/// handed on may wait while the encoder is busy and be replaced there by a
-/// newer one, which then carries the picture into the encoder. So the first
-/// frame the encoder takes that was captured at or after the one handed on
-/// answers the input.
+/// encoder (in_enc). The frame handed on shows the input, and so does every
+/// frame handed on after it: with the `latest` handoff the frame handed on
+/// may wait while the encoder is busy and be replaced there by a newer one,
+/// which then carries the picture into the encoder. Frames reach the encoder
+/// in the order they were handed on (some are replaced, none overtake), so
+/// the first frame the encoder takes that was handed on with or after the
+/// one for the input answers it.
+///
+/// That order is kept here, not read from capture times: without a
+/// displayTime a frame's capture time is its callback time, which can be
+/// later than the next frame's. Every frame handed on while an input waits
+/// gets a handoff number; a submit report finds its frame by capture time
+/// among those, oldest first. When two frames handed on share a capture
+/// time, the older one is taken, so an input is never answered early.
 struct EncoderSubmitMatcher {
     /// At most this many inputs wait for the encoder; an older one is dropped
     /// (counted lost) to make room.
     static let limit = 16
+    /// At most this many frames handed on are kept while inputs wait (2 s at
+    /// 120 fps fits); past it the oldest go. A report for a frame no longer
+    /// kept answers nothing, and the next frame's report answers its inputs.
+    static let frameLimit = 256
+    /// An input whose frame goes into the encoder more than this long after
+    /// it is lost. The encoder's submit time decides, not when the report is
+    /// read.
+    static let limitNs = InputFrameMatcher.answerLimitNs
+    /// The poll ends a wait only this long after `limitNs`, so a frame that
+    /// went in within the limit is judged by its own submit time even when
+    /// its report arrives after the limit.
+    static let reportGraceNs: UInt64 = 250_000_000
 
     struct Waiting: Equatable {
         /// The input's stamp.
         let inputNs: UInt64
-        /// Capture time of the frame handed on for it.
-        let frameNs: UInt64
+        /// Capture time of the first frame captured after it (in_cap ends
+        /// here).
+        let captureNs: UInt64
+        /// When the frame for it was handed on (in_handoff ends here).
+        let handoffNs: UInt64
+        /// Handoff number of that frame.
+        let seq: UInt64
+    }
+
+    enum Outcome: Equatable {
+        /// A frame showing the input went into the encoder at this uptime.
+        case submitted(UInt64)
+        /// None did within `limitNs` of the input.
+        case lost
+    }
+
+    struct Settled: Equatable {
+        let wait: Waiting
+        let outcome: Outcome
+    }
+
+    private struct Frame {
+        let seq: UInt64
+        let captureNs: UInt64
     }
 
     private(set) var waiting: [Waiting] = []
+    private var frames: [Frame] = []
+    private var lastSeq: UInt64 = 0
 
-    /// The frame captured at `frameNs` was handed on for the input stamped
-    /// `inputNs`. Returns how many older waits were dropped to make room.
-    mutating func handedOn(inputNs: UInt64, frameNs: UInt64) -> Int {
-        waiting.append(Waiting(inputNs: inputNs, frameNs: frameNs))
+    /// Frames handed on that are kept (only while inputs wait).
+    var keptFrames: Int { frames.count }
+
+    /// The frame captured at `captureNs` was handed on at `handoffNs`;
+    /// `answer`: the input it answers, if any. Called for every frame handed
+    /// on, before it goes on, so its report cannot come first. Returns the
+    /// older waits dropped to make room (lost).
+    mutating func handedOn(captureNs: UInt64, handoffNs: UInt64, answer: InputFrameMatcher.Answer?) -> [Settled] {
+        guard answer != nil || !waiting.isEmpty else { return [] }
+        lastSeq &+= 1
+        frames.append(Frame(seq: lastSeq, captureNs: captureNs))
+        if frames.count > Self.frameLimit { frames.removeFirst(frames.count - Self.frameLimit) }
+        guard let answer else { return [] }
+        waiting.append(Waiting(inputNs: answer.inputNs, captureNs: answer.captureNs, handoffNs: handoffNs,
+                               seq: lastSeq))
         let over = waiting.count - Self.limit
-        guard over > 0 else { return 0 }
+        guard over > 0 else { return [] }
+        let dropped = waiting.prefix(over).map { Settled(wait: $0, outcome: .lost) }
         waiting.removeFirst(over)
-        return over
+        return dropped
     }
 
-    /// The encoder took the frame captured at `captureNs`. Returns the stamps
-    /// of the inputs it shows (handed on with a frame captured at or before
-    /// it) and stops waiting for them. An older frame still on its way
-    /// (taken from the handoff before the frame for an input was handed on)
-    /// answers nothing.
-    mutating func submitted(captureNs: UInt64) -> [UInt64] {
-        guard waiting.contains(where: { $0.frameNs <= captureNs }) else { return [] }
-        let answered = waiting.filter { $0.frameNs <= captureNs }.map(\.inputNs)
-        waiting.removeAll { $0.frameNs <= captureNs }
-        return answered
+    /// The encoder took the frame captured at `captureNs` at `submitNs`: the
+    /// oldest kept frame with that capture time. The frames kept before it
+    /// were replaced and never go in. Ends the waits for inputs handed on
+    /// with it or before it: in_enc when `submitNs` is within `limitNs` of
+    /// the input, else lost. A frame not kept (handed on before any of the
+    /// waits) answers nothing.
+    mutating func submitted(captureNs: UInt64, submitNs: UInt64) -> [Settled] {
+        guard let i = frames.firstIndex(where: { $0.captureNs == captureNs }) else { return [] }
+        let seq = frames[i].seq
+        frames.removeFirst(i + 1)
+        var settled: [Settled] = []
+        var left: [Waiting] = []
+        for w in waiting {
+            guard w.seq <= seq else { left.append(w); continue }
+            let inTime = submitNs <= w.inputNs || submitNs - w.inputNs <= Self.limitNs
+            settled.append(Settled(wait: w, outcome: inTime ? .submitted(submitNs) : .lost))
+        }
+        waiting = left
+        if waiting.isEmpty { frames.removeAll() }
+        return settled
     }
 
-    /// Ends waits whose input is more than InputFrameMatcher.answerLimitNs
-    /// old at `nowNs` (no frame reached the encoder: the capture session
-    /// ended). Returns how many (counted lost).
-    mutating func expire(nowNs: UInt64) -> Int {
-        let before = waiting.count
-        waiting.removeAll { nowNs > $0.inputNs && nowNs - $0.inputNs > InputFrameMatcher.answerLimitNs }
-        return before - waiting.count
+    /// Ends the waits whose input is more than `limitNs + reportGraceNs` old
+    /// at `nowNs`: no frame showing it went into the encoder in time.
+    /// Returns them (lost).
+    mutating func expire(nowNs: UInt64) -> [Settled] {
+        let limit = Self.limitNs + Self.reportGraceNs
+        var settled: [Settled] = []
+        waiting.removeAll { w in
+            guard nowNs > w.inputNs, nowNs - w.inputNs > limit else { return false }
+            settled.append(Settled(wait: w, outcome: .lost))
+            return true
+        }
+        if waiting.isEmpty { frames.removeAll() }
+        return settled
+    }
+
+    /// The handoff has stopped and its last encode has returned: nothing
+    /// more goes into the encoder. Ends every wait (lost).
+    mutating func endAll() -> [Settled] {
+        let settled = waiting.map { Settled(wait: $0, outcome: .lost) }
+        waiting.removeAll()
+        frames.removeAll()
+        return settled
     }
 }
 
@@ -549,23 +642,29 @@ final class InputProbeStats: @unchecked Sendable {
     func noteFlushed() { lock.lock(); flushed &+= 1; lock.unlock() }
     func noteSuperseded() { lock.lock(); superseded &+= 1; lock.unlock() }
 
-    func noteEncoderLost(_ count: Int) {
-        guard count > 0 else { return }
-        lock.lock(); encLost &+= UInt64(count); lock.unlock()
+    /// What became of an input's frame after the capture handoff.
+    enum EncoderOutcome: Equatable {
+        /// It (or a newer frame) went into the encoder this long after the
+        /// input.
+        case submitted(ms: Double)
+        /// None went in within 2 s of the input.
+        case lost
+        /// The encoder does not report submits: in_enc stays empty.
+        case untracked
     }
 
-    /// An input's frame was handed on to the capture handoff.
-    func noteAnswered(captureMS: Double, handoffMS: Double) {
+    /// One input handed on, recorded once its encoder wait has ended:
+    /// in_cap, in_handoff and in_enc (or in_enc_lost) in one update, so a
+    /// read never puts them in different windows.
+    func noteAnswered(captureMS: Double, handoffMS: Double, encoder: EncoderOutcome) {
         lock.lock()
         inCap.add(captureMS); inCapAll.add(captureMS)
         inHandoff.add(handoffMS); inHandoffAll.add(handoffMS)
-        lock.unlock()
-    }
-
-    /// A frame showing an input went into the encoder.
-    func noteEncoder(ms: Double) {
-        lock.lock()
-        inEnc.add(ms); inEncAll.add(ms)
+        switch encoder {
+        case .submitted(let ms): inEnc.add(ms); inEncAll.add(ms)
+        case .lost: encLost &+= 1
+        case .untracked: break
+        }
         lock.unlock()
     }
 
@@ -592,9 +691,10 @@ final class InputProbeStats: @unchecked Sendable {
 /// always sent. Every call into `inner.encode` happens under `lock`, so the
 /// capture callback and the timers never hand on frames at the same time. A
 /// poll timer reads the stamp and ends waits that got no frame even while
-/// ScreenCaptureKit delivers nothing (a still screen). When `inner` is the
-/// `latest` handoff, it reports when a frame really goes into the encoder
-/// (`setSubmitHandler`, on its encode thread): that is `in_enc`.
+/// ScreenCaptureKit delivers nothing (a still screen). The encoder below
+/// reports when a frame really goes into VideoToolbox (`setSubmitHandler`):
+/// that is `in_enc`. With the `latest` handoff the report comes from its
+/// encode thread, without `lock`; with `queue`, from inside `inner.encode`.
 final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
     private struct Held {
         let buffer: CVPixelBuffer
@@ -621,12 +721,15 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
     private let lock = NSLock()
     private var matcher = InputFrameMatcher()
     /// Inputs handed on, waiting for their frame (or a newer one) to go into
-    /// the encoder. Its own lock: the handoff's encode thread reports submits
-    /// without `lock` (lock order: `lock`, then `submitLock`).
+    /// the encoder, and the frames handed on since, in order. Its own lock:
+    /// the `latest` handoff's encode thread reports submits without `lock`
+    /// (lock order: `lock`, then `submitLock`; the stats lock is taken
+    /// alone).
     private let submitLock = NSLock()
     private var submitMatcher = EncoderSubmitMatcher()
-    /// `inner` reports when a frame goes into the encoder (the `latest`
-    /// handoff). False: `inner.encode` submits it, so in_enc is in_handoff.
+    /// The encoder below reports when a frame goes into VideoToolbox (H.264
+    /// and HEVC do, directly or through the `latest` handoff). False: in_enc
+    /// stays empty.
     private var tracksSubmit = false
     private var pacer: CapturePacer?
     private var held: Held?
@@ -653,8 +756,8 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
         self.now = now
         self.schedule = schedule
         self.log = log
-        tracksSubmit = inner.setSubmitHandler { [weak self] captureNs in
-            self?.frameReachedEncoder(captureNs: captureNs)
+        tracksSubmit = inner.setSubmitHandler { [weak self] captureNs, submitNs in
+            self?.frameReachedEncoder(captureNs: captureNs, submitNs: submitNs)
         }
         lock.lock()
         let nowNs = now()
@@ -804,42 +907,54 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
         // was): a late first frame ends the wait here as in_noframe instead
         // of answering it.
         noteCapturedLocked(captureNanos)
-        if let answer = matcher.frameSubmitted(captureNs: captureNanos) {
-            let handoffMS = CaptureClock.elapsedMS(since: answer.inputNs, now: nowNs)
+        let answer = matcher.frameSubmitted(captureNs: captureNanos)
+        if tracksSubmit {
+            // Every frame handed on is noted in order (while inputs wait),
+            // before it goes on, so the encoder cannot report it first.
+            submitLock.lock()
+            let dropped = submitMatcher.handedOn(captureNs: captureNanos, handoffNs: nowNs, answer: answer)
+            submitLock.unlock()
+            settle(dropped)
+        } else if let answer {
             stats.noteAnswered(captureMS: Double(answer.captureNs - answer.inputNs) / 1_000_000.0,
-                               handoffMS: handoffMS)
-            if tracksSubmit {
-                // Registered before the frame is handed on, so the handoff
-                // cannot take it before the wait exists.
-                submitLock.lock()
-                let dropped = submitMatcher.handedOn(inputNs: answer.inputNs, frameNs: captureNanos)
-                submitLock.unlock()
-                stats.noteEncoderLost(dropped)
-            } else {
-                // `inner.encode` submits this frame in this call.
-                stats.noteEncoder(ms: handoffMS)
-            }
+                               handoffMS: CaptureClock.elapsedMS(since: answer.inputNs, now: nowNs),
+                               encoder: .untracked)
         }
         inner.encode(pixelBuffer: buffer, presentationTimeStamp: pts, captureNanos: captureNanos)
     }
 
-    /// The handoff put the frame captured at `captureNs` into the encoder.
-    /// Runs on its encode thread, without `lock`.
-    private func frameReachedEncoder(captureNs: UInt64) {
-        let nowNs = now()
+    /// The encoder took the frame captured at `captureNs` at `submitNs` (its
+    /// own stamp, right before the VideoToolbox call). Runs on the thread
+    /// that submitted it: the `latest` handoff's encode thread (without
+    /// `lock`), or inside `inner.encode` (under `lock`) with `queue`.
+    private func frameReachedEncoder(captureNs: UInt64, submitNs: UInt64) {
         submitLock.lock()
-        let inputs = submitMatcher.submitted(captureNs: captureNs)
+        let settled = submitMatcher.submitted(captureNs: captureNs, submitNs: submitNs)
         submitLock.unlock()
-        for inputNs in inputs {
-            stats.noteEncoder(ms: CaptureClock.elapsedMS(since: inputNs, now: nowNs))
-        }
+        settle(settled)
     }
 
     private func expireSubmitsLocked(nowNs: UInt64) {
         submitLock.lock()
         let lost = submitMatcher.expire(nowNs: nowNs)
         submitLock.unlock()
-        stats.noteEncoderLost(lost)
+        settle(lost)
+    }
+
+    /// Records each ended wait: one stats update per input, with all its
+    /// fields. Called without `submitLock`.
+    private func settle(_ settled: [EncoderSubmitMatcher.Settled]) {
+        for s in settled {
+            let w = s.wait
+            let encoder: InputProbeStats.EncoderOutcome
+            switch s.outcome {
+            case .submitted(let ns): encoder = .submitted(ms: CaptureClock.elapsedMS(since: w.inputNs, now: ns))
+            case .lost: encoder = .lost
+            }
+            stats.noteAnswered(captureMS: Double(w.captureNs - w.inputNs) / 1_000_000.0,
+                               handoffMS: CaptureClock.elapsedMS(since: w.inputNs, now: w.handoffNs),
+                               encoder: encoder)
+        }
     }
 
     func requestKeyframe() { inner.requestKeyframe() }
@@ -851,6 +966,13 @@ final class InputProbeEncoder: FrameEncoder, @unchecked Sendable {
         heldGeneration &+= 1
         lock.unlock()
         inner.finish()
+        // The handoff has stopped (a parked frame was dropped) and its last
+        // encode has returned: an input still waiting never got a frame into
+        // the encoder.
+        submitLock.lock()
+        let left = submitMatcher.endAll()
+        submitLock.unlock()
+        settle(left)
     }
 
     func statsLine() -> String { inner.statsLine() }
