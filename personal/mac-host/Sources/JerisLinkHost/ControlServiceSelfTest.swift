@@ -1029,21 +1029,27 @@ enum ControlServiceSelfTest {
         expect(!reader.stamperRunning(), "input presence: a control service that stopped is not seen")
 
         // The heartbeat keeps a live control service fresh: beating every
-        // 20 ms, it is seen by every check over 1 s against a 500 ms limit
-        // (its first beat alone would go stale after 500 ms).
+        // 20 ms, it is seen by every check over at least 1 s against a
+        // 500 ms limit (its first beat alone would go stale after 500 ms).
+        // The span is what counts, not the number of checks: a busy machine
+        // may sleep longer between them.
         let beatName = InputSignal.name() + ".presence-beat.\(getpid())"
         let beatReader = InputSignal.Reader(name: beatName)
         let beating = InputSignal.Poster(name: beatName, heartbeatNs: 20_000_000, log: { _ in })
         var checks = 0
         var seen = 0
-        let until = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while DispatchTime.now().uptimeNanoseconds < until {
+        var late = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        var last = start
+        while last - start < 1_000_000_000 || checks < 5 {
+            last = DispatchTime.now().uptimeNanoseconds
+            if last - start > 600_000_000 { late += 1 }
             checks += 1
             if beatReader.stamperRunning(maxAgeNs: 500_000_000) { seen += 1 }
             usleep(50_000)
         }
-        expect(beating.available && checks >= 10 && seen == checks,
-               "input presence: the heartbeat keeps a live control service seen (\(seen) of \(checks) checks over 1 s, 500 ms limit)")
+        expect(beating.available && late >= 1 && seen == checks,
+               "input presence: the heartbeat keeps a live control service seen (\(seen) of \(checks) checks over \((last - start) / 1_000_000) ms, \(late) after 600 ms, 500 ms limit)")
         withExtendedLifetime(beating) {}
 
         // A control service that died without clearing the state leaves its
