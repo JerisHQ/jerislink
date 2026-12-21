@@ -44,8 +44,13 @@ final class InputHelperClient: @unchecked Sendable {
     /// helper, before `sendSessionStart` returns. Nil in production.
     var afterFailedSessionStart: (() -> Void)?
 
+    /// `--input-probe on` or `--input-capture on`: times every send and
+    /// stamps input times for the video service (InputSignal). Nil by default.
+    private let probe: InputSignal.Poster?
+
     /// `port` nil: JERISLINK_INPUT_HELPER_PORT, else 38410.
-    init(port: UInt16? = nil) {
+    init(port: UInt16? = nil, probe: InputSignal.Poster? = nil) {
+        self.probe = probe
         if let port {
             self.port = port
         } else if let raw = ProcessInfo.processInfo.environment["JERISLINK_INPUT_HELPER_PORT"],
@@ -64,9 +69,18 @@ final class InputHelperClient: @unchecked Sendable {
     }
 
     /// Send one packet, reconnecting once if the connection dropped.
-    private func deliver(_ bytes: [UInt8]) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return deliverLocked(bytes)
+    /// `signal`: a key, button or scroll (stamped for the probe; moves are not).
+    private func deliver(_ bytes: [UInt8], signal: Bool = false) -> Bool {
+        let startNs = probe != nil ? DispatchTime.now().uptimeNanoseconds : 0
+        lock.lock()
+        let ok = deliverLocked(bytes)
+        // The send-end time is taken, and the stamp published, under this
+        // lock: concurrent sends stamp in the order they reached the helper,
+        // and the probe's minimum gap between stamps holds.
+        let line = ok ? probe?.delivered(startNs: startNs, endNs: DispatchTime.now().uptimeNanoseconds, signal: signal) : nil
+        lock.unlock()
+        if let line { probe?.emit(line) }
+        return ok
     }
 
     private func deliverLocked(_ bytes: [UInt8]) -> Bool {
@@ -114,6 +128,16 @@ final class InputHelperClient: @unchecked Sendable {
         return fd >= 0
     }
 
+    /// Self-test only: TCP_NODELAY on the current socket (nil when disconnected).
+    var socketNoDelay: Bool? {
+        lock.lock(); defer { lock.unlock() }
+        guard fd >= 0 else { return nil }
+        var value: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len) == 0 else { return nil }
+        return value != 0
+    }
+
     /// Self-test only.
     var eofMonitorWakeups: Int {
         lock.lock(); defer { lock.unlock() }
@@ -129,6 +153,10 @@ final class InputHelperClient: @unchecked Sendable {
         var tv = timeval(tv_sec: Self.ioTimeoutSeconds, tv_usec: 0)
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // One small send() per event: without TCP_NODELAY, Nagle holds an
+        // event while the previous one is unacknowledged (delayed ACK).
+        var noDelay: Int32 = 1
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -229,7 +257,7 @@ final class InputHelperClient: @unchecked Sendable {
     func sendKey(cgCode: UInt16, down: Bool) -> Bool {
         let payload: [UInt8] = [down ? 1 : 0, UInt8(cgCode >> 8), UInt8(cgCode & 0xff)]
         let bytes = packet(type: 0x10, payload: payload)
-        return deliver(bytes)
+        return deliver(bytes, signal: true)
     }
 
 
@@ -281,15 +309,15 @@ final class InputHelperClient: @unchecked Sendable {
     }
 
     func sendMouseButton(button: UInt8, down: Bool, at: NormalizedPoint? = nil) -> Bool {
-        deliver(positioned(at, type: 0x21, payload: [button, down ? 1 : 0]))
+        deliver(positioned(at, type: 0x21, payload: [button, down ? 1 : 0]), signal: true)
     }
 
     func sendMouseButtonExtended(button: UInt8, down: Bool, clickCount: UInt8, at: NormalizedPoint? = nil) -> Bool {
-        deliver(positioned(at, type: 0x25, payload: [button, down ? 1 : 0, max(1, clickCount)]))
+        deliver(positioned(at, type: 0x25, payload: [button, down ? 1 : 0, max(1, clickCount)]), signal: true)
     }
 
     func sendScroll(dx: Int16, dy: Int16, at: NormalizedPoint? = nil) -> Bool {
-        deliver(positioned(at, type: 0x22, payload: int16Bytes(dx) + int16Bytes(dy)))
+        deliver(positioned(at, type: 0x22, payload: int16Bytes(dx) + int16Bytes(dy)), signal: true)
     }
 
     /// FORCE_QUIT_OPEN, empty payload: the helper opens the Force Quit

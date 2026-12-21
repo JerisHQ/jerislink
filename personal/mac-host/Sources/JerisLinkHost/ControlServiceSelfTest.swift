@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import notify
 
 /// `JerisLinkHost --self-test` part for `--service control`, end to end.
 ///
@@ -28,6 +29,7 @@ enum ControlServiceSelfTest {
         let first = InputHelperClient(port: helper.port)
         let second = InputHelperClient(port: helper.port)
         expect(first.ping(), "control e2e: first helper connection answers ping")
+        expect(first.socketNoDelay == true, "control e2e: MRI1 socket sets TCP_NODELAY (one small send per event)")
         expect(!second.ping(), "control e2e: helper ignores a second concurrent connection (needs one shared client)")
         first.closeConnection()
         second.closeConnection()
@@ -221,6 +223,7 @@ enum ControlServiceSelfTest {
         pushBrokerRouting(expect)
         failures += capsUsesInputSourceCache(expect)
         failures += mainThreadHopCounter(expect)
+        failures += probeStampsOnlyKeysButtonsScrolls(expect)
         failures += fileSessions(expect)
         failures += finderPasteRefused(expect)
         failures += legacyListenerUsesItsClientIP(expect)
@@ -938,6 +941,190 @@ enum ControlServiceSelfTest {
         expect(box.afterCounts == before, "main hops: 100 change-count reads off the main thread make 0 hops")
         expect(box.afterRead == before + 1, "main hops: one content read off the main thread makes 1 hop")
         return 0
+    }
+
+    /// --input-probe / --input-capture: keys, buttons and scrolls stamp the
+    /// input time for the video service, moves never do, and the MRI1 send is
+    /// timed. The stamp reaches a reader through Darwin notify (a name of this
+    /// test's own, under this user's `user.uid.<uid>.` space).
+    private static func probeStampsOnlyKeysButtonsScrolls(_ expect: (Bool, String) -> Void) -> Int {
+        guard let fake = FakeInputHelper.start() else { expect(false, "input probe: fake input helper listens"); return 0 }
+        defer { fake.stop() }
+        expect(InputSignal.name().hasPrefix("user.uid.\(getuid()).") && InputSignal.presenceName(InputSignal.name()).hasSuffix(".control"),
+               "input probe: the notify names live in this user's user.uid space")
+        let name = InputSignal.name() + ".selftest.\(getpid())"
+        let reader = InputSignal.Reader(name: name)
+        _ = reader.latest() // the first check always reports a change
+        let poster = InputSignal.Poster(name: name, minGapNs: 0, log: { _ in })
+        expect(poster.available && reader.available, "input probe: notify name registers")
+        let client = InputHelperClient(port: fake.port, probe: poster)
+        defer { client.closeConnection() }
+
+        let before = DispatchTime.now().uptimeNanoseconds
+        expect(client.sendKey(cgCode: 0, down: true), "input probe: key reaches the helper")
+        let afterKey = DispatchTime.now().uptimeNanoseconds
+        expect(poster.postCount == 1, "input probe: a key stamps the input time")
+        var stamp: UInt64?
+        wait(until: { stamp = reader.latest(); return stamp != nil }, seconds: 2)
+        expect(stamp.map { $0 >= before && $0 <= afterKey } == true, "input probe: the reader gets the key's send time")
+
+        expect(client.sendMouseMove(dx: 1, dy: 1), "input probe: relative move reaches the helper")
+        expect(client.sendMouseMoveNormalized(nx: 100, ny: 100), "input probe: normalized move reaches the helper")
+        expect(poster.postCount == 1, "input probe: moves do not stamp")
+        expect(client.sendMouseButton(button: 0, down: true), "input probe: button reaches the helper")
+        expect(client.sendScroll(dx: 0, dy: -1), "input probe: scroll reaches the helper")
+        expect(client.sendKey(cgCode: 0, down: false), "input probe: key up reaches the helper")
+        expect(poster.postCount == 4, "input probe: button, scroll and key up stamp")
+        wait(until: { fake.snapshot().count == 6 }, seconds: 2)
+        expect(fake.snapshot().count == 6, "input probe: all six events reach the helper")
+
+        // A burst inside minGapNs stamps once; a stamp never goes backwards
+        // (synthetic times).
+        let gapped = InputSignal.Poster(name: name, minGapNs: 2_000_000, log: { _ in })
+        let t0: UInt64 = 1_000_000_000
+        _ = gapped.delivered(startNs: t0, endNs: t0, signal: true)
+        _ = gapped.delivered(startNs: t0 + 1_000_000, endNs: t0 + 1_000_000, signal: true)
+        _ = gapped.delivered(startNs: t0 + 1_500_000, endNs: t0 + 1_500_000, signal: false)
+        expect(gapped.postCount == 1, "input probe: a burst inside 2 ms stamps once")
+        _ = gapped.delivered(startNs: t0 + 2_100_000, endNs: t0 + 2_100_000, signal: true)
+        expect(gapped.postCount == 2, "input probe: the next key after 2 ms stamps again")
+        _ = gapped.delivered(startNs: t0 + 10_000_000, endNs: t0 + 10_000_000, signal: true)
+        _ = gapped.delivered(startNs: t0 + 5_000_000, endNs: t0 + 5_000_000, signal: true)
+        expect(gapped.postCount == 3, "input probe: a send that ends before the last stamp never stamps")
+
+        probeNotifyAccess(expect)
+        probePresence(expect)
+        probeConcurrentSends(expect)
+        return 0
+    }
+
+    /// notifyd refuses another user's `user.uid.<uid>.` names: a process of
+    /// this user can neither read another user's stamps nor post into them.
+    private static func probeNotifyAccess(_ expect: (Bool, String) -> Void) {
+        guard getuid() != 0 else {
+            print("SKIP input probe: notify access (root may use any user's names)")
+            return
+        }
+        let other = InputSignal.name(uid: getuid() + 1) + ".selftest.\(getpid())"
+        let reader = InputSignal.Reader(name: other)
+        let poster = InputSignal.Poster(name: other, log: { _ in })
+        expect(!reader.available && reader.latest() == nil && !reader.stamperRunning(),
+               "input probe: another user's stamp name cannot be read")
+        expect(!poster.available, "input probe: another user's stamp name cannot be posted to")
+    }
+
+    /// The video service sees a control service that stamps only while one
+    /// runs: the presence state holds a heartbeat the Poster refreshes, and a
+    /// beat that is old, ahead of the clock or not one at all (a pid left by
+    /// an older build, now used by another process) is not seen.
+    private static func probePresence(_ expect: (Bool, String) -> Void) {
+        let name = InputSignal.name() + ".presence.\(getpid())"
+        let reader = InputSignal.Reader(name: name)
+        expect(reader.available && !reader.stamperRunning(), "input presence: no control service yet")
+        var poster: InputSignal.Poster? = InputSignal.Poster(name: name, log: { _ in })
+        wait(until: { reader.stamperRunning() }, seconds: 2)
+        expect(poster?.available == true && reader.stamperRunning(), "input presence: a live control service is seen")
+        poster = nil
+        wait(until: { !reader.stamperRunning() }, seconds: 2)
+        expect(!reader.stamperRunning(), "input presence: a control service that stopped is not seen")
+
+        // The heartbeat keeps a live control service fresh: beating every
+        // 20 ms, it is seen by every check over at least 1 s against a
+        // 500 ms limit (its first beat alone would go stale after 500 ms).
+        // The span is what counts, not the number of checks: a busy machine
+        // may sleep longer between them.
+        let beatName = InputSignal.name() + ".presence-beat.\(getpid())"
+        let beatReader = InputSignal.Reader(name: beatName)
+        let beating = InputSignal.Poster(name: beatName, heartbeatNs: 20_000_000, log: { _ in })
+        var checks = 0
+        var seen = 0
+        var late = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        var last = start
+        while last - start < 1_000_000_000 || checks < 5 {
+            last = DispatchTime.now().uptimeNanoseconds
+            if last - start > 600_000_000 { late += 1 }
+            checks += 1
+            if beatReader.stamperRunning(maxAgeNs: 500_000_000) { seen += 1 }
+            usleep(50_000)
+        }
+        expect(beating.available && late >= 1 && seen == checks,
+               "input presence: the heartbeat keeps a live control service seen (\(seen) of \(checks) checks over \((last - start) / 1_000_000) ms, \(late) after 600 ms, 500 ms limit)")
+        withExtendedLifetime(beating) {}
+
+        // A control service that died without clearing the state leaves its
+        // last beat, which goes stale; an older build left its pid, which
+        // another process may now have (this one, or pid 1, where kill()
+        // answers EPERM). None of these is seen.
+        let deadName = InputSignal.name() + ".presence-dead.\(getpid())"
+        let deadReader = InputSignal.Reader(name: deadName)
+        var raw: Int32 = 0
+        let registered = notify_register_check(InputSignal.presenceName(deadName), &raw) == 0
+        func leave(_ value: UInt64) -> Bool { registered && notify_set_state(raw, value) == 0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        expect(leave(now) && deadReader.stamperRunning(), "input presence: a fresh beat is seen")
+        expect(now > 4_000_000_000 && leave(now - 4_000_000_000) && !deadReader.stamperRunning(),
+               "input presence: a beat 4 s old (a control service that died) is not seen")
+        expect(leave(UInt64(getpid())) && !deadReader.stamperRunning(),
+               "input presence: a pid left in the state is not seen, though a live process has that pid")
+        expect(leave(1) && !deadReader.stamperRunning(),
+               "input presence: a pid kill() answers EPERM for is not seen")
+        expect(leave(DispatchTime.now().uptimeNanoseconds + 10_000_000_000) && !deadReader.stamperRunning(),
+               "input presence: a beat ahead of the clock is not seen")
+        if registered { _ = notify_cancel(raw) }
+
+        let s: UInt64 = 10_000_000_000
+        let limit = InputSignal.presenceMaxAgeNs
+        expect(InputSignal.beatIsFresh(s, nowNs: s + limit, maxAgeNs: limit)
+                && !InputSignal.beatIsFresh(s, nowNs: s + limit + 1, maxAgeNs: limit)
+                && !InputSignal.beatIsFresh(0, nowNs: s, maxAgeNs: limit)
+                && !InputSignal.beatIsFresh(s + 1, nowNs: s, maxAgeNs: limit)
+                && limit == 3 * InputSignal.heartbeatNs,
+               "input presence: a beat is fresh up to 3 s (three beats) old, never 0 or ahead of the clock")
+    }
+
+    /// Concurrent sends: the time is taken and the stamp published under the
+    /// client's lock, so stamps go out in send order and never closer than
+    /// minGapNs, and every event still reaches the helper.
+    private static func probeConcurrentSends(_ expect: (Bool, String) -> Void) {
+        guard let fake = FakeInputHelper.start() else { expect(false, "input probe: fake input helper listens (concurrent)"); return }
+        defer { fake.stop() }
+        final class Stamps: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [UInt64] = []
+            private var oks = 0
+            func add(_ v: UInt64) { lock.lock(); values.append(v); lock.unlock() }
+            func ok() { lock.lock(); oks += 1; lock.unlock() }
+            var all: [UInt64] { lock.lock(); defer { lock.unlock() }; return values }
+            var okCount: Int { lock.lock(); defer { lock.unlock() }; return oks }
+        }
+        let stamps = Stamps()
+        let name = InputSignal.name() + ".concurrent.\(getpid())"
+        let poster = InputSignal.Poster(name: name, minGapNs: 2_000_000, observe: { stamps.add($0) }, log: { _ in })
+        let client = InputHelperClient(port: fake.port, probe: poster)
+        defer { client.closeConnection() }
+        let threads = 8, perThread = 40
+        let done = DispatchGroup()
+        for _ in 0..<threads {
+            done.enter()
+            Thread.detachNewThread {
+                for i in 0..<perThread {
+                    let ok = i % 3 == 0 ? client.sendScroll(dx: 0, dy: 1)
+                        : client.sendKey(cgCode: 0, down: i % 2 == 0)
+                    if ok { stamps.ok() }
+                    if i % 8 == 0 { usleep(1_000) }
+                }
+                done.leave()
+            }
+        }
+        let finished = done.wait(timeout: .now() + 20) == .success
+        let all = stamps.all
+        let inOrder = zip(all.dropFirst(), all).allSatisfy { $0 > $1 && $0 - $1 >= 2_000_000 }
+        expect(finished && stamps.okCount == threads * perThread, "input probe: \(threads * perThread) concurrent sends succeed")
+        expect(!all.isEmpty && inOrder && UInt64(all.count) == poster.postCount,
+               "input probe: concurrent stamps rise in send order, at least 2 ms apart (\(all.count) stamps)")
+        wait(until: { fake.snapshot().count == threads * perThread }, seconds: 5)
+        expect(fake.snapshot().count == threads * perThread, "input probe: every concurrent event reaches the helper")
     }
 
     /// F1 file sessions on the real listeners: the direct listener answers
