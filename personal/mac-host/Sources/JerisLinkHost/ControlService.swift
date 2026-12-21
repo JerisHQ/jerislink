@@ -197,7 +197,10 @@ enum ControlService {
             running = try startServers(bindIP: endpoint.bindIP, clientIP: endpoint.clientIP,
                                        port: o.controlPort, relayPort: o.relayPort,
                                        inject: o.controlInject,
-                                       helper: InputHelperClient(probe: o.inputProbe ? InputSignal.Poster() : nil), gate: gate,
+                                       // Either input flag stamps input: the video service needs the
+                                       // stamps for the probe fields and for early release.
+                                       helper: InputHelperClient(probe: (o.inputProbe || o.inputCapture) ? InputSignal.Poster() : nil),
+                                       gate: gate,
                                        broker: broker,
                                        admit: { watch.admitNew() },
                                        admitMessage: { watch.stillCurrent() })

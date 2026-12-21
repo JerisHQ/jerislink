@@ -60,9 +60,10 @@ struct Options {
     /// times, input stamps. Video service: the probe fields on the stats
     /// line. Default off; nothing on the wire.
     var inputProbe = false
-    /// `--input-capture on` (or JERISLINK_INPUT_CAPTURE=on, video service):
-    /// capture up to twice fps and let the first frame after an input through
-    /// early (CaptureGateRule). Default off.
+    /// `--input-capture on` (or JERISLINK_INPUT_CAPTURE=on): video service:
+    /// capture up to twice fps, pace frames to fps and let the first frame
+    /// after an input through early (CapturePacer); control service: stamp
+    /// input for it, as `--input-probe` does. Default off.
     var inputCapture = false
     var service: String?
     /// Diagnostics: capture this display instead of the main display while it exists.
@@ -535,8 +536,10 @@ struct JerisLinkHostMain {
             // --input-probe / --input-capture: one stats object for the process,
             // a fresh InputProbeEncoder per capture session.
             let inputSignal: InputSignal.Reader? = (o.inputProbe || o.inputCapture) ? InputSignal.Reader() : nil
-            let inputProbe: InputProbeStats? = inputSignal.map { InputProbeStats(gate: o.inputCapture, signal: $0.available) }
-            let inputStamp: (@Sendable () -> UInt64?)? = inputSignal.map { reader in { @Sendable in reader.latest() } }
+            // input_signal starts at 0; each InputProbeEncoder sets it once it
+            // has checked that a control service stamps input.
+            let inputProbe: InputProbeStats? = inputSignal != nil ? InputProbeStats(gate: o.inputCapture) : nil
+            let inputStamp: InputStampSource? = inputSignal.map { InputStampSource($0) }
             sender?.setStatsSuffix { abr.statsFields() + (inputProbe.map { " " + $0.fields() } ?? "") }
             if inputProbe != nil {
                 print("Input probe: on input_capture=\(o.inputCapture ? "on" : "off") signal=\(inputSignal?.available == true ? "notify" : "unavailable")")

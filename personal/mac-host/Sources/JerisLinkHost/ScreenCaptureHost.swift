@@ -42,7 +42,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         config.capturesAudio = false
         if inputCapture {
             // --input-capture: ScreenCaptureKit may deliver up to twice the
-            // stream rate; InputProbeEncoder keeps the steady rate at fps and
+            // stream rate; InputProbeEncoder paces frames to at most fps and
             // lets the first frame after an input through early. One more
             // surface for the frame its gate may hold.
             config.minimumFrameInterval = CMTime(value: 1, timescale: fps * 2)

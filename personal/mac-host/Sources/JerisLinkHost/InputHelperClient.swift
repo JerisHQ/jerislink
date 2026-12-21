@@ -44,8 +44,8 @@ final class InputHelperClient: @unchecked Sendable {
     /// helper, before `sendSessionStart` returns. Nil in production.
     var afterFailedSessionStart: (() -> Void)?
 
-    /// `--input-probe on`: times every send and stamps input times for the
-    /// video service (InputSignal). Nil in production by default.
+    /// `--input-probe on` or `--input-capture on`: times every send and
+    /// stamps input times for the video service (InputSignal). Nil by default.
     private let probe: InputSignal.Poster?
 
     /// `port` nil: JERISLINK_INPUT_HELPER_PORT, else 38410.
@@ -74,10 +74,12 @@ final class InputHelperClient: @unchecked Sendable {
         let startNs = probe != nil ? DispatchTime.now().uptimeNanoseconds : 0
         lock.lock()
         let ok = deliverLocked(bytes)
+        // The send-end time is taken, and the stamp published, under this
+        // lock: concurrent sends stamp in the order they reached the helper,
+        // and the probe's minimum gap between stamps holds.
+        let line = ok ? probe?.delivered(startNs: startNs, endNs: DispatchTime.now().uptimeNanoseconds, signal: signal) : nil
         lock.unlock()
-        if ok, let probe {
-            probe.delivered(startNs: startNs, endNs: DispatchTime.now().uptimeNanoseconds, signal: signal)
-        }
+        if let line { probe?.emit(line) }
         return ok
     }
 
