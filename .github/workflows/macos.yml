@@ -72,3 +72,29 @@ jobs:
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
       - name: Send helper self-test (Finder Service checks, alerts)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
+
+  # support/agent/macos/build-app.sh builds JerisLinkHost from
+  # personal/mac-host (swift build -c release) into the support app. Built
+  # here so a change to the mac-host package (the Mac viewer targets come
+  # next to JerisLinkHost) cannot break it unseen.
+  support-agent:
+    name: support agent app (ad-hoc signed, orchestration self-test)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: support/go.mod
+          cache-dependency-path: support/go.sum
+      - name: Build JerisLink Support.app (runs its --self-test)
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: support/agent/macos/build-app.sh "$RUNNER_TEMP/support"
+      - name: Bundle holds the agent, the transport and JerisLinkHost
+        run: |
+          set -eu
+          res="$RUNNER_TEMP/support/JerisLink Support.app/Contents/Resources"
+          for f in jeris-support-agent-darwin-arm64 jeris-support-transport-darwin-arm64 JerisLinkHost; do
+            test -x "$res/$f"
+            file "$res/$f"
+          done
