@@ -2,15 +2,18 @@ cmake_minimum_required(VERSION 3.20)
 # The shared core: the viewer code that has no UI and no OS-specific video or
 # input, built and tested on its own so the same sources serve the Windows
 # viewer (../windows-client), the Windows host (../windows-host) and the Mac
-# viewer. CI (.github/workflows/core.yml) runs it on Windows and macOS and
-# compares the auth transcript of both.
-project(JerislinkCore LANGUAGES CXX)
+# viewer (Package.swift here: the CJerisLinkCore C facade for Swift). CI
+# (.github/workflows/core.yml) runs it on Windows and macOS and compares the
+# auth transcript of both.
+project(JerislinkCore LANGUAGES C CXX)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 enable_testing()
@@ -89,3 +92,11 @@ foreach(name IN ITEMS video_receiver av_sync present_confirm h264_nal_summary
     add_test(NAME ${name} COMMAND JerislinkCore_${name}_test)
 endforeach()
 
+# The plain C facade the Mac viewer imports from Swift (Package.swift,
+# Sources/CJerisLinkCore). facade_test.c is C, so building it proves the
+# header has no C++ in it; it checks the facade against the shared vectors
+# on both platforms. The Swift side (swift test) runs in core.yml on macOS.
+add_executable(JerislinkCoreFacadeTest facade_test.c Sources/CJerisLinkCore/jerislink_core.cpp)
+target_include_directories(JerislinkCoreFacadeTest PRIVATE Sources/CJerisLinkCore/include)
+jerislink_core_target(JerislinkCoreFacadeTest)
+add_test(NAME facade COMMAND JerislinkCoreFacadeTest "${JERISLINK_PROTOCOL_DIR}/auth_vectors.json")
