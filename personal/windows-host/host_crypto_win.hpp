@@ -1,6 +1,6 @@
 // JerisLink Windows host: CNG behind host_auth.hpp's crypto hooks.
 //
-// The viewer's own primitives (windows-client/conn_auth.hpp and
+// The viewer's own primitives (core/conn_auth.hpp and
 // udp_tag.hpp) do the work, so host and viewer share one implementation of
 // PBKDF2, HMAC-SHA256 and the UDP tags; auth_test checks it against
 // personal/protocol/auth_vectors.json.
@@ -8,8 +8,8 @@
 
 #include "host_auth.hpp"
 
-#include "../windows-client/conn_auth.hpp"
-#include "../windows-client/udp_tag.hpp"
+#include "../core/conn_auth.hpp"
+#include "../core/udp_tag.hpp"
 
 #include <cstring>
 #include <memory>

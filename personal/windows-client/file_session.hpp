@@ -43,10 +43,10 @@
 #include <thread>
 #include <vector>
 
-#include "file_proto.hpp"
+#include "../core/file_proto.hpp"
 #include "file_pull.hpp"
 #include "file_push.hpp"
-#include "file_upload.hpp"
+#include "../core/file_upload.hpp"
 
 #include <memory>
 #include <optional>

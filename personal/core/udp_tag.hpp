@@ -24,7 +24,7 @@
 //   Keyed    tags on every send; only datagrams with a good h2v tag are
 //            taken.
 
-#include "../core/crypto_compat.hpp"  // CNG or CommonCrypto (and, on Windows, winsock2/windows/bcrypt)
+#include "crypto_compat.hpp"  // CNG or CommonCrypto (and, on Windows, winsock2/windows/bcrypt)
 
 #include <array>
 #include <atomic>

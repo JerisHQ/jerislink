@@ -13,7 +13,7 @@
 #include <dxgi1_3.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
-#include "control_channel.hpp"
+#include "../core/control_channel.hpp"
 
 #include <algorithm>
 #include <chrono>

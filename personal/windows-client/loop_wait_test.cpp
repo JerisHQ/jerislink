@@ -15,10 +15,10 @@
 //    and a hidden window holds the newest frame without busy drops.
 // 7. loop_accounting.hpp: input age splits into loop wait and delivery
 //    delay; time in a Windows modal loop is not a loop stall (before/after).
-#include "av_sync.hpp"
-#include "loop_accounting.hpp"
+#include "../core/av_sync.hpp"
+#include "../core/loop_accounting.hpp"
 #include "loop_wait.hpp"
-#include "present_scheduler.hpp"
+#include "../core/present_scheduler.hpp"
 #include "video_worker.hpp"
 
 #include <ws2tcpip.h>

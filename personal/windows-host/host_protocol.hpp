@@ -24,7 +24,7 @@
 
 // H6: the MRM1 0x42 receiver report and the ABR controller, shared with the
 // viewer (platform-free).
-#include "../windows-client/abr.hpp"
+#include "../core/abr.hpp"
 
 namespace jlh {
 
@@ -204,7 +204,7 @@ constexpr uint8_t kMsgClipboardHello = 0x30;
 constexpr uint8_t kMsgClipboardText = 0x31;  // H5: UTF-8 text, both ways (clipboard connection)
 constexpr uint8_t kMsgVideoConfig = 0x40, kMsgVideoConfigAck = 0x41;
 constexpr uint8_t kMsgFileHello = 0x50;
-constexpr uint8_t kMsgHostInfo = 0x06;      // H2, host -> viewer (windows-client/host_info.hpp)
+constexpr uint8_t kMsgHostInfo = 0x06;      // H2, host -> viewer (core/host_info.hpp)
 
 inline std::vector<uint8_t> mrc1Frame(uint8_t type, const uint8_t* payload, size_t n) {
     std::vector<uint8_t> b{'M', 'R', 'C', '1', 1, type, uint8_t(n >> 8), uint8_t(n)};
@@ -582,7 +582,7 @@ constexpr uint16_t Oem1 = 0xBA, OemPlus = 0xBB, OemComma = 0xBC, OemMinus = 0xBD
 constexpr uint16_t Oem2 = 0xBF, Oem3 = 0xC0, Oem4 = 0xDB, Oem5 = 0xDC, Oem6 = 0xDD, Oem7 = 0xDE;
 }  // namespace vk
 
-// Wire semantic (windows-client/keymap.hpp) -> the Windows VK to press.
+// Wire semantic (core/keymap.hpp) -> the Windows VK to press.
 // 1 Control, 2 Option/Alt, 3 Command/Win, 4 Shift press the left-hand key;
 // every other forwarded key is its own VK. 0 = not a key this host presses
 // (the frame is dropped and counted).

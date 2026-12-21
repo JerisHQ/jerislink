@@ -1,6 +1,6 @@
 #pragma once
 
-#include "clipboard_channel.hpp"
+#include "../core/clipboard_channel.hpp"
 
 #include <cstdint>
 #include <string>

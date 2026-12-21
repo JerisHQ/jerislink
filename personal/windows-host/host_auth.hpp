@@ -4,7 +4,7 @@
 // rule for rule, so a viewer cannot tell the two hosts apart:
 //
 //   - AUTH: 0x05 CHALLENGE, 0x03 RESPONSE, 0x04 RESULT, the same MACs as
-//     windows-client/conn_auth.hpp and personal/protocol/auth_vectors.json.
+//     core/conn_auth.hpp and personal/protocol/auth_vectors.json.
 //   - AuthGuard (AuthGuard.swift): per address, each 5th wrong password
 //     locks it for 5, 10, 15 minutes and the 20th blacklists it; 20 wrong
 //     passwords from anyone inside 60 s stop every challenge for 5 minutes.

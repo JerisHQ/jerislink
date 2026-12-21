@@ -8,9 +8,9 @@
 // viewer.cpp paints and drives the real popup. No file names are shown or
 // logged.
 
-#include "file_proto.hpp"
-#include "file_upload.hpp"
-#include "ui_overlay.hpp"
+#include "../core/file_proto.hpp"
+#include "../core/file_upload.hpp"
+#include "../core/ui_overlay.hpp"
 
 #include <cstdint>
 #include <string>

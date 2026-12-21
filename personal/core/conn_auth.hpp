@@ -51,9 +51,9 @@
 // personal/protocol/auth_vectors.json has vectors for the maths here;
 // conn_auth_test.cpp checks them.
 
-#include "../core/net_compat.hpp"     // Winsock (winsock2 before windows.h) or POSIX sockets
-#include "../core/crypto_compat.hpp"  // CNG or CommonCrypto
-#include "../core/text_compat.hpp"    // NFC: NormalizeString or CFStringNormalize
+#include "net_compat.hpp"     // Winsock (winsock2 before windows.h) or POSIX sockets
+#include "crypto_compat.hpp"  // CNG or CommonCrypto
+#include "text_compat.hpp"    // NFC: NormalizeString or CFStringNormalize
 
 #ifdef _WIN32
 #include <wincrypt.h>  // DPAPI: the saved key (HostKeyStore)

@@ -58,7 +58,7 @@ struct AbrChange: Equatable {
 }
 
 /// ABR v1 (design 2.2, D4 A, D5 A: bitrate only). Pure and deterministic;
-/// windows-client/abr.hpp has the same rules in C++ for the simulation and
+/// core/abr.hpp has the same rules in C++ for the simulation and
 /// both test files pin the same golden trace.
 ///   congested: loss after NACK > 2%, raw loss > 5%, slope > +4 ms twice in
 ///              a row, or send queue >= 3 twice in a row -> x0.80
@@ -154,7 +154,7 @@ struct AbrController {
     }
 }
 
-/// Send-cadence slope: the viewer's ArrivalSlope (windows-client/abr.hpp)
+/// Send-cadence slope: the viewer's ArrivalSlope (core/abr.hpp)
 /// run over the times the encoder hands frames to the sender. Same rules:
 /// consecutive frame ids, gaps outside [0.25 T, 1.75 T] left out, mean excess
 /// scaled to 250 ms, under 6 samples = unknown.

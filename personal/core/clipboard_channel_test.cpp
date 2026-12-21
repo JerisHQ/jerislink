@@ -11,7 +11,7 @@
 // again with a new HELLO; stop() ends the worker promptly.
 
 #include "clipboard_channel.hpp"
-#include "../core/session_socket.hpp"
+#include "session_socket.hpp"
 
 #include <atomic>
 #include <chrono>

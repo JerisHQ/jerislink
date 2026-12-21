@@ -4,7 +4,7 @@
 // asks for lost MR02 packets with MRM1 0x41 and this host resends them from
 // a short cache (byte for byte the originals, plus MR02 flag 0x04); the
 // viewer's MRM1 0x42 receiver reports drive the AbrController the viewer
-// tests share (../windows-client/abr.hpp, the Swift one's C++ copy), and
+// tests share (../core/abr.hpp, the Swift one's C++ copy), and
 // the encoder bitrate, the retransmit budget and the pace rate follow it.
 // Swift: UDPFrameSender.swift (RetransmitFrameCache, RetransmitBudget,
 // retransmit, packetIndices, abrWindow, setVideoBitrate) and

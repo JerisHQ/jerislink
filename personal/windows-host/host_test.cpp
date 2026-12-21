@@ -27,10 +27,10 @@
 #include "host_auth.hpp"      // H6: kTagBytes, the tag each MR02 datagram carries
 #include "host_service.hpp"   // H7a: the service's restart policy, option refusal, quoting, exe path trust
 
-#include "../windows-client/h264_nal_summary.hpp"
-#include "../windows-client/host_info.hpp"
-#include "../windows-client/keymap.hpp"
-#include "../windows-client/video_receiver.hpp"
+#include "../core/h264_nal_summary.hpp"
+#include "../core/host_info.hpp"
+#include "../core/keymap.hpp"
+#include "../core/video_receiver.hpp"
 // H4
 #include "audio_core.hpp"
 #include "../windows-client/audio_jitter.hpp"

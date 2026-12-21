@@ -26,7 +26,7 @@
 
 #include "audio_jitter.hpp"
 #include "audio_volume.hpp"
-#include "av_sync.hpp"
+#include "../core/av_sync.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -36,7 +36,7 @@
 #include <avrt.h>
 #include <wrl/client.h>
 
-#include "udp_tag.hpp"
+#include "../core/udp_tag.hpp"
 
 #include <atomic>
 #include <chrono>

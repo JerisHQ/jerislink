@@ -1,7 +1,7 @@
 import Foundation
 
 /// `JerisLinkHost --self-test` part for ABR v1: the controller golden trace
-/// (identical to kAbrGolden in windows-client/video_receiver_test.cpp), the
+/// (identical to kAbrGolden in core/video_receiver_test.cpp), the
 /// 0x42 receiver report parser, AbrHost, the NACK budget following the
 /// bitrate, and the persisted `abr` setting. Pure checks, no sockets.
 enum AbrSelfTest {

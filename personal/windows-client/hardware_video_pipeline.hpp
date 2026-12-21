@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "present_confirm.hpp"
+#include "../core/present_confirm.hpp"
 #include "video_decoder_factory.hpp"
 
 class HardwareVideoPipeline {
