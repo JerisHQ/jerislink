@@ -55,12 +55,14 @@ struct Options {
     var requestPostEventAccess = false
     var requestScreenCaptureAccess = false
     var captureCursor = true
-    /// `--input-probe on`: host input-latency fields (InputSignal, InputProbeStats).
-    /// Control service: MRI1 send times, input stamps. Video service: the
-    /// probe fields on the stats line. Default off; nothing on the wire.
+    /// `--input-probe on` (or JERISLINK_INPUT_PROBE=on): host input-latency
+    /// fields (InputSignal, InputProbeStats). Control service: MRI1 send
+    /// times, input stamps. Video service: the probe fields on the stats
+    /// line. Default off; nothing on the wire.
     var inputProbe = false
-    /// `--input-capture on` (video service): capture up to twice fps and let
-    /// the first frame after an input through early (CaptureGateRule). Default off.
+    /// `--input-capture on` (or JERISLINK_INPUT_CAPTURE=on, video service):
+    /// capture up to twice fps and let the first frame after an input through
+    /// early (CaptureGateRule). Default off.
     var inputCapture = false
     var service: String?
     /// Diagnostics: capture this display instead of the main display while it exists.
@@ -75,6 +77,12 @@ struct Options {
 
     static func parse() -> Options {
         var o = Options()
+        // The bundled LaunchAgents pass only `--service`, so the input probe
+        // flags can also come from the environment (launchctl setenv).
+        // Arguments below win.
+        let env = ProcessInfo.processInfo.environment
+        if let v = env["JERISLINK_INPUT_PROBE"] { o.inputProbe = v == "on" }
+        if let v = env["JERISLINK_INPUT_CAPTURE"] { o.inputCapture = v == "on" }
         let args = Array(CommandLine.arguments.dropFirst())
         var i = 0
         while i < args.count {
@@ -595,10 +603,15 @@ struct JerisLinkHostMain {
                     encoder = baseEncoder
                 }
 
-                let captureEncoder: any FrameEncoder = inputProbe.map { stats -> any FrameEncoder in
-                    InputProbeEncoder(inner: encoder, stats: stats, signal: inputStamp,
-                                      rule: o.inputCapture ? CaptureGateRule(fps: o.fps) : nil)
-                } ?? encoder
+                // No closure here: capturing `o` would tie `capture` to the main
+                // actor and it could not be sent to start()/stop().
+                let captureEncoder: any FrameEncoder
+                if let inputProbe {
+                    captureEncoder = InputProbeEncoder(inner: encoder, stats: inputProbe, signal: inputStamp,
+                                                       rule: o.inputCapture ? CaptureGateRule(fps: o.fps) : nil)
+                } else {
+                    captureEncoder = encoder
+                }
                 let capture = ScreenCaptureHost(encoder: captureEncoder)
                 mouseUDP?.setKeyframeRequestHandler {
                     // The viewer asks again every ~100 ms while it waits, and each

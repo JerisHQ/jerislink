@@ -8,8 +8,9 @@ import notify
 /// by default and host only: nothing changes on the wire, and a viewer
 /// cannot tell whether either one is on.
 ///
-/// `--input-probe on` (control and video service): keys, clicks and scrolls
-/// arrive in the control service, frames are captured in the video service.
+/// `--input-probe on` or JERISLINK_INPUT_PROBE=on (control and video
+/// service): keys, clicks and scrolls arrive in the control service, frames
+/// are captured in the video service.
 /// The control service stamps the time an event left for the input helper
 /// (uptime ns) into a Darwin notify state; the video service reads it on each
 /// captured frame. Both processes read the same clock (mach absolute time),
@@ -24,16 +25,19 @@ import notify
 /// `callback`, `udp_send`, pacing) cover the rest of the host path. The
 /// control service logs how long each MRI1 send to the helper took.
 ///
-/// `--input-capture on` (video service): ScreenCaptureKit may deliver up to
-/// twice the stream rate; `CaptureGateRule` keeps the steady rate at fps and
-/// lets the first frame after an input through early instead of at the next
-/// capture slot. It only gains when the display refreshes faster than the
-/// stream rate.
+/// `--input-capture on` or JERISLINK_INPUT_CAPTURE=on (video service):
+/// ScreenCaptureKit may deliver up to twice the stream rate;
+/// `CaptureGateRule` keeps the steady rate at fps and lets the first frame
+/// after an input through early instead of at the next capture slot. It only
+/// gains when the display refreshes faster than the stream rate.
 ///
 /// Mouse moves never stamp the state: they reach the video service directly
 /// and would keep the gate open; only keys, buttons and scrolls do. Any local
 /// process can post the name. The worst it can do is let one frame through
 /// early or skew the probe numbers, so the state carries no trust.
+/// The other way round, while the probe is on any local process can register
+/// for the name and learn when keys, clicks and scrolls happen (not which
+/// ones): turn it on for measurement runs only.
 enum InputSignal {
     static let name = "com.jerislink.host.input-probe"
 
