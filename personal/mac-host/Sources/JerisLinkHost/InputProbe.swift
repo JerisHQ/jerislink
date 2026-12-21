@@ -500,10 +500,14 @@ struct InputFrameMatcher {
 /// inputs it shows are in_enc when that stamp is within 2 s of the input,
 /// else lost. Refused: they wait on for a later frame. While the call is
 /// under way (`.started` reported, no result yet) the poll leaves those
-/// inputs alone, however long VideoToolbox takes to return.
+/// inputs alone, however long VideoToolbox takes to return, and a full wait
+/// list makes room from the other waits instead.
 struct EncoderSubmitMatcher {
-    /// At most this many inputs wait for the encoder; an older one is dropped
-    /// (counted lost) to make room.
+    /// At most this many inputs wait for the encoder. To make room the
+    /// oldest wait that no call under way answers is dropped (counted lost);
+    /// a wait a call under way answers stays for that call's result. The
+    /// wait just added is never held (its frame has not gone on yet), so
+    /// there is always one to drop and the count never passes this.
     static let limit = 16
     /// An input whose frame goes into the encoder more than this long after
     /// it is lost. The encoder's submit stamp decides, not when its report
@@ -549,14 +553,28 @@ struct EncoderSubmitMatcher {
     /// The frame with submit tag `tag` (frames handed on get rising tags)
     /// was handed on at `handoffNs`; `answer`: the input it answers, if any.
     /// Called before the frame goes on, so its reports cannot come first.
-    /// Returns the older waits dropped to make room (lost).
+    /// Returns the waits dropped to make room (lost): the oldest ones no
+    /// call under way answers, the one just added if every other is held.
     mutating func handedOn(tag: UInt64, handoffNs: UInt64, answer: InputFrameMatcher.Answer?) -> [Settled] {
         guard let answer else { return [] }
         waiting.append(Waiting(inputNs: answer.inputNs, captureNs: answer.captureNs, handoffNs: handoffNs, tag: tag))
-        let over = waiting.count - Self.limit
+        var over = waiting.count - Self.limit
         guard over > 0 else { return [] }
-        let dropped = waiting.prefix(over).map { Settled(wait: $0, outcome: .lost) }
-        waiting.removeFirst(over)
+        // A wait at or below the newest tag under way is that call's: its
+        // result (`submitEnded`) settles it, in_enc when stamped in time.
+        let underWay = started.max() ?? 0
+        var kept: [Waiting] = []
+        var dropped: [Settled] = []
+        kept.reserveCapacity(Self.limit)
+        for w in waiting {
+            if over > 0, w.tag > underWay {
+                over -= 1
+                dropped.append(Settled(wait: w, outcome: .lost))
+            } else {
+                kept.append(w)
+            }
+        }
+        waiting = kept
         return dropped
     }
 

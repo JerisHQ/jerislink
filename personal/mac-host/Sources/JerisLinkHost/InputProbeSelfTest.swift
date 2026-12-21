@@ -308,6 +308,41 @@ enum InputProbeSelfTest {
                 && dropped.map(\.wait.inputNs) == [t0, t0 + 1 * ms, t0 + 2 * ms]
                 && full.waiting.count == M.limit && full.waiting.first?.inputNs == t0 + 3 * ms,
                "encoder submit match: past the limit the oldest waits are dropped as lost")
+        // Inputs keep coming while the call for frame 1 is under way, more
+        // than the waits hold: frame 1's wait stays, the oldest of the newer
+        // ones make room, and frame 1's input is in_enc when its call returns.
+        var heldFull = M()
+        let wHeld = wait(t0, t0 + 5 * ms, t0 + 6 * ms, 1)
+        _ = heldFull.handedOn(tag: 1, handoffNs: t0 + 6 * ms, answer: answer(t0, t0 + 5 * ms))
+        heldFull.submitStarted(tag: 1)
+        var heldDropped: [M.Settled] = []
+        for i in 0..<(M.limit + 2) {
+            let input = t0 + 10 * ms + UInt64(i) * ms
+            heldDropped += heldFull.handedOn(tag: UInt64(i + 2), handoffNs: input + 2, answer: answer(input, input + 1))
+        }
+        expect(heldDropped.count == 3 && heldDropped.allSatisfy { $0.outcome == .lost }
+                && heldDropped.map(\.wait.tag) == [2, 3, 4]
+                && heldFull.waiting.count == M.limit && heldFull.waiting.first == wHeld
+                && heldFull.submitEnded(tag: 1, submitNs: t0 + 1_990 * ms, accepted: true)
+                    == [M.Settled(wait: wHeld, outcome: .submitted(t0 + 1_990 * ms))]
+                && heldFull.waiting.count == M.limit - 1 && heldFull.started.isEmpty,
+               "encoder submit match: waits filling up during a call under way drop the newer waits, not the call's; its input is in_enc when it returns")
+        // Every wait is held by the call under way: the input just handed on
+        // is the one dropped, so the waits never pass the limit.
+        var allHeld = M()
+        for i in 0..<M.limit {
+            let input = t0 + UInt64(i) * ms
+            _ = allHeld.handedOn(tag: UInt64(i + 1), handoffNs: input + 2, answer: answer(input, input + 1))
+        }
+        allHeld.submitStarted(tag: UInt64(M.limit))
+        let newest = t0 + 100 * ms
+        let extraDropped = allHeld.handedOn(tag: UInt64(M.limit + 1), handoffNs: newest + 2,
+                                            answer: answer(newest, newest + 1))
+        expect(extraDropped == [M.Settled(wait: wait(newest, newest + 1, newest + 2, UInt64(M.limit + 1)), outcome: .lost)]
+                && allHeld.waiting.count == M.limit && allHeld.waiting.map(\.tag) == Array(1...UInt64(M.limit))
+                && allHeld.submitEnded(tag: UInt64(M.limit), submitNs: t0 + 120 * ms, accepted: true).count == M.limit
+                && allHeld.waiting.isEmpty,
+               "encoder submit match: when the call under way holds every wait the input just handed on is dropped; the waits never pass the limit")
         var calls = M()
         _ = calls.handedOn(tag: 1, handoffNs: t0 + 1, answer: answer(t0, t0 + 1))
         for tag in 1...UInt64(M.startedLimit + 2) { calls.submitStarted(tag: tag) }
@@ -1285,6 +1320,51 @@ enum InputProbeSelfTest {
                     && line.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=0 ") && line.contains("in_enc_p50=1990.0ms"),
                    "input encoder, busy: a submit stamped 1.99 s after the input whose call returns after 2.26 s is in_enc, not lost"
                     + " (\(during) / \(later) / \(line))")
+            r.busy.releaseDone()
+            r.encoder.finish()
+        }
+
+        // Inputs keep coming while the answering frame's VideoToolbox call is
+        // under way, more than the waits hold: the newer frames are handed on
+        // (and replace each other in `latest`), the oldest newer waits make
+        // room as lost, and the call's own input is in_enc when it returns.
+        do {
+            let r = busyRig(gate: false)
+            frame(r, at: t0)
+            let firstIn = entered(r)
+            r.time.advance(to: t0 + 4 * ms)
+            r.stamps.set(t0 + 4 * ms)
+            frame(r, at: t0 + 10 * ms)
+            r.time.advance(to: t0 + 20 * ms)
+            r.busy.holdNextReturn()
+            r.busy.releaseDone()
+            let started = entered(r)
+            let extra = EncoderSubmitMatcher.limit + 2
+            for i in 0..<extra {
+                let input = t0 + 30 * ms + UInt64(i) * 10 * ms
+                r.time.advance(to: input)
+                r.stamps.set(input)
+                frame(r, at: input + 6 * ms)
+            }
+            let during = r.stats.fields()
+            r.busy.letReturn()
+            let back = r.busy.returned.wait(timeout: .now() + 2) == .success
+            let returned = r.stats.fields()
+            r.time.advance(to: t0 + 400 * ms)
+            r.busy.releaseDone()
+            let lastIn = entered(r)
+            let line = r.stats.fields()
+            let c = r.latest.counters
+            expect(firstIn && started && back && lastIn && r.busy.tags == [1, 2, UInt64(extra + 2)]
+                    && c.superseded == UInt64(extra - 1) && c.handedOff == 3
+                    && during.contains("inputs=\(extra + 1) ") && during.contains("in_n=3 in_all_n=3 ")
+                    && during.contains("in_enc_n=0 in_enc_all_n=0 in_enc_lost=3 ")
+                    && returned.contains("in_n=1 in_all_n=4 ")
+                    && returned.contains("in_enc_n=1 in_enc_all_n=1 in_enc_lost=3 ") && returned.contains("in_enc_p50=16.0ms")
+                    && line.contains("in_n=15 in_all_n=19 ")
+                    && line.contains("in_enc_n=15 in_enc_all_n=16 in_enc_lost=3 "),
+                   "input encoder, busy: waits filling up while the answering frame's call is under way drop newer waits as lost, not that call's; its input is in_enc when it returns"
+                    + " (\(during) / \(returned) / \(line))")
             r.busy.releaseDone()
             r.encoder.finish()
         }
