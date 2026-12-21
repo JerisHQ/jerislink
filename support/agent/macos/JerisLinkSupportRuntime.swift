@@ -211,6 +211,9 @@ final class JerisLinkSupportRuntime {
             "--range", "full",
             "--keyframe-interval", "60",
             "--capture-queue-depth", "2",
+            // The host now defaults to the latest-frame handoff; support
+            // sessions keep the old queue path until they are measured with it.
+            "--capture-handoff", "queue",
             "--bind-ip", "127.0.0.1",
             "--client-ip", "127.0.0.1",
             "--client-port", "48402",
