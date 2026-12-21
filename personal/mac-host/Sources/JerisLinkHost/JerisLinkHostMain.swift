@@ -546,6 +546,11 @@ struct JerisLinkHostMain {
             sender?.setStatsSuffix { abr.statsFields() + (inputProbe.map { " " + $0.fields() } ?? "") }
             if inputProbe != nil {
                 print("Input probe: on input_capture=\(o.inputCapture ? "on" : "off") signal=\(inputSignal?.available == true ? "notify" : "unavailable")")
+                if o.inputCapture {
+                    // The gate's interval is the handoff enqueue interval, not
+                    // the encoder submit interval: say so where it is read.
+                    print(CaptureGateRule(fps: o.fps).handoffLine(handoff: o.captureHandoff))
+                }
             }
             print("ABR: \(abr.enabled ? "on ceiling=\(o.bitrateMbps)Mbps floor=\(min(6, o.bitrateMbps))Mbps idr_cap=\(AbrHost.idrCapFrames)x pace_follows=\(o.udpPaceAuto)" : "off")")
 

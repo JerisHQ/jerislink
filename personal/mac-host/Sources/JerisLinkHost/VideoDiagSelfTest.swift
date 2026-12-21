@@ -175,6 +175,7 @@ enum VideoDiagSelfTest {
 
         failures += Int(roundTrip(hardware: false))
         failures += Int(speedPriorityChecks())
+        failures += Int(submitReportChecks())
         print("video diag self-test: \(failures == 0 ? "ok" : "\(failures) failed")")
         return failures == 0 ? 0 : 1
     }
@@ -276,6 +277,79 @@ enum VideoDiagSelfTest {
                       + " bare_status=\(bare.map { "\($0)" } ?? "no-session") encoder_id=\(got.id ?? "unknown")")
                 if !ok { failures += 1 }
             }
+        }
+        return failures
+    }
+
+    /// Submit reports from the encoders (setSubmitHandler), in arrival order.
+    private final class SubmitReports: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reports: [EncoderSubmit] = []
+        func add(_ s: EncoderSubmit) { lock.lock(); reports.append(s); lock.unlock() }
+        var all: [EncoderSubmit] { lock.lock(); defer { lock.unlock() }; return reports }
+    }
+
+    /// The real H.264 and HEVC encoders (software, so any runner has them)
+    /// report each frame going into VideoToolbox (setSubmitHandler, the input
+    /// probe's in_enc) from inside `encode`: `.started` right before the
+    /// call, then `.accepted`, both with the tag the frame came with and one
+    /// submit stamp taken in that call, also when a rate change is pending
+    /// (applied before the stamp); after finish nothing is encoded or
+    /// reported.
+    static func submitReportChecks() -> Int32 {
+        var failures: Int32 = 0
+        func expect(_ ok: Bool, _ name: String) {
+            print("\(ok ? "PASS" : "FAIL") \(name)")
+            if !ok { failures += 1 }
+        }
+        var created: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nil, &created)
+        guard let buffer = created else {
+            expect(false, "encoder submit report: test pixel buffer")
+            return failures
+        }
+        let url = URL(fileURLWithPath: "/dev/null")
+        for codec in [VideoCodec.h264, .hevc] {
+            let name = "encoder submit report \(codec.rawValue)"
+            let encoder: any FrameEncoder
+            do {
+                switch codec {
+                case .h264:
+                    encoder = try H264Encoder(width: 640, height: 360, fps: 60, bitrate: 2_000_000,
+                                              hardware: false, outputURL: url)
+                case .hevc:
+                    encoder = try HEVCEncoder(width: 640, height: 360, fps: 60, bitrate: 2_000_000,
+                                              hardware: false, outputURL: url)
+                }
+            } catch {
+                expect(false, "\(name): no encoder: \(error.localizedDescription)")
+                continue
+            }
+            let reports = SubmitReports()
+            let tracks = encoder.setSubmitHandler { reports.add($0) }
+            var inCall = true
+            for (i, capture) in [UInt64(1_000_001), 1_000_002].enumerated() {
+                if i == 1 { encoder.setRateTarget(bitrateBps: 1_500_000, idrCapFrames: 3) }
+                let before = DispatchTime.now().uptimeNanoseconds
+                let tag = UInt64(40 + i)
+                encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: Int64(i), timescale: 60),
+                               captureNanos: capture, submitTag: tag)
+                let after = DispatchTime.now().uptimeNanoseconds
+                let got = reports.all
+                guard got.count == 2 * (i + 1) else { inCall = false; continue }
+                let start = got[2 * i], end = got[2 * i + 1]
+                inCall = inCall && start.stage == .started && end.stage == .accepted
+                    && start.tag == tag && end.tag == tag && start.captureNanos == capture && end.captureNanos == capture
+                    && start.submitNanos == end.submitNanos && start.submitNanos >= before && start.submitNanos <= after
+            }
+            let got = reports.all
+            expect(tracks && inCall,
+                   "\(name): per frame started then accepted, with its tag, from inside encode, one stamp taken in that call"
+                    + " (got \(got.map { ($0.stage, $0.tag, $0.captureNanos) }))")
+            encoder.finish()
+            encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: 2, timescale: 60),
+                           captureNanos: 1_000_003, submitTag: 42)
+            expect(reports.all.count == got.count, "\(name): nothing is reported after finish")
         }
         return failures
     }

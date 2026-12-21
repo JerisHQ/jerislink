@@ -63,6 +63,8 @@ final class HEVCEncoder: FrameEncoder {
     private let formatLog: EncodedFormatLog
     /// FrameEncoder.setFrameDoneHandler (under statsLock).
     private var frameDoneHandler: (@Sendable (EncoderFrameDone) -> Void)?
+    /// FrameEncoder.setSubmitHandler (under statsLock).
+    private var submitHandler: (@Sendable (EncoderSubmit) -> Void)?
     /// What VideoToolbox did with prioritizeSpeed (set once in init).
     private(set) var speedPriority: SpeedPriority = .notRequested
     /// The session was created with RequireHardwareAcceleratedVideoEncoder.
@@ -168,6 +170,11 @@ final class HEVCEncoder: FrameEncoder {
     }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64) {
+        encode(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, captureNanos: captureNanos,
+               submitTag: 0)
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64, submitTag: UInt64) {
         guard let session else { return }
 
         keyframeRequestLock.lock()
@@ -179,20 +186,28 @@ final class HEVCEncoder: FrameEncoder {
         statsLock.lock()
         frameID &+= 1
         let submittedID = frameID
+        let submitted = submitHandler
         statsLock.unlock()
-        let context = HEVCFrameContext(
-            frameID: submittedID,
-            captureNanos: captureNanos,
-            submitNanos: DispatchTime.now().uptimeNanoseconds,
-            forcedKeyframeRequested: forceKeyframe
-        )
-        let contextPointer = Unmanaged.passRetained(context).toOpaque()
-
         let frameProperties: CFDictionary? = forceKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
             : nil
         var infoFlags = VTEncodeInfoFlags()
         let duration = CMTime(value: 1, timescale: fps)
+        // The frame goes into VideoToolbox now, after the setup above (ABR,
+        // keyframe request, frame properties): cap_enc starts here, and the
+        // submit handler (the input probe's in_enc) gets this same time.
+        let submitNanos = DispatchTime.now().uptimeNanoseconds
+        let context = HEVCFrameContext(
+            frameID: submittedID,
+            captureNanos: captureNanos,
+            submitNanos: submitNanos,
+            forcedKeyframeRequested: forceKeyframe
+        )
+        let contextPointer = Unmanaged.passRetained(context).toOpaque()
+        // Reported before the call, so a listener knows the frame is on its
+        // way in however long VideoToolbox takes to return.
+        submitted?(EncoderSubmit(stage: .started, tag: submitTag, captureNanos: captureNanos,
+                                 submitNanos: submitNanos))
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -214,13 +229,25 @@ final class HEVCEncoder: FrameEncoder {
             statsLock.lock()
             let frameDone = frameDoneHandler
             statsLock.unlock()
+            submitted?(EncoderSubmit(stage: .refused, tag: submitTag, captureNanos: captureNanos,
+                                     submitNanos: submitNanos))
             frameDone?(EncoderFrameDone(captureNanos: captureNanos, delivered: false))
+        } else {
+            submitted?(EncoderSubmit(stage: .accepted, tag: submitTag, captureNanos: captureNanos,
+                                     submitNanos: submitNanos))
         }
     }
 
     func setFrameDoneHandler(_ handler: @escaping @Sendable (EncoderFrameDone) -> Void) -> Bool {
         statsLock.lock()
         frameDoneHandler = handler
+        statsLock.unlock()
+        return true
+    }
+
+    func setSubmitHandler(_ handler: @escaping @Sendable (EncoderSubmit) -> Void) -> Bool {
+        statsLock.lock()
+        submitHandler = handler
         statsLock.unlock()
         return true
     }
