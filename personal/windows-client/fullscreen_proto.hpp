@@ -257,6 +257,10 @@ public:
         refit(hwnd, waited ? "restore_after_change" : "restore");
     }
 
+    // WM_WINDOWPOSCHANGED. Not handled yet: the tests of review r2 run
+    // against the r1 rules first.
+    void onPositionChanged(HWND) {}
+
 private:
     void log(const std::string& s) const {
         if (log_) log_(s);

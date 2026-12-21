@@ -1,6 +1,6 @@
 // Console test for the --fullscreen-proto window rules (fullscreen_proto.hpp),
-// review of #120 r1. The pure rules first, then real Win32 windows on this
-// desktop (per-monitor DPI aware, as the viewer):
+// reviews of #120 r1 and r2. The pure rules first, then real Win32 windows on
+// this desktop (per-monitor DPI aware, as the viewer):
 // 1. A fit (display change, DPI change, restore) never raises the viewer
 //    over the window in front or activates it: z-order, active and
 //    foreground window are the same after it. Control: the r0 fit
@@ -13,6 +13,14 @@
 //    borderless and a window that cannot be read all put the window back
 //    (style and rectangle), say why in the log, and leave the prototype
 //    off, so tearing is off and the log says mode=off.
+// Review r2:
+// 1. A plain resize, move or minimize (no display or DPI message) that
+//    leaves the monitor uncovered clears the window flag at once: no
+//    tearing presents, actual mode=off, "uncovered" in the log; covering
+//    the monitor again turns it back on.
+// 2. The way back is read back: a rectangle moved by WM_WINDOWPOSCHANGING
+//    or a style changed by WM_STYLECHANGING is logged as not restored (0),
+//    although SetWindowPos and SetWindowLongPtr report success.
 // Off (the default): enter() and the window events do nothing at all.
 #include "fullscreen_proto.hpp"
 
@@ -119,6 +127,11 @@ struct TestWin {
     bool shrink = false;
     // WM_STYLECHANGING keeps the caption.
     bool keepCaption = false;
+    // WM_WINDOWPOSCHANGING moves a request for nudgeAt's top-left 24 px right.
+    bool nudge = false;
+    RECT nudgeAt{};
+    // WM_STYLECHANGING drops the sizing frame from a style with a caption.
+    bool dropFrameOnBack = false;
 };
 
 std::vector<std::string> gLog;
@@ -158,16 +171,25 @@ LRESULT CALLBACK testProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* t = reinterpret_cast<TestWin*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (!t) return DefWindowProcW(h, msg, wp, lp);
     switch (msg) {
-    case WM_WINDOWPOSCHANGING:
+    case WM_WINDOWPOSCHANGING: {
+        auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
         if (t->shrink) {
-            auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
             const Box m = monitorOf(h);
             if (!(pos->flags & SWP_NOSIZE) && pos->cx >= m.right - m.left) pos->cx -= 16;
         }
+        if (t->nudge && !(pos->flags & SWP_NOMOVE) && pos->x == t->nudgeAt.left && pos->y == t->nudgeAt.top)
+            pos->x += 24;
+        break;
+    }
+    case WM_WINDOWPOSCHANGED:
+        if (t->proto && !t->r0) t->proto->onPositionChanged(h);
         break;
     case WM_STYLECHANGING:
-        if (t->keepCaption && wp == static_cast<WPARAM>(GWL_STYLE))
-            reinterpret_cast<STYLESTRUCT*>(lp)->styleNew |= WS_CAPTION;
+        if (wp == static_cast<WPARAM>(GWL_STYLE)) {
+            auto* ss = reinterpret_cast<STYLESTRUCT*>(lp);
+            if (t->keepCaption) ss->styleNew |= WS_CAPTION;
+            if (t->dropFrameOnBack && (ss->styleNew & WS_CAPTION) == WS_CAPTION) ss->styleNew &= ~WS_THICKFRAME;
+        }
         break;
     case WM_DISPLAYCHANGE:
         if (t->r0) {
@@ -272,6 +294,13 @@ void testOff() {
     EXPECT((GetWindowLongPtrW(h, GWL_STYLE) & ~static_cast<LONG_PTR>(WS_VISIBLE | WS_MINIMIZE)) ==
            (styleBefore & ~static_cast<LONG_PTR>(WS_VISIBLE | WS_MINIMIZE)));
     EXPECT(gLog.empty());
+    EXPECT(proto.fits() == 0 && proto.reverts() == 0);
+    // Review r2: a resize and a move without the prototype log nothing either.
+    SetWindowPos(h, nullptr, 0, 0, 300, 200, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(h, nullptr, 150, 150, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    pump();
+    EXPECT(gLog.empty());
+    EXPECT(!proto.active());
     EXPECT(proto.fits() == 0 && proto.reverts() == 0);
     DestroyWindow(h);
 }
@@ -526,6 +555,129 @@ void testEnterFailures() {
     }
 }
 
+// Review r2, item 1: no display or DPI message, only the window moving or
+// changing size, as a drag, a snap or another program can do.
+void testMoveResize() {
+    std::printf("review r2 item 1: a plain resize or move, no display or DPI message\n");
+    gLog.clear();
+    TestWin t;
+    Window proto(logger());
+    t.proto = &proto;
+    HWND p = makeWindow(&t, L"move", 100, 100, 640, 480);
+    EXPECT(p != nullptr);
+    EXPECT(proto.enter(p, Mode::Tearing));
+    ShowWindow(p, SW_SHOWNOACTIVATE);
+    pump();
+    EXPECT(covers(p));
+    EXPECT(proto.active());
+    EXPECT(tearsNow(true, proto.activeFlag()->load()));
+    const Box m = monitorOf(p);
+    const uint64_t fitsBefore = proto.fits();
+
+    // Smaller, same place: the window flag is cleared at once.
+    gLog.clear();
+    SetWindowPos(p, nullptr, 0, 0, 300, 200, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    pump();
+    EXPECT(!covers(p));  // precondition
+    EXPECT(!proto.active());
+    EXPECT(!proto.activeFlag()->load());
+    EXPECT(!tearsNow(true, proto.activeFlag()->load()));
+    EXPECT(actualLine(proto.requested(), proto.active(), true, "change") ==
+           "fullscreen_proto.actual mode=off requested=tearing window=normal swapchain_tearing=on why=change");
+    EXPECT(logged("window.fullscreen_proto=uncovered minimized=0"));
+    // The size the window was given stays: only the flag follows it.
+    EXPECT(proto.fits() == fitsBefore);
+    EXPECT(proto.reverts() == 0);
+
+    // Over the whole monitor again: tearing again.
+    gLog.clear();
+    SetWindowPos(p, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    pump();
+    EXPECT(covers(p));
+    EXPECT(proto.active());
+    EXPECT(tearsNow(true, proto.activeFlag()->load()));
+    EXPECT(logged("window.fullscreen_proto=covered"));
+
+    // Moved, same size: no longer over the monitor.
+    gLog.clear();
+    SetWindowPos(p, nullptr, m.left + 100, m.top + 50, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    pump();
+    EXPECT(!covers(p));  // precondition
+    EXPECT(!proto.active());
+    EXPECT(!tearsNow(true, proto.activeFlag()->load()));
+    EXPECT(actualMode(proto.requested(), proto.active(), true) == Mode::Off);
+    EXPECT(logged("window.fullscreen_proto=uncovered minimized=0"));
+
+    // Still the prototype: a display change covers the monitor again.
+    gLog.clear();
+    sendDisplayChange(p);
+    pump();
+    EXPECT(logged("window.fullscreen_proto=fit why=display_change"));
+    EXPECT(covers(p));
+    EXPECT(proto.active());
+    EXPECT(tearsNow(true, proto.activeFlag()->load()));
+
+    // Minimized: not over the monitor either; covered again on restore.
+    gLog.clear();
+    ShowWindow(p, SW_SHOWMINNOACTIVE);
+    pump();
+    EXPECT(IsIconic(p));
+    EXPECT(!proto.active());
+    EXPECT(!tearsNow(true, proto.activeFlag()->load()));
+    EXPECT(logged("window.fullscreen_proto=uncovered minimized=1"));
+    ShowWindow(p, SW_SHOWNOACTIVATE);
+    pump();
+    EXPECT(covers(p));
+    EXPECT(proto.active());
+    EXPECT(logged("window.fullscreen_proto=covered"));
+    EXPECT(proto.reverts() == 0);
+    DestroyWindow(p);
+}
+
+// Review r2, item 2: Windows can change the way back and still report
+// success. The fit fails (shrink), so enter() puts the window back.
+void testPutBackReadBack() {
+    std::printf("review r2 item 2: the rectangle of the way back is moved by WM_WINDOWPOSCHANGING\n");
+    {
+        gLog.clear();
+        TestWin t;
+        Window proto(logger());
+        t.proto = &proto;
+        t.shrink = true;
+        HWND q = makeWindow(&t, L"nudge", 120, 120, 500, 400);
+        RECT before{};
+        GetWindowRect(q, &before);
+        t.nudge = true;
+        t.nudgeAt = before;
+        EXPECT(!proto.enter(q, Mode::Tearing));
+        EXPECT(!proto.active());
+        RECT after{};
+        GetWindowRect(q, &after);
+        EXPECT(after.left == before.left + 24 && after.top == before.top);  // precondition
+        EXPECT(logged("window.fullscreen_proto=off reason=enter_failed why=start mode=tearing "
+                      "style_restored=1 rect_restored=0"));
+        EXPECT(!logged("rect_restored=1"));
+        DestroyWindow(q);
+    }
+    std::printf("review r2 item 2: the style of the way back is changed by WM_STYLECHANGING\n");
+    {
+        gLog.clear();
+        TestWin t;
+        Window proto(logger());
+        t.proto = &proto;
+        t.shrink = true;
+        t.dropFrameOnBack = true;
+        HWND q = makeWindow(&t, L"frame", 120, 120, 500, 400);
+        EXPECT(!proto.enter(q, Mode::Tearing));
+        EXPECT(!proto.active());
+        EXPECT((GetWindowLongPtrW(q, GWL_STYLE) & WS_THICKFRAME) == 0);  // precondition
+        EXPECT(logged("window.fullscreen_proto=off reason=enter_failed why=start mode=tearing "
+                      "style_restored=0 rect_restored=1"));
+        EXPECT(!logged("style_restored=1"));
+        DestroyWindow(q);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -546,6 +698,8 @@ int main() {
     testOff();
     testWindowRules();
     testEnterFailures();
+    testMoveResize();
+    testPutBackReadBack();
 
     std::printf("%s: %d checks, %d failed\n", gFailures ? "FAIL" : "PASS", gChecks, gFailures);
     return gFailures ? 1 : 0;
