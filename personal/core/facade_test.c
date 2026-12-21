@@ -250,7 +250,8 @@ static int all_zero(const uint8_t* p, size_t n) {
     return 1;
 }
 
-/* What the facade refuses, and that a refusal leaves the output zeroed. */
+/* What the facade refuses, and that a refused bool function leaves its
+ * output zeroed. */
 static void refusal_tests(void) {
     const char* t = "refusals";
     uint8_t salt[JL_AUTH_SALT_BYTES] = {0};

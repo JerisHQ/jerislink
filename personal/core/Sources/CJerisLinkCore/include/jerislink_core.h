@@ -9,18 +9,21 @@
  * Rules of the facade:
  * - no C++ types, no exceptions across it;
  * - byte buffers have the fixed sizes of the JL_* constants below;
- * - a function that can fail returns false and leaves its output zeroed;
+ * - a function with an output that returns bool returns false when it fails
+ *   and leaves its output zeroed. jl_auth_password_nfc_utf8 instead returns
+ *   0 when it fails and leaves its output as it was (see there);
  * - an output buffer may be the same memory as an input buffer, or overlap
  *   one: every input is read in full before the output is written, so the
  *   result is that of the inputs as passed (K_s computed over K in place,
- *   say). A failure then zeroes the shared bytes along with the output;
+ *   say). A bool function's failure then zeroes the shared bytes along with
+ *   the output; a failed jl_auth_password_nfc_utf8 leaves them as they were;
  * - secrets (the password, K, the session key) are only read from the
  *   caller's buffers. The buffers the facade manages itself are wiped on
  *   every way out, also when a copy cannot be allocated: the password's
  *   UTF-8, wide and NFC copies and the copies of K and of the session key;
- *   a failed call's output is zeroed (above). Not covered: copies made
- *   inside the system libraries (on Apple, CoreFoundation's copies of the
- *   password while it is normalised are released, not wiped) and
+ *   a failed bool function's output is zeroed (above). Not covered: copies
+ *   made inside the system libraries (on Apple, CoreFoundation's copies of
+ *   the password while it is normalised are released, not wiped) and
  *   temporaries the compiler leaves on the stack or in registers.
  *
  * It starts with the connection password maths (conn_auth.hpp, udp_tag.hpp),
@@ -67,9 +70,12 @@ uint32_t jl_core_facade_version(void);
 
 /* The bytes PBKDF2 takes: the password in NFC, as UTF-8.
  * `password`, `password_len`: the password as typed, UTF-8.
- * Returns the length of the result, 0 for an empty password or bad UTF-8.
+ * Returns the length of the result, or 0 when there is none: an empty
+ * password, bad UTF-8, or a failure such as a copy that cannot be allocated.
  * The result is written only when `out_cap` is at least that length: call
- * with out = NULL, out_cap = 0 first to learn it. */
+ * with out = NULL, out_cap = 0 first to learn it. On 0, and when `out_cap`
+ * is too small, nothing is written: `out` keeps what it held (it is not
+ * zeroed). */
 size_t jl_auth_password_nfc_utf8(const char* password, size_t password_len, uint8_t* out, size_t out_cap);
 
 /* K = PBKDF2-HMAC-SHA256(NFC UTF-8 of the password, salt, iterations), 32 bytes.
