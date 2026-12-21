@@ -255,6 +255,18 @@ function Invoke-JlsOutage {
 # a test checks they match).
 $JlsOutageHeader = 'n,seconds,t_block_qpc,t_unblock_qpc,rules_added,rules_left,note'
 
+# A new outage call starts from <A|B>-outage.csv with the header only. The
+# file has one name per run and letter, and the probe reads it from the
+# moment it is ready: a row left there by an earlier call of the same run
+# would be checked against the new capture as if it had just happened (its
+# unblock is long past, so the check runs at once and finds no frame of the
+# new capture before it). jlsmooth-run.ps1 calls this before it starts the
+# probe task. -Base and -Owner go to Write-JlsFile.
+function Reset-JlsOutageCsv {
+    param([Parameter(Mandatory = $true)][string]$CsvPath, [string]$Base = '', [string]$Owner = '')
+    Write-JlsFile -Path $CsvPath -Text ($JlsOutageHeader + "`n") -Base $Base -Owner $Owner
+}
+
 # The program path of the app's process in the given session (the path the
 # firewall rules block).
 function Get-JlsAppProgram {

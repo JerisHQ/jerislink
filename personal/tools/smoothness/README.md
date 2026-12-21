@@ -132,8 +132,11 @@ console session (an active session of the same user at the screen; it stops
 otherwise). Once the probe is capturing it writes
 `task\<time>-outage.ready`; that file only says the probe is ready, and when
 the app or session in it differs from the runner's own, no rule is added.
-The runner then blocks that app's running program in that session for each
-duration, rewrites `<A|B>-outage.csv` in `<Run>-runner` after each outage
+Before it starts the probe, the runner resets `<A|B>-outage.csv` in
+`<Run>-runner` to the header only, so several outage calls may share one
+`-Run` (one file name per run and letter) without the probe reading a row
+of an earlier call. The runner then blocks that app's running program in
+that session for each duration, rewrites `<A|B>-outage.csv` in `<Run>-runner` after each outage
 and writes `<Run>-runner\<time>-outage.end` (code, program, note) at the
 end. The probe keeps a copy of the CSV in `<Run>`; the runner checks it has
 the same bytes (exit at least 1 otherwise). The probe checks each outage 1 s after it

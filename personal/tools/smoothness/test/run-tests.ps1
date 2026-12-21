@@ -859,6 +859,18 @@ Section 'outage set run by the runner, with a fake firewall' {
     & $OutageMod { param($p) Write-JlsFile $p "code=0`nnote=done`n" } $f
     Eq 'whole-file write: new content' ([System.IO.File]::ReadAllText($f)) "code=0`nnote=done`n"
     Eq 'whole-file write: no tmp file left' @(Get-ChildItem -LiteralPath (Split-Path -Parent $f) -Force -Name | Where-Object { $_ -like 'x.end*.tmp' }).Count 0
+
+    # A new outage call of the same run starts from the header only: the row
+    # an earlier call left in the file (same name) is gone before the probe
+    # can read it.
+    $old = Join-Path $Work 'sched\B-outage.csv'
+    [System.IO.File]::WriteAllText($old, ([JlSmooth.Analyzer]::OutageHeader + "`n1,1,1000,2000,2,0,`n"))
+    & $OutageMod { param($p) Reset-JlsOutageCsv -CsvPath $p } $old
+    Eq 'reset: the earlier row is gone, the header stays' ([System.IO.File]::ReadAllText($old)) ([JlSmooth.Analyzer]::OutageHeader + "`n")
+    $new = Join-Path $Work 'sched\B2-outage.csv'
+    & $OutageMod { param($p) Reset-JlsOutageCsv -CsvPath $p } $new
+    Eq 'reset with no file yet: the header only' ([System.IO.File]::ReadAllText($new)) ([JlSmooth.Analyzer]::OutageHeader + "`n")
+    Eq 'reset: no tmp file left' @(Get-ChildItem -LiteralPath (Split-Path -Parent $old) -Force -Name | Where-Object { $_ -like 'B*-outage.csv*.tmp' }).Count 0
 }
 
 Section 'outage script: who can change what the cleanup task runs' {
@@ -2500,6 +2512,14 @@ Section 'scripts parse; runner matches probe parameters' {
         }
     }
     Eq 'probe task run level' $level 'Limited'
+
+    # Outage: the runner resets the outage CSV to the header only before it
+    # starts the probe task, so the probe never reads a row of an earlier
+    # call of the same run.
+    $reset = @($asts['jlsmooth-run.ps1'].FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Reset-JlsOutageCsv' }, $true))
+    $start = @($asts['jlsmooth-run.ps1'].FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Start-ScheduledTask' }, $true))
+    Eq 'runner: outage CSV resets / task starts' ('{0} {1}' -f $reset.Count, $start.Count) '1 1'
+    if ($reset.Count -eq 1 -and $start.Count -eq 1) { Ok 'runner: the outage CSV is reset before the probe task starts' ($reset[0].Extent.StartOffset -lt $start[0].Extent.StartOffset) }
     $probeText = [System.IO.File]::ReadAllText((Join-Path $Here 'jlsmooth.ps1'))
     Ok 'the probe does not load the outage script' (-not $probeText.Contains('jlsmooth-outage.ps1'))
     Ok 'the probe has no firewall backend' (-not $probeText.Contains('New-JlsFirewallBackend'))
