@@ -120,6 +120,25 @@ final class AuthVectorsTests: XCTestCase {
         }
     }
 
+    // An output may be an input's memory (jerislink_core.h): K_s computed
+    // over K in place, through the Swift import, is the vector's K_s.
+    func testSessionKeyInPlaceOverTheKey() throws {
+        let (_, vectors) = try loadVectors()
+        let v = try XCTUnwrap(vectors.first)
+        let hostNonce = try bytes(v, "host_nonce")
+        let clientNonce = try bytes(v, "client_nonce")
+        let sessionId = try bytes(v, "session_id")
+        var buffer = try bytes(v, "key")
+        XCTAssertEqual(buffer.count, Int(JL_UDP_SESSION_KEY_BYTES))
+        let ok = buffer.withUnsafeMutableBufferPointer { p -> Bool in
+            let base = p.baseAddress!
+            return jl_auth_session_key(UnsafePointer(base), hostNonce, clientNonce, sessionId, base)
+        }
+        XCTAssertTrue(ok)
+        XCTAssertEqual(buffer, try bytes(v, "session_key"), "K_s written over K")
+        jl_secure_zero(&buffer, Int(JL_UDP_SESSION_KEY_BYTES))
+    }
+
     func testRefusalsLeaveTheOutputZeroed() {
         let salt = [UInt8](repeating: 0, count: Int(JL_AUTH_SALT_BYTES))
         let zeroKey = [UInt8](repeating: 0, count: Int(JL_AUTH_KEY_BYTES))

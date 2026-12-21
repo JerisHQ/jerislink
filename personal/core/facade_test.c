@@ -163,6 +163,83 @@ static void vector_tests(const char* obj, const char* end) {
     expect(jl_udp_tag(ks, true, v2h, v2h_len, tag) && !same(tag, v2h_want, sizeof tag), name,
            "the direction is under the UDP tag");
 
+    /* An output in the same memory as an input, or overlapping one
+     * (jerislink_core.h): the result is that of the input as passed. Each
+     * case copies the input into buf and points the output into buf. */
+    uint8_t buf[512];
+    memcpy(buf, password, pw_len);
+    expect(jl_auth_password_nfc_utf8((const char*)buf, pw_len, buf, sizeof buf) == nfc_len &&
+               same(buf, nfc_want, nfc_len),
+           name, "overlap: NFC written over the password");
+    memcpy(buf, password, pw_len);
+    expect(jl_auth_derive_key((const char*)buf, pw_len, salt, iterations, buf) && same(buf, key_want, sizeof key_want),
+           name, "overlap: K written over the password");
+    memcpy(buf, salt, sizeof salt);
+    expect(jl_auth_derive_key(password, pw_len, buf, iterations, buf) && same(buf, key_want, sizeof key_want), name,
+           "overlap: K written over the salt");
+
+    memcpy(buf, key, sizeof key);
+    expect(jl_auth_mac_client(buf, host_nonce, client_nonce, channel, host_id, NULL, buf) &&
+               same(buf, mac_c_want, sizeof mac_c_want),
+           name, "overlap: mac_c written over K");
+    memcpy(buf, host_nonce, sizeof host_nonce);
+    expect(jl_auth_mac_client(key, buf, client_nonce, channel, host_id, NULL, buf) &&
+               same(buf, mac_c_want, sizeof mac_c_want),
+           name, "overlap: mac_c written over the host nonce");
+    memcpy(buf, client_nonce, sizeof client_nonce);
+    expect(jl_auth_mac_client(key, host_nonce, buf, channel, host_id, NULL, buf) &&
+               same(buf, mac_c_want, sizeof mac_c_want),
+           name, "overlap: mac_c written over the client nonce");
+    memcpy(buf, host_id, sizeof host_id);
+    expect(jl_auth_mac_client(key, host_nonce, client_nonce, channel, buf, NULL, buf) &&
+               same(buf, mac_c_want, sizeof mac_c_want),
+           name, "overlap: mac_c written over the host id");
+    memcpy(buf, session_id, sizeof session_id);
+    expect(jl_auth_mac_client(key, host_nonce, client_nonce, channel, host_id, buf, buf) &&
+               same(buf, resumed, sizeof resumed),
+           name, "overlap: mac_c written over the resume session id");
+    memcpy(buf, host_nonce, sizeof host_nonce);
+    expect(jl_auth_mac_client(key, buf, client_nonce, channel, host_id, NULL, buf + 16) &&
+               same(buf + 16, mac_c_want, sizeof mac_c_want),
+           name, "overlap: mac_c written over the second half of the host nonce");
+
+    memcpy(buf, key, sizeof key);
+    expect(jl_auth_mac_host(buf, host_nonce, client_nonce, channel, buf) && same(buf, mac_h_want, sizeof mac_h_want),
+           name, "overlap: mac_h written over K");
+    memcpy(buf, host_nonce, sizeof host_nonce);
+    expect(jl_auth_mac_host(key, buf, client_nonce, channel, buf) && same(buf, mac_h_want, sizeof mac_h_want), name,
+           "overlap: mac_h written over the host nonce");
+    memcpy(buf, client_nonce, sizeof client_nonce);
+    expect(jl_auth_mac_host(key, host_nonce, buf, channel, buf) && same(buf, mac_h_want, sizeof mac_h_want), name,
+           "overlap: mac_h written over the client nonce");
+
+    memcpy(buf, key, sizeof key);
+    expect(jl_auth_session_key(buf, host_nonce, client_nonce, session_id, buf) && same(buf, ks_want, sizeof ks_want),
+           name, "overlap: K_s written over K (in place)");
+    memcpy(buf, host_nonce, sizeof host_nonce);
+    expect(jl_auth_session_key(key, buf, client_nonce, session_id, buf) && same(buf, ks_want, sizeof ks_want), name,
+           "overlap: K_s written over the host nonce");
+    memcpy(buf, client_nonce, sizeof client_nonce);
+    expect(jl_auth_session_key(key, host_nonce, buf, session_id, buf) && same(buf, ks_want, sizeof ks_want), name,
+           "overlap: K_s written over the client nonce");
+    memcpy(buf, session_id, sizeof session_id);
+    expect(jl_auth_session_key(key, host_nonce, client_nonce, buf, buf) && same(buf, ks_want, sizeof ks_want), name,
+           "overlap: K_s written over the session id");
+    memcpy(buf + 8, key, sizeof key);
+    expect(jl_auth_session_key(buf + 8, host_nonce, client_nonce, session_id, buf) && same(buf, ks_want, sizeof ks_want),
+           name, "overlap: K_s written over the first 24 bytes of K");
+
+    memcpy(buf, ks, sizeof ks);
+    expect(jl_udp_tag(buf, false, v2h, v2h_len, buf) && same(buf, v2h_want, sizeof v2h_want), name,
+           "overlap: UDP tag written over K_s");
+    memcpy(buf, v2h, v2h_len);
+    expect(jl_udp_tag(ks, false, buf, v2h_len, buf) && same(buf, v2h_want, sizeof v2h_want), name,
+           "overlap: UDP tag written over the start of the packet");
+    memcpy(buf, v2h, v2h_len);
+    expect(jl_udp_tag(ks, false, buf, v2h_len, buf + v2h_len / 2) && same(buf + v2h_len / 2, v2h_want, sizeof v2h_want),
+           name, "overlap: UDP tag written over the middle of the packet");
+
+    jl_secure_zero(buf, sizeof buf);
     jl_secure_zero(key, sizeof key);
     jl_secure_zero(ks, sizeof ks);
 }
@@ -214,6 +291,10 @@ static void refusal_tests(void) {
     memset(mac, 0xAA, sizeof mac);
     expect(!jl_auth_mac_client(NULL, nonce, nonce, JL_CHANNEL_CONTROL, host_id, NULL, mac) && all_zero(mac, sizeof mac),
            t, "mac_c: no key");
+    /* A refusal still zeroes the output when it is an input's memory too. */
+    memset(key, 0x11, sizeof key);
+    expect(!jl_auth_session_key(key, nonce, nonce, NULL, key) && all_zero(key, sizeof key), t,
+           "K_s over K: no session id, the shared bytes are zeroed");
     expect(!jl_constant_time_equal(nonce, host_id, 4), t, "different bytes do not compare equal");
 
     uint8_t wiped[8] = {1, 2, 3, 4, 5, 6, 7, 8};

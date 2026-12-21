@@ -10,8 +10,13 @@
  * - no C++ types, no exceptions across it;
  * - byte buffers have the fixed sizes of the JL_* constants below;
  * - a function that can fail returns false and leaves its output zeroed;
+ * - an output buffer may be the same memory as an input buffer, or overlap
+ *   one: every input is read in full before the output is written, so the
+ *   result is that of the inputs as passed (K_s computed over K in place,
+ *   say). A failure then zeroes the shared bytes along with the output;
  * - secrets (the password, K, the session key) are only read from the
- *   caller's buffers; copies made inside are wiped before returning.
+ *   caller's buffers; copies made inside are wiped before returning, also
+ *   when a copy cannot be allocated.
  *
  * It starts with the connection password maths (conn_auth.hpp, udp_tag.hpp),
  * checked against the shared vectors (personal/protocol/auth_vectors.json)

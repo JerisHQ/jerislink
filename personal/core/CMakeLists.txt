@@ -100,3 +100,12 @@ add_executable(JerislinkCoreFacadeTest facade_test.c Sources/CJerisLinkCore/jeri
 target_include_directories(JerislinkCoreFacadeTest PRIVATE Sources/CJerisLinkCore/include)
 jerislink_core_target(JerislinkCoreFacadeTest)
 add_test(NAME facade COMMAND JerislinkCoreFacadeTest "${JERISLINK_PROTOCOL_DIR}/auth_vectors.json")
+
+# The facade's password copies are wiped on every path out, std::bad_alloc
+# included. The test replaces operator new and delete in its own binary to
+# fail each allocation of a facade call in turn and to look for the password
+# in every block freed on the way out.
+add_executable(JerislinkCoreFacadeWipeTest facade_wipe_test.cpp Sources/CJerisLinkCore/jerislink_core.cpp)
+target_include_directories(JerislinkCoreFacadeWipeTest PRIVATE Sources/CJerisLinkCore/include)
+jerislink_core_target(JerislinkCoreFacadeWipeTest)
+add_test(NAME facade_wipe COMMAND JerislinkCoreFacadeWipeTest)
