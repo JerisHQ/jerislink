@@ -690,7 +690,8 @@ struct HardwareVideoPipeline::Impl {
         // Sync interval 0, as always; the prototype's tearing swap chain may
         // then show the frame without waiting for a vblank, but only while
         // the window is still the borderless window over its monitor
-        // (review of #120 r1, item 3).
+        // (review of #120 r1, item 3); a move, resize or minimize that
+        // uncovers it clears the flag before the next present (r2, item 1).
         const bool tearNow =
             jl::fsproto::tearsNow(tearing, !tearingWindow || tearingWindow->load(std::memory_order_relaxed));
         if (tearing && tearNow != tearNowLogged) {

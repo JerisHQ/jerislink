@@ -15,6 +15,19 @@
 //     as it was (style and rectangle) and the prototype is off from then on.
 //     Tearing follows what the window really became (wantTearingSwapChain,
 //     tearsNow), and actualLine() writes the mode really in use.
+//
+// Review of #120 r2:
+//  1. on() (the prototype is engaged: borderless, not put back) and
+//     active() (the window covers its monitor right now) are two states.
+//     Every WM_WINDOWPOSCHANGED reads the window back (onPositionChanged):
+//     a move, a resize or a minimize that leaves the monitor uncovered
+//     clears active() at once, so presents stop tearing and the log says
+//     mode=off; covering the monitor again sets it back. The window is not
+//     moved for it: display, DPI and restore fits still need on().
+//  2. The way back reads the style and the rectangle back after setting
+//     them. style_restored and rect_restored are 1 only when they match
+//     what was saved, not when the calls report success (WM_STYLECHANGING
+//     and WM_WINDOWPOSCHANGING can change both on the way).
 #pragma once
 
 #include <windows.h>
@@ -176,7 +189,11 @@ public:
     explicit Window(Log log) : log_(std::move(log)) {}
 
     Mode requested() const { return requested_; }
-    // True while the window is the borderless window over its monitor.
+    // True from a successful enter() until the window is put back: the
+    // window is borderless and display, DPI and restore changes fit it.
+    bool on() const { return on_; }
+    // True while the window covers its monitor right now (on() and the last
+    // read-back covered it). Moves, resizes and minimize clear it.
     bool active() const { return active_.load(std::memory_order_relaxed); }
     const std::atomic<bool>* activeFlag() const { return &active_; }
     uint64_t fits() const { return fits_; }
@@ -215,6 +232,7 @@ public:
             putBack(hwnd, "enter_failed", "start");
             return false;
         }
+        on_ = true;
         active_.store(true, std::memory_order_relaxed);
         log("window.fullscreen_proto=on mode=" + std::string(modeName(requested)));
         return true;
@@ -223,7 +241,7 @@ public:
     // Fit again now (the first show turned into a maximize). On failure the
     // window goes back as it was and the prototype is off.
     bool refit(HWND hwnd, const char* why) {
-        if (!active()) return false;
+        if (!on_) return false;
         if (fit(hwnd, why)) return true;
         putBack(hwnd, "refit_failed", why);
         return false;
@@ -231,7 +249,7 @@ public:
 
     // WM_DISPLAYCHANGE ("display_change") or WM_DPICHANGED ("dpi_changed").
     void onDisplayChange(HWND hwnd, const char* why) {
-        if (!active()) return;
+        if (!on_) return;
         if (!gate_.onChange(IsIconic(hwnd) != FALSE)) {
             log(std::string("window.fullscreen_proto=fit_deferred why=") + why + " minimized=1");
             return;
@@ -244,22 +262,46 @@ public:
     void onSize(HWND hwnd, UINT type) {
         const UINT prev = lastSize_;
         lastSize_ = type;
-        if (!active() || type == SIZE_MINIMIZED || prev != SIZE_MINIMIZED) return;
+        if (!on_ || type == SIZE_MINIMIZED || prev != SIZE_MINIMIZED) return;
         const bool waited = gate_.pending();
         Placement p;
         const char* step = "";
         DWORD error = 0;
         const bool covers = readPlacement(hwnd, p, step, error) && coversMonitor(p.window, p.client, p.monitor);
         if (!gate_.onRestore(covers)) {
+            // It covers: onPositionChanged() has normally set this already.
+            active_.store(true, std::memory_order_relaxed);
             log("window.fullscreen_proto=restore_checked covers=1");
             return;
         }
         refit(hwnd, waited ? "restore_after_change" : "restore");
     }
 
-    // WM_WINDOWPOSCHANGED. Not handled yet: the tests of review r2 run
-    // against the r1 rules first.
-    void onPositionChanged(HWND) {}
+    // WM_WINDOWPOSCHANGED: the window moved, changed size, was minimized or
+    // restored. Reads it back; when it no longer covers its monitor the
+    // window flag (and with it tearing) is cleared at once, and set again
+    // when it covers the monitor again. The window itself is left where it
+    // is. Nothing while the prototype is off, or during our own fit.
+    void onPositionChanged(HWND hwnd) {
+        if (!on_ || placing_) return;
+        Placement p;
+        const char* step = "";
+        DWORD error = 0;
+        const bool read = readPlacement(hwnd, p, step, error);
+        const bool covers = read && coversMonitor(p.window, p.client, p.monitor);
+        if (covers == active()) return;
+        active_.store(covers, std::memory_order_relaxed);
+        if (covers) {
+            log("window.fullscreen_proto=covered monitor=" + boxText(p.monitor));
+            return;
+        }
+        std::string s = std::string("window.fullscreen_proto=uncovered minimized=") + (IsIconic(hwnd) ? "1" : "0");
+        if (read)
+            s += " window=" + boxText(p.window) + " client=" + boxText(p.client) + " monitor=" + boxText(p.monitor);
+        else
+            s += std::string(" step=") + step + " error=" + std::to_string(error);
+        log(s);
+    }
 
 private:
     void log(const std::string& s) const {
@@ -279,8 +321,12 @@ private:
         const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if (!mon || !GetMonitorInfoW(mon, &mi)) return failed(why, "monitor", GetLastError(), "");
         const RECT m = mi.rcMonitor;
-        if (!SetWindowPos(hwnd, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top, kPlaceFlags))
-            return failed(why, "set_window_pos", GetLastError(), "");
+        // Our own move: onPositionChanged() waits for the read-back below.
+        placing_ = true;
+        const BOOL placed = SetWindowPos(hwnd, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top, kPlaceFlags);
+        const DWORD placeError = GetLastError();
+        placing_ = false;
+        if (!placed) return failed(why, "set_window_pos", placeError, "");
         Placement p;
         const char* step = "";
         DWORD error = 0;
@@ -291,6 +337,7 @@ private:
                               " monitor=" + boxText(p.monitor));
         }
         ++fits_;
+        active_.store(true, std::memory_order_relaxed);
         char buf[192];
         std::snprintf(buf, sizeof(buf), "window.fullscreen_proto=fit why=%s monitor=%ld,%ld,%ld,%ld client=%ldx%ld",
                       why, p.monitor.left, p.monitor.top, p.monitor.right, p.monitor.bottom,
@@ -301,30 +348,55 @@ private:
 
     // The window as it was before enter(): its style (keeping whether it is
     // visible or minimized now) and its rectangle; z-order and activation
-    // untouched. The prototype is off from here on.
+    // untouched. The prototype is off from here on. Both are read back:
+    // restored=1 only when the window really has them (Windows can change
+    // a style or a rectangle on the way and still report success). Never
+    // called while minimized, where the rectangle reads as the icon's.
     void putBack(HWND hwnd, const char* reason, const char* why) {
+        on_ = false;
         active_.store(false, std::memory_order_relaxed);
         gate_ = RefitGate{};
         ++reverts_;
         bool styleOk = false;
         bool rectOk = false;
+        std::string detail;
         if (haveSaved_) {
             const LONG_PTR keep = WS_VISIBLE | WS_MINIMIZE | WS_MAXIMIZE;
             const LONG_PTR back = (savedStyle_ & ~keep) | (GetWindowLongPtrW(hwnd, GWL_STYLE) & keep);
             SetLastError(0);
             const LONG_PTR prev = SetWindowLongPtrW(hwnd, GWL_STYLE, back);
-            styleOk = !(prev == 0 && GetLastError() != 0);
-            rectOk = SetWindowPos(hwnd, nullptr, savedRect_.left, savedRect_.top,
-                                  savedRect_.right - savedRect_.left, savedRect_.bottom - savedRect_.top,
-                                  kPlaceFlags) != FALSE;
+            const bool styleSet = !(prev == 0 && GetLastError() != 0);
+            const bool rectSet = SetWindowPos(hwnd, nullptr, savedRect_.left, savedRect_.top,
+                                              savedRect_.right - savedRect_.left, savedRect_.bottom - savedRect_.top,
+                                              kPlaceFlags) != FALSE;
+            SetLastError(0);
+            const LONG_PTR styleNow = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            const bool styleRead = !(styleNow == 0 && GetLastError() != 0);
+            RECT rectNow{};
+            const bool rectRead = GetWindowRect(hwnd, &rectNow) != FALSE;
+            styleOk = styleSet && styleRead && (styleNow & ~keep) == (savedStyle_ & ~keep);
+            rectOk = rectSet && rectRead && sameBox(toBox(rectNow), toBox(savedRect_));
+            if (!styleOk) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), " style=0x%llx want=0x%llx set=%d",
+                              static_cast<unsigned long long>(styleNow & ~keep),
+                              static_cast<unsigned long long>(savedStyle_ & ~keep), styleSet ? 1 : 0);
+                detail += buf;
+            }
+            if (!rectOk) {
+                detail += " rect=" + (rectRead ? boxText(toBox(rectNow)) : std::string("unread")) +
+                          " want=" + boxText(toBox(savedRect_)) + " set=" + (rectSet ? "1" : "0");
+            }
         }
         log(std::string("window.fullscreen_proto=off reason=") + reason + " why=" + why +
             " mode=" + modeName(requested_) + " style_restored=" + (styleOk ? "1" : "0") +
-            " rect_restored=" + (rectOk ? "1" : "0"));
+            " rect_restored=" + (rectOk ? "1" : "0") + detail);
     }
 
     Log log_;
     Mode requested_ = Mode::Off;
+    bool on_ = false;
+    bool placing_ = false;
     std::atomic<bool> active_{false};
     RefitGate gate_;
     UINT lastSize_ = SIZE_RESTORED;

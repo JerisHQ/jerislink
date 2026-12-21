@@ -4363,12 +4363,13 @@ static void fullscreenProtoChrome(HWND hwnd) {
 }
 
 // One prototype window event. When it put the window back (a fit failed),
-// the usual chrome comes back with it.
+// the usual chrome comes back with it. A window that only stopped covering
+// its monitor (active() false, on() still true) keeps the prototype chrome.
 template <class F>
 static void fullscreenProtoEvent(HWND hwnd, F&& event) {
-    const bool was = gFsProto.active();
+    const bool was = gFsProto.on();
     event();
-    if (was && !gFsProto.active()) applyModernWindowChrome(hwnd);
+    if (was && !gFsProto.on()) applyModernWindowChrome(hwnd);
 }
 
 static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -4389,6 +4390,12 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         break;
+    case WM_WINDOWPOSCHANGED:
+        // Prototype (review of #120 r2): a move, a resize or a minimize can
+        // leave the monitor uncovered: tearing stops at once and the log
+        // says so. DefWindowProc still sends WM_SIZE and WM_MOVE.
+        if (gFsProto.on()) gFsProto.onPositionChanged(hwnd);
+        break;
     case WM_MOVE:
         overlayReposition();
         fileUiReposition();
@@ -4397,14 +4404,14 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_DISPLAYCHANGE:
         // Prototype: a new resolution or monitor layout. Cover the monitor
         // again now, or on restore when the window is minimized.
-        if (gFsProto.active())
+        if (gFsProto.on())
             fullscreenProtoEvent(hwnd, [&] { gFsProto.onDisplayChange(hwnd, "display_change"); });
         break;
     case WM_DPICHANGED:
         // Prototype: a new DPI (a scale change, or another monitor). The
         // window covers its monitor, not the rectangle Windows suggests.
         // Without the prototype nothing changes: DefWindowProc, as before.
-        if (gFsProto.active()) {
+        if (gFsProto.on()) {
             fullscreenProtoEvent(hwnd, [&] { gFsProto.onDisplayChange(hwnd, "dpi_changed"); });
             return 0;
         }
@@ -7099,20 +7106,20 @@ static int appMain(int argc, char** argv) {
         // put back and shown as without the flag.
         const jl::fsproto::Mode fsRequested = jl::fsproto::parseMode(o.fullscreenProto);
         if (fsRequested != jl::fsproto::Mode::Off && gFsProto.enter(hwnd, fsRequested)) fullscreenProtoChrome(hwnd);
-        if (gFsProto.active()) {
+        if (gFsProto.on()) {
             ShowWindow(hwnd, SW_SHOW);
             // A shortcut set to start maximized can turn this first show
             // into a maximize: put the window back over the whole monitor.
             if (IsZoomed(hwnd)) {
                 ShowWindow(hwnd, SW_RESTORE);
                 fullscreenProtoEvent(hwnd, [&] { gFsProto.refit(hwnd, "restore"); });
-                if (!gFsProto.active()) ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
+                if (!gFsProto.on()) ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
             }
         } else {
             ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
         }
         UpdateWindow(hwnd);
-        logLine(gFsProto.active() ? "window.start=fullscreen-proto"
+        logLine(gFsProto.on() ? "window.start=fullscreen-proto"
                 : o.startMaximized ? "window.start=maximized" : "window.start=normal");
         waitStatusTick(hwnd, 0, false, false, 0.0);
         // r2 (Pepper's PR-C review, item 5): --no-control is a read-only
@@ -7281,12 +7288,13 @@ static int appMain(int argc, char** argv) {
         }
 
         logLine("present.mode=" + o.presentMode);
-        // --fullscreen-proto tearing (review of #120 r1, item 3): a tearing
-        // swap chain only when the window really became the borderless
-        // window over its monitor, and tearing presents only while it still
-        // is (the window gate).
+        // --fullscreen-proto tearing (review of #120 r1, item 3, and r2,
+        // item 1): a tearing swap chain only when the window really became
+        // the borderless window (on(), not the command line), and tearing
+        // presents only while it covers its monitor right now (the window
+        // gate, cleared by any move, resize or minimize that uncovers it).
         const jl::fsproto::Mode fsMode = gFsProto.requested();
-        const bool fsTearing = jl::fsproto::wantTearingSwapChain(fsMode, gFsProto.active());
+        const bool fsTearing = jl::fsproto::wantTearingSwapChain(fsMode, gFsProto.on());
         const std::atomic<bool>* fsTearingWindow = fsTearing ? gFsProto.activeFlag() : nullptr;
         std::unique_ptr<VideoPipeline> video;
         try {
@@ -7941,8 +7949,9 @@ static int appMain(int argc, char** argv) {
                 lastReport = now;
             }
             markPhase(jl::IterPhase::NetTx);
-            // --fullscreen-proto: a fit failed (the window went back) or the
-            // GPU presenter fell back; the log says the mode from here on.
+            // --fullscreen-proto: a fit failed (the window went back), the
+            // window stopped or started covering its monitor, or the GPU
+            // presenter fell back; the log says the mode from here on.
             if (fsMode != jl::fsproto::Mode::Off) {
                 const jl::fsproto::Mode fsNow =
                     jl::fsproto::actualMode(fsMode, gFsProto.active(), video->tearingSwapChain());
