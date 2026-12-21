@@ -3,10 +3,11 @@
 // (Package.swift); CMake builds it into facade_test.c's test.
 //
 // No exception crosses into C: the core maths used here only throws
-// std::bad_alloc (the password copies), which becomes a false return. Every
-// password copy is wiped by a scope guard (crypto::OnExit), so the wipe runs
-// on a normal return and when std::bad_alloc unwinds past it alike
-// (facade_wipe_test.cpp).
+// std::bad_alloc (the password copies), which becomes a false return. The
+// password copies made here (UTF-8, wide, NFC) are wiped by a scope guard
+// (crypto::OnExit), so the wipe runs on a normal return and when
+// std::bad_alloc unwinds past it alike (facade_wipe_test.cpp). What the
+// facade cannot wipe is listed in jerislink_core.h.
 //
 // Every function reads all of its inputs before it writes its output, and
 // writes it once, last (finish below). An output may then share memory with

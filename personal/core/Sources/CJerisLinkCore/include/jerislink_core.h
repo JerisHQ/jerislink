@@ -15,8 +15,13 @@
  *   result is that of the inputs as passed (K_s computed over K in place,
  *   say). A failure then zeroes the shared bytes along with the output;
  * - secrets (the password, K, the session key) are only read from the
- *   caller's buffers; copies made inside are wiped before returning, also
- *   when a copy cannot be allocated.
+ *   caller's buffers. The buffers the facade manages itself are wiped on
+ *   every way out, also when a copy cannot be allocated: the password's
+ *   UTF-8, wide and NFC copies and the copies of K and of the session key;
+ *   a failed call's output is zeroed (above). Not covered: copies made
+ *   inside the system libraries (on Apple, CoreFoundation's copies of the
+ *   password while it is normalised are released, not wiped) and
+ *   temporaries the compiler leaves on the stack or in registers.
  *
  * It starts with the connection password maths (conn_auth.hpp, udp_tag.hpp),
  * checked against the shared vectors (personal/protocol/auth_vectors.json)
