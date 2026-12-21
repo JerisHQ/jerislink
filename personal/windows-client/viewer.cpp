@@ -50,6 +50,7 @@
 #include "cpu_frame.hpp"
 #include "picture_fit.hpp"
 #include "picture_scale.hpp"
+#include "fullscreen_proto.hpp"
 #include "keymap.hpp"
 #include "key_holdback.hpp"
 #include "udp_tag.hpp"
@@ -4344,53 +4345,30 @@ static void overlayHoverTick() {
 // for: no exclusive fullscreen, no display mode change. DWM decides, frame by
 // frame, and anything drawn over the window (the overlay, the waiting card,
 // another window, a notification) can make it compose again. PresentMon's
-// PresentMode column says which one each present got.
-static bool gFullscreenProto = false;
+// PresentMon's PresentMode column says which one each present got. The
+// window rules (a fit never raises or activates the window, a display or DPI
+// change while minimized is fitted on restore, every Win32 call is checked
+// and a failed fit puts the window back) are in fullscreen_proto.hpp, from
+// the review of #120 r1.
+static jl::fsproto::Window gFsProto([](const std::string& line) { logLine(line); });
 
-// Moves and sizes the window to cover its monitor. False (window unchanged)
-// when the monitor cannot be read.
-static bool fullscreenProtoFit(HWND hwnd, const char* why) {
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-        logLine(std::string("window.fullscreen_proto=fit_failed why=") + why +
-                " error=" + std::to_string(GetLastError()));
-        return false;
-    }
-    const RECT m = mi.rcMonitor;
-    SetWindowPos(hwnd, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top,
-                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    char buf[192];
-    std::snprintf(buf, sizeof(buf), "window.fullscreen_proto=fit why=%s monitor=%ld,%ld,%ld,%ld client=%ldx%ld",
-                  why, m.left, m.top, m.right, m.bottom, client.right - client.left,
-                  client.bottom - client.top);
-    logLine(buf);
-    return true;
-}
-
-// Turns the (not yet shown) viewer window into the prototype's borderless
-// window. False: the window is left as it was.
-static bool fullscreenProtoEnter(HWND hwnd, const std::string& mode) {
-    const LONG_PTR oldStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    // No caption and no sizing frame. WS_MINIMIZEBOX keeps minimize from
-    // the taskbar button.
-    SetWindowLongPtrW(hwnd, GWL_STYLE, (oldStyle & WS_VISIBLE) | WS_POPUP | WS_MINIMIZEBOX);
-    if (!fullscreenProtoFit(hwnd, "start")) {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, oldStyle);
-        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        return false;
-    }
-    // applyModernWindowChrome asked DWM for rounded corners and a coloured
-    // border; neither may be drawn over a window meant to skip composition.
+// After enter(): applyModernWindowChrome asked DWM for rounded corners and a
+// coloured border; neither may be drawn over a window meant to skip
+// composition.
+static void fullscreenProtoChrome(HWND hwnd) {
     const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
     (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
     const COLORREF border = DWMWA_COLOR_NONE;
     (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
-    logLine("window.fullscreen_proto=on mode=" + mode);
-    return true;
+}
+
+// One prototype window event. When it put the window back (a fit failed),
+// the usual chrome comes back with it.
+template <class F>
+static void fullscreenProtoEvent(HWND hwnd, F&& event) {
+    const bool was = gFsProto.active();
+    event();
+    if (was && !gFsProto.active()) applyModernWindowChrome(hwnd);
 }
 
 static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -4417,8 +4395,19 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         waitCardReposition();
         break;
     case WM_DISPLAYCHANGE:
-        // Prototype: a new resolution or monitor layout; cover the monitor again.
-        if (gFullscreenProto && !IsIconic(hwnd)) fullscreenProtoFit(hwnd, "display_change");
+        // Prototype: a new resolution or monitor layout. Cover the monitor
+        // again now, or on restore when the window is minimized.
+        if (gFsProto.active())
+            fullscreenProtoEvent(hwnd, [&] { gFsProto.onDisplayChange(hwnd, "display_change"); });
+        break;
+    case WM_DPICHANGED:
+        // Prototype: a new DPI (a scale change, or another monitor). The
+        // window covers its monitor, not the rectangle Windows suggests.
+        // Without the prototype nothing changes: DefWindowProc, as before.
+        if (gFsProto.active()) {
+            fullscreenProtoEvent(hwnd, [&] { gFsProto.onDisplayChange(hwnd, "dpi_changed"); });
+            return 0;
+        }
         break;
     case WM_MR_FILE_UPLOAD_DONE:
         onFileUploadDone();
@@ -4678,6 +4667,10 @@ static LRESULT viewerWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         fileUiReposition();
         waitCardReposition();
         InvalidateRect(hwnd, nullptr, FALSE);
+        // Prototype: back from minimized, fit a display or DPI change that
+        // came meanwhile, or a window that no longer covers its monitor.
+        if (gFsProto.requested() != jl::fsproto::Mode::Off)
+            fullscreenProtoEvent(hwnd, [&] { gFsProto.onSize(hwnd, type); });
         return 0;
     }
     case WM_ERASEBKGND:
@@ -5693,7 +5686,8 @@ public:
                   const std::string& requestedBackend, const std::string& codecName,
                   const std::string& presentMode,
                   const std::string& cpuScale = "area",
-                  bool allowTearing = false)
+                  bool allowTearing = false,
+                  const std::atomic<bool>* tearingWindow = nullptr)
         : hwnd_(hwnd), width_(width), height_(height), fps_(fps), cpuScale_(cpuScaleModeFromString(cpuScale)),
           requestedBackend_(requestedBackend), codec_(jerisVideoCodecFromString(codecName)) {
         logLine("video.backend.requested=" + requestedBackend_);
@@ -5703,8 +5697,10 @@ public:
                 logLine("gpu.init=attempt");
                 hardware_ = std::make_unique<HardwareVideoPipeline>(
                     hwnd_, width_, height_, fps_, codec_,
-                    [](const std::string& message) { logLine(message); }, presentMode, allowTearing);
+                    [](const std::string& message) { logLine(message); }, presentMode, allowTearing,
+                    tearingWindow);
                 adapterName_ = hardware_->adapterName();
+                tearingSwapChain_.store(hardware_->tearingSwapChain(), std::memory_order_relaxed);
                 gHardwarePresenterActive = true;
                 logLine("video.backend.active=hardware-d3d11-video-processor");
                 return;
@@ -5905,6 +5901,7 @@ public:
                 logLine(std::string("gpu.finish_failure reason=") + e.what());
                 snapshotHardware();
                 gHardwarePresenterActive = false;
+                tearingSwapChain_.store(false, std::memory_order_relaxed);
                 hardware_->abandon();
                 hardware_.reset();
                 ++fallbacks_;
@@ -5913,6 +5910,9 @@ public:
         }
         if (cpuDecoder_) cpuDecoder_->finish();
     }
+
+    // --fullscreen-proto: the GPU presenter is up and its swap chain may tear.
+    bool tearingSwapChain() const { return tearingSwapChain_.load(std::memory_order_relaxed); }
 
     uint64_t decodedFrames() const {
         return hardwareDecodedSaved_ + (hardware_ ? hardware_->decodedFrames() : 0) +
@@ -6071,6 +6071,7 @@ private:
         }
         snapshotHardware();
         gHardwarePresenterActive = false;
+        tearingSwapChain_.store(false, std::memory_order_relaxed);
         hardware_->abandon();
         hardware_.reset();
         ++fallbacks_;
@@ -6099,6 +6100,9 @@ private:
     JerisVideoCodec codec_ = JerisVideoCodec::H264;
     std::string adapterName_;
     std::unique_ptr<HardwareVideoPipeline> hardware_;
+    // --fullscreen-proto: the GPU presenter's swap chain may tear (review
+    // of #120 r1, item 3). Read by the main thread for the log.
+    std::atomic<bool> tearingSwapChain_{false};
     std::unique_ptr<CpuPresenter> cpuPresenter_;
     std::unique_ptr<MfCpuDecoder> cpuDecoder_;
     bool waitingForCpuKeyframe_ = false;
@@ -7090,20 +7094,25 @@ static int appMain(int argc, char** argv) {
         HWND hwnd = createViewerWindow(o.windowWidth, o.windowHeight);
         waitStatusReset(o.sourceIp);
         const double waitStartMs = steadyMsNow();
-        gFullscreenProto = o.fullscreenProto != "off" && fullscreenProtoEnter(hwnd, o.fullscreenProto);
-        if (gFullscreenProto) {
+        // Prototype: when the borderless window cannot be made (a Win32 call
+        // failed, or the window does not cover its monitor), the window is
+        // put back and shown as without the flag.
+        const jl::fsproto::Mode fsRequested = jl::fsproto::parseMode(o.fullscreenProto);
+        if (fsRequested != jl::fsproto::Mode::Off && gFsProto.enter(hwnd, fsRequested)) fullscreenProtoChrome(hwnd);
+        if (gFsProto.active()) {
             ShowWindow(hwnd, SW_SHOW);
             // A shortcut set to start maximized can turn this first show
             // into a maximize: put the window back over the whole monitor.
             if (IsZoomed(hwnd)) {
                 ShowWindow(hwnd, SW_RESTORE);
-                fullscreenProtoFit(hwnd, "restore");
+                fullscreenProtoEvent(hwnd, [&] { gFsProto.refit(hwnd, "restore"); });
+                if (!gFsProto.active()) ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
             }
         } else {
             ShowWindow(hwnd, o.startMaximized ? SW_MAXIMIZE : SW_SHOW);
         }
         UpdateWindow(hwnd);
-        logLine(gFullscreenProto ? "window.start=fullscreen-proto"
+        logLine(gFsProto.active() ? "window.start=fullscreen-proto"
                 : o.startMaximized ? "window.start=maximized" : "window.start=normal");
         waitStatusTick(hwnd, 0, false, false, 0.0);
         // r2 (Pepper's PR-C review, item 5): --no-control is a read-only
@@ -7272,11 +7281,18 @@ static int appMain(int argc, char** argv) {
         }
 
         logLine("present.mode=" + o.presentMode);
+        // --fullscreen-proto tearing (review of #120 r1, item 3): a tearing
+        // swap chain only when the window really became the borderless
+        // window over its monitor, and tearing presents only while it still
+        // is (the window gate).
+        const jl::fsproto::Mode fsMode = gFsProto.requested();
+        const bool fsTearing = jl::fsproto::wantTearingSwapChain(fsMode, gFsProto.active());
+        const std::atomic<bool>* fsTearingWindow = fsTearing ? gFsProto.activeFlag() : nullptr;
         std::unique_ptr<VideoPipeline> video;
         try {
             video = std::make_unique<VideoPipeline>(
                 hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale,
-                o.fullscreenProto == "tearing");
+                fsTearing, fsTearingWindow);
         } catch (const std::exception& e) {
             if (effectiveCodec != "hevc" || !control) throw;
             logLine(std::string("video.hevc_init_failed reason=") + e.what());
@@ -7292,8 +7308,12 @@ static int appMain(int argc, char** argv) {
                     std::to_string(effectiveBitrateMbps));
             video = std::make_unique<VideoPipeline>(
                 hwnd, o.width, o.height, o.fps, o.videoBackend, effectiveCodec, o.presentMode, o.cpuScale,
-                o.fullscreenProto == "tearing");
+                fsTearing, fsTearingWindow);
         }
+        // The mode the session really runs, for the measurement.
+        if (fsMode != jl::fsproto::Mode::Off)
+            logLine(jl::fsproto::actualLine(fsMode, gFsProto.active(), video->tearingSwapChain(), "start"));
+        jl::fsproto::Mode fsLastActual = jl::fsproto::actualMode(fsMode, gFsProto.active(), video->tearingSwapChain());
 
         // From here a lost control connection (and its AUTH) is re-made off
         // the UI thread, so input never stalls video presentation.
@@ -7921,6 +7941,16 @@ static int appMain(int argc, char** argv) {
                 lastReport = now;
             }
             markPhase(jl::IterPhase::NetTx);
+            // --fullscreen-proto: a fit failed (the window went back) or the
+            // GPU presenter fell back; the log says the mode from here on.
+            if (fsMode != jl::fsproto::Mode::Off) {
+                const jl::fsproto::Mode fsNow =
+                    jl::fsproto::actualMode(fsMode, gFsProto.active(), video->tearingSwapChain());
+                if (fsNow != fsLastActual) {
+                    fsLastActual = fsNow;
+                    logLine(jl::fsproto::actualLine(fsMode, gFsProto.active(), video->tearingSwapChain(), "change"));
+                }
+            }
             if (now - lastStats >= std::chrono::seconds(5)) {
                 const auto& st = receiver.stats();
                 const jl::ReceiverLoss wloss = jl::receiverLoss(st.lossExpected - prevLossExpected,
@@ -8003,6 +8033,8 @@ static int appMain(int argc, char** argv) {
                      << " cpu_painted_fps=" << static_cast<double>(cpuPaintedNow - prevCpuPainted) / windowSec
                      << " cpu_paint_ms_max=" << gCpuStats.paintUsWin.exchange(0) / 1000.0
                      << " cpu_scale_ms_max=" << gCpuStats.scaleUsWin.exchange(0) / 1000.0;
+                if (fsMode != jl::fsproto::Mode::Off)
+                    line << " fsproto=" << jl::fsproto::modeName(fsLastActual);
                 prevCaptureTimed = st.framesCaptureTimed;
                 prevCpuPainted = cpuPaintedNow;
                 logLine(line.str());
@@ -8284,6 +8316,10 @@ static int appMain(int argc, char** argv) {
                 << " audio_muted=" << (gAudioMuted ? "yes" : "no")
                 << " audio_volume_pct=" << gAudioVolumePct
                 << " bad=" << bad << " rejected=" << rejected;
+        if (fsMode != jl::fsproto::Mode::Off)
+            summary << " fsproto_requested=" << jl::fsproto::modeName(fsMode)
+                    << " fsproto_end=" << jl::fsproto::modeName(fsLastActual)
+                    << " fsproto_fits=" << gFsProto.fits() << " fsproto_reverts=" << gFsProto.reverts();
         logLine(summary.str());
         gControl = nullptr;
         gMouseMoveUdp = nullptr;

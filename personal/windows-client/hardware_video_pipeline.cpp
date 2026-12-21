@@ -1,4 +1,5 @@
 #include "hardware_video_pipeline.hpp"
+#include "fullscreen_proto.hpp"
 #include "host_info.hpp"
 #include "present_confirm.hpp"
 #include "present_scheduler.hpp"
@@ -76,6 +77,11 @@ struct HardwareVideoPipeline::Impl {
     // presents pass DXGI_PRESENT_ALLOW_TEARING. Both false by default.
     bool allowTearing = false;
     bool tearing = false;
+    // Review of #120 r1, item 3: the window gate (true while the window is
+    // the borderless window over its monitor; nullptr: none) and the
+    // per-present tearing state last logged (the swap chain line says on).
+    const std::atomic<bool>* tearingWindow = nullptr;
+    bool tearNowLogged = true;
     UINT swapFlags = 0;
     HANDLE latencyHandle = nullptr;  // owned; closed in abandonD3DSafely()
     // Newest decoded frame. Held so it can be presented after a busy
@@ -169,10 +175,11 @@ struct HardwareVideoPipeline::Impl {
     std::vector<float> displaySamples;  // taken by the owner (worker thread)
 
     Impl(HWND inHwnd, UINT32 inW, UINT32 inH, UINT32 inFps,
-         JerisVideoCodec inCodec, Logger inLogger, std::string inPresentMode, bool inAllowTearing)
+         JerisVideoCodec inCodec, Logger inLogger, std::string inPresentMode, bool inAllowTearing,
+         const std::atomic<bool>* inTearingWindow)
         : hwnd(inHwnd), width(inW), height(inH), fps(inFps), codec(inCodec),
           logger(std::move(inLogger)), presentMode(std::move(inPresentMode)),
-          allowTearing(inAllowTearing) {
+          allowTearing(inAllowTearing), tearingWindow(inTearingWindow) {
         activeSourceW = inW;
         activeSourceH = inH;
         jl::PresentOps ops;
@@ -681,8 +688,16 @@ struct HardwareVideoPipeline::Impl {
         double t2 = t1;
         bool busy = false;
         // Sync interval 0, as always; the prototype's tearing swap chain may
-        // then show the frame without waiting for a vblank.
-        const UINT presentFlags = DXGI_PRESENT_DO_NOT_WAIT | (tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+        // then show the frame without waiting for a vblank, but only while
+        // the window is still the borderless window over its monitor
+        // (review of #120 r1, item 3).
+        const bool tearNow =
+            jl::fsproto::tearsNow(tearing, !tearingWindow || tearingWindow->load(std::memory_order_relaxed));
+        if (tearing && tearNow != tearNowLogged) {
+            tearNowLogged = tearNow;
+            log(std::string("present.tearing=") + (tearNow ? "on reason=window_fullscreen" : "off reason=window_normal"));
+        }
+        const UINT presentFlags = DXGI_PRESENT_DO_NOT_WAIT | (tearNow ? DXGI_PRESENT_ALLOW_TEARING : 0u);
         const HRESULT presentHr = jl::presentAndMark(
             flipMark, [&] { return swapChain->Present(0, presentFlags); },
             [&](HRESULT hr) {
@@ -1024,9 +1039,10 @@ struct HardwareVideoPipeline::Impl {
 
 HardwareVideoPipeline::HardwareVideoPipeline(
     HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
-    JerisVideoCodec codec, Logger logger, const std::string& presentMode, bool allowTearing)
+    JerisVideoCodec codec, Logger logger, const std::string& presentMode, bool allowTearing,
+    const std::atomic<bool>* tearingWindow)
     : impl_(std::make_unique<Impl>(hwnd, width, height, fps, codec, std::move(logger), presentMode,
-                                   allowTearing)) {}
+                                   allowTearing, tearingWindow)) {}
 
 HardwareVideoPipeline::~HardwareVideoPipeline() = default;
 
@@ -1068,6 +1084,7 @@ bool HardwareVideoPipeline::confirmStalled() const {
     return impl_->swapChain && impl_->stall.stalled(steadyNowMs());
 }
 bool HardwareVideoPipeline::flipPresented() const { return impl_->flipMark.presented(); }
+bool HardwareVideoPipeline::tearingSwapChain() const { return impl_->tearing; }
 std::string HardwareVideoPipeline::confirmStallNote() const {
     char buf[128];
     std::snprintf(buf, sizeof(buf), "waited_ms=%.0f presents=%llu confirmed=%llu",

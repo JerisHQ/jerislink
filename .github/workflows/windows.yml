@@ -75,6 +75,10 @@ jobs:
         run: cmake --build build --config Release --target JerislinkOptionsTest
       - name: Launch-config unit test
         run: build\Release\JerislinkOptionsTest.exe
+      - name: Build fullscreen prototype window test
+        run: cmake --build build --config Release --target JerislinkFullscreenProtoTest
+      - name: Fullscreen prototype window test (a fit keeps z-order and focus; display or DPI change while minimized fitted on restore; failed fit puts the window back; tearing and the log follow the real mode; off unchanged)
+        run: build\Release\JerislinkFullscreenProtoTest.exe
       - name: Build receiver / NACK unit test
         run: cmake --build build --config Release --target JerislinkReceiverTest
       - name: Receiver / NACK unit test (loss simulation, NACK on vs off)
