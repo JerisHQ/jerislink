@@ -22,6 +22,8 @@ enum EncodeLimitSelfTest {
             try fileValueChecks(plist, expect)
             try stateChecks(plist, expect)
             try unsetKeyChecks(plist, expect)
+            try announcementChecks(plist, expect)
+            try announceChecks(dir.appendingPathComponent("announce/video-settings.plist"), expect)
             try handoverChecks(plist, expect)
             try waitChecks(expect)
         } catch {
@@ -157,9 +159,10 @@ enum EncodeLimitSelfTest {
         expect(pairs > 5_000 && larger.isEmpty, "the key never lifts --max-encode-pixels (\(pairs) pairs)\(larger)")
 
         var same = true
-        for (w, h) in [(3840, 2160), (4352, 2448), (2880, 1800), (1920, 1080), (3456, 2234)] {
-            let got = EncodeLimit().streamSize(width: w, height: h), old = plain(w, h)
-            same = same && got.width == old.0 && got.height == old.1
+        for (w, h, wantW, wantH) in [(3840, 2160, 3840, 2160), (4352, 2448, 3840, 2160), (2880, 1800, 2880, 1808),
+                                     (1920, 1080, 1920, 1088), (3456, 2234, 3456, 2240), (5120, 2160, 4432, 1856)] {
+            let got = EncodeLimit().streamSize(width: w, height: h)
+            same = same && got.width == wantW && got.height == wantH
         }
         expect(same && EncodeLimit().unusedCapNote(width: 3840, height: 2160) == nil,
                "without the key the size is what it was")
@@ -243,6 +246,56 @@ enum EncodeLimitSelfTest {
             expect(got.ack.payload == c.want && restarts == c.restarts && got.ms < 5_000,
                    "no key, \(c.name): ACK \(got.ack.payload) after \(got.ms) ms, restarts \(restarts)")
         }
+    }
+
+    // MARK: which announcement counts
+
+    /// After a restart only an announcement with the requested codec and
+    /// bitrate, read from the file after that restart, is an answer. Published
+    /// from this process, so that each part can be wrong on its own.
+    private static func announcementChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        let limit = EncodeLimit(lowerCap: 2_359_296)
+        var holder: VideoEncodeState.Holder?
+        func announce(_ codec: String, _ bitrate: Int) -> Bool {
+            holder = try? VideoEncodeState.publish(
+                AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: bitrate, readAt: VideoEncodeState.now()), for: plist)
+            return holder != nil
+        }
+        // before, after: what is announced before the request and by the
+        // restart; nil = the restart announces nothing. Requested: H.264, 20.
+        let cases: [(name: String, before: Int, after: (codec: String, bitrate: Int)?, want: String)] = [
+            ("read before the restart", 20, nil, "status 2"),
+            ("another bitrate", 24, (codec: "h264", bitrate: 31), "status 2"),
+            ("another codec", 24, (codec: "hevc", bitrate: 20), "status 2"),
+            ("the requested settings, read after the restart", 24, (codec: "h264", bitrate: 20), "2048x1152")
+        ]
+        for c in cases {
+            try write(plist, cap: 2_359_296, bitrate: 24)
+            let ready = announce("h264", c.before)
+            var restarts = 0
+            let controller = VideoSettingsController(fileURL: plist, restart: {
+                restarts += 1
+                return c.after.map { announce($0.codec, $0.bitrate) } ?? true
+            }, answerWithin: 300_000_000, mainDisplay: { (width: 3840, height: 2160) })
+            let got = size(controller.apply(request: request(20)))
+            expect(ready && holder != nil && restarts == 1 && got == c.want, "announced: \(c.name): \(got), want \(c.want)")
+        }
+        holder = nil
+    }
+
+    /// The video service encodes under the key only when it could announce it.
+    private static func announceChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        var o = Options()
+        o.lowerEncodeCap = 2_359_296
+        o.settingsReadAt = 7
+        let path = VideoEncodeState.path(for: plist)
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        let silent = VideoService.announce(o, for: plist)
+        try FileManager.default.removeItem(atPath: path)
+        let announced = VideoService.announce(o, for: plist)
+        expect(silent == nil && announced == 2_359_296 && VideoEncodeState.adopted(for: plist)?.limit == o.encodeLimit,
+               "cap to encode under: \(silent.map(String.init) ?? "none") when it cannot be announced, "
+               + "\(announced.map(String.init) ?? "none") when it can")
     }
 
     // MARK: handover between real video services
@@ -372,7 +425,8 @@ enum EncodeLimitSelfTest {
                    "\(e.name), agent still runs: ACK \(first), then \(edited) and \(other), want \(e.before)")
             _ = replace()
             let after = timed { patient.apply(request: request(25)) }
-            expect(size(after.ack) == e.after && restarts == 0,
+            let serves = waitFor(15) { VideoEncodeState.adopted(for: plist) != nil } && !inputPortIsFree()
+            expect(size(after.ack) == e.after && restarts == 0 && serves,
                    "\(e.name), agent started again: ACK \(size(after.ack)) after \(after.ms) ms, want \(e.after)")
         }
 
@@ -410,7 +464,9 @@ enum EncodeLimitSelfTest {
         let neverServed = timed { brief.apply(request: request(21)) }
         let still = patient.currentAck(ignored: true)
         let oldServes = size(still) == "2048x1152" && still.bitrateMbps == 20
-        expect(refused(neverServed.ack) && (1_000..<5_000).contains(neverServed.ms) && restarts == 2 && oldServes,
+        let loser = agents.last
+        let lost = waitFor(15) { loser?.isRunning == false } && loser?.log.contains("mouse UDP bind failed") == true
+        expect(refused(neverServed.ack) && (1_000..<5_000).contains(neverServed.ms) && restarts == 2 && oldServes && lost,
                "restarted agent ends before it serves: \(size(neverServed.ack)) after \(neverServed.ms) ms, "
                + "the old one still serves \(size(still)) at \(still.bitrateMbps) Mbps")
         restart = replace
@@ -433,16 +489,17 @@ enum EncodeLimitSelfTest {
         // Nothing serves in time. Other requests are answered meanwhile.
         restart = { stopAll(); return true }
         let answer = Answer()
+        let shared = VideoSettingsController(fileURL: plist, restart: hook, answerWithin: 4_000_000_000, mainDisplay: display)
         let asked = VideoEncodeState.now()
-        DispatchQueue.global().async { answer.set(brief.apply(request: request(23))) }
-        _ = waitFor(5) { VideoEncodeState.adopted(for: plist) == nil }
-        let meanwhile = timed { brief.currentAck(ignored: true) }
+        DispatchQueue.global().async { answer.set(shared.apply(request: request(23))) }
+        _ = waitFor(3) { VideoEncodeState.adopted(for: plist) == nil }
+        let meanwhile = timed { shared.currentAck(ignored: true) }
         let notYet = answer.ack == nil
-        _ = waitFor(5) { answer.ack != nil }
+        _ = waitFor(10) { answer.ack != nil }
         let waited = Int((VideoEncodeState.now() - asked) / 1_000_000)
-        expect(answer.ack.map(refused) == true && (1_000..<5_000).contains(waited),
+        expect(answer.ack.map(refused) == true && (4_000..<9_000).contains(waited),
                "no agent in time: \(answer.ack.map(size) ?? "no ACK") after \(waited) ms")
-        expect(notYet && refused(meanwhile.ack),
+        expect(notYet && refused(meanwhile.ack) && meanwhile.ms < 2_000,
                "another request during that wait is answered after \(meanwhile.ms) ms")
         _ = start()
         let late = size(patient.apply(request: request(23)))
@@ -485,11 +542,11 @@ enum EncodeLimitSelfTest {
         // second may wait.
         let before = restarts
         let ahead = Answer()
-        restart = { usleep(2_500_000); return false }
+        restart = { usleep(4_000_000); return false }
         DispatchQueue.global().async { ahead.set(brief.apply(request: request(29))) }
         _ = waitFor(5) { PersistedVideoSettings.load(from: plist).bitrateMbps == 29 }
         let behind = brief.apply(request: request(30))
-        _ = waitFor(5) { ahead.ack != nil }
+        _ = waitFor(10) { ahead.ack != nil }
         let storedBitrate = PersistedVideoSettings.load(from: plist).bitrateMbps
         expect(refused(behind) && ahead.ack.map(refused) == true && restarts == before + 1 && storedBitrate == 29,
                "a request that waited too long behind another: \(size(behind)), nothing stored, no second restart")
