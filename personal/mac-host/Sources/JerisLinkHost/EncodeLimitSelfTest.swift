@@ -332,8 +332,12 @@ enum EncodeLimitSelfTest {
             return true
         }, answerWithin: 500_000_000, mainDisplay: { (width: 3840, height: 2160) })
         func ask(_ body: @escaping @Sendable () -> VideoSettingsAck) -> Answer {
-            let answer = Answer()
-            DispatchQueue.global().async { answer.set(body()) }
+            let answer = Answer(), started = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                started.signal()
+                answer.set(body())
+            }
+            _ = started.wait(timeout: .now() + 10) // the sleeps below do not count a slow start
             return answer
         }
         func restarting() -> Bool { entered.wait(timeout: .now() + 10) == .success }

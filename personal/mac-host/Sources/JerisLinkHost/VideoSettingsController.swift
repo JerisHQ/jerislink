@@ -325,7 +325,7 @@ final class VideoSettingsController: @unchecked Sendable {
     }
 
     /// Status 2: nothing in it is agreed. The viewer goes on with H.264, 25 Mbps
-    /// and its default size until it connects again.
+    /// and its default size until it is closed and opened again.
     private static let failedAck = VideoSettingsAck(status: 2, codec: 1, flags: 0x02, bitrateMbps: 25)
 
     private struct ApplyError: Error, CustomStringConvertible { let description: String }
