@@ -181,6 +181,7 @@ final class ControlServer: @unchecked Sendable {
          relayCaller: @escaping (_ clientPort: UInt16, _ serverPort: UInt16) -> RelayCaller.Decision = RelayCaller.check,
          fileStagingRoot: URL = FileUploadReceiver.defaultRoot,
          fileSendFolder: FileSendFolder = .shared,
+         videoSettingsURL: URL = VideoSettingsController.defaultFileURL,
          clipboard: ClipboardBackend = SystemClipboard.shared,
          inputSources: InputSourceCache = .shared,
          pushBroker: PushBroker = .shared,
@@ -191,7 +192,7 @@ final class ControlServer: @unchecked Sendable {
          sessionBroker: SessionBroker? = nil,
          frontmostApp: @escaping () -> String? = { FrontmostApp.bundleID() }) {
         self.bindIP = bindIP
-        videoSettings = VideoSettingsController(bindIP: bindIP)
+        videoSettings = VideoSettingsController(fileURL: videoSettingsURL, bindIP: bindIP)
         self.clipboard = clipboard
         self.inputSources = inputSources
         self.pushBroker = pushBroker

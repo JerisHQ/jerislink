@@ -126,7 +126,7 @@ struct PersistedVideoSettings: Equatable {
 final class VideoSettingsController: @unchecked Sendable {
     private let lock = NSLock()
     private let fileURL: URL
-    private let bindIP: String
+    private let bindIP: String?
     private let hostExecutablePattern: String
     private let restartOverride: (() -> Bool)?
     private let answerWithin: UInt64
@@ -148,13 +148,14 @@ final class VideoSettingsController: @unchecked Sendable {
     }
 
     /// `bindIP`: the address of the control service this answers for. Its viewers
-    /// get their pictures from the video service on the same address.
+    /// get their pictures from the video service on the same address. nil: not
+    /// from a video service.
     /// `restart` replaces the launchd restart (self-test); it returns whether
     /// the video service was restarted. Setting
     /// JERISLINK_NO_VIDEO_RESTART=1 logs instead of restarting (private test hosts).
     /// `answerWithin` (self-test), `mainDisplay`: the main display's framebuffer
     /// size (self-test).
-    init(fileURL: URL = VideoSettingsController.defaultFileURL, bindIP: String, restart: (() -> Bool)? = nil,
+    init(fileURL: URL = VideoSettingsController.defaultFileURL, bindIP: String?, restart: (() -> Bool)? = nil,
          answerWithin: UInt64 = VideoSettingsController.defaultAnswerWithin,
          mainDisplay: @escaping () -> (width: Int, height: Int)? = VideoSettingsController.currentMainDisplaySize) {
         self.fileURL = fileURL
@@ -329,7 +330,9 @@ final class VideoSettingsController: @unchecked Sendable {
 
     private struct ApplyError: Error, CustomStringConvertible { let description: String }
 
-    private func servingSettings() -> AdoptedVideoSettings? { VideoEncodeState.adopted(for: fileURL, on: bindIP) }
+    private func servingSettings() -> AdoptedVideoSettings? {
+        VideoEncodeState.adopted(for: fileURL, on: bindIP ?? ListenConfig.loopbackIP)
+    }
 
     /// Whether the size of the picture depends on maxEncodePixels: it is in the
     /// file, or the serving video service still has it.
