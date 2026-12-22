@@ -30,7 +30,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = targetWidth
         config.height = targetHeight
-        config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
+        config.minimumFrameInterval = CMTimeMultiplyByRatio(CMTime(value: 1, timescale: fps), multiplier: 85, divisor: 100)
         config.queueDepth = queueDepth
         // The encoded size is 16-aligned and may differ from the display's
         // aspect ratio by a few pixels: add a border, never stretch.
