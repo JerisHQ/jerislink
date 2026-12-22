@@ -18,9 +18,11 @@ const checks = {
   // Not 0: the first steps of a drag are too small to make a new picture.
   'the whole way of the windows is seen': drag.unseen < 0.001,
   'window drag passes': drag.verdict === 'pass',
+  'and by the rules as first written, with the same delay and the same bounce': drag.first.verdict === 'pass'
+    && within(drag.first.delayMs, 32, 34) && drag.first.bounces === 1 && drag.first.drags === 20,
   '20 switches out in 20 ms, 20 back in 35 ms': [[filter.out, 20], [filter.back, 35]]
     .every(([p, ms]) => p.n === 20 && within(p.p50, ms - 1, ms + 1) && within(p.p95, ms - 1, ms + 1)),
-  'the four patches in every picture of the switches': filter.wrong === 0,
+  'every picture of the switches shows the whole window or the backdrop in its place': filter.wrong === 0 && filter.unclear === 0,
 };
 for (const name of typing) {
   const t = scenes[name];

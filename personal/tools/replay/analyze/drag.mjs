@@ -1,8 +1,12 @@
 // Window drag and filter switch. Definitions and pass lines: ../README.md.
 import { Picture, percentile, verdict } from './recording.mjs';
 
-const MAX_DELAY = 100;     // ms, the largest constant delay that is tried
-const SLACK = 4_000;       // us, the host may read the mouse this much earlier or later
+// The rules as they are now, and as they were first written. Both are applied
+// to every recording, each on its own; what was loosened and why: ../README.md.
+//   maxDelay: ms, the largest constant delay that is tried
+//   slack: us, how much earlier or later the host may read the mouse
+const NOW = { maxDelay: 100, slack: 4_000 };
+const FIRST = { maxDelay: 50, slack: 0 };
 const NEAR = 25_000;       // us, a picture this near shows a part of the way
 const UNSEEN = 0.05;       // of the way
 const LIMIT = 4;           // px
@@ -14,6 +18,7 @@ const SWITCHES = 20;
 const SWITCH_LIMIT = 50;   // ms
 const TOLERANCE = 40;      // of 255, for a colour the recorder checks; the same there
 const MAGENTA = 255 - 2 * TOLERANCE;    // the least there is in a square the recorder accepts
+const LINES = 0.10;        // of a part of the plain backdrop: the thin lines on it
 const OFF = 32;            // of 255: a pixel this far off has changed
 const SAMPLE = 8;          // every 8th frame of a drag is compared with the window at rest
 
@@ -67,8 +72,8 @@ function findDrags(scene, places) {
   const targets = scene.events.filter((e) => e.e === 'target');
   const last = Math.max(scene.frames.at(-1)?.t ?? 0, scene.events.at(-1)?.t ?? 0);
   const drags = [];
-  for (let i = 1; i < mouse.length; i++) {
-    if (!mouse[i].down || mouse[i - 1].down) continue;
+  for (let i = 0; i < mouse.length; i++) {
+    if (!mouse[i].down || mouse[i - 1]?.down) continue;
     const press = mouse[i];
     let j = i;
     while (j + 1 < mouse.length && mouse[j].down) j++;
@@ -107,7 +112,7 @@ const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
 // How far the window is from where the viewer would have drawn it for the
 // mouse at time t, or up to `slack` earlier or later.
-function off(place, drag, t, scene, { slack = SLACK, clamp } = {}) {
+function off(place, drag, t, scene, { slack, clamp }) {
   let i = Math.max(0, lastAt(drag.samples, t - slack));
   let least = Infinity;
   do least = Math.min(least, distance(place, predict(drag, drag.samples[i], scene, clamp)));
@@ -136,6 +141,43 @@ function unseen(drags, scene, delay) {
 }
 
 const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length;
+const spread = (list) => ({ p50: percentile(list, 0.5), p95: percentile(list, 0.95), max: percentile(list, 1) });
+
+// These drags by one set of rules: how late the host is, how far off the
+// window is while it moves and at rest, and whether that is within the limits.
+function measure(all, places, scene, { maxDelay, slack }) {
+  const drags = all.map((drag) => ({
+    ...drag, places: places.filter((p) => p.t >= drag.moved && p.t <= drag.release.t + maxDelay * 1000),
+  }));
+  const frames = drags.reduce((n, d) => n + d.places.length, 0);
+  const result = { drags: drags.length, frames };
+  if (frames === 0) return { ...result, ok: false };
+
+  // The delay with the smallest mean error; of equal ones, the one with the
+  // smallest error at exactly that delay.
+  let delay = 0;
+  let best = [Infinity, Infinity];
+  for (let ms = 0; ms <= maxDelay; ms++) {
+    const e = [slack, 0].map((us) => mean(errors(drags, scene, ms * 1000, { slack: us })));
+    if (e[0] < best[0] - 1e-9 || (e[0] < best[0] + 1e-9 && e[1] < best[1])) { best = e; delay = ms; }
+  }
+  const error = spread(errors(drags, scene, delay * 1000, { slack }));
+  const atRest = drags.map((d) => off(d.to, d, d.release.t, scene, { slack }));
+  const bounces = atRest.filter((d) => d > LIMIT).length;
+  return {
+    ...result,
+    delayMs: delay,
+    error,
+    errorWithoutDelay: spread(errors(drags, scene, 0, { slack: 0 })),
+    errorWithoutMenuBarRule: spread(errors(drags, scene, delay * 1000, { slack, clamp: false })),
+    // About the same in every drag: macOS lets the pointer move a little
+    // before the window starts to follow.
+    atRest: spread(atRest),
+    bounces,
+    unseen: unseen(drags, scene, delay * 1000),
+    ok: error.p95 <= LIMIT && bounces <= BOUNCES * drags.length,
+  };
+}
 
 // Share of the window's own pixels that look different after it moved:
 // the title bar, and everything below it.
@@ -177,38 +219,16 @@ export function analyzeDrag(scene, meta) {
   }
   const all = findDrags(scene, places);
   const drags = all.filter((d) => d.rested);
-  for (const drag of drags) drag.places = places.filter((p) => p.t >= drag.moved && p.t <= drag.release.t + MAX_DELAY * 1000);
-  const frames = drags.reduce((n, d) => n + d.places.length, 0);
-  const known = scene.complete && drags.length >= DRAGS && frames >= DRAGS * 10;
-  const result = { drags: drags.length, withoutRest: all.length - drags.length, frames, framesWithoutMark: lost };
-  if (frames === 0) return { ...result, verdict: verdict(false) };
-
-  // The delay with the smallest mean error; of equal ones, the one with the
-  // smallest error at exactly that delay.
-  let delay = 0;
-  let best = [Infinity, Infinity];
-  for (let ms = 0; ms <= MAX_DELAY; ms++) {
-    const e = [{}, { slack: 0 }].map((options) => mean(errors(drags, scene, ms * 1000, options)));
-    if (e[0] < best[0] - 1e-9 || (e[0] < best[0] + 1e-9 && e[1] < best[1])) { best = e; delay = ms; }
-  }
-  const p = (list) => ({ p50: percentile(list, 0.5), p95: percentile(list, 0.95), max: percentile(list, 1) });
-  const atRest = drags.map((d) => off(d.to, d, d.release.t, scene));
-  const bounces = atRest.filter((d) => d > LIMIT).length;
-  const error = p(errors(drags, scene, delay * 1000));
-  const missing = unseen(drags, scene, delay * 1000);
-  Object.assign(result, {
-    delayMs: delay,
-    error,
-    errorAtOneDelay: p(errors(drags, scene, delay * 1000, { slack: 0 })),
-    errorWithoutDelay: p(errors(drags, scene, 0, { slack: 0 })),
-    errorWithoutMenuBarRule: p(errors(drags, scene, delay * 1000, { clamp: false })),
-    // About the same in every drag: macOS lets the pointer move a little
-    // before the window starts to follow.
-    atRest: p(atRest),
-    bounces,
-    unseen: missing,
-    verdict: verdict(known && missing <= UNSEEN, error.p95 <= LIMIT && bounces <= BOUNCES * drags.length),
-  });
+  const withoutRest = all.length - drags.length;
+  const enough = (m) => scene.complete && m.drags >= DRAGS && m.frames >= DRAGS * 10;
+  const { ok, ...now } = measure(drags, places, scene, NOW);
+  now.verdict = verdict(enough(now) && now.unseen <= UNSEEN, ok);
+  // As first written: every drag counts, and has to have its rest. What was
+  // added since, that nearly all of the way has to be seen, only takes a pass away.
+  const { ok: firstOk, ...first } = measure(all, places, scene, FIRST);
+  first.verdict = verdict(enough(first) && withoutRest === 0 && !(firstOk && first.unseen > UNSEEN), firstOk);
+  const result = { ...now, withoutRest, framesWithoutMark: lost, first };
+  if (drags.length === 0) return result;
 
   // Second pass: the window's own picture while it moves.
   const again = new Picture(scene);
@@ -228,7 +248,7 @@ export function analyzeDrag(scene, meta) {
     title.push(share.title);
     content.push(share.content);
   }
-  result.repainted = { frames: title.length, title: p(title), content: p(content) };
+  result.repainted = { frames: title.length, title: spread(title), content: spread(content) };
   return result;
 }
 
@@ -241,27 +261,62 @@ function right(picture, { patches, scale }) {
   });
 }
 
+// Whether the plain backdrop is all over this place (points): in every part of
+// it as large as the mark, nearly all pixels have the backdrop's colour.
+function plain({ data, width, height }, { backdrop: [r, g, b], mark, scale }, place) {
+  const size = Math.round(mark * scale);
+  // Side by side from one edge; the last part ends at the other edge.
+  const parts = (from, length) => {
+    const [first, last] = [Math.round(from * scale), Math.round((from + length) * scale) - size];
+    const list = [];
+    for (let at = first; at < last; at += size) list.push(at);
+    return [...list, last];
+  };
+  const far = (value, want) => Math.abs(value - want) > TOLERANCE;
+  for (const top of parts(place.y, place.h)) {
+    for (const left of parts(place.x, place.w)) {
+      if (left < 0 || top < 0 || left + size > width || top + size > height) return false;
+      let others = 0;
+      for (let y = top; y < top + size; y++) {
+        for (let i = (y * width + left) * 4, end = i + size * 4; i < end; i += 4) {
+          if (far(data[i], b) || far(data[i + 1], g) || far(data[i + 2], r)) others++;
+        }
+      }
+      if (others > LINES * size * size) return false;
+    }
+  }
+  return true;
+}
+
+// What one picture says about the window. A mark that is not (all) there is not
+// enough for "gone": something may cover it, or half of the window may be left.
+function windowIn(picture, meta, place) {
+  if (!right(picture, meta)) return 'wrong';
+  if (findMark(picture, meta.mark * meta.scale)) return 'there';
+  return place && plain(picture, meta, place) ? 'gone' : 'unclear';
+}
+
 export function analyzeFilter(scene, meta) {
-  const size = meta.mark * scene.scale;
   const picture = new Picture(scene);
   const switches = scene.events.filter((e) => e.e === 'filter');
-  const all = scene.frames.map((frame) => {
+  const windows = scene.events.filter((e) => e.e === 'window');
+  const seen = scene.frames.map((frame) => {
     picture.apply(frame);
-    return { cb: frame.cb, right: right(picture, meta), window: findMark(picture, size) !== null };
+    return { cb: frame.cb, window: windowIn(picture, meta, windows[lastAt(windows, frame.cb)]) };
   });
-  const seen = all.filter((f) => f.right);
   const times = { out: [], back: [] };
   let missed = 0;
   switches.forEach((s, i) => {
     const until = switches[i + 1]?.t ?? Infinity;
-    const first = seen.find((f) => f.cb > s.t && f.cb <= until && f.window === s.window);
+    const first = seen.find((f) => f.cb > s.t && f.cb <= until && f.window === (s.window ? 'there' : 'gone'));
     if (first) times[s.window ? 'back' : 'out'].push((first.cb - s.t) / 1000);
     else missed++;
   });
-  const p = (list) => ({ n: list.length, p50: percentile(list, 0.5), p95: percentile(list, 0.95), max: percentile(list, 1) });
+  const p = (list) => ({ n: list.length, ...spread(list) });
   const out = p(times.out);
+  const count = (what) => seen.filter((f) => f.window === what).length;
   return {
-    out, back: p(times.back), missed, wrong: all.length - seen.length,
+    out, back: p(times.back), missed, wrong: count('wrong'), unclear: count('unclear'),
     verdict: verdict(scene.complete && missed === 0 && out.n >= SWITCHES, out.p95 <= SWITCH_LIMIT),
   };
 }

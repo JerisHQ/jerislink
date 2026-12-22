@@ -38,8 +38,8 @@ export class Picture {
     this.data = Buffer.alloc(this.width * this.height * 4);
   }
 
-  // changed (optional): called with (x, y, width) for every run of rows
-  // about to be replaced, before the new pixels are in place.
+  // changed (optional): called with (x, y, w, h, raw) for every box about to
+  // be replaced, before its new pixels (raw) are in place.
   apply(frame, changed) {
     const row = this.width * 4;
     for (const [x, y, w, h, offset, length] of frame.boxes) {

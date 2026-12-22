@@ -46,13 +46,18 @@ export class Canvas {
 }
 
 const BAND = 64;
+const BACKDROP = [40, 60, 70];
+const WINDOW = { w: 90, h: 54 };              // points
+const WHITE = [235, 235, 235];
+const MARK = 20;                              // points from the window's edges
 
 export class Maker {
   constructor(dir, meta) {
     fs.mkdirSync(dir, { recursive: true });
     this.dir = dir;
     this.meta = {
-      format: 1, kind: 'made up', scenes: [], complete: true, mark: 10, title: 14, caret: [0, 122, 255], caretWidth: 1, menuBar: 12, scale: 2,
+      format: 1, tool: 'org.jeris.jerislink.replay-recorder', kind: 'made up', scenes: [], complete: true, mark: 10, title: 14, caret: [0, 122, 255], caretWidth: 1, menuBar: 12, scale: 2,
+      backdrop: BACKDROP,
       patches: [{ colour: [255, 0, 0], x: 6, y: 20 }, { colour: [255, 255, 0], x: 314, y: 170 }], ...meta,
     };
   }
@@ -122,24 +127,22 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
   const { scale, mark, menuBar } = maker.meta;
   const scene = maker.scene('drag');
   const next = random(7);
-  const size = { w: 90, h: 54 };
   let at = { x: 30, y: 60 };
   let t = 100_000;
   const paint = (x, y, hidden, half) => {
-    const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
-    c.fill(x * scale, y * scale, size.w * scale, size.h * scale, [235, 235, 235]);
-    if (!hidden) c.fill((x + 20) * scale, (y + 20) * scale, mark * scale, mark * scale, colour);
-    if (half) c.fill((x + 20 + mark / 2) * scale, (y + 20) * scale, mark * scale / 2, mark * scale, [235, 235, 235]);
+    const c = new Canvas(...maker.meta.stream, BACKDROP);
+    c.fill(x * scale, y * scale, WINDOW.w * scale, WINDOW.h * scale, WHITE);
+    if (!hidden) c.fill((x + MARK) * scale, (y + MARK) * scale, mark * scale, mark * scale, colour);
+    if (half) c.fill((x + MARK + mark / 2) * scale, (y + MARK) * scale, mark * scale / 2, mark * scale, WHITE);
     return c;
   };
-  scene.event(0, 'mouse', { x: 5, y: 5, down: false });
-  scene.event(0, 'window', { ...at, ...size });
+  scene.event(0, 'window', { ...at, ...WINDOW });
   scene.show(1000, paint(at.x, at.y));
   let frame = 50_000;
   for (let n = 0; n < drags; n++) {
     const to = up.includes(n) ? { x: 60 + 40 * next(), y: 2 } : { x: 20 + 180 * next(), y: 20 + 80 * next() };
     const press = { x: at.x + 30, y: at.y + 6 };
-    const samples = [{ t: t - 1000, x: press.x, y: press.y, down: false }, { t, ...press, down: true }];
+    const samples = [{ t, ...press, down: true }];
     const steps = 60;
     for (let i = 1; i <= steps; i++) {
       const ease = 0.5 - Math.cos((Math.PI * i) / steps) / 2;
@@ -161,7 +164,7 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
       if (move.lost || (place.x === shown.x && place.y === shown.y)) continue;
       shown = place;
       scene.show(frame, paint(place.x, place.y, move.hidden, move.half));
-      scene.event(frame - 2000, 'window', { ...place, ...size });
+      scene.event(frame - 2000, 'window', { ...place, ...WINDOW });
     }
     at = shown;
     if (end - release.t >= 250_000 && n + 1 < drags) scene.event(end, 'target', { n: n + 1 });
@@ -171,27 +174,46 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
 }
 
 // Filter switches with the given delays in milliseconds: out, back, out, ...
-// black: a black picture comes this many ms after every switch.
-export function makeSwitches(maker, delays, { black } = {}) {
+// (null: the picture after that switch never comes).
+// A picture shows the window ('there'), the backdrop where it was ('gone'),
+// nothing at all ('black'), the window with one half of its mark covered
+// ('half') or all of it ('covered'), or the backdrop where the mark was and
+// the rest of the window ('hole').
+// first: [ms, one of these], a picture that comes before the right one.
+// out: what the pictures show from then on instead of 'gone'.
+export function makeSwitches(maker, delays, { first, out = 'gone', window = true } = {}) {
   const { scale, mark, patches } = maker.meta;
   const scene = maker.scene('filter');
-  const paint = (window, tick) => {
-    const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
-    c.fill(10 + (tick % 20), 10, 8, 8, [250, 250, 250]);
-    for (const { colour, x, y } of patches) c.fill((x - 4) * scale, (y - 4) * scale, 8 * scale, 8 * scale, colour);
-    if (window) c.fill(100 * scale, 60 * scale, mark * scale, mark * scale, [255, 0, 255]);
+  const place = { x: 80, y: 40, ...WINDOW };
+  const paint = (what, tick) => {
+    if (what === 'black') return new Canvas(...maker.meta.stream, [0, 0, 0]);
+    const c = new Canvas(...maker.meta.stream, BACKDROP);
+    const fill = (x, y, w, h, colour) => c.fill(x * scale, y * scale, w * scale, h * scale, colour);
+    for (let x = 63; x < c.width / scale; x += 63) fill(x, 0, 1 / scale, c.height / scale, [90, 110, 120]);
+    for (let y = 63; y < c.height / scale; y += 63) fill(0, y, c.width / scale, 1 / scale, [90, 110, 120]);
+    fill(5 + (tick % 20) / 2, 5, 4, 4, [250, 250, 250]);
+    for (const { colour, x, y } of patches) fill(x - 4, y - 4, 8, 8, colour);
+    if (what === 'gone') return c;
+    fill(place.x, place.y, place.w, place.h, WHITE);
+    const [x, y] = [place.x + MARK, place.y + MARK];
+    if (what === 'there' || what === 'half') fill(x, y, mark, mark, [255, 0, 255]);
+    if (what === 'half') fill(x, y, mark / 2, mark, WHITE);
+    if (what === 'hole') fill(x, y, mark, mark, BACKDROP);
     return c;
   };
   let t = 100_000;
-  let window = true;
+  let there = true;
   let tick = 0;
-  scene.show(1000, paint(true, tick++));
+  const show = (at, what) => scene.show(at - 5000, paint(what, tick++), { cb: at });
+  scene.show(1000, paint('there', tick++));
   for (const delay of delays) {
-    window = !window;
-    scene.event(t, 'filter', { n: tick, window });
-    scene.show(t - 2000, paint(!window, tick++), { cb: t + 1000 });    // still on its way: old filter
-    if (black) scene.show(t + black * 1000 - 5000, new Canvas(...maker.meta.stream, [0, 0, 0]), { cb: t + black * 1000 });
-    scene.show(t + delay * 1000 - 5000, paint(window, tick++), { cb: t + delay * 1000 });
+    const [before, after] = there ? ['there', out] : [out, 'there'];
+    there = !there;
+    if (window) scene.event(t - 1, 'window', place);
+    scene.event(t, 'filter', { n: tick, window: there });
+    show(t + 1000, before);                                 // still on its way: old filter
+    if (first) show(t + first[0] * 1000, first[1]);
+    if (delay !== null) show(t + delay * 1000, after);
     t += 350_000;
   }
   scene.end(t);
@@ -209,7 +231,8 @@ function glyph(char) {
 // { as: 'x' } (another character appears), or { over: true } (the character
 // replaces the next one, the rest stays).
 // tail: text that stands to the right of the caret from the start.
-// spill: every character leaves some ink in the cell after it and in the line below.
+// spill: every second character of the alphabet leaves some ink in the cell
+// after it and in the line below.
 // thin: every character is one line, one pixel wide and never between two pixels.
 export function makeTyping(maker, name, text, {
   gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', spill = false, thin = false, noise = 0, complete = true,
@@ -232,7 +255,7 @@ export function makeTyping(maker, name, text, {
         return;
       }
       for (const [gx, gy, gw, gh] of glyph(char)) c.fill((x + gx * advance) * scale, (y + gy * height) * scale, gw * advance * scale, gh * height * scale, ink);
-      if (!spill) return;
+      if (!spill || char.codePointAt(0) % 2) return;
       c.fill(Math.floor((x + advance) * scale), (y + 0.4 * height) * scale, 1, 0.2 * height * scale, [130, 130, 130]);
       c.fill(Math.floor(x * scale), (y + height) * scale, advance, 1, [130, 130, 130]);
     };

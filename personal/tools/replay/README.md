@@ -31,15 +31,32 @@ changes the host, the viewer or the protocol.
   removed; the scenes that were finished before it stay.
 - It does not listen to the keyboard. The typing scenes change the text of
   their own text view from `typing.json`, and the recorder writes down the time
-  of each change. No event tap, no Accessibility, no Input Monitoring. Esc stops
-  a recording; the test window gets that key as any window in front would.
-- While a drag is recorded it reads the pointer's position and the left button
-  a thousand times a second, and the frame of its own test window.
+  of each change. No event tap, no Accessibility, no Input Monitoring. Its own
+  windows get Esc as any window in front would.
+- It follows the pointer only while the test window is dragged. In the drag scene
+  it asks a thousand times a second whether the left button is down and where its
+  own test window is. When the button goes down it looks once whether the pointer
+  is on that window. If so, it follows the pointer until the button is let go, and
+  writes that down only when the window has moved with it. A press anywhere else
+  is not written down.
+- Four things end a recording at once: Esc in any window of this app, another app
+  in front, no test window with the keyboard, and two minutes in which nobody took
+  hold of the test window. While the button is held, macOS may hold Esc back until
+  it is let go.
+- Every recording makes a folder of its own and does not start when there already
+  is something with that name. It creates all its files and never writes into one
+  that is there. The app's delete button takes only folders whose `meta.json`
+  names this app, and in them only the files a recording has. Everything else
+  stays, and so does the folder it is in.
+- One recording has at most 4 GiB, and at least 10 GiB of the disk stay free. Both
+  are checked before anything is written, with what the end of a scene needs
+  counted in advance. A picture there is no room for is left out as a whole, the
+  recording stops, and its last scene counts as incomplete.
 - It needs one permission, Screen Recording, and asks for it only when its
   button is pressed. It has no network code.
-- Recordings go to `recordings/` next to the app: readable by the user only,
-  left out of Time Machine, removed with the app's own button. They stay on
-  that Mac; only the numbers `run.mjs` prints leave it.
+- Recordings go to `recordings/` next to the app: readable by the user only, and
+  left out of Time Machine. They stay on that Mac; only the numbers `run.mjs`
+  prints leave it.
 
 ## Build and record
 
@@ -60,11 +77,29 @@ node personal/tools/replay/analyze/run.mjs <recordings/yyyyMMdd-HHmmss>
 
 ## Measures and pass lines
 
-Written before any recording was made. The pass lines are as first written; some
-definitions were made more exact after self-tests and a review, also before any
-recording. "px" is a pixel of the recorded picture, which has the size of the
-host's video (3840 wide on a 4K-class screen). Percentiles are nearest rank. When
-the data a verdict needs is missing, the verdict is "cannot tell", never "pass".
+Written before any recording was made. "px" is a pixel of the recorded picture,
+which has the size of the host's video (3840 wide on a 4K-class screen).
+Percentiles are nearest rank. When the data a verdict needs is missing, the
+verdict is "cannot tell", never "pass".
+
+The pass lines are as first written. Five definitions were loosened after
+self-tests and a review, also before any recording. So window drag and typing get
+two verdicts from the same recording, one by the rules as first written and one by
+the rules as they are now. Each is worked out from the start, with a delay and
+learned characters of its own, and both are printed. Where they differ, both have
+to be reported.
+
+| | As first written | Now |
+| --- | --- | --- |
+| Drag: the host reads the mouse | exactly *L* before the picture | up to 4 ms earlier or later |
+| Drag: the constant delay *L* | 0–50 ms | 0–100 ms |
+| Drag: less than 250 ms of rest after a drag | whole scene: cannot tell | that drag is left out, and counted |
+| Typing: ink in the outer 2 px of a cell or line | counts | may be a neighbour's, does not count |
+| Typing: the two characters | compared as they are | softened by one pixel first |
+
+What was added since then can only take a pass away, and holds for both: more than
+5 % of the way of the mouse without a picture is "cannot tell". The filter switch
+has one set of rules; it only became stricter.
 
 ### Window drag
 
@@ -75,24 +110,20 @@ window), not from the window list.
 
 - **Error.** The host's picture is always a little late, and that delay is not a
   prediction error, so each frame is compared with the prediction for the mouse
-  *L* ms earlier. *L* is one number for the whole recording, 0–100 ms, the one
-  with the smallest mean error. The host does not read the mouse the same time
-  before every frame, and at 2000 points a second 1 ms is about 4 px. A viewer
-  that draws the window itself never shows that, so the closest prediction for
-  the mouse from *L* − 4 to *L* + 4 ms earlier counts. These 4 ms, and 100 instead
-  of 50 ms for *L*, came after a review, before any recording, and make passing
-  easier: a host that is 0–3 ms early or late failed before, with its window
-  exactly on the way. The mouse stands still from the release on. The title bar
-  cannot go above the menu bar, and the prediction knows that. Frames from the
-  first movement to the release plus *L* count. The error at exactly *L*, without
-  *L*, and without the menu-bar rule is printed too.
+  *L* ms earlier. *L* is one number for the whole recording, the one with the
+  smallest mean error. The host does not read the mouse the same time before every
+  frame, and at 2000 points a second 1 ms is about 4 px. A viewer that draws the
+  window itself never shows that, so now the closest prediction for the mouse from
+  *L* − 4 to *L* + 4 ms earlier counts: by the first rules a host that is 0–3 ms
+  early or late fails, with its window exactly on the way. The mouse stands still
+  from the release on. The title bar cannot go above the menu bar, and the
+  prediction knows that. Frames from the first movement to the release plus *L*
+  count. The error without *L*, and without the menu-bar rule, is printed too.
 - **Bounce.** After the release and 250 ms of rest, the window is more than 4 px
-  from the prediction for the mouse at the release (or up to 4 ms before it).
+  from the prediction for the mouse at the release (now: or up to 4 ms before it).
 - **Pass:** error p95 ≤ 4 px, and at most 1 bounce per 20 drags. Fewer than 20
   drags, or more than 5 % of the way of the mouse without a picture of the square
   within 25 ms: cannot tell.
-- Only drags with at least 250 ms of rest after the release count; the number of
-  the others is printed.
 - Also printed, no pass line: how much of the window's own picture changes when
   it moves (title bar and content apart), because a viewer would move the
   picture it has.
@@ -104,11 +135,13 @@ drag ends about the same few px off, which the numbers at rest show.
 
 **Filter switch.** To show what is behind the window, the host would take the
 window out of its capture when the drag starts. Time from asking for the new
-filter to the callback of the first frame without the window. Only frames with
-the four patches in place count: a black picture has no window in it either.
-**Pass:** p95 ≤ 50 ms over 20 switches. Putting it back is printed too. The
-recorder's filter includes one app; a host's filter would exclude one window,
-which may differ.
+filter to the callback of the first frame without the window. The window is gone
+only when the plain backdrop shows everywhere in its place. A picture that shows
+neither that nor the whole square does not count, because something may cover the
+square, or a part of the window may be left. Neither does one without the four
+patches (a black one, say). **Pass:** p95 ≤ 50 ms over 20 switches. Putting it back
+is printed too. The recorder's filter includes one app; a host's filter would
+exclude one window, which may differ.
 
 ### Typing
 
@@ -131,20 +164,18 @@ printed too), where the caret was in them, and which keys are still on the way.
   the ink ≥ 0.80, up to 1 px aside), so does the rest of the line, and the caret
   is within 2 px. A space is right when its cell is blank. Right shape in another
   colour (off by more than 64 of 255) is counted apart, neither right nor wrong.
-- The outer 2 px of a cell or line do not count when it has to be blank, nor the
-  top and bottom 2 px of the rest of the line: the letter before and the line
-  above reach into them. This was added after the first self-test with real
-  letters, before any recording: without it 34 of the 1500 keys there got a
-  wrong guess, 30 of them spaces whose cell was blank.
-- The ink of both characters is softened by one pixel (1-2-1 across and down)
+- Now the outer 2 px of a cell or line do not count when it has to be blank, nor
+  the top and bottom 2 px of the rest of the line: the letter before and the line
+  above reach into them. By the first rules 34 of the 1500 keys of the first
+  self-test with real letters got a wrong guess, 30 of them spaces whose cell was
+  blank.
+- Now the ink of both characters is softened by one pixel (1-2-1 across and down)
   before they are compared. The recording is a little smaller than the screen,
   and scaled down, a thin letter looks different at every place between two
   pixels. Drawings of real letters, scaled down in four ways, had up to 1.0 %
-  wrong guesses where the scaling was smooth and up to 3.0 % where it was not,
-  most of them the right letter in the right place. This was added after those
-  drawings, before any recording, and makes passing easier: the same drawings
-  now have up to 0.4 % and 1.0 %. The result without softening is printed too.
-  The rest of the line is compared as it is.
+  wrong guesses without this where the scaling was smooth and up to 3.0 % where
+  it was not, most of them the right letter in the right place, and up to 0.4 %
+  and 1.0 % with it. The rest of the line is compared as it is.
 - **Hit rate:** right and shown, of all keys. **Wrong rate:** wrong and shown, of
   all keys. A key that changes nothing is known to have done so after 50 ms.
 - **Pass:** hit rate ≥ 60 % and wrong rate ≤ 1 %, in each of the three documents.
@@ -182,16 +213,19 @@ A recording is a folder. Times (`t`) are microseconds from its start. Places in
 events are points, origin top left; places in frames are px. `meta.json` has
 `scale` (px per point).
 
-- `meta.json`: `format` (1), `kind` (`capture` or `selftest`), `stream`
-  `[width, height]`, `scale`, `menuBar` (bottom edge), `mark` (side of the
-  magenta square), `title` (height of the test window's title bar), `patches`
-  (`colour` `[r, g, b]`, `x`, `y` of the middle), `caret` (colour,
-  `[r, g, b]`) and `caretWidth`, all lengths in points; `macos`,
+- `meta.json`: `format` (1), `tool` (this app's bundle id), `kind` (`capture` or
+  `selftest`), `stream` `[width, height]`, `scale`, `menuBar` (bottom edge),
+  `mark` (side of the magenta square), `title` (height of the test window's title
+  bar), `backdrop` (colour, `[r, g, b]`), `patches` (`colour` `[r, g, b]`, `x`, `y`
+  of the middle), `caret` (colour, `[r, g, b]`) and `caretWidth`, all lengths in
+  points; `macos`,
   `display`, `content` (what macOS says about the first frame: `contentRect` in
   points, `contentScale`, `scaleFactor`), `scenes` (name, complete, frames),
   `complete`.
 - `<scene>.events.jsonl`, one object per line, `e` says what:
-  `mouse` (`x`, `y`, `down`), `window` (`x`, `y`, `w`, `h`), `target` (`n`, box),
+  `mouse` (`x`, `y`, `down`: from a press on the test window to the release),
+  `window` (`x`, `y`, `w`, `h`: the test window, after each move and before each
+  filter switch), `target` (`n`, box),
   `key` (`n`, `key`, `before` and `after` caret `[x, y, h]`, `field`
   `[x, y, w, h]`: where text can be, with plain background left of it),
   `scroll` (`y`, `view` height), `filter` (`n`, `window`: whether the window
@@ -220,5 +254,9 @@ no permission and shows nothing:
 node personal/tools/replay/test/selftest-check.mjs <new folder>
 ```
 
-It proves the format, the text views, the drawing and the analysis together. It
-does not prove the capture itself: the trial does that.
+It proves the format, the text views, the drawing and the analysis together.
+Before that it tries what the recorder must not do, in a folder it removes again:
+start in a folder that is there, write into or remove files that are not its own,
+go past either limit, follow the pointer outside a drag, or go on after one of
+the things that end a recording. It does not prove the capture itself, nor how
+macOS passes on a real pointer and real keys: the trial does that.

@@ -27,6 +27,8 @@ test('typing: a plain echo is guessed right by the rules, and never wrong', () =
   assert.equal(r.wrong, 0);
   assert.equal(r.colour, 0);
   assert.equal(r.verdict, 'pass');
+  const numbers = ({ hit, wrong, colour, hidden, notDrawn, verdict }) => ({ hit, wrong, colour, hidden, notDrawn, verdict });
+  assert.deepEqual(numbers(r.first), numbers(r), 'nothing here that the first rules judge differently');
   const other = (trip, need) => r.others.find((o) => o.trip === trip && o.need === need);
   assert.equal(Math.round(other(100, 1).hit * 500), rightGuesses(text, 1));
   assert.equal(Math.round(other(100, 3).hit * 500), rightGuesses(text, 3));
@@ -92,13 +94,15 @@ test('typing: another letter than the typed one makes the guess wrong', () => {
   assert.deepEqual(r.wrongKeys, [at, text.indexOf(text[at], at + 1)]);
 });
 
-test('typing: a thin letter is right wherever it falls between the pixels', () => {
+test('typing: a thin letter is right wherever it falls between the pixels, though not by the first rules', () => {
   const m = maker();
   makeTyping(m, 'typing-english', text, { thin: true });
   const r = run(m, 'typing-english', analyzeTyping);
   assert.equal(r.wrong, 0);
   assert.equal(Math.round(r.hit * 500), rightGuesses(text, 2));
-  assert.ok(r.sharp.wrong > 0.05, `${r.sharp.wrong} wrong without softening`);
+  assert.equal(r.verdict, 'pass');
+  assert.ok(r.first.wrong > 0.05, `first rules: ${r.first.wrong} wrong`);
+  assert.equal(r.first.verdict, 'fail');
 });
 
 test('typing: a new colour is counted apart, once for each character', () => {
@@ -127,13 +131,16 @@ test('typing: the rest of the line has to move too', () => {
   }
 });
 
-test('typing: ink from the character before and the line above does not count', () => {
+test('typing: ink from the character before and the line above does not count, except by the first rules', () => {
   for (const tail of ['', 'abcdefgh']) {
     const m = maker();
     makeTyping(m, 'typing-english', text, { spill: true, tail });
     const r = run(m, 'typing-english', analyzeTyping);
     assert.equal(r.wrong, 0);
     assert.equal(Math.round(r.hit * 500), rightGuesses(text, 2));
+    assert.equal(r.verdict, 'pass');
+    assert.ok(r.first.wrong > 0.01, `first rules: ${r.first.wrong} wrong`);
+    assert.equal(r.first.verdict, 'fail');
   }
 });
 

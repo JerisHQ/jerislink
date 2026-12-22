@@ -35,6 +35,9 @@ function analyzeScroll(scene) {
   return { moves: kept.length, onScreen: { p50: percentile(kept, 0.5), p5: percentile(kept, 0.05) } };
 }
 
+const NOW = 'by the rules as they are now';
+const FIRST = 'by the rules as first written';
+
 const number = (v, digits = 1) => (v === null || v === undefined || Number.isNaN(v) ? '-' : v.toFixed(digits));
 const percent = (v) => (v === null || v === undefined || Number.isNaN(v) ? '-' : `${(v * 100).toFixed(1)} %`);
 
@@ -44,27 +47,30 @@ function describe(result) {
   const say = (s = '') => out.push(s);
   say(`recording: ${result.kind}, ${result.stream.join('x')}, macOS ${result.macos ?? '-'}${result.complete ? '' : ', NOT COMPLETE'}`);
   say();
-  for (const [name, v] of Object.entries(verdicts)) say(`${name.padEnd(24)} ${v}`);
+  for (const [name, v] of Object.entries(verdicts)) say(`${name.padEnd(26)} ${v}`);
   for (const [name, why] of Object.entries(result.problems)) say(`NOT READ ${name}: ${why}`);
   const { drag, filter, scroll } = scenes;
   if (drag) {
     say();
     say(`window drag: ${drag.drags} drags (${drag.withoutRest} more without a rest after them), ${drag.frames} frames, ${drag.framesWithoutMark} without the mark`);
-    if (drag.error) {
-      const line = (what, p) => say(`  ${what.padEnd(34)} p50 ${number(p.p50, 2)}  p95 ${number(p.p95, 2)}  max ${number(p.max, 2)} px`);
-      line(`error (host ${drag.delayMs} ms late, +-4 ms)`, drag.error);
-      line('error at exactly that delay', drag.errorAtOneDelay);
-      line('error without the delay', drag.errorWithoutDelay);
-      line('error without the menu-bar rule', drag.errorWithoutMenuBarRule);
-      line('off at rest after the release', drag.atRest);
-      say(`  bounces ${drag.bounces} of ${drag.drags}; no picture of ${percent(drag.unseen)} of the way`);
+    for (const [rules, d, slack] of [[NOW, drag, ', +-4 ms'], [FIRST, drag.first, '']]) {
+      say(`  ${rules}: ${d.verdict}`);
+      if (!d.error) continue;
+      const line = (what, p) => say(`    ${what.padEnd(34)} p50 ${number(p.p50, 2)}  p95 ${number(p.p95, 2)}  max ${number(p.max, 2)} px`);
+      line(`error (host ${d.delayMs} ms late${slack})`, d.error);
+      line('error without the delay', d.errorWithoutDelay);
+      line('error without the menu-bar rule', d.errorWithoutMenuBarRule);
+      line('off at rest after the release', d.atRest);
+      say(`    bounces ${d.bounces} of ${d.drags}; no picture of ${percent(d.unseen)} of the way; ${d.frames} frames`);
+    }
+    if (drag.repainted) {
       say(`  window's own pixels changed by moving: title bar p50 ${percent(drag.repainted.title.p50)} p95 ${percent(drag.repainted.title.p95)}, content p50 ${percent(drag.repainted.content.p50)} p95 ${percent(drag.repainted.content.p95)} (${drag.repainted.frames} frames)`);
     }
   }
   if (filter) {
     say();
     const line = (what, p) => say(`  ${what.padEnd(16)} n ${p.n}  p50 ${number(p.p50)}  p95 ${number(p.p95)}  max ${number(p.max)} ms`);
-    say(`filter switch: ${filter.missed} without a picture before the next switch, ${filter.wrong} pictures without the patches`);
+    say(`filter switch: ${filter.missed} without a picture before the next switch; ${filter.wrong} pictures without the patches, ${filter.unclear} that show neither the whole mark nor the plain backdrop`);
     line('window out', filter.out);
     line('window back', filter.back);
   }
@@ -72,11 +78,14 @@ function describe(result) {
     const t = scenes[name];
     if (!t?.keys) continue;
     say();
-    say(`${name}: ${t.keys} keys, ${t.usable} usable: ${t.verdict}`);
-    say(`  hit ${percent(t.hit)}  wrong ${percent(t.wrong)}  other colour ${percent(t.colour)}  hidden ${percent(t.hidden)}  (${t.trip} ms, shown after ${t.need} right)`);
-    say(`  not drawn: ${Object.entries(t.notDrawn).map(([why, n]) => `${why} ${n}`).join(', ') || 'none'}`);
-    say(`  likeness of drawn characters: p5 ${number(t.alike.p5, 3)}, lowest ${number(t.alike.min, 3)} (${t.alike.n})`);
-    say(`  compared without softening: hit ${percent(t.sharp.hit)}  wrong ${percent(t.sharp.wrong)}`);
+    say(`${name}: ${t.keys} keys, ${t.usable} usable`);
+    for (const [rules, r] of [[NOW, t], [FIRST, t.first]]) {
+      say(`  ${rules}: ${r.verdict}`);
+      say(`    hit ${percent(r.hit)}  wrong ${percent(r.wrong)}  other colour ${percent(r.colour)}  hidden ${percent(r.hidden)}  (${r.trip} ms, shown after ${r.need} right)`);
+      say(`    not drawn: ${Object.entries(r.notDrawn).map(([why, n]) => `${why} ${n}`).join(', ') || 'none'}`);
+      say(`    likeness of drawn characters: p5 ${number(r.alike.p5, 3)}, lowest ${number(r.alike.min, 3)} (${r.alike.n})`);
+    }
+    say(`  ${NOW}, other round trips and numbers of right guesses`);
     for (const o of t.others) say(`    ${String(o.trip).padStart(3)} ms, after ${o.need}: hit ${percent(o.hit)}  wrong ${percent(o.wrong)}`);
     const s = t.small;
     say(`  small updates: ${s.verdict} (trimmed: ${s.verdictTrimmed}); reported areas cover ${percent(s.covered)} of the change`);
@@ -117,15 +126,17 @@ export function analyze(dir) {
       if (scene) closeScene(scene);
     }
   }
-  const typing = TYPING.map((name) => scenes[name]);
+  const typing = (of) => worst(TYPING.map((name) => (scenes[name]?.keys ? of(scenes[name]) : UNKNOWN)));
   const result = {
     kind: meta.kind, macos: meta.macos, stream: meta.stream, complete: meta.complete, scenes, changed, problems,
     verdicts: {
       'window drag': scenes.drag?.verdict ?? UNKNOWN,
+      'window drag, first rules': scenes.drag?.first.verdict ?? UNKNOWN,
       'filter switch': scenes.filter?.verdict ?? UNKNOWN,
-      typing: worst(typing.map((t) => t?.verdict ?? UNKNOWN)),
-      'small updates': worst(typing.map((t) => t?.small.verdict ?? UNKNOWN)),
-      'small updates, trimmed': worst(typing.map((t) => t?.small.verdictTrimmed ?? UNKNOWN)),
+      typing: typing((t) => t.verdict),
+      'typing, first rules': typing((t) => t.first.verdict),
+      'small updates': typing((t) => t.small.verdict),
+      'small updates, trimmed': typing((t) => t.small.verdictTrimmed),
     },
   };
   return { ...result, text: describe(result) };

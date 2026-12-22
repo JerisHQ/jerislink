@@ -5,8 +5,8 @@ import path from 'node:path';
 import { Picture, area, disjoint, percentile, readMeta } from '../analyze/recording.mjs';
 import { analyzeFilter } from '../analyze/drag.mjs';
 import { analyze } from '../analyze/run.mjs';
-import { Canvas, makeDrags, makeSwitches } from './synth.mjs';
-import { maker, run } from './help.mjs';
+import { Canvas, makeDrags, makeSwitches, makeTyping } from './synth.mjs';
+import { maker, run, text } from './help.mjs';
 
 test('percentiles are nearest rank', () => {
   const list = [5, 1, 4, 2, 3, 6, 7, 8, 9, 10];
@@ -53,15 +53,44 @@ test('a cut pixels file is an error, not a result', () => {
   assert.throws(() => run(m, 'filter', analyzeFilter), /ends too early/);
 });
 
+test('a box that does not fit its pixels is an error, and the scene is no pass', () => {
+  const m = maker();
+  makeSwitches(m, Array.from({ length: 40 }, () => 20));
+  const file = path.join(m.dir, 'filter.frames.jsonl');
+  const frames = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  frames[3].boxes[0][2] += 1;
+  fs.writeFileSync(file, frames.map((f) => JSON.stringify(f) + '\n').join(''));
+  assert.throws(() => run(m, 'filter', analyzeFilter), /does not fit/);
+  const r = analyze(m.dir);
+  assert.equal(r.verdicts['filter switch'], 'cannot tell');
+  assert.match(r.text, /NOT READ filter: .*does not fit/);
+});
+
 test('run: one result for each scene, and a missing scene is not a pass', () => {
   const m = maker();
   makeSwitches(m, Array.from({ length: 40 }, () => 20));
   const r = analyze(m.dir);
   assert.equal(r.scenes.filter.verdict, 'pass');
   assert.equal(r.scenes.drag, undefined);
-  assert.equal(r.verdicts['window drag'], 'cannot tell');
-  assert.equal(r.verdicts['typing'], 'cannot tell');
+  for (const name of ['window drag', 'window drag, first rules', 'typing', 'typing, first rules', 'small updates', 'small updates, trimmed']) {
+    assert.equal(r.verdicts[name], 'cannot tell', name);
+  }
   assert.ok(r.text.includes('cannot tell'));
+});
+
+test('run: the first rules and the present ones each give their own verdict for the same recording', () => {
+  const m = maker();
+  makeDrags(m, { lag: 80_000 });
+  for (const name of ['typing-english', 'typing-code', 'typing-terminal']) makeTyping(m, name, text, { thin: name === 'typing-code' });
+  const r = analyze(m.dir);
+  assert.equal(r.verdicts['window drag'], 'pass');
+  assert.equal(r.verdicts['window drag, first rules'], 'fail');
+  assert.equal(r.verdicts['typing'], 'pass');
+  assert.equal(r.verdicts['typing, first rules'], 'fail', 'as bad as the worst of the three');
+  assert.equal(r.scenes['typing-english'].first.verdict, 'pass');
+  assert.match(r.text, /^window drag +pass\nwindow drag, first rules +fail$/m);
+  assert.match(r.text, /^typing +pass\ntyping, first rules +fail$/m);
+  for (const rules of ['as they are now: pass', 'as first written: fail']) assert.match(r.text, new RegExp(`by the rules ${rules}`));
 });
 
 test('run: a scene that cannot be read is no result, and the others stay', () => {
@@ -74,6 +103,7 @@ test('run: a scene that cannot be read is no result, and the others stay', () =>
   fs.writeFileSync(file, frames.map((f) => JSON.stringify(f) + '\n').join(''));
   const r = analyze(m.dir);
   assert.equal(r.verdicts['window drag'], 'cannot tell');
+  assert.equal(r.verdicts['window drag, first rules'], 'cannot tell');
   assert.equal(r.verdicts['filter switch'], 'pass');
   assert.match(r.text, /drag: frame 7 is older than the one before/);
 });
