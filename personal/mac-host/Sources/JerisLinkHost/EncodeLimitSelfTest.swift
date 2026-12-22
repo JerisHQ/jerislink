@@ -468,17 +468,30 @@ enum EncodeLimitSelfTest {
         let added = size(patient.apply(request: request(27)))
         expect(added == "2048x1152", "key added during the restart: ACK \(added)")
 
+        // The new agent serves with a key that is gone from the file again.
+        stopAll()
+        try write(plist, cap: nil, bitrate: 27)
+        restart = {
+            stopAll()
+            try? write(plist, cap: 2_359_296, bitrate: 28)
+            guard start() != nil, waitFor(15, { VideoEncodeState.adopted(for: plist) != nil }) else { return false }
+            return (try? write(plist, cap: nil, bitrate: 28)) != nil
+        }
+        let gone = size(patient.apply(request: request(28)))
+        expect(gone == "2048x1152", "key added and removed during the restart, the new agent has it: ACK \(gone)")
+        try write(plist, cap: 2_359_296, bitrate: 28)
+
         // Two requests, and the restart of the first takes longer than the
         // second may wait.
         let before = restarts
         let ahead = Answer()
         restart = { usleep(2_500_000); return false }
-        DispatchQueue.global().async { ahead.set(brief.apply(request: request(28))) }
-        _ = waitFor(5) { PersistedVideoSettings.load(from: plist).bitrateMbps == 28 }
-        let behind = brief.apply(request: request(29))
+        DispatchQueue.global().async { ahead.set(brief.apply(request: request(29))) }
+        _ = waitFor(5) { PersistedVideoSettings.load(from: plist).bitrateMbps == 29 }
+        let behind = brief.apply(request: request(30))
         _ = waitFor(5) { ahead.ack != nil }
         let storedBitrate = PersistedVideoSettings.load(from: plist).bitrateMbps
-        expect(refused(behind) && ahead.ack.map(refused) == true && restarts == before + 1 && storedBitrate == 28,
+        expect(refused(behind) && ahead.ack.map(refused) == true && restarts == before + 1 && storedBitrate == 29,
                "a request that waited too long behind another: \(size(behind)), nothing stored, no second restart")
 
         // --max-encode-pixels on the agent and the key in the file.

@@ -359,12 +359,14 @@ final class VideoSettingsController: @unchecked Sendable {
             if changed {
                 restartAt = VideoEncodeState.now()
                 restarted = requestVideoRestart(deadline: lowerCap ? deadline : nil)
-                // Added since the file was read above: the video service that
-                // starts now may use it.
-                if !lowerCap { lowerCap = PersistedVideoSettings.load(from: fileURL).maxEncodePixels != nil }
             } else {
                 print("Video settings unchanged codec=\(codec) bitrate_mbps=\(bitrateMbps); no restart")
             }
+        }
+        // Asked again right before an answer that does not wait: the key may be
+        // new in the file, and a video service may have taken it already.
+        if !lowerCap {
+            lowerCap = Self.usesLowerCap(PersistedVideoSettings.load(from: fileURL), VideoEncodeState.adopted(for: fileURL))
         }
         guard lowerCap else { return (changed, EncodeLimit()) }
         if changed && !restarted { throw ApplyError(description: "the video service was not restarted") }
