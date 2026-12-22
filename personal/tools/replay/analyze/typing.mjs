@@ -12,6 +12,7 @@ const CARET_OFF = 2;             // px
 const COLOUR_OFF = 64;           // of 255
 const EDGE = 1.5;                // line heights
 const BLANK = 0.15;              // most ink a blank cell may have, of 1
+const RIM = 2;                   // px at the edge of a cell or line that may hold a neighbour's ink
 const HIT = 0.60;
 const WRONG = 0.01;
 const USABLE = 0.98;
@@ -27,12 +28,21 @@ const NOT_DRAWN = new Set(['Return', 'Tab', 'Backspace', 'Left', 'Right', 'Up', 
 const RESETS = new Set(['Return', 'Tab', 'Left', 'Right', 'Up', 'Down']);
 const CLOSERS = new Set([')', ']', '}', '"', "'"]);
 
+// No ink, apart from what a neighbour may have left in the rim.
+function isBlank(ink, w, h) {
+  const side = Math.min(RIM, (w - 1) >> 1);
+  const edge = Math.min(RIM, (h - 1) >> 1);
+  for (let y = edge; y < h - edge; y++) {
+    for (let x = side; x < w - side; x++) if (ink[y * w + x] >= BLANK) return false;
+  }
+  return true;
+}
+
 // Ink: how far each pixel is from the background, 0 to 1, and its mean colour.
 export function inkOf(picture, background, x, y, w, h) {
   const ink = new Float32Array(w * h);
   const colour = [0, 0, 0];
   let sum = 0;
-  let most = 0;
   for (let v = 0; v < h; v++) {
     for (let u = 0; u < w; u++) {
       const px = x + u;
@@ -44,11 +54,10 @@ export function inkOf(picture, background, x, y, w, h) {
       const value = far / 255;
       ink[v * w + u] = value;
       sum += value;
-      most = Math.max(most, value);
       for (let c = 0; c < 3; c++) colour[c] += value * picture.data[i + c];
     }
   }
-  return { ink, w, h, sum, blank: most < BLANK, colour: colour.map((c) => (sum > 0 ? c / sum : 0)) };
+  return { ink, w, h, sum, blank: isBlank(ink, w, h), colour: colour.map((c) => (sum > 0 ? c / sum : 0)) };
 }
 
 // The ink moved by a part of a pixel, as a viewer would draw it.
@@ -308,10 +317,11 @@ export function analyzeTyping(scene, meta) {
       const w = Math.min(after.w, restBefore.w);
       const shift = key.after[0] - key.before[0]
         - (Math.ceil(key.after[0] + meta.caretWidth * s) - Math.ceil(key.before[0] + meta.caretWidth * s));
-      const crop = (cell) => {
-        const ink = new Float32Array(w * cell.h);
-        for (let y = 0; y < cell.h; y++) for (let x = 0; x < w; x++) ink[y * w + x] = cell.ink[y * cell.w + x];
-        return { ink, w, h: cell.h };
+      const crop = (cell) => {                            // without the ink of the lines above and below
+        const h = cell.h - 2 * RIM;
+        const ink = new Float32Array(w * h);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) ink[y * w + x] = cell.ink[(y + RIM) * cell.w + x];
+        return { ink, w, h };
       };
       rest = alike(moved(crop(restBefore), shift, 0), crop(after).ink) >= ALIKE;
       return rest;

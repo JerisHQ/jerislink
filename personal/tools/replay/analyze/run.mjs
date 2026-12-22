@@ -48,7 +48,7 @@ function describe(result) {
   const { drag, filter, scroll } = scenes;
   if (drag) {
     say();
-    say(`window drag: ${drag.drags} drags, ${drag.frames} frames, ${drag.framesWithoutMark} without the mark`);
+    say(`window drag: ${drag.drags} drags (${drag.withoutRest} more without a rest after them), ${drag.frames} frames, ${drag.framesWithoutMark} without the mark`);
     if (drag.error) {
       const line = (what, p) => say(`  ${what.padEnd(34)} p50 ${number(p.p50, 2)}  p95 ${number(p.p95, 2)}  max ${number(p.max, 2)} px`);
       line(`error (host ${drag.delayMs} ms late)`, drag.error);

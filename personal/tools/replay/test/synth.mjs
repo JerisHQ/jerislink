@@ -95,7 +95,8 @@ export class Maker {
         if (stored) last = Buffer.from(canvas.data);
         frames.push({ t: Math.round(t), cb: Math.round(cb), dirty: dirty ?? changed, boxes, stored });
       },
-      end: (complete = true) => {
+      end: (t, complete = true) => {
+        events.push({ t: Math.round(t), e: 'end' });
         const lines = (list) => list.map((v) => JSON.stringify(v) + '\n').join('');
         fs.writeFileSync(path.join(this.dir, `${name}.events.jsonl`), lines(events));
         fs.writeFileSync(path.join(this.dir, `${name}.frames.jsonl`), lines(frames));
@@ -142,7 +143,7 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
     samples.push(release);
     for (const s of samples) scene.event(s.t, 'mouse', { x: s.x, y: s.y, down: s.down });
     const mouseAt = (when) => samples.filter((s) => s.t <= when).at(-1) ?? samples[0];
-    const end = release.t + rest;
+    const end = release.t + (typeof rest === 'function' ? rest(n) : rest);
     let shown = at;
     for (; frame < end; frame += FRAME) {
       const late = typeof lag === 'function' ? lag(Math.round(frame / FRAME)) : lag;
@@ -155,10 +156,10 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
       scene.event(frame - 2000, 'window', { ...place, ...size });
     }
     at = shown;
-    scene.event(end, 'target', { n: n + 1 });
-    t = end + 50_000;
+    if (end - release.t >= 250_000 && n + 1 < drags) scene.event(end, 'target', { n: n + 1 });
+    t = end + 1000;
   }
-  scene.end();
+  scene.end(t);
 }
 
 // Filter switches with the given delays in milliseconds: out, back, out, ...
@@ -182,7 +183,7 @@ export function makeSwitches(maker, delays) {
     scene.show(t + delay * 1000 - 5000, paint(window, tick++), { cb: t + delay * 1000 });
     t += 350_000;
   }
-  scene.end();
+  scene.end(t);
 }
 
 // A character: four bars whose place depends on the character, inside its line.
@@ -196,8 +197,9 @@ function glyph(char) {
 // { extra: 'xy' } (the app adds text before the caret), { colour }, or
 // { over: true } (the character replaces the next one, the rest stays).
 // tail: text that stands to the right of the caret from the start.
+// spill: every character leaves some ink in the cell after it and in the line below.
 export function makeTyping(maker, name, text, {
-  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', noise = 0, complete = true,
+  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', spill = false, noise = 0, complete = true,
 } = {}) {
   const { scale, caret, caretWidth } = maker.meta;
   const scene = maker.scene(name);
@@ -212,6 +214,9 @@ export function makeTyping(maker, name, text, {
     const put = (char, x, y, ink) => {
       if (char === ' ') return;
       for (const [gx, gy, gw, gh] of glyph(char)) c.fill((x + gx * advance) * scale, (y + gy * height) * scale, gw * advance * scale, gh * height * scale, ink);
+      if (!spill) return;
+      c.fill(Math.floor((x + advance) * scale), (y + 0.4 * height) * scale, 1, 0.2 * height * scale, [130, 130, 130]);
+      c.fill(Math.floor(x * scale), (y + height) * scale, advance, 1, [130, 130, 130]);
     };
     lines.forEach((line, row) => line.forEach(({ char, ink }, col) => put(char, field[0] + col * advance, field[1] + row * height, ink)));
     const [x, y] = place();
@@ -241,6 +246,6 @@ export function makeTyping(maker, name, text, {
     }
     t += gap;
   });
-  scene.end(complete);
+  scene.end(t, complete);
   return { advance, field };
 }

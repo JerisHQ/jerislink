@@ -97,6 +97,16 @@ test('typing: the rest of the line has to move too', () => {
   }
 });
 
+test('typing: ink from the character before and the line above does not count', () => {
+  for (const tail of ['', 'abcdefgh']) {
+    const m = maker();
+    makeTyping(m, 'typing-english', text, { spill: true, tail });
+    const r = run(m, 'typing-english', analyzeTyping);
+    assert.equal(r.wrong, 0);
+    assert.equal(Math.round(r.hit * 500), rightGuesses(text, 2));
+  }
+});
+
 test('typing: text cut short, or shown after the next key: cannot tell', () => {
   const few = maker();
   makeTyping(few, 'typing-english', text.slice(0, 480));

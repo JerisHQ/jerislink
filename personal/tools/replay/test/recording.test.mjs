@@ -39,7 +39,7 @@ test('every stored picture comes back exactly', () => {
     scene.show(1000 * (i + 1), c);
     pictures.push(Buffer.from(c.data));
   }
-  scene.end();
+  scene.end(7000);
   run(m, 'drag', (s) => {
     const p = new Picture(s);
     s.frames.forEach((frame, i) => { p.apply(frame); assert.ok(p.data.equals(pictures[i]), `picture ${i}`); });

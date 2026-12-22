@@ -25,11 +25,13 @@ changes the host, the viewer or the protocol.
 - The picture holds only the recorder's own windows: the capture filter
   includes this app alone, over a full-screen backdrop the app draws. Other
   windows, the menu bar, the Dock, notifications and the pointer are not in it.
-  Four colour patches on the backdrop are checked on the first frame; if they
-  are not where they should be, the recording stops and its folder is removed.
+  At the start of every scene four colour patches on the backdrop are checked,
+  and the mark or the caret in the test window. If one is not where it should be,
+  the recording stops and its folder is removed.
 - It does not listen to the keyboard. The typing scenes change the text of
   their own text view from `typing.json`, and the recorder writes down the time
-  of each change. No event tap, no Accessibility, no Input Monitoring.
+  of each change. No event tap, no Accessibility, no Input Monitoring. Esc stops
+  a recording; the test window gets that key as any window in front would.
 - While a drag is recorded it reads the pointer's position and the left button
   a thousand times a second, and the frame of its own test window.
 - It needs one permission, Screen Recording, and asks for it only when its
@@ -47,8 +49,8 @@ SIGN_IDENTITY="<codesigning identity>" personal/tools/replay/recorder/build.sh <
 Without `SIGN_IDENTITY` the app is signed ad hoc, and macOS then asks for the
 permission again after every build. Open the app from Finder, allow Screen
 Recording, make the 5-second trial, then the recording: about 2 minutes by hand
-(20 window drags, 20 seconds of scrolling) and about 5 minutes that run by
-themselves (typing, filter switches).
+(20 window drags, 20 seconds of scrolling) and a little over 4 minutes that run
+by themselves (typing, filter switches).
 
 ```
 node personal/tools/replay/analyze/run.mjs <recordings/yyyyMMdd-HHmmss>
@@ -79,6 +81,8 @@ window), not from the window list.
   from the prediction.
 - **Pass:** error p95 ≤ 4 px, and at most 1 bounce per 20 drags. Fewer than 20
   drags: cannot tell.
+- Only drags with at least 250 ms of rest after the release count; the number of
+  the others is printed.
 - Also printed, no pass line: how much of the window's own picture changes when
   it moves (title bar and content apart), because a viewer would move the
   picture it has.
@@ -113,6 +117,11 @@ printed too), where the caret was in them, and which keys are still on the way.
   the ink ≥ 0.80, up to 1 px aside), so does the rest of the line, and the caret
   is within 2 px. A space is right when its cell is blank. Right shape in another
   colour (off by more than 64 of 255) is counted apart, neither right nor wrong.
+- The outer 2 px of a cell or line do not count when it has to be blank, nor the
+  top and bottom 2 px of the rest of the line: the letter before and the line
+  above reach into them. This was added after the first self-test with real
+  letters, before any recording: without it 34 of the 1500 keys there got a
+  wrong guess, 30 of them spaces whose cell was blank.
 - **Hit rate:** right and shown, of all keys. **Wrong rate:** wrong and shown, of
   all keys. A key that changes nothing is known to have done so after 50 ms.
 - **Pass:** hit rate ≥ 60 % and wrong rate ≤ 1 %, in each of the three documents.
@@ -122,7 +131,11 @@ printed too), where the caret was in them, and which keys are still on the way.
 Limits: the caret's place is exact here, a real host would have to ask the app
 through Accessibility. The code editor and the terminal are imitations (keyword
 colours, auto-indent, auto-closed brackets; output, Tab completion, a password
-prompt without echo). No input method, no autocorrect.
+prompt without echo; it starts full, so that every new line scrolls it). No
+input method, no autocorrect. The likeness line cannot tell similar letters apart
+(n and r, b and h): in the self-test 6 to 13 % of the pairs of different letters
+pass it. That makes no difference here, where the app always shows the letter
+that was typed; it would in an app that changes letters as they are typed.
 
 ### Small updates
 
@@ -150,13 +163,15 @@ events are points, origin top left; places in frames are px. `meta.json` has
   `[width, height]`, `scale`, `menuBar` (bottom edge), `mark` (side of the
   magenta square), `title` (height of the test window's title bar), `caret`
   (colour, `[r, g, b]`) and `caretWidth`, all lengths in points; `macos`,
-  `display`, `scenes` (name, complete, frames), `complete`.
+  `display`, `content` (what macOS says about the first frame: `contentRect` in
+  points, `contentScale`, `scaleFactor`), `scenes` (name, complete, frames),
+  `complete`.
 - `<scene>.events.jsonl`, one object per line, `e` says what:
   `mouse` (`x`, `y`, `down`), `window` (`x`, `y`, `w`, `h`), `target` (`n`, box),
   `key` (`n`, `key`, `before` and `after` caret `[x, y, h]`, `field`
   `[x, y, w, h]`: where text can be, with plain background left of it),
   `scroll` (`y`, `view` height), `filter` (`n`, `window`: whether the window
-  should be in the picture).
+  should be in the picture), `end` (when the scene ended).
 - `<scene>.frames.jsonl`: `t` (shown), `cb` (callback), `dirty` (reported areas),
   `boxes` (`[x, y, w, h, offset, length]`: what changed since the last stored
   frame), `stored` (false: pixels left out; scrolling keeps every 4th frame).
@@ -173,8 +188,8 @@ node --test personal/tools/replay/test/*.test.mjs
 ```
 
 The recorder's own self-test draws the real test views off screen on a made-up
-clock and writes a recording in the same format. It never uses ScreenCaptureKit,
-never asks for a permission and shows nothing:
+clock and writes a recording in the same format. It starts no capture, asks for
+no permission and shows nothing:
 
 ```
 "<output folder>/JerisLink Replay Recorder.app/Contents/MacOS/recorder" --self-test <new folder>

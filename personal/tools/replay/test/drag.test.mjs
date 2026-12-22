@@ -62,13 +62,18 @@ test('drag: a delay that keeps changing is an error', () => {
   assert.equal(r.verdict, 'fail');
 });
 
-test('drag: too few drags, or no rest after them: cannot tell', () => {
-  const few = maker();
-  makeDrags(few, { drags: 19 });
-  assert.equal(run(few, 'drag', analyzeDrag).verdict, 'cannot tell');
-  const short = maker();
-  makeDrags(short, { rest: 150_000 });
-  assert.equal(run(short, 'drag', analyzeDrag).verdict, 'cannot tell');
+test('drag: a drag without a rest after it does not count; fewer than 20 left: cannot tell', () => {
+  // The window jumps back when it is let go in drags 3 and 9, which have no rest.
+  const rest = (n) => (n === 3 || n === 9 ? 150_000 : 400_000);
+  const host = ({ drag, dx, dy, released }) => ({ dx: dx + (released && rest(drag) < 250_000 ? 30 : 0), dy });
+  for (const [drags, want] of [[22, 'pass'], [21, 'cannot tell']]) {
+    const m = maker();
+    makeDrags(m, { drags, rest, host });
+    const r = run(m, 'drag', analyzeDrag);
+    assert.deepEqual([r.drags, r.withoutRest, r.bounces], [drags - 2, 2, 0]);
+    assert.ok(r.error.p95 < 0.3, `p95 ${r.error.p95}`);
+    assert.equal(r.verdict, want);
+  }
 });
 
 test('filter: time to the first picture with the window gone', () => {

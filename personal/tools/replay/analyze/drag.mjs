@@ -151,11 +151,12 @@ export function analyzeDrag(scene, meta) {
     if (mark) places.push({ t: frame.t, x: mark.x, y: mark.y });
     else lost++;
   }
-  const drags = findDrags(scene, places);
+  const all = findDrags(scene, places);
+  const drags = all.filter((d) => d.rested);
   for (const drag of drags) drag.places = places.filter((p) => p.t >= drag.moved && p.t <= drag.release.t + MAX_DELAY * 1000);
   const frames = drags.reduce((n, d) => n + d.places.length, 0);
-  const known = scene.complete && drags.length >= DRAGS && drags.every((d) => d.rested) && frames >= DRAGS * 10;
-  const result = { drags: drags.length, frames, framesWithoutMark: lost };
+  const known = scene.complete && drags.length >= DRAGS && frames >= DRAGS * 10;
+  const result = { drags: drags.length, withoutRest: all.length - drags.length, frames, framesWithoutMark: lost };
   if (frames === 0) return { ...result, verdict: verdict(false) };
 
   let delay = 0;
