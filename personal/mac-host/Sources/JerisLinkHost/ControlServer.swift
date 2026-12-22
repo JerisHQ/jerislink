@@ -16,7 +16,7 @@ final class ControlServer: @unchecked Sendable {
     private var resetFDs: Set<Int32> = []
     private var stopping = false
     private var inputHelper: InputHelperClient?
-    private let videoSettings = VideoSettingsController()
+    private let videoSettings: VideoSettingsController
     private var shiftDown = false
     private var capsAlphaMode = false
     private var capsTemporaryInputSourceID: String?
@@ -191,6 +191,7 @@ final class ControlServer: @unchecked Sendable {
          sessionBroker: SessionBroker? = nil,
          frontmostApp: @escaping () -> String? = { FrontmostApp.bundleID() }) {
         self.bindIP = bindIP
+        videoSettings = VideoSettingsController(bindIP: bindIP)
         self.clipboard = clipboard
         self.inputSources = inputSources
         self.pushBroker = pushBroker

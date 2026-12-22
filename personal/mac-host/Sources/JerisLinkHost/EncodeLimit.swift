@@ -106,15 +106,15 @@ enum VideoEncodeState {
         deinit { close(fd) }
     }
 
-    static func path(for settings: URL) -> String { settings.path + ".adopted" }
+    static func path(for settings: URL, on bindIP: String) -> String { settings.path + ".adopted" }
 
     /// Same clock in every process, and it never goes back.
     static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
-    static func publish(_ adopted: AdoptedVideoSettings, for settings: URL) throws -> Holder {
+    static func publish(_ adopted: AdoptedVideoSettings, for settings: URL, on bindIP: String) throws -> Holder {
         try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        let target = path(for: settings)
+        let target = path(for: settings, on: bindIP)
         let temporary = "\(target).\(getpid()).tmp"
         unlink(temporary)
         let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -131,8 +131,8 @@ enum VideoEncodeState {
     }
 
     /// nil = no video service holds the file, or it cannot be read.
-    static func adopted(for settings: URL) -> AdoptedVideoSettings? {
-        let fd = open(path(for: settings), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    static func adopted(for settings: URL, on bindIP: String) -> AdoptedVideoSettings? {
+        let fd = open(path(for: settings, on: bindIP), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         // Getting the lock means nobody else has it; closing gives it back.

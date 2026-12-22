@@ -215,7 +215,8 @@ enum ControlPeerSelfTest {
         defer { try? FileManager.default.removeItem(at: dir) }
         let plist = dir.appendingPathComponent("video-settings.plist")
         var restarts = 0
-        let controller = VideoSettingsController(fileURL: plist, restart: { restarts += 1; return true })
+        let controller = VideoSettingsController(fileURL: plist, bindIP: ListenConfig.loopbackIP,
+                                                 restart: { restarts += 1; return true })
         let hevc18: [UInt8] = [1, 2, 0x03, 0, 0, 18]
         let first = controller.apply(request: hevc18)
         let second = controller.apply(request: hevc18)

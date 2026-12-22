@@ -126,6 +126,7 @@ struct PersistedVideoSettings: Equatable {
 final class VideoSettingsController: @unchecked Sendable {
     private let lock = NSLock()
     private let fileURL: URL
+    private let bindIP: String
     private let hostExecutablePattern: String
     private let restartOverride: (() -> Bool)?
     private let answerWithin: UInt64
@@ -146,15 +147,18 @@ final class VideoSettingsController: @unchecked Sendable {
             .appendingPathComponent("video-settings.plist")
     }
 
+    /// `bindIP`: the address of the control service this answers for. Its viewers
+    /// get their pictures from the video service on the same address.
     /// `restart` replaces the launchd restart (self-test); it returns whether
     /// the video service was restarted. Setting
     /// JERISLINK_NO_VIDEO_RESTART=1 logs instead of restarting (private test hosts).
     /// `answerWithin` (self-test), `mainDisplay`: the main display's framebuffer
     /// size (self-test).
-    init(fileURL: URL = VideoSettingsController.defaultFileURL, restart: (() -> Bool)? = nil,
+    init(fileURL: URL = VideoSettingsController.defaultFileURL, bindIP: String, restart: (() -> Bool)? = nil,
          answerWithin: UInt64 = VideoSettingsController.defaultAnswerWithin,
          mainDisplay: @escaping () -> (width: Int, height: Int)? = VideoSettingsController.currentMainDisplaySize) {
         self.fileURL = fileURL
+        self.bindIP = bindIP
         self.restartOverride = restart
         self.answerWithin = answerWithin
         self.mainDisplay = mainDisplay
@@ -173,7 +177,7 @@ final class VideoSettingsController: @unchecked Sendable {
         lock.unlock()
         var current = (codec: file.codec, bitrateMbps: file.bitrateMbps)
         var limit = EncodeLimit()
-        let serving = VideoEncodeState.adopted(for: fileURL)
+        let serving = servingSettings()
         if Self.usesLowerCap(file, serving) {
             guard let serving else {
                 print("Video settings: no video service serves maxEncodePixels yet; answered status=2")
@@ -321,6 +325,8 @@ final class VideoSettingsController: @unchecked Sendable {
 
     private struct ApplyError: Error, CustomStringConvertible { let description: String }
 
+    private func servingSettings() -> AdoptedVideoSettings? { VideoEncodeState.adopted(for: fileURL, on: bindIP) }
+
     /// Whether the size of the picture depends on maxEncodePixels: it is in the
     /// file, or the serving video service still has it.
     private static func usesLowerCap(_ file: PersistedVideoSettings, _ serving: AdoptedVideoSettings?) -> Bool {
@@ -341,7 +347,7 @@ final class VideoSettingsController: @unchecked Sendable {
 
         lock.lock()
         let file = PersistedVideoSettings.load(from: fileURL)
-        let serving = VideoEncodeState.adopted(for: fileURL)
+        let serving = servingSettings()
         var lowerCap = Self.usesLowerCap(file, serving)
         let stored = file.codec == codec && file.bitrateMbps == bitrateMbps
         // A restart that failed earlier leaves the file right and the video
@@ -367,14 +373,14 @@ final class VideoSettingsController: @unchecked Sendable {
         // Asked again right before an answer that does not wait: the key may be
         // new in the file, and a video service may have taken it already.
         if !lowerCap {
-            lowerCap = Self.usesLowerCap(PersistedVideoSettings.load(from: fileURL), VideoEncodeState.adopted(for: fileURL))
+            lowerCap = Self.usesLowerCap(PersistedVideoSettings.load(from: fileURL), servingSettings())
         }
         guard lowerCap else { return (changed, EncodeLimit()) }
         if changed && !restarted { throw ApplyError(description: "the video service was not restarted") }
 
         // Not under the lock: other viewers' requests go on meanwhile.
         while true {
-            if let now = VideoEncodeState.adopted(for: fileURL), now.readAt >= restartAt, matches(now) {
+            if let now = servingSettings(), now.readAt >= restartAt, matches(now) {
                 return (changed, now.limit)
             }
             guard VideoEncodeState.now() < deadline else {

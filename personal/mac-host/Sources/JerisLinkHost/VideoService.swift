@@ -142,12 +142,12 @@ enum VideoService {
     ///
     /// Returns the lower cap to encode under: none when it could not be
     /// announced, because no viewer would be told the smaller size.
-    static func announce(_ o: Options, for settings: URL = VideoSettingsController.defaultFileURL) -> Int? {
+    static func announce(_ o: Options, on bindIP: String, for settings: URL = VideoSettingsController.defaultFileURL) -> Int? {
         guard let readAt = o.settingsReadAt else { return o.lowerEncodeCap }
         do {
             encodeState = try VideoEncodeState.publish(
                 AdoptedVideoSettings(limit: o.encodeLimit, codec: o.codec.rawValue, bitrateMbps: o.bitrateMbps, readAt: readAt),
-                for: settings)
+                for: settings, on: bindIP)
             return o.lowerEncodeCap
         } catch {
             log("could not announce the adopted settings (\(error.localizedDescription))"

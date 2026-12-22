@@ -22,9 +22,12 @@ enum EncodeLimitSelfTest {
             try fileValueChecks(plist, expect)
             try stateChecks(plist, expect)
             try unsetKeyChecks(plist, expect)
+            try queueChecks(plist, expect)
             try announcementChecks(plist, expect)
             try announceChecks(dir.appendingPathComponent("announce/video-settings.plist"), expect)
+            try twoAnnouncementChecks(plist, expect)
             try handoverChecks(plist, expect)
+            try twoServiceChecks(plist, expect)
             try waitChecks(expect)
         } catch {
             expect(false, "test files (\(error))")
@@ -34,6 +37,7 @@ enum EncodeLimitSelfTest {
     }
 
     private static let standard = DisplayModeResolver.defaultMaxEncodePixels
+    private static let loopback = ListenConfig.loopbackIP
 
     private static func cap(_ value: Any) -> Int? {
         PersistedVideoSettings(dictionary: ["maxEncodePixels": value]).maxEncodePixels
@@ -183,12 +187,13 @@ enum EncodeLimitSelfTest {
                          "v1 8294400 - h264 25 -7\n", "v1 8294400 - h264 25 7 8\n", "v1 8294400 - h264 25 7\n\n"]
         expect(malformed.allSatisfy { AdoptedVideoSettings(line: $0) == nil }, "malformed state lines are refused")
 
-        let path = VideoEncodeState.path(for: plist)
-        expect(VideoEncodeState.adopted(for: plist) == nil, "no state file: nothing adopted")
-        var first: VideoEncodeState.Holder? = try VideoEncodeState.publish(states[1], for: plist)
+        let path = VideoEncodeState.path(for: plist, on: loopback)
+        expect(VideoEncodeState.adopted(for: plist, on: loopback) == nil, "no state file: nothing adopted")
+        var first: VideoEncodeState.Holder? = try VideoEncodeState.publish(states[1], for: plist, on: loopback)
         let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
         let names = try FileManager.default.contentsOfDirectory(atPath: plist.deletingLastPathComponent().path)
-        expect(VideoEncodeState.adopted(for: plist) == states[1] && VideoEncodeState.adopted(for: plist) == states[1],
+        expect(VideoEncodeState.adopted(for: plist, on: loopback) == states[1]
+               && VideoEncodeState.adopted(for: plist, on: loopback) == states[1],
                "a running service's settings are read, and reading leaves them alone")
         expect(mode == 0o600 && !names.contains { $0.hasSuffix(".tmp") }, "state file is private, no temporary file left")
 
@@ -199,7 +204,8 @@ enum EncodeLimitSelfTest {
         try child.run()
         withExtendedLifetime(first) {}
         first = nil
-        expect(child.isRunning && VideoEncodeState.adopted(for: plist) == nil && FileManager.default.fileExists(atPath: path),
+        expect(child.isRunning && VideoEncodeState.adopted(for: plist, on: loopback) == nil
+               && FileManager.default.fileExists(atPath: path),
                "the file an ended service left is ignored, also while a child of it runs")
         child.terminate()
         child.waitUntilExit()
@@ -212,6 +218,8 @@ enum EncodeLimitSelfTest {
         guard ack.status == 0 else { return "status \(ack.status)" }
         return ack.flags & 0x08 != 0 ? "\(ack.framebufferWidth)x\(ack.framebufferHeight)" : "no size"
     }
+
+    private static func refused(_ ack: VideoSettingsAck) -> Bool { ack.payload == [1, 2, 1, 0x02, 0, 25, 0, 0, 0, 0] }
 
     private static func request(_ bitrate: UInt8, codec: UInt8 = 1) -> [UInt8] { [1, codec, 0x03, 0, 0, bitrate] }
 
@@ -226,7 +234,7 @@ enum EncodeLimitSelfTest {
     private static func unsetKeyChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
         var restarts = 0
         var restartWorks = true
-        let controller = VideoSettingsController(fileURL: plist, restart: { restarts += 1; return restartWorks },
+        let controller = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: { restarts += 1; return restartWorks },
                                                  answerWithin: 10_000_000_000, mainDisplay: { (width: 3840, height: 2160) })
         try write(plist, cap: nil)
         // status, codec, flags, bitrate, 3840, 2160
@@ -251,16 +259,78 @@ enum EncodeLimitSelfTest {
         // its own --max-encode-pixels: the file is what counts, as before.
         let running = try VideoEncodeState.publish(
             AdoptedVideoSettings(limit: EncodeLimit(maxPixels: 921_600), codec: "h264", bitrateMbps: 30, readAt: VideoEncodeState.now()),
-            for: plist)
+            for: plist, on: loopback)
         let same = timed { controller.apply(request: request(0, codec: 2)) }
         let ignored = timed { controller.currentAck(ignored: true) }
-        let runs = VideoEncodeState.adopted(for: plist)?.bitrateMbps == 30
+        let runs = VideoEncodeState.adopted(for: plist, on: loopback)?.bitrateMbps == 30
         withExtendedLifetime(running) {}
         expect(runs && restarts == 3 && same.ack.payload == [1, 0, 2, 0xEA, 0, 18, 15, 0, 8, 112] && same.ms < 5_000,
                "no key, the agent has other settings: ACK \(same.ack.payload) after \(same.ms) ms, restarts \(restarts)")
         expect(runs && ignored.ack.payload == [1, 0, 2, 0xFA, 0, 18, 15, 0, 8, 112] && ignored.ms < 5_000,
                "no key, the agent has other settings, viewer not allowed to change it: "
                + "ACK \(ignored.ack.payload) after \(ignored.ms) ms, restarts \(restarts)")
+    }
+
+    // MARK: requests behind one another
+
+    /// A request whose restart takes as long as the test wants, and the
+    /// requests that come meanwhile.
+    private static func queueChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        let entered = DispatchSemaphore(value: 0), goOn = DispatchSemaphore(value: 0)
+        var restarts = 0
+        let controller = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: {
+            restarts += 1
+            entered.signal()
+            _ = goOn.wait(timeout: .now() + 30) // that long only when a check fails
+            return true
+        }, answerWithin: 500_000_000, mainDisplay: { (width: 3840, height: 2160) })
+        func ask(_ body: @escaping @Sendable () -> VideoSettingsAck) -> Answer {
+            let answer = Answer()
+            DispatchQueue.global().async { answer.set(body()) }
+            return answer
+        }
+        func restarting() -> Bool { entered.wait(timeout: .now() + 10) == .success }
+
+        // Without the key each waits for the one before it, without a limit, as
+        // before there was a key.
+        try write(plist, cap: nil)
+        let first = ask { controller.apply(request: request(20)) }
+        let firstRestarts = restarting()
+        let second = ask { controller.apply(request: request(21)) }
+        let third = ask { controller.currentAck(ignored: true) }
+        usleep(1_500_000)
+        let allWait = first.ack == nil && second.ack == nil && third.ack == nil
+        goOn.signal()
+        let secondRestarts = restarting()
+        goOn.signal()
+        _ = waitFor(10) { first.ack != nil && second.ack != nil && third.ack != nil }
+        let got = [first, second].map { $0.ack?.payload ?? [] }
+        let want: [[UInt8]] = [[1, 0, 1, 0xEB, 0, 20, 15, 0, 8, 112], [1, 0, 1, 0xEB, 0, 21, 15, 0, 8, 112]]
+        let last = third.ack.map(size) ?? "none"
+        let answered = got == want && last == "3840x2160"
+        expect(firstRestarts && allWait && secondRestarts && restarts == 2 && answered,
+               "no key, behind a slow restart: all wait for it, then ACK \(got) and \(last)")
+
+        // The key is set while a request from before it is in its restart, which
+        // has no limit then. The requests behind it are answered in time.
+        let old = ask { controller.apply(request: request(22)) }
+        let oldRestarts = restarting()
+        try write(plist, cap: 2_359_296, bitrate: 22)
+        let behind: [(name: String, ask: () -> VideoSettingsAck)] = [
+            ("other settings", { controller.apply(request: request(23)) }),
+            ("the same settings", { controller.apply(request: request(22)) }),
+            ("viewer not allowed to change them", { controller.currentAck(ignored: true) })
+        ]
+        for b in behind {
+            let got = timed(b.ask)
+            let stillRestarts = oldRestarts && old.ack == nil && restarts == 3
+            let file = PersistedVideoSettings.load(from: plist)
+            let untouched = file.bitrateMbps == 22 && file.maxEncodePixels == 2_359_296
+            expect(stillRestarts && untouched && refused(got.ack) && (500..<5_000).contains(got.ms),
+                   "key set, behind a slow restart from before it, \(b.name): \(size(got.ack)) after \(got.ms) ms")
+        }
+        goOn.signal()
+        expect(waitFor(10) { old.ack != nil } && restarts == 3, "that restart ends later, no other one was made (\(restarts))")
     }
 
     // MARK: which announcement counts
@@ -273,7 +343,8 @@ enum EncodeLimitSelfTest {
         var holder: VideoEncodeState.Holder?
         func announce(_ codec: String, _ bitrate: Int) -> Bool {
             holder = try? VideoEncodeState.publish(
-                AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: bitrate, readAt: VideoEncodeState.now()), for: plist)
+                AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: bitrate, readAt: VideoEncodeState.now()),
+                for: plist, on: loopback)
             return holder != nil
         }
         // before, after: what is announced before the request and by the
@@ -288,7 +359,7 @@ enum EncodeLimitSelfTest {
             try write(plist, cap: 2_359_296, bitrate: 24)
             let ready = announce("h264", c.before)
             var restarts = 0
-            let controller = VideoSettingsController(fileURL: plist, restart: {
+            let controller = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: {
                 restarts += 1
                 return c.after.map { announce($0.codec, $0.bitrate) } ?? true
             }, answerWithin: c.want == "status 2" ? 1_000_000_000 : 15_000_000_000, mainDisplay: { (width: 3840, height: 2160) })
@@ -303,43 +374,105 @@ enum EncodeLimitSelfTest {
         var o = Options()
         o.lowerEncodeCap = 2_359_296
         o.settingsReadAt = 7
-        let path = VideoEncodeState.path(for: plist)
+        let path = VideoEncodeState.path(for: plist, on: loopback)
         try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        let silent = VideoService.announce(o, for: plist)
+        let silent = VideoService.announce(o, on: loopback, for: plist)
         try FileManager.default.removeItem(atPath: path)
-        let announced = VideoService.announce(o, for: plist)
-        expect(silent == nil && announced == 2_359_296 && VideoEncodeState.adopted(for: plist)?.limit == o.encodeLimit,
+        let announced = VideoService.announce(o, on: loopback, for: plist)
+        expect(silent == nil && announced == 2_359_296 && VideoEncodeState.adopted(for: plist, on: loopback)?.limit == o.encodeLimit,
                "cap to encode under: \(silent.map(String.init) ?? "none") when it cannot be announced, "
                + "\(announced.map(String.init) ?? "none") when it can")
+    }
+
+    // MARK: two addresses
+
+    /// Two video services at once, the second one started later, with other
+    /// caps. Each control service answers with what the one on its own address
+    /// encodes, also after the other one has ended. `serve` starts one and
+    /// returns what ends it.
+    private static func addressChecks(_ name: String, _ plist: URL, _ addresses: [String], _ expect: (Bool, String) -> Void,
+                                      serve: (_ cap: Int, _ bindIP: String) throws -> () -> Void) throws {
+        let controllers = addresses.map {
+            VideoSettingsController(fileURL: plist, bindIP: $0, restart: { false }, answerWithin: 500_000_000,
+                                    mainDisplay: { (width: 3840, height: 2160) })
+        }
+        func answers() -> [String] {
+            controllers.map { size($0.apply(request: request(25))) + ", " + size($0.currentAck(ignored: true)) }
+        }
+        let own = ["2560x1440, 2560x1440", "2048x1152, 2048x1152"]
+        for ended in [1, 0] {
+            let end = try [serve(3_686_400, addresses[0]), serve(2_359_296, addresses[1])]
+            let both = answers()
+            end[ended]()
+            let after = answers()
+            end[1 - ended]()
+            expect(both == own, "\(name), an ACK for each address: \(both)")
+            expect(after[ended] == "status 2, status 2" && after[1 - ended] == own[1 - ended],
+                   "\(name), the \(ended == 1 ? "later" : "earlier") one has ended: \(after)")
+        }
+    }
+
+    private static func twoAnnouncementChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        var holders: [String: VideoEncodeState.Holder] = [:]
+        try addressChecks("two announcements", plist, [loopback, "100.64.0.10"], expect) { cap, bindIP in
+            try write(plist, cap: cap)
+            holders[bindIP] = try VideoEncodeState.publish(
+                AdoptedVideoSettings(limit: EncodeLimit(lowerCap: cap), codec: "h264", bitrateMbps: 25, readAt: VideoEncodeState.now()),
+                for: plist, on: bindIP)
+            return { holders[bindIP] = nil }
+        }
+    }
+
+    /// The same with two real video services. They are asked right after the
+    /// lines in their log that Deploy/README.md says to wait for.
+    private static func twoServiceChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        let others = ListenConfig.localAddresses().map(\.ip).filter { $0 != loopback && inputPortIsFree(on: $0) }
+        guard let other = others.first, inputPortIsFree() else {
+            print("SKIP encode limit: UDP port \(inputPort) is not free on two addresses, no checks with two video services")
+            return
+        }
+        var agents: [Agent] = []
+        defer { agents.forEach { $0.stop() } }
+        try addressChecks("two video services", plist, [loopback, other], expect) { cap, bindIP in
+            try write(plist, cap: cap)
+            let agent = try Agent(plist, on: bindIP)
+            agents.append(agent)
+            let lines = " video-service: starting video .* maxEncodePixels=\(cap)\n[\\s\\S]*\nvideo\\.viewer_wait capture=off\n"
+            let ready = waitFor(15) { agent.log.range(of: lines, options: .regularExpression) != nil }
+            let announced = VideoEncodeState.adopted(for: plist, on: bindIP)?.limit.lowerCap == cap
+            expect(ready && announced && !inputPortIsFree(on: bindIP), "its log says ready: it serves and has announced \(cap)")
+            return { agent.stop() }
+        }
     }
 
     // MARK: handover between real video services
 
     private static let inputPort: UInt16 = 38412
 
-    /// A `--service video` process of this program on 127.0.0.1, with all its
-    /// files in the test directory. No viewer reaches it, so it captures
-    /// nothing and needs no permission.
+    /// A `--service video` process of this program with all its files in the
+    /// test directory. It takes a viewer only from a control service on its
+    /// session socket, and there is none, so it captures nothing and needs no
+    /// permission.
     private final class Agent {
         private let process = Process()
         private let logFile: URL
 
-        init(_ plist: URL, _ arguments: [String]) throws {
+        init(_ plist: URL, _ arguments: [String] = [], on bindIP: String = ListenConfig.loopbackIP) throws {
             let dir = plist.deletingLastPathComponent()
             logFile = dir.appendingPathComponent("agent-\(UUID().uuidString).log")
             guard let executable = Bundle.main.executableURL,
                   FileManager.default.createFile(atPath: logFile.path, contents: nil) else { throw CocoaError(.fileNoSuchFile) }
-            let listen = dir.appendingPathComponent("listen.plist")
-            try PropertyListSerialization.data(fromPropertyList: ["mode": "loopback", "passwordSet": false] as [String: Any],
-                                               format: .xml, options: 0).write(to: listen, options: .atomic)
             let output = try FileHandle(forWritingTo: logFile)
             process.executableURL = executable
             process.arguments = ["--service", "video"] + arguments
             process.environment = ProcessInfo.processInfo.environment.merging([
                 "JERISLINK_VIDEO_SETTINGS": plist.path,
-                "JERISLINK_LISTEN_PLIST": listen.path,
-                "JERISLINK_AUTH_PENDING": dir.appendingPathComponent("pending").path,
+                // Neither file is there: the two addresses below count.
+                "JERISLINK_LISTEN_PLIST": dir.appendingPathComponent("listen.plist").path,
                 "JERISLINK_NETWORK_CONF": dir.appendingPathComponent("network.conf").path,
+                "JERISLINK_BIND_IP": bindIP,
+                "JERISLINK_CLIENT_IP": bindIP,
+                "JERISLINK_AUTH_PENDING": dir.appendingPathComponent("pending").path,
                 "JERISLINK_SESSION_SOCKET": dir.appendingPathComponent("s").path
             ]) { $1 }
             process.standardInput = FileHandle.nullDevice
@@ -370,7 +503,7 @@ enum EncodeLimitSelfTest {
         return true
     }
 
-    private static func inputPortIsFree() -> Bool {
+    private static func inputPortIsFree(on bindIP: String = ListenConfig.loopbackIP) -> Bool {
         let s = socket(AF_INET, SOCK_DGRAM, 0)
         guard s >= 0 else { return false }
         defer { close(s) }
@@ -378,7 +511,7 @@ enum EncodeLimitSelfTest {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = inputPort.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr.s_addr = inet_addr(bindIP)
         return withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
@@ -415,9 +548,10 @@ enum EncodeLimitSelfTest {
         let hook: () -> Bool = { restarts += 1; return restart() }
         let display: () -> (width: Int, height: Int)? = { (width: 3840, height: 2160) }
         // `patient` where the ACK must come, `brief` where it must not.
-        let patient = VideoSettingsController(fileURL: plist, restart: hook, answerWithin: 15_000_000_000, mainDisplay: display)
-        let brief = VideoSettingsController(fileURL: plist, restart: hook, answerWithin: 1_000_000_000, mainDisplay: display)
-        func refused(_ ack: VideoSettingsAck) -> Bool { ack.payload == [1, 2, 1, 0x02, 0, 25, 0, 0, 0, 0] }
+        let patient = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: hook,
+                                              answerWithin: 15_000_000_000, mainDisplay: display)
+        let brief = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: hook,
+                                            answerWithin: 1_000_000_000, mainDisplay: display)
 
         // Edits by hand. The ACK follows the agent that serves, not the file,
         // until that agent is started again; asked while it starts, it waits.
@@ -431,7 +565,7 @@ enum EncodeLimitSelfTest {
             stopAll()
             try write(plist, cap: e.from)
             _ = start()
-            _ = waitFor(15) { VideoEncodeState.adopted(for: plist) != nil }
+            _ = waitFor(15) { VideoEncodeState.adopted(for: plist, on: loopback) != nil }
             let first = size(patient.apply(request: request(25)))
             let holdsPort = !inputPortIsFree()
             try write(plist, cap: e.to)
@@ -440,7 +574,7 @@ enum EncodeLimitSelfTest {
                    "\(e.name), agent still runs: ACK \(first), then \(edited) and \(other), want \(e.before)")
             _ = replace()
             let after = timed { patient.apply(request: request(25)) }
-            let serves = waitFor(15) { VideoEncodeState.adopted(for: plist) != nil } && !inputPortIsFree()
+            let serves = waitFor(15) { VideoEncodeState.adopted(for: plist, on: loopback) != nil } && !inputPortIsFree()
             expect(size(after.ack) == e.after && restarts == 0 && serves,
                    "\(e.name), agent started again: ACK \(size(after.ack)) after \(after.ms) ms, want \(e.after)")
         }
@@ -464,13 +598,13 @@ enum EncodeLimitSelfTest {
         expect(later == "2048x1152" && restarts == 1, "file edited after the ACK: the next ACK is still \(later)")
 
         // An agent that ends before it serves leaves the serving one's state alone.
-        let serving = VideoEncodeState.adopted(for: plist)
+        let serving = VideoEncodeState.adopted(for: plist, on: loopback)
         let extra = start()
         let ended = waitFor(15) { extra?.isRunning == false }
         let unchanged = size(patient.apply(request: request(20)))
         let exitStatus = extra?.exitStatus ?? 0
         let noPort = extra?.log.contains("mouse UDP bind failed") ?? false
-        let sameState = serving != nil && VideoEncodeState.adopted(for: plist) == serving
+        let sameState = serving != nil && VideoEncodeState.adopted(for: plist, on: loopback) == serving
         expect(ended && exitStatus != 0 && noPort && sameState && unchanged == "2048x1152",
                "a second agent cannot serve (exit \(exitStatus)), ACK still \(unchanged)")
 
@@ -504,10 +638,11 @@ enum EncodeLimitSelfTest {
         // Nothing serves in time. Other requests are answered meanwhile.
         restart = { stopAll(); return true }
         let answer = Answer()
-        let shared = VideoSettingsController(fileURL: plist, restart: hook, answerWithin: 4_000_000_000, mainDisplay: display)
+        let shared = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: hook,
+                                             answerWithin: 4_000_000_000, mainDisplay: display)
         let asked = VideoEncodeState.now()
         DispatchQueue.global().async { answer.set(shared.apply(request: request(23))) }
-        _ = waitFor(3) { VideoEncodeState.adopted(for: plist) == nil }
+        _ = waitFor(3) { VideoEncodeState.adopted(for: plist, on: loopback) == nil }
         let meanwhile = timed { shared.currentAck(ignored: true) }
         let notYet = answer.ack == nil
         _ = waitFor(10) { answer.ack != nil }
@@ -525,7 +660,7 @@ enum EncodeLimitSelfTest {
         let editedBefore = size(patient.apply(request: request(24)))
         expect(editedBefore == "1792x1008", "file edited before the new agent reads it: ACK \(editedBefore)")
         restart = {
-            guard replace(), waitFor(15, { VideoEncodeState.adopted(for: plist) != nil }) else { return false }
+            guard replace(), waitFor(15, { VideoEncodeState.adopted(for: plist, on: loopback) != nil }) else { return false }
             return (try? write(plist, cap: 3_686_400, bitrate: 26)) != nil
         }
         let editedAfter = size(patient.apply(request: request(26)))
@@ -535,7 +670,7 @@ enum EncodeLimitSelfTest {
         stopAll()
         try write(plist, cap: nil)
         _ = start()
-        _ = waitFor(15) { VideoEncodeState.adopted(for: plist) != nil }
+        _ = waitFor(15) { VideoEncodeState.adopted(for: plist, on: loopback) != nil }
         restart = { stopAll(); try? write(plist, cap: 2_359_296, bitrate: 27); return start() != nil }
         let added = size(patient.apply(request: request(27)))
         expect(added == "2048x1152", "key added during the restart: ACK \(added)")
@@ -546,7 +681,7 @@ enum EncodeLimitSelfTest {
         restart = {
             stopAll()
             try? write(plist, cap: 2_359_296, bitrate: 28)
-            guard start() != nil, waitFor(15, { VideoEncodeState.adopted(for: plist) != nil }) else { return false }
+            guard start() != nil, waitFor(15, { VideoEncodeState.adopted(for: plist, on: loopback) != nil }) else { return false }
             return (try? write(plist, cap: nil, bitrate: 28)) != nil
         }
         let gone = size(patient.apply(request: request(28)))
@@ -578,7 +713,7 @@ enum EncodeLimitSelfTest {
         // The agent cannot announce: it goes on without the cap, and the control
         // service does not guess.
         stopAll()
-        let path = VideoEncodeState.path(for: plist)
+        let path = VideoEncodeState.path(for: plist, on: loopback)
         try FileManager.default.removeItem(atPath: path)
         try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
         let silent = start()

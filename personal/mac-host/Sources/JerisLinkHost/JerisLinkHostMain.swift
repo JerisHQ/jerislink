@@ -503,7 +503,7 @@ struct JerisLinkHostMain {
                     }
                     try server.start()
                     mouseUDP = server
-                    o.lowerEncodeCap = VideoService.announce(o)
+                    o.lowerEncodeCap = VideoService.announce(o, on: bindIP)
                 }
                 if o.controlServerEnabled && !legacy.isOpen {
                     print("config.refused reason=legacy_listener_without_auth entry=video-control cause=\(legacy.reason ?? "-") (use --service control)")
