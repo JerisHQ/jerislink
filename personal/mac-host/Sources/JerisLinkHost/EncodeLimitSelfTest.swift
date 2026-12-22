@@ -246,6 +246,21 @@ enum EncodeLimitSelfTest {
             expect(got.ack.payload == c.want && restarts == c.restarts && got.ms < 5_000,
                    "no key, \(c.name): ACK \(got.ack.payload) after \(got.ms) ms, restarts \(restarts)")
         }
+
+        // The same with a video service that announced other settings and has
+        // its own --max-encode-pixels: the file is what counts, as before.
+        let running = try VideoEncodeState.publish(
+            AdoptedVideoSettings(limit: EncodeLimit(maxPixels: 921_600), codec: "h264", bitrateMbps: 30, readAt: VideoEncodeState.now()),
+            for: plist)
+        let same = timed { controller.apply(request: request(0, codec: 2)) }
+        let ignored = timed { controller.currentAck(ignored: true) }
+        let runs = VideoEncodeState.adopted(for: plist)?.bitrateMbps == 30
+        withExtendedLifetime(running) {}
+        expect(runs && restarts == 3 && same.ack.payload == [1, 0, 2, 0xEA, 0, 18, 15, 0, 8, 112] && same.ms < 5_000,
+               "no key, the agent has other settings: ACK \(same.ack.payload) after \(same.ms) ms, restarts \(restarts)")
+        expect(runs && ignored.ack.payload == [1, 0, 2, 0xFA, 0, 18, 15, 0, 8, 112] && ignored.ms < 5_000,
+               "no key, the agent has other settings, viewer not allowed to change it: "
+               + "ACK \(ignored.ack.payload) after \(ignored.ms) ms, restarts \(restarts)")
     }
 
     // MARK: which announcement counts
@@ -276,7 +291,7 @@ enum EncodeLimitSelfTest {
             let controller = VideoSettingsController(fileURL: plist, restart: {
                 restarts += 1
                 return c.after.map { announce($0.codec, $0.bitrate) } ?? true
-            }, answerWithin: 300_000_000, mainDisplay: { (width: 3840, height: 2160) })
+            }, answerWithin: c.want == "status 2" ? 1_000_000_000 : 15_000_000_000, mainDisplay: { (width: 3840, height: 2160) })
             let got = size(controller.apply(request: request(20)))
             expect(ready && holder != nil && restarts == 1 && got == c.want, "announced: \(c.name): \(got), want \(c.want)")
         }
@@ -572,7 +587,8 @@ enum EncodeLimitSelfTest {
         let serves = silent?.isRunning == true && !inputPortIsFree()
         let noAnswer = refused(unannounced.ack) && refused(brief.currentAck(ignored: true))
         expect(logged && serves && noAnswer && (1_000..<5_000).contains(unannounced.ms),
-               "state file cannot be written: agent runs without the cap, \(size(unannounced.ack)) after \(unannounced.ms) ms")
+               "state file cannot be written: agent goes on and logs that it does not use the cap, "
+               + "\(size(unannounced.ack)) after \(unannounced.ms) ms")
         try FileManager.default.removeItem(atPath: path)
         let left = try FileManager.default.contentsOfDirectory(atPath: plist.deletingLastPathComponent().path)
         expect(!left.contains { $0.hasSuffix(".tmp") }, "no temporary state file left")
