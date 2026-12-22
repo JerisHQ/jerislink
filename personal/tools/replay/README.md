@@ -25,9 +25,10 @@ changes the host, the viewer or the protocol.
 - The picture holds only the recorder's own windows: the capture filter
   includes this app alone, over a full-screen backdrop the app draws. Other
   windows, the menu bar, the Dock, notifications and the pointer are not in it.
-  At the start of every scene four colour patches on the backdrop are checked,
-  and the mark or the caret in the test window. If one is not where it should be,
-  the recording stops and its folder is removed.
+  Every scene starts with a check of its picture: four colour patches on the
+  backdrop and, except when scrolling, the mark or the caret in the test window.
+  If one is not where it should be, the recording stops and that scene is
+  removed; the scenes that were finished before it stay.
 - It does not listen to the keyboard. The typing scenes change the text of
   their own text view from `typing.json`, and the recorder writes down the time
   of each change. No event tap, no Accessibility, no Input Monitoring. Esc stops
@@ -48,9 +49,10 @@ SIGN_IDENTITY="<codesigning identity>" personal/tools/replay/recorder/build.sh <
 
 Without `SIGN_IDENTITY` the app is signed ad hoc, and macOS then asks for the
 permission again after every build. Open the app from Finder, allow Screen
-Recording, make the 5-second trial, then the recording: about 2 minutes by hand
-(20 window drags, 20 seconds of scrolling) and a little over 4 minutes that run
-by themselves (typing, filter switches).
+Recording, and make the trial: about 20 seconds, with every kind of scene, only
+shorter. Look at its numbers before the recording: about 2 minutes by hand (20
+window drags, 20 seconds of scrolling) and a little over 4 minutes that run by
+themselves (typing, filter switches).
 
 ```
 node personal/tools/replay/analyze/run.mjs <recordings/yyyyMMdd-HHmmss>
@@ -58,10 +60,11 @@ node personal/tools/replay/analyze/run.mjs <recordings/yyyyMMdd-HHmmss>
 
 ## Measures and pass lines
 
-Written before any recording was made. "px" is a pixel of the recorded picture,
-which has the size of the host's video (3840 wide on a 4K-class screen).
-Percentiles are nearest rank. When the data a verdict needs is missing, the
-verdict is "cannot tell", never "pass".
+Written before any recording was made. The pass lines are as first written; some
+definitions were made more exact after self-tests and a review, also before any
+recording. "px" is a pixel of the recorded picture, which has the size of the
+host's video (3840 wide on a 4K-class screen). Percentiles are nearest rank. When
+the data a verdict needs is missing, the verdict is "cannot tell", never "pass".
 
 ### Window drag
 
@@ -72,29 +75,40 @@ window), not from the window list.
 
 - **Error.** The host's picture is always a little late, and that delay is not a
   prediction error, so each frame is compared with the prediction for the mouse
-  *L* ms earlier. *L* is one number for the whole recording, 0–50 ms, the one
-  with the smallest mean error. The mouse stands still from the release on. The
-  title bar cannot go above the menu bar, and the prediction knows that. Frames
-  from the first movement to the release plus *L* count. The error without *L*,
-  and without the menu-bar rule, is printed too.
+  *L* ms earlier. *L* is one number for the whole recording, 0–100 ms, the one
+  with the smallest mean error. The host does not read the mouse the same time
+  before every frame, and at 2000 points a second 1 ms is about 4 px. A viewer
+  that draws the window itself never shows that, so the closest prediction for
+  the mouse from *L* − 4 to *L* + 4 ms earlier counts. These 4 ms, and 100 instead
+  of 50 ms for *L*, came after a review, before any recording, and make passing
+  easier: a host that is 0–3 ms early or late failed before, with its window
+  exactly on the way. The mouse stands still from the release on. The title bar
+  cannot go above the menu bar, and the prediction knows that. Frames from the
+  first movement to the release plus *L* count. The error at exactly *L*, without
+  *L*, and without the menu-bar rule is printed too.
 - **Bounce.** After the release and 250 ms of rest, the window is more than 4 px
-  from the prediction.
+  from the prediction for the mouse at the release (or up to 4 ms before it).
 - **Pass:** error p95 ≤ 4 px, and at most 1 bounce per 20 drags. Fewer than 20
-  drags: cannot tell.
+  drags, or more than 5 % of the way of the mouse without a picture of the square
+  within 25 ms: cannot tell.
 - Only drags with at least 250 ms of rest after the release count; the number of
   the others is printed.
 - Also printed, no pass line: how much of the window's own picture changes when
   it moves (title bar and content apart), because a viewer would move the
   picture it has.
 
-Limits: the test window cannot be resized, so macOS never tiles it on release,
-and the backdrop is a still picture.
+Limits: the backdrop is a still picture. No drag goes to the menu bar or to a side
+of the screen: macOS may tile a window there, and a viewer cannot know that in
+advance. If macOS holds a window back for the first few points of a drag, every
+drag ends about the same few px off, which the numbers at rest show.
 
 **Filter switch.** To show what is behind the window, the host would take the
 window out of its capture when the drag starts. Time from asking for the new
-filter to the callback of the first frame without the window. **Pass:** p95 ≤ 50 ms
-over 20 switches. Putting it back is printed too. The recorder's filter includes
-one app; a host's filter would exclude one window, which may differ.
+filter to the callback of the first frame without the window. Only frames with
+the four patches in place count: a black picture has no window in it either.
+**Pass:** p95 ≤ 50 ms over 20 switches. Putting it back is printed too. The
+recorder's filter includes one app; a host's filter would exclude one window,
+which may differ.
 
 ### Typing
 
@@ -161,8 +175,9 @@ events are points, origin top left; places in frames are px. `meta.json` has
 
 - `meta.json`: `format` (1), `kind` (`capture` or `selftest`), `stream`
   `[width, height]`, `scale`, `menuBar` (bottom edge), `mark` (side of the
-  magenta square), `title` (height of the test window's title bar), `caret`
-  (colour, `[r, g, b]`) and `caretWidth`, all lengths in points; `macos`,
+  magenta square), `title` (height of the test window's title bar), `patches`
+  (`colour` `[r, g, b]`, `x`, `y` of the middle), `caret` (colour,
+  `[r, g, b]`) and `caretWidth`, all lengths in points; `macos`,
   `display`, `content` (what macOS says about the first frame: `contentRect` in
   points, `contentScale`, `scaleFactor`), `scenes` (name, complete, frames),
   `complete`.
@@ -197,4 +212,4 @@ node personal/tools/replay/test/selftest-check.mjs <new folder>
 ```
 
 It proves the format, the text views, the drawing and the analysis together. It
-does not prove the capture itself: the 5-second trial does that.
+does not prove the capture itself: the trial does that.

@@ -1,7 +1,7 @@
 // Analyzes one recording: node run.mjs <recording folder> [--json]
 // Prints numbers only; no picture leaves the folder.
 import { pathToFileURL } from 'node:url';
-import { UNKNOWN, FAIL, PASS, area, closeScene, disjoint, openScene, percentile, readMeta } from './recording.mjs';
+import { UNKNOWN, FAIL, PASS, RecordingError, area, closeScene, disjoint, openScene, percentile, readMeta } from './recording.mjs';
 import { analyzeDrag, analyzeFilter } from './drag.mjs';
 import { analyzeTyping } from './typing.mjs';
 
@@ -45,24 +45,26 @@ function describe(result) {
   say(`recording: ${result.kind}, ${result.stream.join('x')}, macOS ${result.macos ?? '-'}${result.complete ? '' : ', NOT COMPLETE'}`);
   say();
   for (const [name, v] of Object.entries(verdicts)) say(`${name.padEnd(24)} ${v}`);
+  for (const [name, why] of Object.entries(result.problems)) say(`NOT READ ${name}: ${why}`);
   const { drag, filter, scroll } = scenes;
   if (drag) {
     say();
     say(`window drag: ${drag.drags} drags (${drag.withoutRest} more without a rest after them), ${drag.frames} frames, ${drag.framesWithoutMark} without the mark`);
     if (drag.error) {
       const line = (what, p) => say(`  ${what.padEnd(34)} p50 ${number(p.p50, 2)}  p95 ${number(p.p95, 2)}  max ${number(p.max, 2)} px`);
-      line(`error (host ${drag.delayMs} ms late)`, drag.error);
+      line(`error (host ${drag.delayMs} ms late, +-4 ms)`, drag.error);
+      line('error at exactly that delay', drag.errorAtOneDelay);
       line('error without the delay', drag.errorWithoutDelay);
       line('error without the menu-bar rule', drag.errorWithoutMenuBarRule);
       line('off at rest after the release', drag.atRest);
-      say(`  bounces ${drag.bounces} of ${drag.drags}`);
+      say(`  bounces ${drag.bounces} of ${drag.drags}; no picture of ${percent(drag.unseen)} of the way`);
       say(`  window's own pixels changed by moving: title bar p50 ${percent(drag.repainted.title.p50)} p95 ${percent(drag.repainted.title.p95)}, content p50 ${percent(drag.repainted.content.p50)} p95 ${percent(drag.repainted.content.p95)} (${drag.repainted.frames} frames)`);
     }
   }
   if (filter) {
     say();
     const line = (what, p) => say(`  ${what.padEnd(16)} n ${p.n}  p50 ${number(p.p50)}  p95 ${number(p.p95)}  max ${number(p.max)} ms`);
-    say(`filter switch: ${filter.missed} without a picture before the next switch`);
+    say(`filter switch: ${filter.missed} without a picture before the next switch, ${filter.wrong} pictures without the patches`);
     line('window out', filter.out);
     line('window back', filter.back);
   }
@@ -97,21 +99,26 @@ export function analyze(dir) {
   const meta = readMeta(dir);
   const scenes = {};
   const changed = {};
+  const problems = {};
   for (const { name } of meta.scenes) {
-    const scene = openScene(dir, meta, name);
+    let scene;
     try {
+      scene = openScene(dir, meta, name);
       changed[name] = changedShare(scene);
       if (name === 'drag') scenes.drag = analyzeDrag(scene, meta);
       else if (name === 'filter') scenes.filter = analyzeFilter(scene, meta);
       else if (name === 'scroll') scenes.scroll = analyzeScroll(scene);
       else if (TYPING.includes(name)) scenes[name] = analyzeTyping(scene, meta);
+    } catch (error) {
+      if (!(error instanceof RecordingError)) throw error;
+      problems[name] = error.message;
     } finally {
-      closeScene(scene);
+      if (scene) closeScene(scene);
     }
   }
   const typing = TYPING.map((name) => scenes[name]);
   const result = {
-    kind: meta.kind, macos: meta.macos, stream: meta.stream, complete: meta.complete, scenes, changed,
+    kind: meta.kind, macos: meta.macos, stream: meta.stream, complete: meta.complete, scenes, changed, problems,
     verdicts: {
       'window drag': scenes.drag?.verdict ?? UNKNOWN,
       'filter switch': scenes.filter?.verdict ?? UNKNOWN,

@@ -2,11 +2,11 @@ import AppKit
 
 /// Shows the test scenes one after another and records them.
 @MainActor final class Show {
-    /// Where to drag the window, as parts of the room there is. 0 from the
-    /// top is right under the menu bar.
+    /// Where to drag the window, as parts of the room there is. Not at the menu
+    /// bar or a side of the screen: macOS tiles a window that is dropped there.
     static let targets: [(x: Double, y: Double)] = [
-        (0.85, 0.65), (0.15, 0.25), (0.75, 0), (0.25, 0.75), (0.9, 0.35), (0.4, 0.9), (0.05, 0.5), (0.55, 0), (0.95, 0.8), (0.3, 0.3),
-        (0.7, 0.55), (0.1, 0.85), (0.35, 0), (0.8, 0.45), (0.2, 0.6), (0.6, 0.15), (0.05, 0.7), (0.9, 0), (0.5, 0.75), (0.1, 0.1),
+        (0.85, 0.65), (0.15, 0.25), (0.75, 0.12), (0.25, 0.75), (0.9, 0.35), (0.4, 0.9), (0.05, 0.5), (0.55, 0.15), (0.95, 0.8), (0.3, 0.3),
+        (0.7, 0.55), (0.1, 0.85), (0.35, 0.1), (0.8, 0.45), (0.2, 0.6), (0.6, 0.15), (0.05, 0.7), (0.9, 0.2), (0.5, 0.75), (0.1, 0.1),
     ]
     private static let farEnough = 100.0        // points
     private static let labelHeight = 50.0
@@ -34,7 +34,8 @@ import AppKit
         room = CGRect(x: visible.minX, y: menuBar, width: visible.width, height: visible.height - Self.labelHeight)
         recording = try Recording(folder: folder, meta: Meta(
             kind: "capture", stream: stream, scale: Double(width) / screen.width, menuBar: menuBar,
-            title: dragged.titleHeight, display: "\(mode.pixelWidth)x\(mode.pixelHeight), \(mode.refreshRate) Hz"))
+            title: dragged.titleHeight, patches: Look.patches(screen.size),
+            display: "\(mode.pixelWidth)x\(mode.pixelHeight), \(mode.refreshRate) Hz"))
         backdrop = Backdrop(frame: NSRect(origin: .zero, size: screen.size))
         backdrop.labelAt = CGPoint(x: room.midX, y: room.maxY + Self.labelHeight / 2)
         behind = NSWindow(contentRect: screen, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -42,6 +43,7 @@ import AppKit
         behind.contentView = backdrop
     }
 
+    /// The trial goes through every kind of scene too, only shorter.
     func run(trial: Bool) async throws {
         defer {
             front?.orderOut(nil)
@@ -56,19 +58,18 @@ import AppKit
                 recording.frame($0, callback: $1, pixels: $2, rowBytes: $3)
             }
         } catch {
-            recording.discard()
+            try? recording.discard()
             throw error
         }
         do {
+            try await drag(count: trial ? 2 : Self.targets.count)
+            try await scroll(seconds: trial ? 3 : 20)
             if trial {
                 try await type(.english, "試錄", keys: 25)
-                try await switchFilter(rounds: 2)
             } else {
-                try await drag()
-                try await scroll()
                 for (i, document) in Typist.Document.allCases.enumerated() { try await type(document, "打字 \(i + 1)/3") }
-                try await switchFilter(rounds: 20)
             }
+            try await switchFilter(rounds: trial ? 2 : 20)
         } catch {
             await capture?.stop()
             try? recording.end(complete: false)
@@ -81,51 +82,49 @@ import AppKit
 
     // MARK: scenes
 
-    private func drag() async throws {
+    private func drag(count: Int) async throws {
         present(dragged)
-        let corner = fromTop(dragged.contentRect(forFrameRect: dragged.frame)).origin
-        try await begin("drag", "拖視窗", colour: Look.magenta, at: CGPoint(
-            x: corner.x + DragContent.mark.x + Look.mark / 2, y: corner.y + DragContent.mark.y + Look.mark / 2))
+        try await begin("drag", "拖視窗", with: mark)
         let sampler = Sampler(window: CGWindowID(dragged.windowNumber), recording: recording)
         defer { sampler.stop() }
         var done = 0
-        aim(done)
+        aim(done, of: count)
         for await distance in sampler.releases where distance >= Self.farEnough {
             let presses = sampler.presses
             try await pause(0.4)
             // Taken again at once: no telling where it would have come to rest.
             if sampler.presses != presses { continue }
             done += 1
-            if done == Self.targets.count { break }
-            aim(done)
+            if done == count { break }
+            aim(done, of: count)
         }
         try Task.checkCancellation()
         backdrop.target = nil
         try recording.end(complete: true)
     }
 
-    private func aim(_ i: Int) {
+    private func aim(_ i: Int, of count: Int) {
         let (x, y) = Self.targets[i]
         let size = dragged.frame.size
         let box = CGRect(x: (room.minX + x * (room.width - size.width)).rounded(),
                          y: (room.minY + y * (room.height - size.height)).rounded(),
                          width: size.width, height: size.height)
         backdrop.target = (i + 1, box)
-        backdrop.label = "撳住標題列，將個視窗拖去綠色框\(i % 3 == 2 ? "，今次快啲" : "")（\(i + 1)/\(Self.targets.count)）"
+        backdrop.label = "撳住標題列，將個視窗拖去綠色框\(i % 3 == 2 ? "，今次快啲" : "")（\(i + 1)/\(count)）"
         recording.event(Event(e: "target", n: i + 1, box: [box.minX, box.minY, box.width, box.height]))
     }
 
-    private func scroll() async throws {
+    private func scroll(seconds: Int) async throws {
         let reader = Reader(size: Self.size)
         present(StageWindow(reader, title: "捲動"))
-        try await begin("scroll", "上下捲動呢份文件，有快有慢，20 秒", storeEvery: 4)
+        try await begin("scroll", "上下捲動呢份文件，有快有慢，\(seconds) 秒", storeEvery: 4)
         var started = false
         reader.scrolled = { [recording] y in
             started = true
             recording.event(Event(e: "scroll", y: y, view: Self.size.height))
         }
         while !started { try await pause(0.1) }
-        try await pause(20)
+        try await pause(Double(seconds))
         try recording.end(complete: true)
     }
 
@@ -136,8 +135,8 @@ import AppKit
         let corner = fromTop(window.contentRect(forFrameRect: window.frame)).origin
         let onScreen = { (box: [Double]) in [box[0] + corner.x, box[1] + corner.y] + box[2...] }
         let caret = onScreen(typist.place)
-        try await begin("typing-\(document.rawValue)", "\(label)：自動打字，請唔好掂滑鼠同鍵盤", colour: Look.caret,
-                        at: CGPoint(x: caret[0] + Look.caretWidth / 2, y: caret[1] + caret[2] / 2))
+        try await begin("typing-\(document.rawValue)", "\(label)：自動打字，請唔好掂滑鼠同鍵盤",
+                        with: Look.Patch(colour: Look.caret, x: caret[0] + Look.caretWidth / 2, y: caret[1] + caret[2] / 2))
         var last = ContinuousClock.now
         for (i, key) in typist.keys.prefix(keys).enumerated() {
             let due = last + .seconds(key.gap)
@@ -161,9 +160,7 @@ import AppKit
 
     private func switchFilter(rounds: Int) async throws {
         present(dragged)
-        let corner = fromTop(dragged.contentRect(forFrameRect: dragged.frame)).origin
-        try await begin("filter", "測試緊畫面切換，請唔好掂滑鼠同鍵盤", colour: Look.magenta, at: CGPoint(
-            x: corner.x + DragContent.mark.x + Look.mark / 2, y: corner.y + DragContent.mark.y + Look.mark / 2))
+        try await begin("filter", "測試緊畫面切換，請唔好掂滑鼠同鍵盤", with: mark)
         let with = try await Capture.filter()
         let without = try await Capture.filter(without: CGWindowID(dragged.windowNumber))
         backdrop.moving = true                  // so that there is always a new picture
@@ -195,20 +192,32 @@ import AppKit
         CGRect(x: box.minX, y: screen.maxY - box.maxY, width: box.width, height: box.height)
     }
 
+    /// The middle of the drag window's square.
+    private var mark: Look.Patch {
+        let corner = fromTop(dragged.contentRect(forFrameRect: dragged.frame)).origin
+        let half = Look.mark / 2
+        return Look.Patch(colour: Look.magenta, x: corner.x + DragContent.mark.x + half, y: corner.y + DragContent.mark.y + half)
+    }
+
     /// Starts a scene once its picture is the right one: the four patches of
-    /// the backdrop, and the scene's own window. Otherwise nothing is kept.
-    private func begin(_ name: String, _ label: String, storeEvery: Int = 1, colour: [Int]? = nil, at point: CGPoint = .zero) async throws {
+    /// the backdrop, and one in the scene's own window. If it never is, or
+    /// something stops the wait, nothing of this scene is kept.
+    private func begin(_ name: String, _ label: String, storeEvery: Int = 1, with own: Look.Patch? = nil) async throws {
         try recording.begin(name, storeEvery: storeEvery)
         backdrop.label = label                  // a change, so that there is a new picture
-        var wanted = Backdrop.patches.indices.map { (Backdrop.patches[$0].colour, backdrop.patch($0)) }
-        if let colour { wanted.append((colour, point)) }
-        for _ in 0 ..< 150 {
-            wanted.removeAll { recording.shows($0.0, at: $0.1) }
-            if wanted.isEmpty { return }
-            try await pause(0.02)
+        var wanted = Look.patches(screen.size)
+        if let own { wanted.append(own) }
+        do {
+            for _ in 0 ..< 150 {
+                wanted.removeAll(where: recording.shows)
+                if wanted.isEmpty { return }
+                try await pause(0.02)
+            }
+            throw Problem("錄到嘅畫面唔啱，呢段已經刪咗。之前錄好嘅冇郁過。")
+        } catch {
+            try recording.discard()
+            throw error
         }
-        recording.discard()
-        throw Problem("錄到嘅畫面唔啱，已經刪咗呢次錄影。")
     }
 
     private func pause(_ seconds: Double) async throws {

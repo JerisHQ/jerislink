@@ -1,7 +1,10 @@
 // Window drag and filter switch. Definitions and pass lines: ../README.md.
 import { Picture, percentile, verdict } from './recording.mjs';
 
-const MAX_DELAY = 50;      // ms, the largest constant delay that is tried
+const MAX_DELAY = 100;     // ms, the largest constant delay that is tried
+const SLACK = 4_000;       // us, the host may read the mouse this much earlier or later
+const NEAR = 25_000;       // us, a picture this near shows a part of the way
+const UNSEEN = 0.05;       // of the way
 const LIMIT = 4;           // px
 const REST = 250_000;      // us of rest before the final place counts
 const MOVED = 10;          // px, less is a click, not a drag
@@ -9,6 +12,8 @@ const DRAGS = 20;
 const BOUNCES = 1 / 20;
 const SWITCHES = 20;
 const SWITCH_LIMIT = 50;   // ms
+const TOLERANCE = 40;      // of 255, for a colour the recorder checks; the same there
+const MAGENTA = 255 - 2 * TOLERANCE;    // the least there is in a square the recorder accepts
 const OFF = 32;            // of 255: a pixel this far off has changed
 const SAMPLE = 8;          // every 8th frame of a drag is compared with the window at rest
 
@@ -22,28 +27,30 @@ export function findMark(picture, size) {
   const step = Math.max(1, Math.floor(size / 2));
   for (let y = step; y < height; y += step) {
     for (let x = step; x < width; x += step) {
-      if (magenta(x, y) < 200) continue;
+      if (magenta(x, y) < MAGENTA) continue;
       const reach = Math.ceil(size) + 2;
+      let most = 0;
       let sum = 0;
       let sumX = 0;
       let sumY = 0;
       for (let v = Math.max(0, y - reach); v < Math.min(height, y + reach); v++) {
         for (let u = Math.max(0, x - reach); u < Math.min(width, x + reach); u++) {
           const m = magenta(u, v);
+          most = Math.max(most, m);
           sum += m;
           sumX += m * (u + 0.5);
           sumY += m * (v + 0.5);
         }
       }
-      const whole = Math.abs(sum / 255 - size * size) <= 0.05 * size * size;
+      const whole = Math.abs(sum / most - size * size) <= 0.05 * size * size;
       return whole ? { x: sumX / sum, y: sumY / sum } : null;
     }
   }
   return null;
 }
 
-// Last entry at or before t.
-function at(list, t) {
+// Index of the last entry at or before t, or -1.
+function lastAt(list, t) {
   let low = 0;
   let high = list.length;
   while (low < high) {
@@ -51,7 +58,7 @@ function at(list, t) {
     if (list[mid].t <= t) low = mid + 1;
     else high = mid;
   }
-  return low > 0 ? list[low - 1] : null;
+  return low - 1;
 }
 
 function findDrags(scene, places) {
@@ -70,9 +77,9 @@ function findDrags(scene, places) {
     const nextPress = mouse.slice(j + 1).find((m) => m.down);
     const nextTarget = targets.find((e) => e.t > release.t);
     const end = Math.min(nextPress?.t ?? last, nextTarget?.t ?? last);
-    const from = at(places, press.t);
-    const window = at(windows, press.t);
-    const to = at(places, end);
+    const from = places[lastAt(places, press.t)];
+    const window = windows[lastAt(windows, press.t)];
+    const to = places[lastAt(places, end)];
     if (!from || !window || !to) continue;
     if (Math.hypot(to.x - from.x, to.y - from.y) <= MOVED) continue;
     const moves = mouse.slice(i, j + 1).find((m) => m.x !== press.x || m.y !== press.y);
@@ -86,10 +93,8 @@ function findDrags(scene, places) {
   return drags;
 }
 
-// Where the viewer would have drawn the mark for the mouse at time t.
-function predict(drag, t, scene, clamp) {
-  const m = at(drag.samples, Math.min(t, drag.release.t)) ?? drag.press;
-  const { scale, menuBar } = scene;
+// Where the viewer would have drawn the mark for this place of the mouse.
+function predict(drag, m, { scale, menuBar }, clamp = true) {
   let top = drag.window.y + (m.y - drag.press.y);
   if (clamp) top = Math.max(top, menuBar);
   return {
@@ -100,15 +105,34 @@ function predict(drag, t, scene, clamp) {
 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
-function errors(drags, places, scene, delay, clamp) {
-  const out = [];
+// How far the window is from where the viewer would have drawn it for the
+// mouse at time t, or up to `slack` earlier or later.
+function off(place, drag, t, scene, { slack = SLACK, clamp } = {}) {
+  let i = Math.max(0, lastAt(drag.samples, t - slack));
+  let least = Infinity;
+  do least = Math.min(least, distance(place, predict(drag, drag.samples[i], scene, clamp)));
+  while (drag.samples[++i]?.t <= t + slack);
+  return least;
+}
+
+const errors = (drags, scene, delay, options) => drags.flatMap((drag) => drag.places
+  .filter((place) => place.t <= drag.release.t + delay)
+  .map((place) => off(place, drag, place.t - delay, scene, options)));
+
+// Share of the way that no picture with the mark shows.
+function unseen(drags, scene, delay) {
+  let way = 0;
+  let missing = 0;
   for (const drag of drags) {
-    for (const place of drag.places) {
-      if (place.t > drag.release.t + delay) break;
-      out.push(distance(place, predict(drag, place.t - delay, scene, clamp)));
+    const spots = drag.samples.map((m) => predict(drag, m, scene));
+    for (let i = 1; i < spots.length; i++) {
+      const step = distance(spots[i], spots[i - 1]);
+      const t = drag.samples[i].t + delay;
+      way += step;
+      if (step > 0 && !drag.places.some((p) => Math.abs(p.t - t) <= NEAR)) missing += step;
     }
   }
-  return out;
+  return missing / way;
 }
 
 const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length;
@@ -159,26 +183,31 @@ export function analyzeDrag(scene, meta) {
   const result = { drags: drags.length, withoutRest: all.length - drags.length, frames, framesWithoutMark: lost };
   if (frames === 0) return { ...result, verdict: verdict(false) };
 
+  // The delay with the smallest mean error; of equal ones, the one with the
+  // smallest error at exactly that delay.
   let delay = 0;
-  let best = Infinity;
+  let best = [Infinity, Infinity];
   for (let ms = 0; ms <= MAX_DELAY; ms++) {
-    const e = mean(errors(drags, places, scene, ms * 1000, true));
-    if (e < best - 1e-9) { best = e; delay = ms; }
+    const e = [{}, { slack: 0 }].map((options) => mean(errors(drags, scene, ms * 1000, options)));
+    if (e[0] < best[0] - 1e-9 || (e[0] < best[0] + 1e-9 && e[1] < best[1])) { best = e; delay = ms; }
   }
   const p = (list) => ({ p50: percentile(list, 0.5), p95: percentile(list, 0.95), max: percentile(list, 1) });
-  const off = drags.map((d) => distance(d.to, predict(d, d.release.t, scene, true)));
-  const bounces = off.filter((d) => d > LIMIT).length;
-  const error = p(errors(drags, places, scene, delay * 1000, true));
+  const atRest = drags.map((d) => off(d.to, d, d.release.t, scene));
+  const bounces = atRest.filter((d) => d > LIMIT).length;
+  const error = p(errors(drags, scene, delay * 1000));
+  const missing = unseen(drags, scene, delay * 1000);
   Object.assign(result, {
     delayMs: delay,
     error,
-    errorWithoutDelay: p(errors(drags, places, scene, 0, true)),
-    errorWithoutMenuBarRule: p(errors(drags, places, scene, delay * 1000, false)),
+    errorAtOneDelay: p(errors(drags, scene, delay * 1000, { slack: 0 })),
+    errorWithoutDelay: p(errors(drags, scene, 0, { slack: 0 })),
+    errorWithoutMenuBarRule: p(errors(drags, scene, delay * 1000, { clamp: false })),
     // About the same in every drag: macOS lets the pointer move a little
     // before the window starts to follow.
-    atRest: p(off),
+    atRest: p(atRest),
     bounces,
-    verdict: verdict(known, error.p95 <= LIMIT && bounces <= BOUNCES * drags.length),
+    unseen: missing,
+    verdict: verdict(known && missing <= UNSEEN, error.p95 <= LIMIT && bounces <= BOUNCES * drags.length),
   });
 
   // Second pass: the window's own picture while it moves.
@@ -203,14 +232,24 @@ export function analyzeDrag(scene, meta) {
   return result;
 }
 
+// Whether the backdrop's patches are where they should be. A picture without
+// them (black, say) tells nothing about the window.
+function right(picture, { patches, scale }) {
+  return patches.every(({ colour, x, y }) => {
+    const i = (Math.floor(y * scale) * picture.width + Math.floor(x * scale)) * 4;
+    return colour.every((v, k) => Math.abs(picture.data[i + 2 - k] - v) <= TOLERANCE);
+  });
+}
+
 export function analyzeFilter(scene, meta) {
   const size = meta.mark * scene.scale;
   const picture = new Picture(scene);
   const switches = scene.events.filter((e) => e.e === 'filter');
-  const seen = scene.frames.map((frame) => {
+  const all = scene.frames.map((frame) => {
     picture.apply(frame);
-    return { cb: frame.cb, window: findMark(picture, size) !== null };
+    return { cb: frame.cb, right: right(picture, meta), window: findMark(picture, size) !== null };
   });
+  const seen = all.filter((f) => f.right);
   const times = { out: [], back: [] };
   let missed = 0;
   switches.forEach((s, i) => {
@@ -222,7 +261,7 @@ export function analyzeFilter(scene, meta) {
   const p = (list) => ({ n: list.length, p50: percentile(list, 0.5), p95: percentile(list, 0.95), max: percentile(list, 1) });
   const out = p(times.out);
   return {
-    out, back: p(times.back), missed,
+    out, back: p(times.back), missed, wrong: all.length - seen.length,
     verdict: verdict(scene.complete && missed === 0 && out.n >= SWITCHES, out.p95 <= SWITCH_LIMIT),
   };
 }

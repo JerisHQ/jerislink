@@ -54,6 +54,53 @@ test('drag: the menu bar stops the title bar, and the prediction knows it', () =
   assert.equal(r.verdict, 'pass');
 });
 
+test('drag: a host that reads the mouse a little earlier or later is no error', () => {
+  const m = maker();
+  makeDrags(m, { lag: (n) => (n % 2 ? 19_500 : 26_500) });
+  const r = run(m, 'drag', analyzeDrag);
+  assert.ok(r.errorAtOneDelay.p95 > 4, `at one delay ${r.errorAtOneDelay.p95}`);
+  assert.ok(r.error.p95 < 0.3, `p95 ${r.error.p95}`);
+  assert.equal(r.bounces, 0);
+  assert.equal(r.verdict, 'pass');
+});
+
+test('drag: a window beside the way is an error, however the times vary', () => {
+  const m = maker();
+  const aside = (part) => (part > 0 && part < 1 ? 3 : 0);
+  makeDrags(m, { lag: (n) => (n % 2 ? 19_500 : 26_500), host: ({ dx, dy, part }) => ({ dx: dx + aside(part), dy: dy - aside(part) }) });
+  const r = run(m, 'drag', analyzeDrag);
+  assert.ok(r.error.p50 > 4, `p50 ${r.error.p50}`);
+  assert.equal(r.bounces, 0);
+  assert.equal(r.verdict, 'fail');
+});
+
+test('drag: a part of the way that no picture shows: cannot tell', () => {
+  const middle = ({ part }) => part > 0.4 && part < 0.6;
+  for (const gone of ['hidden', 'lost']) {
+    const m = maker();
+    makeDrags(m, { host: (h) => ({ ...h, [gone]: middle(h) }) });
+    const r = run(m, 'drag', analyzeDrag);
+    assert.ok(r.error.p95 < 0.3, `${gone}: p95 ${r.error.p95}`);
+    assert.ok(r.unseen > 0.1 && r.unseen < 0.4, `${gone}: ${r.unseen} of the way`);
+    assert.equal(r.verdict, 'cannot tell', gone);
+  }
+  const m = maker();
+  makeDrags(m, { host: (h) => ({ ...h, lost: Math.round(h.t / (1e6 / 60)) % 2 === 0 }) });        // every other frame
+  const r = run(m, 'drag', analyzeDrag);
+  assert.ok(r.unseen < 0.01, `${r.unseen} of the way`);
+  assert.equal(r.verdict, 'pass');
+});
+
+test('drag: the mark counts in every colour the recorder lets through', () => {
+  for (const [colour, lost] of [[[245, 14, 245], false], [[215, 40, 215], false], [[190, 40, 190], true]]) {
+    const m = maker();
+    makeDrags(m, { colour });
+    const r = run(m, 'drag', analyzeDrag);
+    assert.equal(r.framesWithoutMark > 0, lost, `${colour}: ${r.framesWithoutMark} frames without the mark`);
+    assert.equal(r.verdict, lost ? 'cannot tell' : 'pass');
+  }
+});
+
 test('drag: a delay that keeps changing is an error', () => {
   const m = maker();
   makeDrags(m, { lag: (n) => (n % 6 < 3 ? 5_000 : 45_000) });
@@ -87,6 +134,10 @@ test('filter: time to the first picture with the window gone', () => {
   const slow = maker();
   makeSwitches(slow, delays.map((d, i) => (i === 0 || i === 2 ? 51 : d)));
   assert.equal(run(slow, 'filter', analyzeFilter).verdict, 'fail');
+  const black = maker();
+  makeSwitches(black, delays.map(() => 80), { black: 10 });
+  const b = run(black, 'filter', analyzeFilter);
+  assert.deepEqual([b.out.n, b.out.p50, b.wrong, b.verdict], [20, 80, 40, 'fail']);
   const few = maker();
   makeSwitches(few, delays.slice(0, 38));
   assert.equal(run(few, 'filter', analyzeFilter).verdict, 'cannot tell');

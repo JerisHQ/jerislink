@@ -9,6 +9,7 @@ import ScreenCaptureKit
     private let scale = 1920.0 / 1008
     private let menuBar = 24.0
     private let title = 28.0
+    private let meta: Meta
     private let recording: Recording
     private let picture = CGContext(
         data: nil, width: 1920, height: 1080, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -18,8 +19,9 @@ import ScreenCaptureKit
     private var time = 0.0                      // seconds
 
     init(folder: URL) throws {
-        recording = try Recording(folder: folder, meta: Meta(
-            kind: "selftest", stream: [1920, 1080], scale: scale, menuBar: menuBar, title: title, display: "none"), start: 0)
+        meta = Meta(kind: "selftest", stream: [1920, 1080], scale: scale, menuBar: menuBar, title: title,
+                    patches: Look.patches(points), display: "none")
+        recording = try Recording(folder: folder, meta: meta, start: 0)
         picture.interpolationQuality = .high
         picture.draw(image(of: Backdrop(frame: NSRect(origin: .zero, size: points))), in: whole)
         backdrop = picture.makeImage()!
@@ -28,6 +30,7 @@ import ScreenCaptureKit
     func run() throws {
         try readBack()
         try drag()
+        try takeBack()
         try scroll()
         for document in Typist.Document.allCases { try type(document) }
         try switchFilter()
@@ -60,6 +63,21 @@ import ScreenCaptureKit
               now() - read.shown < 1_000_000_000 else { throw Problem("frame information read wrongly") }
     }
 
+    /// A scene that is given up leaves the finished ones as they are. When
+    /// there are none, the folder goes too.
+    private func takeBack() throws {
+        func there(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        try recording.begin("given-up")
+        try recording.discard()
+        guard !there(recording.folder.appendingPathComponent("given-up.pixels")), there(recording.folder.appendingPathComponent("drag.pixels")) else {
+            throw Problem("giving up a scene removed too little or too much")
+        }
+        let empty = try Recording(folder: recording.folder.appendingPathComponent("empty"), meta: meta)
+        try empty.begin("given-up")
+        try empty.discard()
+        if there(empty.folder) { throw Problem("the folder of an empty recording is still there") }
+    }
+
     // MARK: scenes
 
     /// 20 drags. The window follows the pointer 33 ms later, stops under the
@@ -87,13 +105,14 @@ import ScreenCaptureKit
         noteWindow()
         note(.zero, false)
         for (n, target) in Show.targets.enumerated() {
+            let up = n % 5 == 2                 // the pointer goes on into the menu bar
             let to = CGPoint(x: (target.x * (points.width - size.width)).rounded(),
-                             y: (menuBar + target.y * (points.height - menuBar - size.height)).rounded())
+                             y: (menuBar + (up ? 0 : target.y) * (points.height - menuBar - size.height)).rounded())
             recording.event(Event(e: "target", n: n + 1, box: [to.x, to.y, size.width, size.height]), at: nanos(time))
             time += 0.4
             let from = place
             let grab = CGPoint(x: from.x + 200.25, y: from.y + 9.5)
-            let lift = target.y == 0 ? 20.0 : 0     // the pointer goes on into the menu bar
+            let lift = up ? 20.0 : 0
             let long = 500 + 20 * n             // ms
             func mouse(_ t: Double) -> CGPoint {
                 let u = min(1, max(0, t * 1000 / Double(long)))

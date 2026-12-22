@@ -51,7 +51,10 @@ export class Maker {
   constructor(dir, meta) {
     fs.mkdirSync(dir, { recursive: true });
     this.dir = dir;
-    this.meta = { format: 1, kind: 'made up', scenes: [], complete: true, mark: 10, title: 14, caret: [0, 122, 255], caretWidth: 1, menuBar: 12, scale: 2, ...meta };
+    this.meta = {
+      format: 1, kind: 'made up', scenes: [], complete: true, mark: 10, title: 14, caret: [0, 122, 255], caretWidth: 1, menuBar: 12, scale: 2,
+      patches: [{ colour: [255, 0, 0], x: 6, y: 20 }, { colour: [255, 255, 0], x: 314, y: 170 }], ...meta,
+    };
   }
 
   scene(name) {
@@ -111,18 +114,20 @@ export class Maker {
 const FRAME = 1e6 / 60;
 
 // Drags of a small window. `host` says where the host puts it:
-// host({ drag, t, dx, dy, released }) returns the window's move in points.
-export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, host = (h) => h, up = [] } = {}) {
+// host({ drag, t, dx, dy, part, released }) returns the window's move in points
+// (part: how much of the drag's time is over), and may add { hidden: true }
+// (the mark is not in the picture) or { lost: true } (no picture at all).
+export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, host = (h) => h, up = [], colour = [255, 0, 255] } = {}) {
   const { scale, mark, menuBar } = maker.meta;
   const scene = maker.scene('drag');
   const next = random(7);
   const size = { w: 90, h: 54 };
   let at = { x: 30, y: 60 };
   let t = 100_000;
-  const paint = (x, y) => {
+  const paint = (x, y, hidden) => {
     const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
     c.fill(x * scale, y * scale, size.w * scale, size.h * scale, [235, 235, 235]);
-    c.fill((x + 20) * scale, (y + 20) * scale, mark * scale, mark * scale, [255, 0, 255]);
+    if (!hidden) c.fill((x + 20) * scale, (y + 20) * scale, mark * scale, mark * scale, colour);
     return c;
   };
   scene.event(0, 'mouse', { x: 5, y: 5, down: false });
@@ -148,11 +153,12 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
     for (; frame < end; frame += FRAME) {
       const late = typeof lag === 'function' ? lag(Math.round(frame / FRAME)) : lag;
       const m = mouseAt(Math.min(frame - late, release.t));
-      const move = host({ drag: n, dx: m.x - press.x, dy: m.y - press.y, released: frame - late >= release.t, t: frame });
+      const part = (frame - late - t) / (release.t - t);
+      const move = host({ drag: n, dx: m.x - press.x, dy: m.y - press.y, part, released: part >= 1, t: frame });
       const place = { x: at.x + move.dx, y: Math.max(menuBar, at.y + move.dy) };
-      if (place.x === shown.x && place.y === shown.y) continue;
+      if (move.lost || (place.x === shown.x && place.y === shown.y)) continue;
       shown = place;
-      scene.show(frame, paint(place.x, place.y));
+      scene.show(frame, paint(place.x, place.y, move.hidden));
       scene.event(frame - 2000, 'window', { ...place, ...size });
     }
     at = shown;
@@ -163,12 +169,14 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
 }
 
 // Filter switches with the given delays in milliseconds: out, back, out, ...
-export function makeSwitches(maker, delays) {
-  const { scale, mark } = maker.meta;
+// black: a black picture comes this many ms after every switch.
+export function makeSwitches(maker, delays, { black } = {}) {
+  const { scale, mark, patches } = maker.meta;
   const scene = maker.scene('filter');
   const paint = (window, tick) => {
     const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
     c.fill(10 + (tick % 20), 10, 8, 8, [250, 250, 250]);
+    for (const { colour, x, y } of patches) c.fill((x - 4) * scale, (y - 4) * scale, 8 * scale, 8 * scale, colour);
     if (window) c.fill(100 * scale, 60 * scale, mark * scale, mark * scale, [255, 0, 255]);
     return c;
   };
@@ -180,6 +188,7 @@ export function makeSwitches(maker, delays) {
     window = !window;
     scene.event(t, 'filter', { n: tick, window });
     scene.show(t - 2000, paint(!window, tick++), { cb: t + 1000 });    // still on its way: old filter
+    if (black) scene.show(t + black * 1000 - 5000, new Canvas(...maker.meta.stream, [0, 0, 0]), { cb: t + black * 1000 });
     scene.show(t + delay * 1000 - 5000, paint(window, tick++), { cb: t + delay * 1000 });
     t += 350_000;
   }

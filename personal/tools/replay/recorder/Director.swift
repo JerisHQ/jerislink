@@ -23,7 +23,7 @@ import AppKit
         let stack = NSStackView(views: [
             about,
             NSButton(title: "1. 開「螢幕錄製」權限", target: self, action: #selector(askPermission)),
-            NSButton(title: "2. 試錄 5 秒", target: self, action: #selector(recordTrial)),
+            NSButton(title: "2. 試錄（約 20 秒）", target: self, action: #selector(recordTrial)),
             NSButton(title: "3. 開始錄影", target: self, action: #selector(recordAll)),
             NSButton(title: "睇錄影檔案", target: self, action: #selector(showFiles)),
             NSButton(title: "刪除所有錄影…", target: self, action: #selector(deleteAll)),
@@ -68,7 +68,7 @@ import AppKit
                 options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled], reason: "recording")
             do {
                 try await Show(folder: folder) { self.work?.cancel() }.run(trial: trial)
-                say(trial ? "試錄成功，畫面啱晒。可以開始錄影。" : "錄完，檔案喺 \(folder.lastPathComponent)。")
+                say("\(trial ? "試錄成功" : "錄完")，檔案喺 \(folder.lastPathComponent)。")
             } catch is CancellationError {
                 say("已經停咗，呢次錄影唔完整。")
             } catch {

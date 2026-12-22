@@ -15,9 +15,12 @@ const checks = {
   '20 drags, the mark in every frame': drag.drags === 20 && drag.withoutRest === 0 && drag.framesWithoutMark === 0,
   'the window follows 33 ms late': within(drag.delayMs, 32, 34),
   'the one window that moved by itself': drag.bounces === 1,
+  // Not 0: the first steps of a drag are too small to make a new picture.
+  'the whole way of the windows is seen': drag.unseen < 0.001,
   'window drag passes': drag.verdict === 'pass',
   '20 switches out in 20 ms, 20 back in 35 ms': [[filter.out, 20], [filter.back, 35]]
     .every(([p, ms]) => p.n === 20 && within(p.p50, ms - 1, ms + 1) && within(p.p95, ms - 1, ms + 1)),
+  'the four patches in every picture of the switches': filter.wrong === 0,
 };
 for (const name of typing) {
   const t = scenes[name];

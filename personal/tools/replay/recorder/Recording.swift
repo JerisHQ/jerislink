@@ -30,6 +30,7 @@ struct Meta: Encodable {
     var scale: Double
     var menuBar: Double
     var title: Double
+    var patches: [Look.Patch]
     var mark = Look.mark
     var caret = Look.caret
     var caretWidth = Look.caretWidth
@@ -150,11 +151,17 @@ final class Recording: @unchecked Sendable {
         try encoder.encode(meta).write(to: folder.appendingPathComponent("meta.json"))
     }
 
-    /// Removes this recording's own folder.
-    func discard() {
-        queue.sync {
-            scene = nil
-            try? FileManager.default.removeItem(at: folder)
+    /// Takes back the scene that is being recorded, and the whole folder when
+    /// no other scene is in it.
+    func discard() throws {
+        try queue.sync {
+            if let scene {
+                self.scene = nil
+                events.withLock { $0 = nil }
+                try scene.pixels.close()
+                try FileManager.default.removeItem(at: folder.appendingPathComponent("\(scene.name).pixels"))
+            }
+            if meta.scenes.isEmpty { try FileManager.default.removeItem(at: folder) }
         }
     }
 
@@ -167,13 +174,13 @@ final class Recording: @unchecked Sendable {
     }
 
     /// Whether the last stored picture of this scene has this colour there.
-    func shows(_ colour: [Int], at point: CGPoint) -> Bool {
+    func shows(_ patch: Look.Patch) -> Bool {
         queue.sync {
-            let x = Int(point.x * meta.scale)
-            let y = Int(point.y * meta.scale)
+            let x = Int(patch.x * meta.scale)
+            let y = Int(patch.y * meta.scale)
             guard let scene, !scene.frames.isEmpty, (0 ..< width).contains(x), (0 ..< height).contains(y) else { return false }
             let pixel = last.advanced(by: (y * width + x) * 4).assumingMemoryBound(to: UInt8.self)
-            return (0 ..< 3).allSatisfy { abs(Int(pixel[2 - $0]) - colour[$0]) <= 40 }
+            return (0 ..< 3).allSatisfy { abs(Int(pixel[2 - $0]) - patch.colour[$0]) <= 40 }
         }
     }
 

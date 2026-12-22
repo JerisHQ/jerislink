@@ -2,10 +2,20 @@ import AppKit
 
 /// What the analysis looks for. Lengths in points, colours as red, green, blue.
 enum Look {
+    struct Patch: Encodable { var colour: [Int], x: Double, y: Double }
+
     static let mark = 40.0                      // side of the square in the drag window
     static let magenta = [255, 0, 255]
     static let caret = [0, 122, 255]
     static let caretWidth = 2.0
+
+    /// The middles of four squares on a backdrop of this size. They show that
+    /// the picture is the right one.
+    static func patches(_ size: NSSize) -> [Patch] {
+        [([255, 0, 0], 0.02, 0.1), ([0, 255, 0], 0.98, 0.1), ([0, 0, 255], 0.02, 0.95), ([255, 255, 0], 0.98, 0.95)].map {
+            Patch(colour: $0.0, x: size.width * $0.1, y: size.height * $0.2)
+        }
+    }
 
     static func colour(_ c: [Int]) -> NSColor {
         NSColor(srgbRed: Double(c[0]) / 255, green: Double(c[1]) / 255, blue: Double(c[2]) / 255, alpha: 1)
@@ -14,11 +24,6 @@ enum Look {
 
 /// Covers the whole screen, so that nothing else is behind the test windows.
 final class Backdrop: NSView {
-    /// Four colours whose place shows that the picture is the right one.
-    static let patches: [(colour: [Int], x: Double, y: Double)] = [
-        ([255, 0, 0], 0.02, 0.1), ([0, 255, 0], 0.98, 0.1), ([0, 0, 255], 0.02, 0.95), ([255, 255, 0], 0.98, 0.95),
-    ]
-
     var label = "" { didSet { needsDisplay = true } }
     var labelAt = CGPoint.zero                  // its middle
     var target: (n: Int, box: CGRect)? { didSet { needsDisplay = true } }
@@ -39,17 +44,15 @@ final class Backdrop: NSView {
 
     private func box(_ x: Double) -> NSRect { NSRect(x: 100 + x, y: 100, width: 20, height: 20) }
 
-    func patch(_ i: Int) -> CGPoint { CGPoint(x: bounds.width * Self.patches[i].x, y: bounds.height * Self.patches[i].y) }
-
     override func draw(_ dirty: NSRect) {
         Look.colour([50, 72, 108]).setFill()    // plain: a gradient would make the files ten times larger
         bounds.fill()
         Look.colour([95, 120, 155]).setFill()
         for x in stride(from: 63.0, to: bounds.width, by: 63) { NSRect(x: x, y: 0, width: 1, height: bounds.height).fill() }
         for y in stride(from: 63.0, to: bounds.height, by: 63) { NSRect(x: 0, y: y, width: bounds.width, height: 1).fill() }
-        for (i, patch) in Self.patches.enumerated() {
+        for patch in Look.patches(bounds.size) {
             Look.colour(patch.colour).setFill()
-            NSRect(x: self.patch(i).x - 10, y: self.patch(i).y - 10, width: 20, height: 20).fill()
+            NSRect(x: patch.x - 10, y: patch.y - 10, width: 20, height: 20).fill()
         }
         if moving {
             NSColor.white.setFill()

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Picture, area, disjoint, percentile, readMeta } from '../analyze/recording.mjs';
 import { analyzeFilter } from '../analyze/drag.mjs';
 import { analyze } from '../analyze/run.mjs';
-import { Canvas, makeSwitches } from './synth.mjs';
+import { Canvas, makeDrags, makeSwitches } from './synth.mjs';
 import { maker, run } from './help.mjs';
 
 test('percentiles are nearest rank', () => {
@@ -62,6 +62,20 @@ test('run: one result for each scene, and a missing scene is not a pass', () => 
   assert.equal(r.verdicts['window drag'], 'cannot tell');
   assert.equal(r.verdicts['typing'], 'cannot tell');
   assert.ok(r.text.includes('cannot tell'));
+});
+
+test('run: a scene that cannot be read is no result, and the others stay', () => {
+  const m = maker();
+  makeDrags(m, { drags: 2 });
+  makeSwitches(m, Array.from({ length: 40 }, () => 20));
+  const file = path.join(m.dir, 'drag.frames.jsonl');
+  const frames = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  frames[7].t = frames[5].t;
+  fs.writeFileSync(file, frames.map((f) => JSON.stringify(f) + '\n').join(''));
+  const r = analyze(m.dir);
+  assert.equal(r.verdicts['window drag'], 'cannot tell');
+  assert.equal(r.verdicts['filter switch'], 'pass');
+  assert.match(r.text, /drag: frame 7 is older than the one before/);
 });
 
 test('typing.json: three documents of 500 keys', () => {
