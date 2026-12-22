@@ -1,0 +1,50 @@
+{
+  "english": [
+    {"type":"Dear all,\n\nThe meeting about the garden moves to Thursday at 10:30, in the small room next to the kitchen. Please brign\b\bng the list of plants you would like to see this year, and a rough idea of what they cost.\n\n"},
+    {"type":"Last time we agreed on three things: the old fence goes, the path gets new stones, and nobody waters the roses at noon. Two people offered to buy tools; pleae\bse keep the receipts, we can pay them back in May.\n\n"},
+    {"type":"If you can't come, write to me before Wednesday. It won't take over an hour."}
+  ],
+  "code": [
+    {"type":"// Adds up the minutes per day.\nstruct Entry {\nlet day: Int\nlet minutes: Int↓\n\n"},
+    {"type":"func total(_ entries: [Entry]) -> [Int: Int] {\nvar sums: [Int: Int] = [:]\n"},
+    {"type":"for entry in entries where entry.minutes > 0 {\nsums[entry.day, default: 0] += entry.minutse\b\bes↓\n"},
+    {"type":"return sums↓\n\n"},
+    {"type":"let week = total(readEntries(\"week.csv\"))\nif week.isEmpty {\nprint(\"Nothing to add up\")\n"},
+    {"type":"return↓\n\n// The busiest day comes first.\nlet best = week.max { $0.value < $1.value }\nprint(\"Most minutes on day\", best!.key)\n// Checked with a pencil"}
+  ],
+  "terminal": [
+    {"print":"demo % "},
+    {"type":"ls -l\n"},
+    {"print":"total 40\n-rw-r--r--  1 demo  staff   812 Mar  3 10:12 README.md\ndrwxr-xr-x  9 demo  staff   288 Mar  3 10:12 sources\ndrwxr-xr-x  4 demo  staff   128 Feb 27 18:40 tests\ndemo % "},
+    {"type":"cd sou\t"},
+    {"complete":"rces/"},
+    {"type":"\n"},
+    {"print":"demo sources % "},
+    {"type":"grep -n \"minutes\" *.swift | sort | head -5\n"},
+    {"print":"Entry.swift:4:    let minutes: Int\nTotal.swift:3:    for entry in entries where entry.minutes > 0 {\nTotal.swift:4:        sums[entry.day, default: 0] += entry.minutes\ndemo sources % "},
+    {"type":"git status --short\n"},
+    {"print":" M Total.swift\n?? week.csv\ndemo sources % "},
+    {"type":"git add Tot\t"},
+    {"complete":"al.swift "},
+    {"type":"&& git commit -m \"Count only days with minutes\"\n"},
+    {"print":"[main 4f0c2d1] Count only days with minutes\n 1 file changed, 1 insertion(+), 1 deletion(-)\ndemo sources % "},
+    {"type":"swift build -c relaese\b\b\b\bease 2>&1 | tail -3\n"},
+    {"print":"[41/43] Compiling Total.swift\n[43/43] Linking week\nBuild complete! (12.80s)\ndemo sources % "},
+    {"type":"sudo cp .build/release/week /usr/local/bin/\n"},
+    {"print":"Password:"},
+    {"type":"not a real one\n","hidden":true},
+    {"print":"\ndemo sources % "},
+    {"type":"week --days 7 --from 2024-03-01 week.csv\n"},
+    {"print":"day 1   95\nday 2  120\nday 4   45\ndemo sources % "},
+    {"type":"for f in *.csv; do echo \"$f\"; wc -l < \"$f\"; done\n"},
+    {"print":"week.csv\n      22\ndemo sources % "},
+    {"type":"curl -s https://example.org/list.json | jq '.items[0:3]' > top.json\n"},
+    {"print":"demo sources % "},
+    {"type":"find . -name \"*.swift\" -newer week.csv -print | wc -l\n"},
+    {"print":"       4\ndemo sources % "},
+    {"type":"whoami\n"},
+    {"print":"demo\ndemo sources % "},
+    {"type":"ssh build.example.org 'uptime; df -h /'\n"},
+    {"print":" 10:31  up 12 days,  2:04, 1 user\n/dev/disk1  460G  212G  248G  47% /\ndemo sources % "}
+  ]
+}

@@ -1,0 +1,246 @@
+// Made-up recordings in the recorder's format, with known answers.
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+
+export function random(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export class Canvas {
+  constructor(width, height, [r, g, b] = [255, 255, 255]) {
+    this.width = width;
+    this.height = height;
+    this.data = Buffer.alloc(width * height * 4, Buffer.from([b, g, r, 255]));
+  }
+
+  // Fills a rectangle; edges may lie inside a pixel.
+  fill(x0, y0, w, h, [r, g, b]) {
+    const x1 = Math.min(this.width, x0 + w);
+    const y1 = Math.min(this.height, y0 + h);
+    const whole = [Math.max(0, Math.ceil(x0)), Math.floor(x1)];
+    const pixel = Buffer.from([b, g, r, 255]);
+    for (let y = Math.max(0, Math.floor(y0)); y < y1; y++) {
+      const down = Math.min(y + 1, y1) - Math.max(y, y0);
+      for (let x = Math.max(0, Math.floor(x0)); x < x1; x++) {
+        if (down === 1 && x === whole[0] && whole[1] > whole[0]) {
+          this.data.fill(pixel, (y * this.width + x) * 4, (y * this.width + whole[1]) * 4);
+          x = whole[1] - 1;
+          continue;
+        }
+        const part = down * (Math.min(x + 1, x1) - Math.max(x, x0));
+        const i = (y * this.width + x) * 4;
+        this.data[i] = Math.round(this.data[i] + (b - this.data[i]) * part);
+        this.data[i + 1] = Math.round(this.data[i + 1] + (g - this.data[i + 1]) * part);
+        this.data[i + 2] = Math.round(this.data[i + 2] + (r - this.data[i + 2]) * part);
+      }
+    }
+  }
+}
+
+const BAND = 64;
+
+export class Maker {
+  constructor(dir, meta) {
+    fs.mkdirSync(dir, { recursive: true });
+    this.dir = dir;
+    this.meta = { format: 1, kind: 'made up', scenes: [], complete: true, mark: 10, title: 14, caret: [0, 122, 255], caretWidth: 1, menuBar: 12, scale: 2, ...meta };
+  }
+
+  scene(name) {
+    const [width, height] = this.meta.stream;
+    const events = [];
+    const frames = [];
+    const packs = [];
+    let last = Buffer.alloc(width * height * 4);
+    let offset = 0;
+    return {
+      event: (t, e, fields) => events.push({ t: Math.round(t), e, ...fields }),
+      show: (t, canvas, { dirty, cb = t + 3000, stored = true } = {}) => {
+        const boxes = [];
+        const changed = [];
+        for (let y = 0; stored && y < height; y += BAND) {
+          const h = Math.min(BAND, height - y);
+          let from = width;
+          let to = -1;
+          for (let v = y; v < y + h; v++) {
+            const o = v * width * 4;
+            if (canvas.data.compare(last, o, o + width * 4, o, o + width * 4) === 0) continue;
+            for (let x = 0; x < width; x++) {
+              if (canvas.data.readUInt32LE(o + x * 4) !== last.readUInt32LE(o + x * 4)) {
+                from = Math.min(from, x);
+                to = Math.max(to, x);
+              }
+            }
+          }
+          if (to < 0) continue;
+          const w = to - from + 1;
+          const raw = Buffer.concat(Array.from({ length: h }, (_, v) => {
+            const o = ((y + v) * width + from) * 4;
+            return canvas.data.subarray(o, o + w * 4);
+          }));
+          const pack = zlib.deflateSync(raw, { level: 1 });
+          boxes.push([from, y, w, h, offset, pack.length]);
+          changed.push([from, y, w, h]);
+          packs.push(pack);
+          offset += pack.length;
+        }
+        if (stored) last = Buffer.from(canvas.data);
+        frames.push({ t: Math.round(t), cb: Math.round(cb), dirty: dirty ?? changed, boxes, stored });
+      },
+      end: (complete = true) => {
+        const lines = (list) => list.map((v) => JSON.stringify(v) + '\n').join('');
+        fs.writeFileSync(path.join(this.dir, `${name}.events.jsonl`), lines(events));
+        fs.writeFileSync(path.join(this.dir, `${name}.frames.jsonl`), lines(frames));
+        fs.writeFileSync(path.join(this.dir, `${name}.pixels`), Buffer.concat(packs));
+        this.meta.scenes.push({ name, complete, frames: frames.length });
+        fs.writeFileSync(path.join(this.dir, 'meta.json'), JSON.stringify(this.meta));
+      },
+    };
+  }
+}
+
+const FRAME = 1e6 / 60;
+
+// Drags of a small window. `host` says where the host puts it:
+// host({ drag, t, dx, dy, released }) returns the window's move in points.
+export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, host = (h) => h, up = [] } = {}) {
+  const { scale, mark, menuBar } = maker.meta;
+  const scene = maker.scene('drag');
+  const next = random(7);
+  const size = { w: 90, h: 54 };
+  let at = { x: 30, y: 60 };
+  let t = 100_000;
+  const paint = (x, y) => {
+    const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
+    c.fill(x * scale, y * scale, size.w * scale, size.h * scale, [235, 235, 235]);
+    c.fill((x + 20) * scale, (y + 20) * scale, mark * scale, mark * scale, [255, 0, 255]);
+    return c;
+  };
+  scene.event(0, 'mouse', { x: 5, y: 5, down: false });
+  scene.event(0, 'window', { ...at, ...size });
+  scene.show(1000, paint(at.x, at.y));
+  let frame = 50_000;
+  for (let n = 0; n < drags; n++) {
+    const to = up.includes(n) ? { x: 60 + 40 * next(), y: 2 } : { x: 20 + 180 * next(), y: 20 + 80 * next() };
+    const press = { x: at.x + 30, y: at.y + 6 };
+    const samples = [{ t: t - 1000, x: press.x, y: press.y, down: false }, { t, ...press, down: true }];
+    const steps = 60;
+    for (let i = 1; i <= steps; i++) {
+      const ease = 0.5 - Math.cos((Math.PI * i) / steps) / 2;
+      samples.push({ t: t + 40_000 + i * 8_000, x: press.x + (to.x - at.x) * ease, y: press.y + (to.y - at.y) * ease, down: true });
+    }
+    const last = samples.at(-1);
+    const release = { ...last, t: last.t + 30_000, down: false };
+    samples.push(release);
+    for (const s of samples) scene.event(s.t, 'mouse', { x: s.x, y: s.y, down: s.down });
+    const mouseAt = (when) => samples.filter((s) => s.t <= when).at(-1) ?? samples[0];
+    const end = release.t + rest;
+    let shown = at;
+    for (; frame < end; frame += FRAME) {
+      const late = typeof lag === 'function' ? lag(Math.round(frame / FRAME)) : lag;
+      const m = mouseAt(Math.min(frame - late, release.t));
+      const move = host({ drag: n, dx: m.x - press.x, dy: m.y - press.y, released: frame - late >= release.t, t: frame });
+      const place = { x: at.x + move.dx, y: Math.max(menuBar, at.y + move.dy) };
+      if (place.x === shown.x && place.y === shown.y) continue;
+      shown = place;
+      scene.show(frame, paint(place.x, place.y));
+      scene.event(frame - 2000, 'window', { ...place, ...size });
+    }
+    at = shown;
+    scene.event(end, 'target', { n: n + 1 });
+    t = end + 50_000;
+  }
+  scene.end();
+}
+
+// Filter switches with the given delays in milliseconds: out, back, out, ...
+export function makeSwitches(maker, delays) {
+  const { scale, mark } = maker.meta;
+  const scene = maker.scene('filter');
+  const paint = (window, tick) => {
+    const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
+    c.fill(10 + (tick % 20), 10, 8, 8, [250, 250, 250]);
+    if (window) c.fill(100 * scale, 60 * scale, mark * scale, mark * scale, [255, 0, 255]);
+    return c;
+  };
+  let t = 100_000;
+  let window = true;
+  let tick = 0;
+  scene.show(1000, paint(true, tick++));
+  for (const delay of delays) {
+    window = !window;
+    scene.event(t, 'filter', { n: tick, window });
+    scene.show(t - 2000, paint(!window, tick++), { cb: t + 1000 });    // still on its way: old filter
+    scene.show(t + delay * 1000 - 5000, paint(window, tick++), { cb: t + delay * 1000 });
+    t += 350_000;
+  }
+  scene.end();
+}
+
+// A character: four bars whose place depends on the character, inside its line.
+function glyph(char) {
+  const next = random(char.codePointAt(0) * 7919 + 13);
+  return Array.from({ length: 4 }, () => [0.08 + 0.55 * next(), 0.12 + 0.5 * next(), 0.12 + 0.25 * next(), 0.08 + 0.3 * next()]);
+}
+
+// Types `text` in one line after another ("\n" starts a line).
+// edit({ k, char, line, col }) may return { echo: false } (nothing appears),
+// { extra: 'xy' } (the app adds text before the caret), { colour }, or
+// { over: true } (the character replaces the next one, the rest stays).
+// tail: text that stands to the right of the caret from the start.
+export function makeTyping(maker, name, text, {
+  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', noise = 0, complete = true,
+} = {}) {
+  const { scale, caret, caretWidth } = maker.meta;
+  const scene = maker.scene(name);
+  const field = [8, 14, maker.meta.stream[0] / scale - 16, maker.meta.stream[1] / scale - 20];
+  const advance = 7.23;
+  const height = 16;
+  const lines = [[]];
+  const next = random(99);
+  const place = () => [field[0] + lines.at(-1).length * advance, field[1] + (lines.length - 1) * height, height];
+  const paint = () => {
+    const c = new Canvas(...maker.meta.stream, [250, 250, 250]);
+    const put = (char, x, y, ink) => {
+      if (char === ' ') return;
+      for (const [gx, gy, gw, gh] of glyph(char)) c.fill((x + gx * advance) * scale, (y + gy * height) * scale, gw * advance * scale, gh * height * scale, ink);
+    };
+    lines.forEach((line, row) => line.forEach(({ char, ink }, col) => put(char, field[0] + col * advance, field[1] + row * height, ink)));
+    const [x, y] = place();
+    [...tail].forEach((char, i) => put(char, x + i * advance, y, [30, 30, 30]));
+    c.fill(Math.floor(x * scale), y * scale, caretWidth * scale + 1, height * scale, caret);
+    return c;
+  };
+  let t = 200_000;
+  scene.show(1000, paint());
+  [...text].forEach((char, k) => {
+    const before = place();
+    const { echo = true, extra = '', over = false, colour: ink } = edit({ k, char, line: lines.length - 1, col: lines.at(-1).length }) ?? {};
+    if (char === '\n') lines.push([]);
+    else if (echo) for (const c of char + extra) lines.at(-1).push({ char: c, ink: ink ?? colour(k) });
+    if (over) tail = tail.slice(1);
+    if (lines.length * height > field[3]) lines.splice(0, lines.length, [], []);
+    scene.event(t, 'key', { n: k, key: char === '\n' ? 'Return' : char, before, after: place(), field });
+    if (echo) {
+      const c = paint();
+      if (noise) {
+        const [x, y] = place();
+        for (let v = 0; v < height * scale; v++) {
+          for (let u = 0; u < noise; u++) c.fill(Math.floor(x * scale) + 8 + u, Math.floor(y * scale) + v, 1, 1, [255 * next(), 255 * next(), 255 * next()]);
+        }
+      }
+      scene.show(t + late, c, { dirty: dirty?.(place(), scale) });
+    }
+    t += gap;
+  });
+  scene.end(complete);
+  return { advance, field };
+}

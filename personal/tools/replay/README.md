@@ -83,6 +83,9 @@ window), not from the window list.
   it moves (title bar and content apart), because a viewer would move the
   picture it has.
 
+Limits: the test window cannot be resized, so macOS never tiles it on release,
+and the backdrop is a still picture.
+
 **Filter switch.** To show what is behind the window, the host would take the
 window out of its capture when the drag starts. Time from asking for the new
 filter to the callback of the first frame without the window. **Pass:** p95 ≤ 50 ms
@@ -97,7 +100,9 @@ printed too), where the caret was in them, and which keys are still on the way.
 
 - It draws a character with the picture of the same character from an earlier
   frame, at the predicted caret, in its own colours, and moves the rest of the
-  line to the right. It starts every document knowing no characters.
+  line to the right. It starts every document knowing no characters, and learns
+  one from each frame in which the caret moved right by no more than the line is
+  high.
 - It draws nothing for Return, Tab, Backspace and arrows, for a character it has
   not seen, for a closing bracket or quote with text right after the caret, less
   than 1.5 line heights from the right edge of the text field, or while the place
@@ -109,7 +114,7 @@ printed too), where the caret was in them, and which keys are still on the way.
   is within 2 px. A space is right when its cell is blank. Right shape in another
   colour (off by more than 64 of 255) is counted apart, neither right nor wrong.
 - **Hit rate:** right and shown, of all keys. **Wrong rate:** wrong and shown, of
-  all keys.
+  all keys. A key that changes nothing is known to have done so after 50 ms.
 - **Pass:** hit rate ≥ 60 % and wrong rate ≤ 1 %, in each of the three documents.
 - A key whose change is not on the screen before the next key is unusable; more
   than 2 % of them: cannot tell.
@@ -121,8 +126,9 @@ prompt without echo). No input method, no autocorrect.
 
 ### Small updates
 
-For the first changed frame after each key: the areas macOS reports as changed
-(`dirtyRects`, overlaps once), as RGB, zlib level 1, plus 16 bytes per area.
+For the frame that shows each key (the first one with the caret at its new
+place): the areas macOS reports as changed (`dirtyRects`, overlaps once), as RGB,
+zlib level 1, plus 16 bytes per area.
 
 - **Pass:** ≤ 8 KB (8192 bytes) in at least 80 % of these frames, and in at least
   80 % of all changed frames while typing.
@@ -141,13 +147,16 @@ events are points, origin top left; places in frames are px. `meta.json` has
 `scale` (px per point).
 
 - `meta.json`: `format` (1), `kind` (`capture` or `selftest`), `stream`
-  `[width, height]`, `scale`, `menuBar` (bottom edge, points), `scenes` (name,
-  complete, frames), macOS version, display, `complete`.
+  `[width, height]`, `scale`, `menuBar` (bottom edge), `mark` (side of the
+  magenta square), `title` (height of the test window's title bar), `caret`
+  (colour, `[r, g, b]`) and `caretWidth`, all lengths in points; `macos`,
+  `display`, `scenes` (name, complete, frames), `complete`.
 - `<scene>.events.jsonl`, one object per line, `e` says what:
   `mouse` (`x`, `y`, `down`), `window` (`x`, `y`, `w`, `h`), `target` (`n`, box),
   `key` (`n`, `key`, `before` and `after` caret `[x, y, h]`, `field`
-  `[x, y, w, h]`), `scroll` (`y`, `view` height), `filter` (`n`, `window`:
-  whether the window should be in the picture).
+  `[x, y, w, h]`: where text can be, with plain background left of it),
+  `scroll` (`y`, `view` height), `filter` (`n`, `window`: whether the window
+  should be in the picture).
 - `<scene>.frames.jsonl`: `t` (shown), `cb` (callback), `dirty` (reported areas),
   `boxes` (`[x, y, w, h, offset, length]`: what changed since the last stored
   frame), `stored` (false: pixels left out; scrolling keeps every 4th frame).
@@ -160,7 +169,7 @@ Scenes: `drag`, `scroll`, `typing-english`, `typing-code`, `typing-terminal`,
 ## Self-tests
 
 ```
-node --test personal/tools/replay/test/replay.test.mjs
+node --test personal/tools/replay/test/*.test.mjs
 ```
 
 The recorder's own self-test draws the real test views off screen on a made-up
