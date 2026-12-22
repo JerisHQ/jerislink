@@ -204,8 +204,10 @@ enum VideoDiagSelfTest {
                "encode ceiling: too small, above the default or not a number keeps the default")
 
         // (display, ceiling) -> encoded size. 16:9 sizes that are a multiple of
-        // 256x144 need no border.
+        // 256x144 need no border. 1920x1072 and 2880x1616 are the ones a
+        // 1920x1080 window and a 2880x1800 screen draw 1:1 (Deploy/README.md).
         let sizes: [(w: Int, h: Int, cap: Int, wantW: Int, wantH: Int)] = [
+            (3840, 2160, 1920 * 1080, 1920, 1072), (3840, 2160, 2880 * 1616, 2880, 1616),
             (3840, 2160, 2048 * 1152, 2048, 1152), (4032, 2268, 2048 * 1152, 2048, 1152),
             (4352, 2448, 2048 * 1152, 2048, 1152), (4032, 2268, 3072 * 1728, 3072, 1728),
             (2880, 1800, 2048 * 1152, 1936, 1216), (1920, 1200, 3072 * 1728, 1920, 1200)
