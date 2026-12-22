@@ -54,6 +54,15 @@ struct PersistedVideoSettings: Equatable {
     /// audio: missing = on. Off leaves ACK flag 0x80 clear, so the viewer never
     /// asks for MRA1 audio and the host never starts the audio capture.
     var audio = true
+    /// maxEncodePixels: missing = the default ceiling
+    /// (DisplayModeResolver.defaultMaxEncodePixels). It only lowers the ceiling:
+    /// a viewer smaller than the Mac's display gets a smaller picture, which the
+    /// encoder finishes sooner. Read by the video service (what it encodes) and
+    /// by the control service (remote_size in the ACK), so the two agree.
+    var maxEncodePixels: Int?
+    static let maxEncodePixelsRange = (1280 * 720)...DisplayModeResolver.defaultMaxEncodePixels
+
+    var encodeCeiling: Int { maxEncodePixels ?? DisplayModeResolver.defaultMaxEncodePixels }
 
     /// Apple's ScreenCaptureKit 60 fps sample uses queueDepth 5. With depth 2 a
     /// BetterDisplay 4K virtual screen stops delivering frames after the first
@@ -72,6 +81,9 @@ struct PersistedVideoSettings: Equatable {
         nack = Self.bool(dict["nack"]) ?? true
         abr = Self.bool(dict["abr"]) ?? true
         audio = Self.bool(dict["audio"]) ?? true
+        if let pixels = Self.int(dict["maxEncodePixels"]), Self.maxEncodePixelsRange.contains(pixels) {
+            maxEncodePixels = pixels
+        }
     }
 
     var pacing: UDPPacing {
@@ -88,7 +100,7 @@ struct PersistedVideoSettings: Equatable {
     }
 
     var summary: String {
-        "codec=\(codec) bitrate=\(bitrateMbps) Mbps fps=\(fps) captureQueueDepth=\(captureQueueDepth) keepDisplayAwake=\(keepDisplayAwake) \(pacing.summary) nack=\(nack ? "on" : "off") abr=\(abr ? "on" : "off") audio=\(audio ? "on" : "off")"
+        "codec=\(codec) bitrate=\(bitrateMbps) Mbps fps=\(fps) captureQueueDepth=\(captureQueueDepth) keepDisplayAwake=\(keepDisplayAwake) \(pacing.summary) nack=\(nack ? "on" : "off") abr=\(abr ? "on" : "off") audio=\(audio ? "on" : "off")\(maxEncodePixels.map { " maxEncodePixels=\($0)" } ?? "")"
     }
 
     private static func isBool(_ n: NSNumber) -> Bool { CFGetTypeID(n) == CFBooleanGetTypeID() }
@@ -140,7 +152,7 @@ final class VideoSettingsController: @unchecked Sendable {
         lock.lock()
         current = readCurrent()
         lock.unlock()
-        let (framebufferWidth, framebufferHeight) = Self.negotiatedStreamSize()
+        let (framebufferWidth, framebufferHeight) = Self.negotiatedStreamSize(maxPixels: encodeCeiling())
         var flags: UInt8 = 0x02 // host HEVC
         if framebufferWidth > 0 && framebufferHeight > 0 { flags |= 0x08 }
         if ignored { flags |= 0x10 }
@@ -162,10 +174,11 @@ final class VideoSettingsController: @unchecked Sendable {
     /// example 4352x2448 -> 3840x2160). A viewer that starts its H.264 decoder
     /// at the native size showed green where the smaller picture did not cover
     /// the decoder surface. Same rule as the video service: streamSize with
-    /// the default ceiling.
-    static func negotiatedStreamSize() -> (width: UInt16, height: UInt16) {
+    /// the ceiling from the settings file.
+    static func negotiatedStreamSize(maxPixels: Int) -> (width: UInt16, height: UInt16) {
         guard let mode = try? DisplayModeResolver.currentMainDisplay() else { return (0, 0) }
-        return streamSizeForNegotiation(pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight)
+        return streamSizeForNegotiation(pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
+                                        maxPixels: maxPixels)
     }
 
     static func streamSizeForNegotiation(pixelWidth: Int, pixelHeight: Int,
@@ -247,7 +260,7 @@ final class VideoSettingsController: @unchecked Sendable {
         }
 
         let codecName = selectedCodec == 2 ? "hevc" : "h264"
-        let (framebufferWidth, framebufferHeight) = Self.negotiatedStreamSize()
+        let (framebufferWidth, framebufferHeight) = Self.negotiatedStreamSize(maxPixels: encodeCeiling())
 
         lock.lock()
         defer { lock.unlock() }
@@ -305,6 +318,11 @@ final class VideoSettingsController: @unchecked Sendable {
     /// ACK flag 0x80: the video service streams MRA1 audio on MRM1 0x45 (plist `audio`).
     private func audioEnabled() -> Bool {
         PersistedVideoSettings.load(from: fileURL).audio
+    }
+
+    /// The ceiling the video service encodes under (plist `maxEncodePixels`).
+    func encodeCeiling() -> Int {
+        PersistedVideoSettings.load(from: fileURL).encodeCeiling
     }
 
     private func persist(codec: String, bitrateMbps: Int) throws {

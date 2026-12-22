@@ -194,12 +194,13 @@ Whatever the result, check the Screen Recording, Accessibility and Login Items e
 
 ## Host baseline
 
-- active main display native framebuffer resolution @ 60 fps (auto-detected), scaled down with its aspect ratio kept when larger than 3840×2160 pixels of area (`--max-encode-pixels` changes the cap); `--width` / `--height` remain debug overrides
+- active main display native framebuffer resolution @ 60 fps (auto-detected), scaled down with its aspect ratio kept when larger than 3840×2160 pixels of area (`--max-encode-pixels` changes the cap for a host started by hand, `maxEncodePixels` in `video-settings.plist` lowers it for the agents, see below); `--width` / `--height` remain debug overrides
 - display mode changes restart capture/encoder at the new native size
 - H.264 or HEVC, 4:2:0 Full Range; H.264 / 25 Mbps is the default
 - client-selected codec/bitrate are persisted in `video-settings.plist` and read each time the video agent starts
 - keyframe interval 60 with on-demand IDR recovery
 - ScreenCaptureKit queue depth 5 at 60 fps, 2 at 30 fps (`fps` in `video-settings.plist`, default 60)
 - `keepDisplayAwake` in `video-settings.plist` keeps the display from idle sleep while the video agent runs
+- `maxEncodePixels` in `video-settings.plist` (off by default): a lower cap on the encoded picture, in pixels of area, from 921600 (1280×720) to 8294400 (3840×2160, the default). For a viewer whose window is smaller than this Mac's display: fewer pixels take less encoder time, at the cost of detail when the viewer shows the picture larger than it was encoded. 16:9 sizes that need no border: 2359296 (2048×1152), 3686400 (2560×1440), 5308416 (3072×1728). Set it with `plutil -replace maxEncodePixels -integer 2359296 ~/Library/"Application Support"/JerisLink/video-settings.plist`, remove it with `plutil -remove maxEncodePixels …`, then restart the video agent and reconnect the viewer; the control agent reads the file on each connect. `JerisLinkHost --video-config` shows the value when it is set
 - captured macOS cursor hidden; Windows renders the local cursor
 - TCP control/helper sockets suppress SIGPIPE

@@ -105,6 +105,7 @@ enum VideoService {
         o.keyframeInterval = 600
         o.h264Profile = "constrained-high"
         o.captureQueueDepth = settings.captureQueueDepth
+        if let pixels = settings.maxEncodePixels { o.maxEncodePixels = pixels }
         o.bindIP = bindIP
         // PR-C: the viewer comes from the control service over the session
         // link (any whitelisted viewer, or the password session), so

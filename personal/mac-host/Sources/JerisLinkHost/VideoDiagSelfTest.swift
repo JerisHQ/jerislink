@@ -172,12 +172,86 @@ enum VideoDiagSelfTest {
                "negotiation: remote_size matches the video service size for 1920x1080")
         let none = VideoSettingsController.streamSizeForNegotiation(pixelWidth: 0, pixelHeight: 0)
         expect(none.width == 0 && none.height == 0, "negotiation: no display -> no remote_size")
+        failures += Int(encodeCeilingChecks())
 
         failures += Int(roundTrip(hardware: false))
         failures += Int(speedPriorityChecks())
         failures += Int(submitReportChecks())
         print("video diag self-test: \(failures == 0 ? "ok" : "\(failures) failed")")
         return failures == 0 ? 0 : 1
+    }
+
+    /// video-settings.plist `maxEncodePixels`: off by default, only lowers the
+    /// ceiling, gives the same size in the ACK and in the video service, and
+    /// survives a codec or bitrate change from the viewer.
+    private static func encodeCeilingChecks() -> Int32 {
+        var failures: Int32 = 0
+        func expect(_ ok: Bool, _ name: String) {
+            print("\(ok ? "PASS" : "FAIL") \(name)")
+            if !ok { failures += 1 }
+        }
+        let standard = DisplayModeResolver.defaultMaxEncodePixels
+        let unset = PersistedVideoSettings(dictionary: [:])
+        expect(unset.maxEncodePixels == nil && unset.encodeCeiling == standard
+               && !unset.summary.contains("maxEncodePixels"), "encode ceiling: missing key keeps the default")
+        for (value, name) in [(2048 * 1152, "number"), ("2359296", "string")] as [(Any, String)] {
+            let set = PersistedVideoSettings(dictionary: ["maxEncodePixels": value])
+            expect(set.encodeCeiling == 2_359_296 && set.summary.hasSuffix(" maxEncodePixels=2359296"),
+                   "encode ceiling: \(name) is read")
+        }
+        let refused: [Any] = [0, -1, 1280 * 720 - 1, standard + 1, true, "abc"]
+        expect(refused.allSatisfy { PersistedVideoSettings(dictionary: ["maxEncodePixels": $0]).maxEncodePixels == nil },
+               "encode ceiling: too small, above the default or not a number keeps the default")
+
+        // (display, ceiling) -> encoded size. 16:9 sizes that are a multiple of
+        // 256x144 need no border.
+        let sizes: [(w: Int, h: Int, cap: Int, wantW: Int, wantH: Int)] = [
+            (3840, 2160, 2048 * 1152, 2048, 1152), (4032, 2268, 2048 * 1152, 2048, 1152),
+            (4352, 2448, 2048 * 1152, 2048, 1152), (4032, 2268, 3072 * 1728, 3072, 1728),
+            (2880, 1800, 2048 * 1152, 1936, 1216), (1920, 1200, 3072 * 1728, 1920, 1200)
+        ]
+        for s in sizes {
+            let ack = VideoSettingsController.streamSizeForNegotiation(pixelWidth: s.w, pixelHeight: s.h, maxPixels: s.cap)
+            let video = DisplayModeResolver.streamSize(width: s.w, height: s.h, maxPixels: s.cap)
+            expect(Int(ack.width) == s.wantW && Int(ack.height) == s.wantH
+                   && video.width == s.wantW && video.height == s.wantH,
+                   "encode ceiling: \(s.w)x\(s.h) under \(s.cap) px -> ACK \(ack.width)x\(ack.height), "
+                   + "video \(video.width)x\(video.height), want \(s.wantW)x\(s.wantH)")
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jerislink-ceiling-\(getpid())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let plist = dir.appendingPathComponent("video-settings.plist")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let start: [String: Any] = ["codec": "h264", "bitrateMbps": 25, "maxEncodePixels": 2048 * 1152]
+            try PropertyListSerialization.data(fromPropertyList: start, format: .xml, options: 0).write(to: plist)
+        } catch {
+            expect(false, "encode ceiling: write the test settings file (\(error))")
+            return failures
+        }
+        var restarts = 0
+        let controller = VideoSettingsController(fileURL: plist, restart: { restarts += 1 })
+        let ack = controller.apply(request: [1, 1, 0x03, 0, 0, 20])
+        let after = PersistedVideoSettings.load(from: plist)
+        expect(ack.status == 0 && restarts == 1 && after.bitrateMbps == 20 && after.encodeCeiling == 2048 * 1152
+               && controller.encodeCeiling() == 2048 * 1152,
+               "encode ceiling: kept when the viewer changes the bitrate")
+        // The main display of the test Mac, when it has one: the ACK must carry
+        // the size the video service would encode.
+        if let mode = try? DisplayModeResolver.currentMainDisplay() {
+            let want = DisplayModeResolver.streamSize(width: mode.pixelWidth, height: mode.pixelHeight,
+                                                      maxPixels: 2048 * 1152)
+            let current = controller.currentAck(ignored: false)
+            expect(Int(ack.framebufferWidth) == want.width && Int(ack.framebufferHeight) == want.height
+                   && Int(current.framebufferWidth) == want.width && Int(current.framebufferHeight) == want.height,
+                   "encode ceiling: ACK remote_size on a \(mode.pixelWidth)x\(mode.pixelHeight) display is "
+                   + "\(ack.framebufferWidth)x\(ack.framebufferHeight), want \(want.width)x\(want.height)")
+        } else {
+            print("SKIP encode ceiling: no main display for the ACK check")
+        }
+        return failures
     }
 
     private static func sps(_ profile: Int, _ constraint: Int, _ level: Int, _ chroma: Int,
