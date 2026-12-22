@@ -46,6 +46,18 @@ test('typing: nothing on the screen (password) is never shown as a guess', () =>
   assert.equal(r.usable, 500);
 });
 
+test('typing: 57 % right fails, 62 % passes', () => {
+  for (const [length, want] of [[6, 'fail'], [7, 'pass']]) {
+    const m = maker();
+    const typed = ('abcdefgh'.slice(0, length) + '\n').repeat(90).slice(0, 500);
+    makeTyping(m, 'typing-english', typed);
+    const r = run(m, 'typing-english', analyzeTyping);
+    near(r.hit, (length - 2) / (length + 1), 0.02, 'hit');
+    assert.equal(r.wrong, 0);
+    assert.equal(r.verdict, want);
+  }
+});
+
 test('typing: text the app adds by itself makes the guess wrong', () => {
   const m = maker();
   const at = [60, 131, 300];                             // past the first 2 of a line
@@ -69,6 +81,24 @@ test('typing: a key that does nothing makes its guess wrong, and the next one', 
   // Key 132 comes 130 ms later. 100 ms of that is the round trip, and only
   // after 50 ms without a change is it known that nothing will come.
   assert.deepEqual(r.wrongKeys, [131, 132]);
+});
+
+test('typing: another letter than the typed one makes the guess wrong', () => {
+  const m = maker();
+  const at = 131;
+  makeTyping(m, 'typing-code', text, { edit: ({ k }) => (k === at ? { as: 'x' } : {}) });
+  const r = run(m, 'typing-code', analyzeTyping);
+  // The viewer now takes that picture for the typed letter, until it sees the next one.
+  assert.deepEqual(r.wrongKeys, [at, text.indexOf(text[at], at + 1)]);
+});
+
+test('typing: a thin letter is right wherever it falls between the pixels', () => {
+  const m = maker();
+  makeTyping(m, 'typing-english', text, { thin: true });
+  const r = run(m, 'typing-english', analyzeTyping);
+  assert.equal(r.wrong, 0);
+  assert.equal(Math.round(r.hit * 500), rightGuesses(text, 2));
+  assert.ok(r.sharp.wrong > 0.05, `${r.sharp.wrong} wrong without softening`);
 });
 
 test('typing: a new colour is counted apart, once for each character', () => {

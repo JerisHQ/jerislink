@@ -136,6 +136,15 @@ printed too), where the caret was in them, and which keys are still on the way.
   above reach into them. This was added after the first self-test with real
   letters, before any recording: without it 34 of the 1500 keys there got a
   wrong guess, 30 of them spaces whose cell was blank.
+- The ink of both characters is softened by one pixel (1-2-1 across and down)
+  before they are compared. The recording is a little smaller than the screen,
+  and scaled down, a thin letter looks different at every place between two
+  pixels. Drawings of real letters, scaled down in four ways, had up to 1.0 %
+  wrong guesses where the scaling was smooth and up to 3.0 % where it was not,
+  most of them the right letter in the right place. This was added after those
+  drawings, before any recording, and makes passing easier: the same drawings
+  now have up to 0.4 % and 1.0 %. The result without softening is printed too.
+  The rest of the line is compared as it is.
 - **Hit rate:** right and shown, of all keys. **Wrong rate:** wrong and shown, of
   all keys. A key that changes nothing is known to have done so after 50 ms.
 - **Pass:** hit rate ≥ 60 % and wrong rate ≤ 1 %, in each of the three documents.
@@ -147,7 +156,7 @@ through Accessibility. The code editor and the terminal are imitations (keyword
 colours, auto-indent, auto-closed brackets; output, Tab completion, a password
 prompt without echo; it starts full, so that every new line scrolls it). No
 input method, no autocorrect. The likeness line cannot tell similar letters apart
-(n and r, b and h): in the self-test 6 to 13 % of the pairs of different letters
+(n and r, b and h): in the self-test 11 to 22 % of the pairs of different letters
 pass it. That makes no difference here, where the app always shows the letter
 that was typed; it would in an app that changes letters as they are typed.
 

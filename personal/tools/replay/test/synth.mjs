@@ -116,7 +116,8 @@ const FRAME = 1e6 / 60;
 // Drags of a small window. `host` says where the host puts it:
 // host({ drag, t, dx, dy, part, released }) returns the window's move in points
 // (part: how much of the drag's time is over), and may add { hidden: true }
-// (the mark is not in the picture) or { lost: true } (no picture at all).
+// (the mark is not in the picture), { half: true } (half of it is covered) or
+// { lost: true } (no picture at all).
 export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, host = (h) => h, up = [], colour = [255, 0, 255] } = {}) {
   const { scale, mark, menuBar } = maker.meta;
   const scene = maker.scene('drag');
@@ -124,10 +125,11 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
   const size = { w: 90, h: 54 };
   let at = { x: 30, y: 60 };
   let t = 100_000;
-  const paint = (x, y, hidden) => {
+  const paint = (x, y, hidden, half) => {
     const c = new Canvas(...maker.meta.stream, [40, 60, 70]);
     c.fill(x * scale, y * scale, size.w * scale, size.h * scale, [235, 235, 235]);
     if (!hidden) c.fill((x + 20) * scale, (y + 20) * scale, mark * scale, mark * scale, colour);
+    if (half) c.fill((x + 20 + mark / 2) * scale, (y + 20) * scale, mark * scale / 2, mark * scale, [235, 235, 235]);
     return c;
   };
   scene.event(0, 'mouse', { x: 5, y: 5, down: false });
@@ -158,7 +160,7 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
       const place = { x: at.x + move.dx, y: Math.max(menuBar, at.y + move.dy) };
       if (move.lost || (place.x === shown.x && place.y === shown.y)) continue;
       shown = place;
-      scene.show(frame, paint(place.x, place.y, move.hidden));
+      scene.show(frame, paint(place.x, place.y, move.hidden, move.half));
       scene.event(frame - 2000, 'window', { ...place, ...size });
     }
     at = shown;
@@ -203,12 +205,14 @@ function glyph(char) {
 
 // Types `text` in one line after another ("\n" starts a line).
 // edit({ k, char, line, col }) may return { echo: false } (nothing appears),
-// { extra: 'xy' } (the app adds text before the caret), { colour }, or
-// { over: true } (the character replaces the next one, the rest stays).
+// { extra: 'xy' } (the app adds text before the caret), { colour },
+// { as: 'x' } (another character appears), or { over: true } (the character
+// replaces the next one, the rest stays).
 // tail: text that stands to the right of the caret from the start.
 // spill: every character leaves some ink in the cell after it and in the line below.
+// thin: every character is one line, one pixel wide and never between two pixels.
 export function makeTyping(maker, name, text, {
-  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', spill = false, noise = 0, complete = true,
+  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', spill = false, thin = false, noise = 0, complete = true,
 } = {}) {
   const { scale, caret, caretWidth } = maker.meta;
   const scene = maker.scene(name);
@@ -222,6 +226,11 @@ export function makeTyping(maker, name, text, {
     const c = new Canvas(...maker.meta.stream, [250, 250, 250]);
     const put = (char, x, y, ink) => {
       if (char === ' ') return;
+      if (thin) {
+        const [[gx, gy, , gh]] = glyph(char);
+        c.fill(Math.round((x + gx * advance) * scale), Math.round((y + gy * height) * scale), 1, Math.round(gh * height * scale), ink);
+        return;
+      }
       for (const [gx, gy, gw, gh] of glyph(char)) c.fill((x + gx * advance) * scale, (y + gy * height) * scale, gw * advance * scale, gh * height * scale, ink);
       if (!spill) return;
       c.fill(Math.floor((x + advance) * scale), (y + 0.4 * height) * scale, 1, 0.2 * height * scale, [130, 130, 130]);
@@ -237,9 +246,9 @@ export function makeTyping(maker, name, text, {
   scene.show(1000, paint());
   [...text].forEach((char, k) => {
     const before = place();
-    const { echo = true, extra = '', over = false, colour: ink } = edit({ k, char, line: lines.length - 1, col: lines.at(-1).length }) ?? {};
+    const { echo = true, extra = '', as = char, over = false, colour: ink } = edit({ k, char, line: lines.length - 1, col: lines.at(-1).length }) ?? {};
     if (char === '\n') lines.push([]);
-    else if (echo) for (const c of char + extra) lines.at(-1).push({ char: c, ink: ink ?? colour(k) });
+    else if (echo) for (const c of as + extra) lines.at(-1).push({ char: c, ink: ink ?? colour(k) });
     if (over) tail = tail.slice(1);
     if (lines.length * height > field[3]) lines.splice(0, lines.length, [], []);
     scene.event(t, 'key', { n: k, key: char === '\n' ? 'Return' : char, before, after: place(), field });

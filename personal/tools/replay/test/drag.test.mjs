@@ -91,6 +91,25 @@ test('drag: a part of the way that no picture shows: cannot tell', () => {
   assert.equal(r.verdict, 'pass');
 });
 
+test('drag: a mark that is half covered does not count as seen', () => {
+  const m = maker();
+  makeDrags(m, { host: ({ dx, dy, part }) => ({ dx, dy, half: part > 0.5 && part < 0.54 }) });
+  const r = run(m, 'drag', analyzeDrag);
+  assert.ok(r.framesWithoutMark >= 10, `${r.framesWithoutMark} without the mark`);
+  assert.ok(r.error.max < 1, `max ${r.error.max}`);
+  assert.equal(r.verdict, 'pass');
+});
+
+test('drag: a host 95 ms late passes, one 115 ms late does not', () => {
+  for (const [late, want] of [[95, 'pass'], [115, 'fail']]) {
+    const m = maker();
+    makeDrags(m, { lag: late * 1000 });
+    const r = run(m, 'drag', analyzeDrag);
+    if (want === 'pass') near(r.delayMs, late, 1, 'delay');
+    assert.equal(r.verdict, want, `${late} ms late`);
+  }
+});
+
 test('drag: the mark counts in every colour the recorder lets through', () => {
   for (const [colour, lost] of [[[245, 14, 245], false], [[215, 40, 215], false], [[190, 40, 190], true]]) {
     const m = maker();

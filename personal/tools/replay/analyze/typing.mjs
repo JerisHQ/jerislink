@@ -78,6 +78,23 @@ export function moved(cell, dx, dy) {
   return out;
 }
 
+// The ink with some of it spread over the pixels around, 1-2-1 each way. The
+// picture of a thin letter depends on where between the pixels it lies.
+export function soft(ink, w, h) {
+  const get = (x, y) => (x < 0 || y < 0 || x >= w || y >= h ? 0 : ink[y * w + x]);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      for (let v = -1; v <= 1; v++) {
+        for (let u = -1; u <= 1; u++) sum += (2 - Math.abs(u)) * (2 - Math.abs(v)) * get(x + u, y + v);
+      }
+      out[y * w + x] = sum / 16;
+    }
+  }
+  return out;
+}
+
 export function alike(a, b) {
   let ab = 0;
   let aa = 0;
@@ -106,25 +123,29 @@ export function compare(picture, background, glyph, x, y) {
   const top = Math.floor(y);
   if (glyph.blank) {
     const real = inkOf(picture, background, left, top, glyph.w, glyph.h);
-    return { alike: real.blank ? 1 : 0, colour: 0 };
+    const score = real.blank ? 1 : 0;
+    return { alike: score, sharp: score, colour: 0 };
   }
   const drawn = moved(glyph, x - left - glyph.fx, y - top - glyph.fy);
+  const drawnSoft = soft(drawn, glyph.w, glyph.h);
   let best = { alike: 0, colour: 0 };
+  let sharp = 0;
   for (let aside = -ASIDE; aside <= ASIDE; aside++) {
     const real = inkOf(picture, background, left + aside, top, glyph.w, glyph.h);
-    const score = alike(drawn, real.ink);
+    sharp = Math.max(sharp, alike(drawn, real.ink));
+    const score = alike(drawnSoft, soft(real.ink, glyph.w, glyph.h));
     if (score > best.alike) {
       best = { alike: score, colour: Math.max(...real.colour.map((c, i) => Math.abs(c - glyph.colour[i]))) };
     }
   }
-  return best;
+  return { ...best, sharp };
 }
 
 // A viewer that draws ahead of the host, for one round trip and one number of
 // right guesses before it shows any.
 class Viewer {
-  constructor(trip, need) {
-    Object.assign(this, { trip, need, known: new Map(), confirmed: -1, epoch: 0, streak: 0, guesses: [] });
+  constructor(trip, need, by = 'alike') {
+    Object.assign(this, { trip, need, by, known: new Map(), confirmed: -1, epoch: 0, streak: 0, guesses: [] });
     this.count = { right: 0, wrong: 0, colour: 0, hidden: 0 };
     this.why = {};
     this.wrongKeys = [];
@@ -240,7 +261,11 @@ export function analyzeTyping(scene, meta) {
     .map((e) => ({ t: e.t, key: e.key, before: scaled(e.before), after: scaled(e.after), field: scaled(e.field) }));
   if (keys.length === 0) return { keys: 0, verdict: verdict(false), small: { verdict: verdict(false) } };
 
-  const viewers = TRIPS.flatMap((trip) => NEEDS.map((need) => new Viewer(trip, need)));
+  const main = new Viewer(TRIP, NEED);
+  const sharp = new Viewer(TRIP, NEED, 'sharp');           // the same without softening
+  const others = TRIPS.flatMap((trip) => NEEDS.map((need) => new Viewer(trip, need)))
+    .filter((v) => v.trip !== TRIP || v.need !== NEED);
+  const viewers = [main, sharp, ...others];
   const small = { shows: [], showsTrimmed: [], every: [], everyTrimmed: [] };
   const scores = [];
   let changedPixels = 0;
@@ -331,8 +356,8 @@ export function analyzeTyping(scene, meta) {
         const caret = Math.abs(guess.x + guess.glyph.advance - key.after[0]) <= CARET_OFF
           && Math.abs(guess.y - key.after[1]) <= CARET_OFF;
         const look = lookOf(guess);
-        if (viewer.trip === TRIP && viewer.need === NEED && caret && !guess.glyph.blank) scores.push(look.alike);
-        if (!caret || look.alike < ALIKE || !restMoved()) return 'wrong';
+        if (viewer === main && caret && !guess.glyph.blank) scores.push(look.alike);
+        if (!caret || look[viewer.by] < ALIKE || !restMoved()) return 'wrong';
         return look.colour > COLOUR_OFF ? 'colour' : 'right';
       });
     }
@@ -340,19 +365,19 @@ export function analyzeTyping(scene, meta) {
 
   const usable = keys.filter((k) => k.usable).length;
   const known = scene.complete && keys.length >= KEYS && usable >= USABLE * keys.length;
-  const table = viewers.map((v) => ({
+  const row = (v) => ({
     trip: v.trip, need: v.need, hit: v.count.right / usable, wrong: v.count.wrong / usable, colour: v.count.colour / usable,
     hidden: v.count.hidden / usable, notDrawn: v.why, wrongKeys: v.wrongKeys,
-  }));
-  const main = table.find((v) => v.trip === TRIP && v.need === NEED);
+  });
+  const result = row(main);
   const share = (list) => (list.length ? list.filter((b) => b <= SMALL).length / list.length : null);
   const covered = changedPixels ? coveredPixels / changedPixels : null;
   const summary = (list) => ({ n: list.length, share: share(list), p50: percentile(list, 0.5), p95: percentile(list, 0.95) });
   const smallKnown = scene.complete && keys.length >= KEYS && small.shows.length >= 0.9 * KEYS && covered >= COVERED;
   return {
-    keys: keys.length, usable, ...main, others: table.filter((v) => v !== main),
+    keys: keys.length, usable, ...result, sharp: row(sharp), others: others.map(row),
     alike: { n: scores.length, p5: percentile(scores, 0.05), min: percentile(scores, 0) },
-    verdict: verdict(known, main.hit >= HIT && main.wrong <= WRONG),
+    verdict: verdict(known, result.hit >= HIT && result.wrong <= WRONG),
     small: {
       covered, perKey: summary(small.shows), perKeyTrimmed: summary(small.showsTrimmed),
       every: summary(small.every), everyTrimmed: summary(small.everyTrimmed),

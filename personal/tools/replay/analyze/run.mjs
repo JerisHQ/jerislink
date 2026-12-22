@@ -76,6 +76,7 @@ function describe(result) {
     say(`  hit ${percent(t.hit)}  wrong ${percent(t.wrong)}  other colour ${percent(t.colour)}  hidden ${percent(t.hidden)}  (${t.trip} ms, shown after ${t.need} right)`);
     say(`  not drawn: ${Object.entries(t.notDrawn).map(([why, n]) => `${why} ${n}`).join(', ') || 'none'}`);
     say(`  likeness of drawn characters: p5 ${number(t.alike.p5, 3)}, lowest ${number(t.alike.min, 3)} (${t.alike.n})`);
+    say(`  compared without softening: hit ${percent(t.sharp.hit)}  wrong ${percent(t.sharp.wrong)}`);
     for (const o of t.others) say(`    ${String(o.trip).padStart(3)} ms, after ${o.need}: hit ${percent(o.hit)}  wrong ${percent(o.wrong)}`);
     const s = t.small;
     say(`  small updates: ${s.verdict} (trimmed: ${s.verdictTrimmed}); reported areas cover ${percent(s.covered)} of the change`);
