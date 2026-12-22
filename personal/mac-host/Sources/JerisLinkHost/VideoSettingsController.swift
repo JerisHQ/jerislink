@@ -341,7 +341,7 @@ final class VideoSettingsController: @unchecked Sendable {
         lock.lock()
         let file = PersistedVideoSettings.load(from: fileURL)
         let serving = VideoEncodeState.adopted(for: fileURL)
-        let lowerCap = Self.usesLowerCap(file, serving)
+        var lowerCap = Self.usesLowerCap(file, serving)
         let stored = file.codec == codec && file.bitrateMbps == bitrateMbps
         // A restart that failed earlier leaves the file right and the video
         // service on the old settings: ask again.
@@ -350,10 +350,18 @@ final class VideoSettingsController: @unchecked Sendable {
         var restartAt: UInt64 = 0
         do {
             defer { lock.unlock() }
+            // Too late behind another request's restart: stop here, or this one
+            // ends the video service the other one waits for.
+            if lowerCap && changed && VideoEncodeState.now() >= deadline {
+                throw ApplyError(description: "another request took too long")
+            }
             if !stored { try persist(codec: codec, bitrateMbps: bitrateMbps) }
             if changed {
                 restartAt = VideoEncodeState.now()
                 restarted = requestVideoRestart(deadline: lowerCap ? deadline : nil)
+                // Added since the file was read above: the video service that
+                // starts now may use it.
+                if !lowerCap { lowerCap = PersistedVideoSettings.load(from: fileURL).maxEncodePixels != nil }
             } else {
                 print("Video settings unchanged codec=\(codec) bitrate_mbps=\(bitrateMbps); no restart")
             }
