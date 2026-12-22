@@ -6,6 +6,7 @@ enum Look {
 
     static let mark = 40.0                      // side of the square in the drag window
     static let magenta = [255, 0, 255]
+    static let backdrop = [50, 72, 108]         // plain: a gradient would make the files ten times larger
     static let caret = [0, 122, 255]
     static let caretWidth = 2.0
 
@@ -45,7 +46,7 @@ final class Backdrop: NSView {
     private func box(_ x: Double) -> NSRect { NSRect(x: 100 + x, y: 100, width: 20, height: 20) }
 
     override func draw(_ dirty: NSRect) {
-        Look.colour([50, 72, 108]).setFill()    // plain: a gradient would make the files ten times larger
+        Look.colour(Look.backdrop).setFill()
         bounds.fill()
         Look.colour([95, 120, 155]).setFill()
         for x in stride(from: 63.0, to: bounds.width, by: 63) { NSRect(x: x, y: 0, width: 1, height: bounds.height).fill() }
@@ -65,7 +66,8 @@ final class Backdrop: NSView {
             outline.stroke()
             write("\(target.n)", size: 60, middle: CGPoint(x: target.box.midX, y: target.box.midY))
         }
-        write(label, size: 22, middle: labelAt)
+        write(label, size: 22, middle: CGPoint(x: labelAt.x, y: labelAt.y - 8))
+        write("撳 Esc 就停。轉去第二個 app 都會停。", size: 12, middle: CGPoint(x: labelAt.x, y: labelAt.y + 15))
     }
 
     private func write(_ text: String, size: Double, middle: CGPoint) {
@@ -122,10 +124,8 @@ final class Reader: NSScrollView {
     @objc private func moved() { scrolled(contentView.bounds.minY) }
 }
 
-/// A test window. Esc stops the recording; only this window's own keys arrive here.
+/// A test window.
 final class StageWindow: NSWindow {
-    var stop: () -> Void = {}
-
     convenience init(_ content: NSView, title: String) {
         self.init(contentRect: NSRect(origin: .zero, size: content.frame.size), styleMask: [.titled], backing: .buffered, defer: false)
         self.title = title
@@ -135,7 +135,48 @@ final class StageWindow: NSWindow {
         animationBehavior = .none
     }
 
-    override func keyDown(with event: NSEvent) { if event.keyCode == 53 { stop() } }
+    override func keyDown(with event: NSEvent) {}   // without a beep
 
     var titleHeight: Double { frame.height - contentRect(forFrameRect: frame).height }
+}
+
+/// Ends a recording when Esc is pressed in any window of this app, and when the
+/// keyboard goes somewhere else, where Esc would not arrive.
+@MainActor final class Brake: NSObject {
+    private let stop: (_ why: String) -> Void
+    private var monitor: Any?
+
+    init(_ stop: @escaping (_ why: String) -> Void) {
+        self.stop = stop
+        super.init()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return event }
+            self?.pull("撳咗 Esc")
+            return nil
+        }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(appLeft), name: NSApplication.didResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(keysLeft(_:)), name: NSWindow.didResignKeyNotification, object: nil)
+    }
+
+    func disarm() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func pull(_ why: String) {
+        disarm()
+        stop(why)
+    }
+
+    @objc private func appLeft() { pull("第二個 app 去咗前面") }
+
+    /// Between two test windows there is a moment when none has the keyboard.
+    @objc private func keysLeft(_ note: Notification) {
+        guard note.object is StageWindow else { return }
+        DispatchQueue.main.async { [self] in
+            if monitor != nil, NSApp.keyWindow == nil { pull("測試視窗收唔到鍵盤") }
+        }
+    }
 }

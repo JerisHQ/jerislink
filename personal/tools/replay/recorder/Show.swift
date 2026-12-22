@@ -20,11 +20,11 @@ import AppKit
     private let backdrop: Backdrop
     private let behind: NSWindow
     private let dragged = StageWindow(DragContent(frame: NSRect(origin: .zero, size: DragContent.size)), title: "拖呢個視窗")
-    private let stop: () -> Void                // Esc in a test window
+    private let stop: (_ why: String) -> Void
     private var front: StageWindow?
     private var capture: Capture?
 
-    init(folder: URL, stop: @escaping () -> Void) throws {
+    init(folder: URL, stop: @escaping (_ why: String) -> Void) throws {
         guard let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()), mode.pixelWidth > 0 else { throw Problem("讀唔到螢幕大細。") }
         self.stop = stop
         let width = min(3840, mode.pixelWidth) & ~1
@@ -45,14 +45,17 @@ import AppKit
 
     /// The trial goes through every kind of scene too, only shorter.
     func run(trial: Bool) async throws {
+        let brake = Brake(stop)
         defer {
+            brake.disarm()
             front?.orderOut(nil)
             behind.orderOut(nil)
         }
-        behind.orderFront(nil)
-        NSApp.activate()
-        try await pause(0.5)                    // macOS has to list the window first
         do {
+            behind.orderFront(nil)
+            NSApp.activate()
+            try await pause(0.5)                // macOS has to list the window first
+            guard NSApp.isActive else { throw Problem("第二個 app 喺前面，未開始錄。") }
             let recording = recording
             capture = try await Capture(size: stream, queue: recording.queue) {
                 recording.frame($0, callback: $1, pixels: $2, rowBytes: $3)
@@ -99,6 +102,7 @@ import AppKit
             aim(done, of: count)
         }
         try Task.checkCancellation()
+        if done < count { throw Problem("兩分鐘冇人掂過測試視窗。") }
         backdrop.target = nil
         try recording.end(complete: true)
     }
@@ -123,7 +127,8 @@ import AppKit
             started = true
             recording.event(Event(e: "scroll", y: y, view: Self.size.height))
         }
-        while !started { try await pause(0.1) }
+        for _ in 0 ..< 1200 where !started { try await pause(0.1) }
+        if !started { throw Problem("兩分鐘冇人掂過測試視窗。") }
         try await pause(Double(seconds))
         try recording.end(complete: true)
     }
@@ -168,6 +173,8 @@ import AppKit
         for n in 1 ... 2 * rounds {
             let window = n % 2 == 0
             let next = ContinuousClock.now + .milliseconds(350)
+            let place = fromTop(dragged.frame)
+            recording.event(Event(e: "window", x: place.minX, y: place.minY, w: place.width, h: place.height))
             recording.event(Event(e: "filter", n: n, window: window))
             try await capture?.use(window ? with : without)
             try await Task.sleep(until: next, tolerance: .zero)
@@ -182,7 +189,6 @@ import AppKit
     private func present(_ window: StageWindow) {
         if front !== window { front?.orderOut(nil) }
         front = window
-        window.stop = stop
         window.setFrameOrigin(NSPoint(x: (room.midX - window.frame.width / 2).rounded(),
                                       y: (screen.maxY - room.midY - window.frame.height / 2).rounded()))
         window.makeKeyAndOrderFront(nil)

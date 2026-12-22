@@ -17,6 +17,8 @@ import ScreenCaptureKit
     private let whole = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     private var backdrop: CGImage!
     private var time = 0.0                      // seconds
+    /// The drag window with its title bar.
+    private var size: NSSize { NSSize(width: DragContent.size.width, height: DragContent.size.height + title) }
 
     init(folder: URL) throws {
         meta = Meta(kind: "selftest", stream: [1920, 1080], scale: scale, menuBar: menuBar, title: title,
@@ -84,7 +86,6 @@ import ScreenCaptureKit
     /// menu bar, and once moves by itself after the release.
     private func drag() throws {
         let content = image(of: DragContent(frame: NSRect(origin: .zero, size: DragContent.size)))
-        let size = NSSize(width: DragContent.size.width, height: DragContent.size.height + title)
         var place = CGPoint(x: 224, y: 100)
         var shown: CGPoint?
         func show(_ t: Double) {
@@ -92,18 +93,13 @@ import ScreenCaptureKit
             let old = shown ?? place
             shown = place
             frame(at: t, dirty: [CGRect(origin: old, size: size), CGRect(origin: place, size: size)]) { box, fill in
-                fill([225, 225, 225], CGRect(x: place.x, y: place.y, width: size.width, height: title))
-                box(content, CGRect(x: place.x, y: place.y + title, width: DragContent.size.width, height: DragContent.size.height))
+                window(content, at: place, box, fill)
             }
         }
         func note(_ mouse: CGPoint, _ down: Bool) { recording.event(Event(e: "mouse", x: mouse.x, y: mouse.y, down: down), at: nanos(time)) }
-        func noteWindow() {
-            recording.event(Event(e: "window", x: place.x, y: place.y, w: size.width, h: size.height), at: nanos(time))
-        }
         try recording.begin("drag")
         show(time)
-        noteWindow()
-        note(.zero, false)
+        noteWindow(at: place)
         for (n, target) in Show.targets.enumerated() {
             let up = n % 5 == 2                 // the pointer goes on into the menu bar
             let to = CGPoint(x: (target.x * (points.width - size.width)).rounded(),
@@ -140,7 +136,7 @@ import ScreenCaptureKit
                     show(time)
                 }
             }
-            noteWindow()
+            noteWindow(at: place)
             time += 0.5
         }
         try end()
@@ -195,20 +191,33 @@ import ScreenCaptureKit
     /// Gone 20 ms after it was asked for, back after 35 ms.
     private func switchFilter() throws {
         let content = image(of: DragContent(frame: NSRect(origin: .zero, size: DragContent.size)))
-        let area = CGRect(origin: CGPoint(x: 224, y: 120), size: DragContent.size)
+        let place = CGPoint(x: 224, y: 92)
+        let area = CGRect(origin: place, size: size)
         try recording.begin("filter")
-        frame(at: time, dirty: [area]) { box, _ in box(content, area) }
+        frame(at: time, dirty: [area]) { box, fill in window(content, at: place, box, fill) }
         for n in 1 ... 40 {
-            let window = n % 2 == 0
+            let there = n % 2 == 0
             time += 0.35
-            recording.event(Event(e: "filter", n: n, window: window), at: nanos(time))
-            frame(at: time + (window ? 0.034 : 0.019), dirty: [area]) { box, _ in if window { box(content, area) } }
+            noteWindow(at: place)
+            recording.event(Event(e: "filter", n: n, window: there), at: nanos(time))
+            frame(at: time + (there ? 0.034 : 0.019), dirty: [area]) { box, fill in
+                if there { window(content, at: place, box, fill) }
+            }
         }
         time += 0.35
         try end()
     }
 
     // MARK: pictures
+
+    private func window(_ content: CGImage, at place: CGPoint, _ box: (CGImage, CGRect) -> Void, _ fill: ([Int], CGRect) -> Void) {
+        fill([225, 225, 225], CGRect(x: place.x, y: place.y, width: size.width, height: title))
+        box(content, CGRect(x: place.x, y: place.y + title, width: DragContent.size.width, height: DragContent.size.height))
+    }
+
+    private func noteWindow(at place: CGPoint) {
+        recording.event(Event(e: "window", x: place.x, y: place.y, w: size.width, h: size.height), at: nanos(time))
+    }
 
     private func nanos(_ seconds: Double) -> UInt64 { UInt64(seconds * 1e9) }
 

@@ -98,10 +98,70 @@ extension FrameInfo {
     func stop() async { try? await stream.stopCapture() }
 }
 
-/// Reads the pointer, the left button and the place of one of this app's
-/// windows a thousand times a second, and writes down every change.
+/// Follows one window, and the pointer while that window is dragged. Outside a
+/// drag it only asks whether the left button is down. After a press on the
+/// window it looks at the pointer until the release, and writes that down once
+/// the window has moved with it.
+struct Follower {
+    let isDown: () -> Bool
+    let pointer: () -> CGPoint
+    let place: () -> CGRect?                    // the window's
+    let write: (Event, _ time: UInt64) -> Void
+
+    private(set) var presses = 0                // on the window
+    private var ticks = 0
+    private var down = true                     // a press from before the start is not on the window
+    private var last: CGRect?                   // the window's place
+    private var grabbed: CGRect?                // its place at the press, until the release
+    private var at: CGPoint?                    // the pointer, during a press on the window
+    private var moved = false                   // the window, since the press
+    private var waiting: [(Event, UInt64)] = [] // to be written when it moves
+
+    init(isDown: @escaping () -> Bool, pointer: @escaping () -> CGPoint, place: @escaping () -> CGRect?,
+         write: @escaping (Event, UInt64) -> Void) {
+        self.isDown = isDown
+        self.pointer = pointer
+        self.place = place
+        self.write = write
+    }
+
+    /// Returns how far the window went, in points, when a drag of it ends.
+    mutating func step(at time: UInt64) -> Double? {
+        let before = down
+        down = isDown()
+        if ticks % 4 == 0 || down != before, let box = place(), box != last {
+            last = box
+            write(Event(e: "window", x: box.minX, y: box.minY, w: box.width, h: box.height), time)
+            if grabbed != nil {
+                moved = true
+                for (event, time) in waiting { write(event, time) }
+                waiting = []
+            }
+        }
+        ticks += 1
+        let pressed = down && !before
+        guard pressed || grabbed != nil, let last else { return nil }
+        let point = pointer()
+        if pressed {
+            guard last.contains(point) else { return nil }
+            grabbed = last
+            presses += 1
+        }
+        if point != at || !down {
+            at = point
+            let event = Event(e: "mouse", x: point.x, y: point.y, down: down)
+            if moved { write(event, time) } else { waiting.append((event, time)) }
+        }
+        guard !down, let from = grabbed else { return nil }
+        defer { (grabbed, at, moved, waiting) = (nil, nil, false, []) }
+        return moved ? Double(hypot(last.minX - from.minX, last.minY - from.minY)) : nil
+    }
+}
+
+/// Follows one of this app's windows a thousand times a second.
 final class Sampler: Sendable {
-    /// How far the window went, in points, each time the button is released.
+    /// How far the window went, in points, each time it was dragged. Ends when
+    /// nobody has taken hold of it for two minutes.
     let releases: AsyncStream<Double>
     private let state = OSAllocatedUnfairLock(initialState: (presses: 0, stopped: false))
 
@@ -111,32 +171,21 @@ final class Sampler: Sendable {
         let (stream, continuation) = AsyncStream.makeStream(of: Double.self)
         releases = stream
         let thread = Thread { [state] in
-            var mouse: (at: CGPoint, down: Bool)?
-            var place: CGRect?
-            var grabbed: CGRect?
-            var tick: UInt64 = 0
-            let start = now()
-            while !state.withLock({ $0.stopped }) {
-                let time = now()
-                let at = CGEvent(source: nil)?.location ?? .zero
-                let down = CGEventSource.buttonState(.combinedSessionState, button: .left)
-                let switched = down != (mouse?.down ?? false)
-                if tick % 4 == 0 || switched, let bounds = Self.bounds(of: window), bounds != place {
-                    place = bounds
-                    recording.event(Event(e: "window", x: bounds.minX, y: bounds.minY, w: bounds.width, h: bounds.height), at: time)
+            var follower = Follower(
+                isDown: { CGEventSource.buttonState(.combinedSessionState, button: .left) },
+                pointer: { CGEvent(source: nil)?.location ?? .zero },
+                place: { Self.bounds(of: window) },
+                write: { recording.event($0, at: $1) })
+            var next = now()
+            var used = next
+            while !state.withLock({ $0.stopped }), next < used + 120_000_000_000 {
+                let presses = follower.presses
+                if let distance = follower.step(at: now()) { continuation.yield(distance) }
+                if follower.presses != presses {
+                    used = next
+                    state.withLock { [presses = follower.presses] in $0.presses = presses }
                 }
-                if mouse == nil || switched || at != mouse!.at {
-                    mouse = (at, down)
-                    recording.event(Event(e: "mouse", x: at.x, y: at.y, down: down), at: time)
-                }
-                if switched, down {
-                    grabbed = place
-                    state.withLock { $0.presses += 1 }
-                } else if switched, let from = grabbed, let to = place {
-                    continuation.yield(hypot(to.minX - from.minX, to.minY - from.minY))
-                }
-                tick += 1
-                let next = start + tick * 1_000_000
+                next += 1_000_000
                 let ahead = Int64(next) - Int64(now())
                 if ahead > 0 { usleep(UInt32(ahead / 1000)) }
             }

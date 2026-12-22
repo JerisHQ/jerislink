@@ -5,7 +5,10 @@ umask(0o077)                                    // what this app writes is for i
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--self-test" {
     NSApplication.shared.setActivationPolicy(.prohibited)
     do {
-        try SelfTest(folder: URL(fileURLWithPath: CommandLine.arguments[2])).run()
+        let folder = URL(fileURLWithPath: CommandLine.arguments[2])
+        let test = try SelfTest(folder: folder)
+        try SafetyTest(room: folder.appendingPathComponent("safety")).run()
+        try test.run()
         exit(0)
     } catch {
         FileHandle.standardError.write(Data("self-test: \(error.localizedDescription)\n".utf8))
