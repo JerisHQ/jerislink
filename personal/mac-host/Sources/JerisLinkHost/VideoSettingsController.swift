@@ -170,9 +170,13 @@ final class VideoSettingsController: @unchecked Sendable {
     /// ACK for a request that was not applied (not the configured viewer): the
     /// current persisted settings, status 0, flag 0x10 = ignored. Nothing is
     /// written and nothing restarts. With maxEncodePixels in use: the settings
-    /// of the serving video service, or status 2 when none serves right now.
+    /// of the serving video service, or status 2 when none serves right now or
+    /// another request takes too long.
     func currentAck(ignored: Bool) -> VideoSettingsAck {
-        lock.lock()
+        guard lockSettings(by: VideoEncodeState.now() + answerWithin) else {
+            print("Video settings: another request took too long; answered status=2")
+            return Self.failedAck
+        }
         let file = PersistedVideoSettings.load(from: fileURL)
         lock.unlock()
         var current = (codec: file.codec, bitrateMbps: file.bitrateMbps)
@@ -333,6 +337,23 @@ final class VideoSettingsController: @unchecked Sendable {
         file.maxEncodePixels != nil || serving?.limit.lowerCap != nil
     }
 
+    /// Takes `lock`; false = not by `deadline`. The request that has it may be
+    /// restarting the video service, and one from before maxEncodePixels was set
+    /// waits for launchctl without a limit. With the key in use this one is
+    /// answered in time all the same. Without it, it waits as long as it takes,
+    /// as before that key.
+    private func lockSettings(by deadline: UInt64) -> Bool {
+        guard Self.usesLowerCap(PersistedVideoSettings.load(from: fileURL), servingSettings()) else {
+            lock.lock()
+            return true
+        }
+        while !lock.try() {
+            guard VideoEncodeState.now() < deadline else { return false }
+            usleep(20_000)
+        }
+        return true
+    }
+
     /// Stores the settings, restarts the video service when they changed, and
     /// returns the limit it encodes under.
     ///
@@ -345,7 +366,7 @@ final class VideoSettingsController: @unchecked Sendable {
     private func adopt(codec: String, bitrateMbps: Int, deadline: UInt64) throws -> (changed: Bool, limit: EncodeLimit) {
         func matches(_ s: AdoptedVideoSettings) -> Bool { s.codec == codec && s.bitrateMbps == bitrateMbps }
 
-        lock.lock()
+        guard lockSettings(by: deadline) else { throw ApplyError(description: "another request took too long") }
         let file = PersistedVideoSettings.load(from: fileURL)
         let serving = servingSettings()
         var lowerCap = Self.usesLowerCap(file, serving)
@@ -357,8 +378,9 @@ final class VideoSettingsController: @unchecked Sendable {
         var restartAt: UInt64 = 0
         do {
             defer { lock.unlock() }
-            // Too late behind another request's restart: stop here, or this one
-            // ends the video service the other one waits for.
+            // Too late behind another request's restart (the key was set while
+            // this one waited): stop here, or it ends the video service the
+            // other one waits for.
             if lowerCap && changed && VideoEncodeState.now() >= deadline {
                 throw ApplyError(description: "another request took too long")
             }

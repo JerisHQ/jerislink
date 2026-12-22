@@ -90,11 +90,15 @@ extension AdoptedVideoSettings {
 /// The video service reads video-settings.plist once, at start; the control
 /// service answers a viewer at any time after that. The ACK must carry the size
 /// that is being encoded, not what the file says by then, so the video service
-/// writes what it adopted to `<video-settings.plist>.adopted` once it holds the
-/// input port (VideoService.announce), and holds an exclusive flock on the file
-/// for as long as it runs. The kernel drops the lock when the process ends,
-/// however it ends: a file nobody holds is what an earlier video service left
-/// behind and is ignored.
+/// writes what it adopted to `<video-settings.plist>.adopted-<its address>` once
+/// it holds the input port (VideoService.announce), and holds an exclusive flock
+/// on the file for as long as it runs. The kernel drops the lock when the
+/// process ends, however it ends: a file nobody holds is what an earlier video
+/// service left behind and is ignored.
+///
+/// One file per address: every video service has the same input port, but that
+/// can be bound once on each address of this Mac, and a viewer gets its pictures
+/// from the one on the address it connected to.
 ///
 /// The file is locked and written under another name first, then renamed, so a
 /// reader finds either the old file or the complete new one, already locked.
@@ -106,7 +110,7 @@ enum VideoEncodeState {
         deinit { close(fd) }
     }
 
-    static func path(for settings: URL, on bindIP: String) -> String { settings.path + ".adopted" }
+    static func path(for settings: URL, on bindIP: String) -> String { "\(settings.path).adopted-\(bindIP)" }
 
     /// Same clock in every process, and it never goes back.
     static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }

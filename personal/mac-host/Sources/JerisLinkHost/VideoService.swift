@@ -133,12 +133,11 @@ enum VideoService {
         return o
     }
 
-    /// Tells the control service what this process serves. Called once the
-    /// input port is bound: a viewer only gets pictures from the process that
-    /// holds that port on the agent's address, and only one can. A video
-    /// service that ends before this point leaves the file of the one that is
-    /// still serving alone. (A second one started by hand on another address
-    /// would replace it.)
+    /// Tells the control service on `bindIP` what this process serves. Called
+    /// once the input port is bound there: a viewer only gets pictures from the
+    /// process that holds that port on the address it connected to, and only
+    /// one can. A video service that ends before this point leaves the file of
+    /// the one that is still serving alone.
     ///
     /// Returns the lower cap to encode under: none when it could not be
     /// announced, because no viewer would be told the smaller size.
