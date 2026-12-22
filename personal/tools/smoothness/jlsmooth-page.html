@@ -21,15 +21,16 @@
 // - a barcode of five 20-bit words, each row followed by its inverse:
 //   w0 = Gray(frame id & 0xFFFF) << 4 | mode
 //   w1 = (missed vsyncs & 0xFFFF) << 4 | (J key count & 15)
-//   w2 = (mean keydown-to-frame lag in 0.1 ms, max 65535) << 4 | 0xA
+//   w2 = (mean keydown-to-frame lag since the last content key, in 0.1 ms,
+//         max 65535) << 4 | 0xA
 //   w3 = canvas width << 4 | round(devicePixelRatio * 4)
 //   w4 = canvas height << 4 | page version
 // - a latency patch that turns black/white on the frame after each J key;
 // - content: 0 flat gray, 1 heavy scrolling noise, 2 light moving box,
 //   3 still detail, 4 slowly scrolling detail (for quality).
-// Keys 0-4 pick the content. All pixels come from integer fillRect,
-// putImageData and 1:1 drawImage, so the probe and the analyzer can render
-// the same frame bit for bit (JlSmooth.cs, golden.json).
+// Keys 0-4 pick the content and start a new lag mean. All pixels come from
+// integer fillRect, putImageData and 1:1 drawImage, so the probe and the
+// analyzer can render the same frame bit for bit (JlSmooth.cs, golden.json).
 // Nothing is loaded from elsewhere; no fonts.
 
 // BEGIN CORE
@@ -320,7 +321,8 @@ if (typeof module !== 'undefined') module.exports = JLS;
   function frame(ts) {
     if (last && ts - last > 1.5 * PERIOD) st.missed = (st.missed + Math.round((ts - last) / PERIOD) - 1) & 0xFFFF;
     last = ts;
-    if (pendingMode >= 0) { st.mode = pendingMode; pendingMode = -1; }
+    // A probe sends a content key before every set, so each set gets its own mean.
+    if (pendingMode >= 0) { st.mode = pendingMode; pendingMode = -1; lagSum = 0; lagN = 0; }
     while (pendingKeys.length) {
       var t = pendingKeys.shift();
       st.patch ^= 1;
