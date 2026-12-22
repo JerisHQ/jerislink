@@ -192,7 +192,8 @@ final class ControlServer: @unchecked Sendable {
          sessionBroker: SessionBroker? = nil,
          frontmostApp: @escaping () -> String? = { FrontmostApp.bundleID() }) {
         self.bindIP = bindIP
-        videoSettings = VideoSettingsController(fileURL: videoSettingsURL, bindIP: bindIP)
+        // The video service sends pictures only to viewers a broker announces.
+        videoSettings = VideoSettingsController(fileURL: videoSettingsURL, bindIP: sessionBroker == nil ? nil : bindIP)
         self.clipboard = clipboard
         self.inputSources = inputSources
         self.pushBroker = pushBroker

@@ -148,8 +148,8 @@ final class VideoSettingsController: @unchecked Sendable {
     }
 
     /// `bindIP`: the address of the control service this answers for. Its viewers
-    /// get their pictures from the video service on the same address. nil: not
-    /// from a video service.
+    /// get their pictures from the video service on the same address. nil: they
+    /// do not come from a video service, so maxEncodePixels is not used.
     /// `restart` replaces the launchd restart (self-test); it returns whether
     /// the video service was restarted. Setting
     /// JERISLINK_NO_VIDEO_RESTART=1 logs instead of restarting (private test hosts).
@@ -183,7 +183,7 @@ final class VideoSettingsController: @unchecked Sendable {
         var current = (codec: file.codec, bitrateMbps: file.bitrateMbps)
         var limit = EncodeLimit()
         let serving = servingSettings()
-        if Self.usesLowerCap(file, serving) {
+        if usesLowerCap(file, serving) {
             guard let serving else {
                 print("Video settings: no video service serves maxEncodePixels yet; answered status=2")
                 return Self.failedAck
@@ -331,13 +331,14 @@ final class VideoSettingsController: @unchecked Sendable {
     private struct ApplyError: Error, CustomStringConvertible { let description: String }
 
     private func servingSettings() -> AdoptedVideoSettings? {
-        VideoEncodeState.adopted(for: fileURL, on: bindIP ?? ListenConfig.loopbackIP)
+        bindIP.flatMap { VideoEncodeState.adopted(for: fileURL, on: $0) }
     }
 
     /// Whether the size of the picture depends on maxEncodePixels: it is in the
-    /// file, or the serving video service still has it.
-    private static func usesLowerCap(_ file: PersistedVideoSettings, _ serving: AdoptedVideoSettings?) -> Bool {
-        file.maxEncodePixels != nil || serving?.limit.lowerCap != nil
+    /// file, or the serving video service still has it. Never without a video
+    /// service: nothing else reads the key.
+    private func usesLowerCap(_ file: PersistedVideoSettings, _ serving: AdoptedVideoSettings?) -> Bool {
+        bindIP != nil && (file.maxEncodePixels != nil || serving?.limit.lowerCap != nil)
     }
 
     /// Takes `lock`; false = not by `deadline`. The request that has it may be
@@ -346,7 +347,7 @@ final class VideoSettingsController: @unchecked Sendable {
     /// answered in time all the same. Without it, it waits as long as it takes,
     /// as before that key.
     private func lockSettings(by deadline: UInt64) -> Bool {
-        guard Self.usesLowerCap(PersistedVideoSettings.load(from: fileURL), servingSettings()) else {
+        guard usesLowerCap(PersistedVideoSettings.load(from: fileURL), servingSettings()) else {
             lock.lock()
             return true
         }
@@ -372,7 +373,7 @@ final class VideoSettingsController: @unchecked Sendable {
         guard lockSettings(by: deadline) else { throw ApplyError(description: "another request took too long") }
         let file = PersistedVideoSettings.load(from: fileURL)
         let serving = servingSettings()
-        var lowerCap = Self.usesLowerCap(file, serving)
+        var lowerCap = usesLowerCap(file, serving)
         let stored = file.codec == codec && file.bitrateMbps == bitrateMbps
         // A restart that failed earlier leaves the file right and the video
         // service on the old settings: ask again.
@@ -398,7 +399,7 @@ final class VideoSettingsController: @unchecked Sendable {
         // Asked again right before an answer that does not wait: the key may be
         // new in the file, and a video service may have taken it already.
         if !lowerCap {
-            lowerCap = Self.usesLowerCap(PersistedVideoSettings.load(from: fileURL), servingSettings())
+            lowerCap = usesLowerCap(PersistedVideoSettings.load(from: fileURL), servingSettings())
         }
         guard lowerCap else { return (changed, EncodeLimit()) }
         if changed && !restarted { throw ApplyError(description: "the video service was not restarted") }
