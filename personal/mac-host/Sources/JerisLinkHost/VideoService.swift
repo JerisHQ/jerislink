@@ -145,7 +145,8 @@ enum VideoService {
         guard let readAt = o.settingsReadAt else { return o.lowerEncodeCap }
         do {
             encodeState = try VideoEncodeState.publish(
-                AdoptedVideoSettings(limit: o.encodeLimit, codec: o.codec.rawValue, bitrateMbps: o.bitrateMbps, readAt: readAt),
+                AdoptedVideoSettings(limit: o.encodeLimit, codec: o.codec.rawValue, bitrateMbps: o.bitrateMbps, readAt: readAt,
+                                     byLaunchd: JerisLinkAgents.isAgent(JerisLinkAgents.videoLabel)),
                 for: settings, on: bindIP)
             return o.lowerEncodeCap
         } catch {

@@ -27,6 +27,7 @@ enum EncodeLimitSelfTest {
             try queueChecks(plist, expect)
             try announcementChecks(plist, expect)
             try announceChecks(dir.appendingPathComponent("announce/video-settings.plist"), expect)
+            try restartTargetChecks(plist, expect)
             try twoAnnouncementChecks(plist, expect)
             try handoverChecks(plist, expect)
             try twoServiceChecks(plist, expect)
@@ -177,16 +178,18 @@ enum EncodeLimitSelfTest {
     // MARK: the state file
 
     private static func stateChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
-        func adopted(_ limit: EncodeLimit, codec: String = "h264", readAt: UInt64 = 7) -> AdoptedVideoSettings {
-            AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: 25, readAt: readAt)
+        func adopted(_ limit: EncodeLimit, codec: String = "h264", readAt: UInt64 = 7,
+                     byLaunchd: Bool = false) -> AdoptedVideoSettings {
+            AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: 25, readAt: readAt, byLaunchd: byLaunchd)
         }
-        let states = [adopted(EncodeLimit()), adopted(EncodeLimit(lowerCap: 2_359_296), codec: "hevc"),
+        let states = [adopted(EncodeLimit()), adopted(EncodeLimit(lowerCap: 2_359_296), codec: "hevc", byLaunchd: true),
                       adopted(EncodeLimit(maxPixels: 0), readAt: .max)]
         expect(states.allSatisfy { AdoptedVideoSettings(line: $0.line) == $0 }, "state line round trip")
-        let malformed = ["", "\n", "v1 8294400 - h264 25 7", "v1 8294400 -\n", "v2 8294400 - h264 25 7\n",
-                         "v1 x - h264 25 7\n", "v1 -1 - h264 25 7\n", "v1 8294400 1 h264 25 7\n",
-                         "v1 8294400 2359296.5 h264 25 7\n", "v1 8294400 - av1 25 7\n", "v1 8294400 - h264 0 7\n",
-                         "v1 8294400 - h264 25 -7\n", "v1 8294400 - h264 25 7 8\n", "v1 8294400 - h264 25 7\n\n"]
+        let malformed = ["", "\n", "v1 8294400 - h264 25 7 -", "v1 8294400 -\n", "v2 8294400 - h264 25 7 -\n",
+                         "v1 x - h264 25 7 -\n", "v1 -1 - h264 25 7 -\n", "v1 8294400 1 h264 25 7 -\n",
+                         "v1 8294400 2359296.5 h264 25 7 -\n", "v1 8294400 - av1 25 7 -\n", "v1 8294400 - h264 0 7 -\n",
+                         "v1 8294400 - h264 25 -7 -\n", "v1 8294400 - h264 25 7\n", "v1 8294400 - h264 25 7 yes\n",
+                         "v1 8294400 - h264 25 7 - 8\n", "v1 8294400 - h264 25 7 -\n\n"]
         expect(malformed.allSatisfy { AdoptedVideoSettings(line: $0) == nil }, "malformed state lines are refused")
 
         let path = VideoEncodeState.path(for: plist, on: loopback)
@@ -330,7 +333,7 @@ enum EncodeLimitSelfTest {
             entered.signal()
             _ = goOn.wait(timeout: .now() + 30) // that long only when a check fails
             return true
-        }, answerWithin: 500_000_000, mainDisplay: { (width: 3840, height: 2160) })
+        }, answerWithin: 500_000_000, mainDisplay: { (width: 3840, height: 2160) }, isLaunchdControl: true)
         func ask(_ body: @escaping @Sendable () -> VideoSettingsAck) -> Answer {
             let answer = Answer(), started = DispatchSemaphore(value: 0)
             DispatchQueue.global().async {
@@ -403,7 +406,8 @@ enum EncodeLimitSelfTest {
         var holder: VideoEncodeState.Holder?
         func announce(_ codec: String, _ bitrate: Int) -> Bool {
             holder = try? VideoEncodeState.publish(
-                AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: bitrate, readAt: VideoEncodeState.now()),
+                AdoptedVideoSettings(limit: limit, codec: codec, bitrateMbps: bitrate, readAt: VideoEncodeState.now(),
+                                     byLaunchd: true),
                 for: plist, on: loopback)
             return holder != nil
         }
@@ -442,6 +446,76 @@ enum EncodeLimitSelfTest {
         expect(silent == nil && announced == 2_359_296 && VideoEncodeState.adopted(for: plist, on: loopback)?.limit == o.encodeLimit,
                "cap to encode under: \(silent.map(String.init) ?? "none") when it cannot be announced, "
                + "\(announced.map(String.init) ?? "none") when it can")
+    }
+
+    // MARK: whose restart it is
+
+    /// With the key, settings are only changed for viewers of the video agent
+    /// that the restart reaches: launchd's. The serving video service has
+    /// announced whether it is that one; while none serves, launchd's control
+    /// agent knows. Every request comes twice, as from a viewer that connects
+    /// again.
+    private static func restartTargetChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        let label = JerisLinkAgents.videoLabel
+        let others: [String?] = [nil, "", "0", "application.org.jeris.jerislink.host", JerisLinkAgents.controlLabel,
+                                 label + ".2"]
+        let itself = JerisLinkAgents.isAgent(label, environment: ["XPC_SERVICE_NAME": label])
+        let mistaken = others.filter { other in
+            JerisLinkAgents.isAgent(label, environment: other.map { ["XPC_SERVICE_NAME": $0] } ?? [:])
+        }
+        expect(itself && mistaken.isEmpty, "only the process launchd gave the video agent's label is that agent")
+
+        var holder: VideoEncodeState.Holder?
+        /// A video service starts: it announces what the file has by then.
+        func serve(byLaunchd: Bool) -> Bool {
+            let file = PersistedVideoSettings.load(from: plist)
+            holder = try? VideoEncodeState.publish(
+                AdoptedVideoSettings(limit: EncodeLimit(lowerCap: file.maxEncodePixels), codec: file.codec,
+                                     bitrateMbps: file.bitrateMbps, readAt: VideoEncodeState.now(), byLaunchd: byLaunchd),
+                for: plist, on: loopback)
+            return holder != nil
+        }
+        // launchdVideo: whether the serving video service is launchd's; nil = none serves.
+        let pairs: [(name: String, cap: Int?, launchdControl: Bool, launchdVideo: Bool?, changes: Bool)] = [
+            ("launchd's control and video agent", 2_359_296, true, true, true),
+            ("launchd's control agent, no video service yet", 2_359_296, true, nil, true),
+            ("launchd's control agent, video service by hand", 2_359_296, true, false, false),
+            ("control service by hand, launchd's video agent", 2_359_296, false, true, true),
+            ("control service by hand, no video service yet", 2_359_296, false, nil, false),
+            ("both by hand", 2_359_296, false, false, false),
+            ("both by hand, no key", nil, false, false, true)
+        ]
+        let requests: [(name: String, codec: UInt8, bitrate: UInt8)] = [("another bitrate", 1, 20), ("HEVC", 2, 25)]
+        for p in pairs {
+            for r in requests {
+                holder = nil
+                try write(plist, cap: p.cap)
+                let before = try Data(contentsOf: plist)
+                let ready = p.launchdVideo.map { serve(byLaunchd: $0) } ?? true
+                var restarts = 0
+                let controller = VideoSettingsController(
+                    fileURL: plist, bindIP: loopback, restart: { restarts += 1; return serve(byLaunchd: true) },
+                    answerWithin: p.changes ? 15_000_000_000 : 1_000_000_000,
+                    mainDisplay: { (width: 3840, height: 2160) }, isLaunchdControl: p.launchdControl)
+                let acks = [controller.apply(request: request(r.bitrate, codec: r.codec)),
+                            controller.apply(request: request(r.bitrate, codec: r.codec))]
+                let file = PersistedVideoSettings.load(from: plist)
+                let sameFile = try Data(contentsOf: plist) == before
+                let ok: Bool
+                if p.changes {
+                    let pixels: [UInt8] = p.cap == nil ? [15, 0, 8, 112] : [8, 0, 4, 128] // 3840x2160, 2048x1152
+                    func ack(flags: UInt8) -> [UInt8] { [1, 0, r.codec, flags, 0, r.bitrate] + pixels }
+                    let answered = acks.map(\.payload) == [ack(flags: 0xEB), ack(flags: 0xEA)]
+                    let stored = file.codec == (r.codec == 2 ? "hevc" : "h264") && file.bitrateMbps == Int(r.bitrate)
+                    ok = answered && restarts == 1 && stored && file.maxEncodePixels == p.cap
+                } else {
+                    ok = acks.allSatisfy(refused) && restarts == 0 && sameFile
+                }
+                expect(ready && ok, "\(p.name), \(r.name): \(acks.map(size)), \(restarts) restarts, "
+                       + "file \(sameFile ? "unchanged" : "written")")
+            }
+        }
+        holder = nil
     }
 
     // MARK: two addresses
@@ -530,7 +604,7 @@ enum EncodeLimitSelfTest {
         }
         let display: () -> (width: Int, height: Int)? = { (width: 3840, height: 2160) }
         let launchds = VideoSettingsController(fileURL: plist, bindIP: addresses[0], restart: restart,
-                                               answerWithin: 15_000_000_000, mainDisplay: display)
+                                               answerWithin: 15_000_000_000, mainDisplay: display, isLaunchdControl: true)
         let second = VideoSettingsController(fileURL: plist, bindIP: addresses[1], restart: restart,
                                              answerWithin: 1_000_000_000, mainDisplay: display)
 
@@ -545,7 +619,8 @@ enum EncodeLimitSelfTest {
                    "second pair by hand, \(name): \(size(ack)), file \(sameFile ? "unchanged" : "written"), "
                    + "\(restarts - restartsBefore) restarts, both video services \(sameAgents ? "as before" : "not as before")")
         }
-        expect(serve, "second pair by hand: both video services serve")
+        let announced = states().map { $0?.byLaunchd }
+        expect(serve && announced == [true, false], "second pair by hand: both video services serve, one of them is launchd's")
         for name in ["asks for another bitrate", "asks for it again"] { try ask(name, request(20), want: "status 2") }
         for name in ["asks for HEVC", "asks for it again"] { try ask(name, request(25, codec: 2), want: "status 2") }
 
@@ -659,7 +734,7 @@ enum EncodeLimitSelfTest {
         var agents: [Agent] = []
         defer { agents.forEach { $0.stop() } }
         func start(_ arguments: [String] = []) -> Agent? {
-            guard let agent = try? Agent(plist, arguments) else { return nil }
+            guard let agent = try? Agent(plist, arguments, label: JerisLinkAgents.videoLabel) else { return nil }
             agents.append(agent)
             return agent
         }
@@ -673,9 +748,9 @@ enum EncodeLimitSelfTest {
         let display: () -> (width: Int, height: Int)? = { (width: 3840, height: 2160) }
         // `patient` where the ACK must come, `brief` where it must not.
         let patient = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: hook,
-                                              answerWithin: 15_000_000_000, mainDisplay: display)
+                                              answerWithin: 15_000_000_000, mainDisplay: display, isLaunchdControl: true)
         let brief = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: hook,
-                                            answerWithin: 1_000_000_000, mainDisplay: display)
+                                            answerWithin: 1_000_000_000, mainDisplay: display, isLaunchdControl: true)
 
         // Edits by hand. The ACK follows the agent that serves, not the file,
         // until that agent is started again; asked while it starts, it waits.
@@ -763,7 +838,7 @@ enum EncodeLimitSelfTest {
         restart = { stopAll(); return true }
         let answer = Answer()
         let shared = VideoSettingsController(fileURL: plist, bindIP: loopback, restart: hook,
-                                             answerWithin: 4_000_000_000, mainDisplay: display)
+                                             answerWithin: 4_000_000_000, mainDisplay: display, isLaunchdControl: true)
         let asked = VideoEncodeState.now()
         DispatchQueue.global().async { answer.set(shared.apply(request: request(23))) }
         _ = waitFor(3) { VideoEncodeState.adopted(for: plist, on: loopback) == nil }

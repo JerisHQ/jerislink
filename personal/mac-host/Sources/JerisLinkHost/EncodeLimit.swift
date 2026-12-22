@@ -62,10 +62,14 @@ struct AdoptedVideoSettings: Equatable {
     var bitrateMbps: Int
     /// `VideoEncodeState.now()` just before it read the file.
     var readAt: UInt64
+    /// launchd runs it as the video agent, so it is the one that ends and starts
+    /// again when a control service restarts that agent.
+    var byLaunchd = false
 
     /// One line of the state file.
     var line: String {
-        "v1 \(limit.maxPixels) \(limit.lowerCap.map(String.init) ?? "-") \(codec) \(bitrateMbps) \(readAt)\n"
+        "v1 \(limit.maxPixels) \(limit.lowerCap.map(String.init) ?? "-") \(codec) \(bitrateMbps) \(readAt)"
+            + " \(byLaunchd ? "launchd" : "-")\n"
     }
 }
 
@@ -73,15 +77,15 @@ extension AdoptedVideoSettings {
     init?(line: String) {
         guard line.hasSuffix("\n") else { return nil }
         let parts = line.dropLast().split(separator: " ", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 6, parts[0] == "v1", let maxPixels = Int(parts[1]), maxPixels >= 0,
+        guard parts.count == 7, parts[0] == "v1", let maxPixels = Int(parts[1]), maxPixels >= 0,
               VideoCodec(rawValue: parts[3]) != nil, let bitrate = Int(parts[4]), bitrate > 0,
-              let readAt = UInt64(parts[5]) else { return nil }
+              let readAt = UInt64(parts[5]), ["launchd", "-"].contains(parts[6]) else { return nil }
         var limit = EncodeLimit(maxPixels: maxPixels)
         if parts[2] != "-" {
             guard let cap = Int(parts[2]), PersistedVideoSettings.maxEncodePixelsRange.contains(cap) else { return nil }
             limit.lowerCap = cap
         }
-        self.init(limit: limit, codec: parts[3], bitrateMbps: bitrate, readAt: readAt)
+        self.init(limit: limit, codec: parts[3], bitrateMbps: bitrate, readAt: readAt, byLaunchd: parts[6] == "launchd")
     }
 }
 

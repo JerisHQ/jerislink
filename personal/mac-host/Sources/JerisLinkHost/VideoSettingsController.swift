@@ -131,6 +131,7 @@ final class VideoSettingsController: @unchecked Sendable {
     private let restartOverride: (() -> Bool)?
     private let answerWithin: UInt64
     private let mainDisplay: () -> (width: Int, height: Int)?
+    private let isLaunchdControl: Bool
 
     /// With maxEncodePixels in use an ACK waits for the video service that
     /// serves it, at most this long after the request came in (ns). The viewer
@@ -154,15 +155,18 @@ final class VideoSettingsController: @unchecked Sendable {
     /// the video service was restarted. Setting
     /// JERISLINK_NO_VIDEO_RESTART=1 logs instead of restarting (private test hosts).
     /// `answerWithin` (self-test), `mainDisplay`: the main display's framebuffer
-    /// size (self-test).
+    /// size (self-test). `isLaunchdControl`: this process is launchd's control
+    /// agent, not one started by hand.
     init(fileURL: URL = VideoSettingsController.defaultFileURL, bindIP: String?, restart: (() -> Bool)? = nil,
          answerWithin: UInt64 = VideoSettingsController.defaultAnswerWithin,
-         mainDisplay: @escaping () -> (width: Int, height: Int)? = VideoSettingsController.currentMainDisplaySize) {
+         mainDisplay: @escaping () -> (width: Int, height: Int)? = VideoSettingsController.currentMainDisplaySize,
+         isLaunchdControl: Bool = JerisLinkAgents.isAgent(JerisLinkAgents.controlLabel)) {
         self.fileURL = fileURL
         self.bindIP = bindIP
         self.restartOverride = restart
         self.answerWithin = answerWithin
         self.mainDisplay = mainDisplay
+        self.isLaunchdControl = isLaunchdControl
         // Fallback for a video host started by hand from this executable.
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
         self.hostExecutablePattern = "^" + Self.extendedRegexEscaped(executable) + " --duration 86400( |$)"
@@ -341,6 +345,20 @@ final class VideoSettingsController: @unchecked Sendable {
         bindIP != nil && (file.maxEncodePixels != nil || serving?.limit.lowerCap != nil)
     }
 
+    /// With maxEncodePixels in use: whether the video agent that a restart ends
+    /// and starts again is the video service this control service answers for.
+    /// It is not for a second pair started by hand on another address. That one
+    /// has the same settings file, but the restart would end the pictures of
+    /// launchd's pair and change nothing for its own viewer.
+    ///
+    /// The serving video service has announced which one it is. None serves
+    /// right after a restart; then only launchd's own control agent can tell,
+    /// because both agents take their address from the same place. Anything
+    /// else counts as no.
+    private func restartReaches(_ serving: AdoptedVideoSettings?) -> Bool {
+        serving?.byLaunchd ?? isLaunchdControl
+    }
+
     /// Takes `lock`; false = not by `deadline`. The request that has it may be
     /// restarting the video service, and one from before maxEncodePixels was set
     /// waits for launchctl without a limit. With the key in use this one is
@@ -366,7 +384,8 @@ final class VideoSettingsController: @unchecked Sendable {
     /// at) and no wait. With it, only the serving process knows what it read,
     /// so this returns once that process has announced the requested codec and
     /// bitrate (after the restart, if there was one), and throws when the
-    /// restart failed or the deadline passed.
+    /// restart failed or the deadline passed. It also throws, before anything is
+    /// stored, when the restart would not reach that process.
     private func adopt(codec: String, bitrateMbps: Int, deadline: UInt64) throws -> (changed: Bool, limit: EncodeLimit) {
         func matches(_ s: AdoptedVideoSettings) -> Bool { s.codec == codec && s.bitrateMbps == bitrateMbps }
 
@@ -387,6 +406,14 @@ final class VideoSettingsController: @unchecked Sendable {
             // other one waits for.
             if lowerCap && changed && VideoEncodeState.now() >= deadline {
                 throw ApplyError(description: "another request took too long")
+            }
+            if lowerCap && changed && !restartReaches(serving) {
+                guard let serving, matches(serving) else {
+                    throw ApplyError(description: "launchd's video agent is not known to serve this address; nothing changed")
+                }
+                // It was started with these settings; only the file has others.
+                print("Video settings already served codec=\(codec) bitrate_mbps=\(bitrateMbps); file left as it is, no restart")
+                return (false, serving.limit)
             }
             if !stored { try persist(codec: codec, bitrateMbps: bitrateMbps) }
             if changed {
