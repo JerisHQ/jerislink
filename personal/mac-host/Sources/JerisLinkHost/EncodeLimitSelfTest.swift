@@ -503,6 +503,65 @@ enum EncodeLimitSelfTest {
             expect(ready && announced && !inputPortIsFree(on: bindIP), "its log says ready: it serves and has announced \(cap)")
             return { agent.stop() }
         }
+        try secondSetChecks(plist, [loopback, other], expect)
+    }
+
+    /// A second control and video service, started by hand on another address
+    /// next to the pair launchd runs, with the same settings file. The restart
+    /// only ever reaches launchd's agent, so a viewer of the second pair must
+    /// not change the file or have that agent restarted.
+    private static func secondSetChecks(_ plist: URL, _ addresses: [String], _ expect: (Bool, String) -> Void) throws {
+        try write(plist, cap: 2_359_296)
+        let launchdLabel = JerisLinkAgents.videoLabel
+        var agent = try Agent(plist, on: addresses[0], label: launchdLabel)
+        let byHand = try Agent(plist, on: addresses[1])
+        defer { agent.stop(); byHand.stop() }
+        func states() -> [AdoptedVideoSettings?] { addresses.map { VideoEncodeState.adopted(for: plist, on: $0) } }
+        let serve = waitFor(15) { !states().contains(nil) }
+
+        // What launchctl kickstart -k does, whichever control service asks.
+        var restarts = 0
+        let restart: () -> Bool = {
+            restarts += 1
+            agent.stop()
+            guard let next = try? Agent(plist, on: addresses[0], label: launchdLabel) else { return false }
+            agent = next
+            return true
+        }
+        let display: () -> (width: Int, height: Int)? = { (width: 3840, height: 2160) }
+        let launchds = VideoSettingsController(fileURL: plist, bindIP: addresses[0], restart: restart,
+                                               answerWithin: 15_000_000_000, mainDisplay: display)
+        let second = VideoSettingsController(fileURL: plist, bindIP: addresses[1], restart: restart,
+                                             answerWithin: 1_000_000_000, mainDisplay: display)
+
+        /// The second pair's viewer asks. Nothing may change for either pair.
+        func ask(_ name: String, _ payload: [UInt8], want: String) throws {
+            let file = try Data(contentsOf: plist), before = states(), pid = agent.pid, restartsBefore = restarts
+            let ack = second.apply(request: payload)
+            let sameFile = try Data(contentsOf: plist) == file
+            let sameAgents = agent.pid == pid && agent.isRunning && byHand.isRunning && states() == before
+            let answered = want == "status 2" ? refused(ack) : size(ack) == want && ack.flags & 0x01 == 0
+            expect(answered && sameFile && restarts == restartsBefore && sameAgents,
+                   "second pair by hand, \(name): \(size(ack)), file \(sameFile ? "unchanged" : "written"), "
+                   + "\(restarts - restartsBefore) restarts, both video services \(sameAgents ? "as before" : "not as before")")
+        }
+        expect(serve, "second pair by hand: both video services serve")
+        for name in ["asks for another bitrate", "asks for it again"] { try ask(name, request(20), want: "status 2") }
+        for name in ["asks for HEVC", "asks for it again"] { try ask(name, request(25, codec: 2), want: "status 2") }
+
+        // launchd's pair changes its own bitrate all the same.
+        let other = states()[1], pid = agent.pid, restartsBefore = restarts
+        let own = launchds.apply(request: request(20))
+        let file = PersistedVideoSettings.load(from: plist)
+        let changed = own.bitrateMbps == 20 && own.flags & 0x01 != 0 && file.bitrateMbps == 20
+        let replaced = restarts == restartsBefore + 1 && agent.pid != pid && agent.isRunning && states()[0]?.bitrateMbps == 20
+        expect(size(own) == "2048x1152" && changed && file.maxEncodePixels == 2_359_296 && replaced
+               && byHand.isRunning && states()[1] == other,
+               "launchd's pair next to it changes its bitrate: \(size(own)) at \(own.bitrateMbps) Mbps, "
+               + "\(restarts - restartsBefore) restart")
+        // The file has 20 Mbps now, the second pair still serves 25.
+        for name in ["asks for launchd's new bitrate", "asks for it again"] { try ask(name, request(20), want: "status 2") }
+        try ask("asks for what its video service has", request(25), want: "2048x1152")
     }
 
     // MARK: handover between real video services
@@ -517,7 +576,10 @@ enum EncodeLimitSelfTest {
         private let process = Process()
         private let logFile: URL
 
-        init(_ plist: URL, _ arguments: [String] = [], on bindIP: String = ListenConfig.loopbackIP) throws {
+        /// `label`: launchd gives a process it starts for a job the job's label
+        /// in XPC_SERVICE_NAME. In a shell it is another value, such as 0.
+        init(_ plist: URL, _ arguments: [String] = [], on bindIP: String = ListenConfig.loopbackIP,
+             label: String = "0") throws {
             let dir = plist.deletingLastPathComponent()
             logFile = dir.appendingPathComponent("agent-\(UUID().uuidString).log")
             guard let executable = Bundle.main.executableURL,
@@ -533,7 +595,8 @@ enum EncodeLimitSelfTest {
                 "JERISLINK_BIND_IP": bindIP,
                 "JERISLINK_CLIENT_IP": bindIP,
                 "JERISLINK_AUTH_PENDING": dir.appendingPathComponent("pending").path,
-                "JERISLINK_SESSION_SOCKET": dir.appendingPathComponent("s").path
+                "JERISLINK_SESSION_SOCKET": dir.appendingPathComponent("s").path,
+                "XPC_SERVICE_NAME": label
             ]) { $1 }
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
@@ -541,6 +604,7 @@ enum EncodeLimitSelfTest {
             try process.run()
         }
 
+        var pid: Int32 { process.processIdentifier }
         var isRunning: Bool { process.isRunning }
         /// nil while it runs.
         var exitStatus: Int32? { process.isRunning ? nil : process.terminationStatus }
