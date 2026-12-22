@@ -330,11 +330,12 @@ final class VideoSettingsController: @unchecked Sendable {
     /// Stores the settings, restarts the video service when they changed, and
     /// returns the limit it encodes under.
     ///
-    /// Without maxEncodePixels every video service encodes under the default
-    /// limit, so nothing has to be waited for. With it, only the serving
-    /// process knows what it read, so this returns once that process has
-    /// announced the requested codec and bitrate (after the restart, if there
-    /// was one), and throws when the restart failed or the deadline passed.
+    /// Without maxEncodePixels the answer is what it was before that key: the
+    /// default limit (a --max-encode-pixels on the video service is not looked
+    /// at) and no wait. With it, only the serving process knows what it read,
+    /// so this returns once that process has announced the requested codec and
+    /// bitrate (after the restart, if there was one), and throws when the
+    /// restart failed or the deadline passed.
     private func adopt(codec: String, bitrateMbps: Int, deadline: UInt64) throws -> (changed: Bool, limit: EncodeLimit) {
         func matches(_ s: AdoptedVideoSettings) -> Bool { s.codec == codec && s.bitrateMbps == bitrateMbps }
 
