@@ -75,6 +75,8 @@ struct Options {
     var maxEncodePixels: Int = DisplayModeResolver.defaultMaxEncodePixels
     /// video-settings.plist `maxEncodePixels` (`--service video`).
     var lowerEncodeCap: Int?
+    /// When `--service video` read that file (VideoEncodeState.now()).
+    var settingsReadAt: UInt64?
     var encodeLimit: EncodeLimit { EncodeLimit(maxPixels: maxEncodePixels, lowerCap: lowerEncodeCap) }
     var showVersion = false
     var showVideoConfig = false
@@ -501,6 +503,7 @@ struct JerisLinkHostMain {
                     }
                     try server.start()
                     mouseUDP = server
+                    o.lowerEncodeCap = VideoService.announce(o)
                 }
                 if o.controlServerEnabled && !legacy.isOpen {
                     print("config.refused reason=legacy_listener_without_auth entry=video-control cause=\(legacy.reason ?? "-") (use --service control)")

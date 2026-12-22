@@ -59,7 +59,7 @@ enum VideoService {
     // ISO8601DateFormatter is thread-safe; make it once, not per line.
     nonisolated(unsafe) private static let stampFormatter = ISO8601DateFormatter()
 
-    /// Tells the control service what this process encodes under, until it ends.
+    /// Keeps the adopted settings published until this process ends (`announce`).
     nonisolated(unsafe) private static var encodeState: VideoEncodeState.Holder?
 
     static func log(_ message: String) {
@@ -84,6 +84,7 @@ enum VideoService {
         ListenConfig.exitWhenEndpointChanges(from: endpoint, log: log) {
             ListenConfig.passwordState() != startedPasswordState ? "config.auth_changed keys=passwordSet" : nil
         }
+        let readAt = VideoEncodeState.now()
         let settings = PersistedVideoSettings.load(from: VideoSettingsController.defaultFileURL)
         let codec: VideoCodec = settings.codec == "hevc" ? .hevc : .h264
         log("starting video \(endpoint.summary) \(settings.summary)")
@@ -109,11 +110,7 @@ enum VideoService {
         o.h264Profile = "constrained-high"
         o.captureQueueDepth = settings.captureQueueDepth
         o.lowerEncodeCap = settings.maxEncodePixels
-        do {
-            encodeState = try VideoEncodeState.publish(o.encodeLimit, for: VideoSettingsController.defaultFileURL)
-        } catch {
-            log("could not write the adopted encode limit (\(error.localizedDescription)); the control service uses the settings file")
-        }
+        o.settingsReadAt = readAt
         o.bindIP = bindIP
         // PR-C: the viewer comes from the control service over the session
         // link (any whitelisted viewer, or the password session), so
@@ -134,6 +131,27 @@ enum VideoService {
         o.captureCursor = false
         o.outputPath = "/dev/null"
         return o
+    }
+
+    /// Tells the control service what this process serves. Called once the
+    /// input port is bound: a viewer only gets pictures from the process that
+    /// holds that port, and only one can. A video service that ends before
+    /// this point leaves the file of the one that is still serving alone.
+    ///
+    /// Returns the lower cap to encode under: none when it could not be
+    /// announced, because no viewer would be told the smaller size.
+    static func announce(_ o: Options, for settings: URL = VideoSettingsController.defaultFileURL) -> Int? {
+        guard let readAt = o.settingsReadAt else { return o.lowerEncodeCap }
+        do {
+            encodeState = try VideoEncodeState.publish(
+                AdoptedVideoSettings(limit: o.encodeLimit, codec: o.codec.rawValue, bitrateMbps: o.bitrateMbps, readAt: readAt),
+                for: settings)
+            return o.lowerEncodeCap
+        } catch {
+            log("could not announce the adopted settings (\(error.localizedDescription))"
+                + (o.lowerEncodeCap.map { "; maxEncodePixels=\($0) not used" } ?? ""))
+            return nil
+        }
     }
 }
 

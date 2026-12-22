@@ -61,9 +61,6 @@ struct PersistedVideoSettings: Equatable {
     var maxEncodePixels: Int?
     static let maxEncodePixelsRange = (1280 * 720)...DisplayModeResolver.defaultMaxEncodePixels
 
-    /// What a video service that starts now adopts.
-    var encodeLimit: EncodeLimit { EncodeLimit(lowerCap: maxEncodePixels) }
-
     /// Apple's ScreenCaptureKit 60 fps sample uses queueDepth 5. With depth 2 a
     /// BetterDisplay 4K virtual screen stops delivering frames after the first
     /// few (macOS 27.2). 30 fps keeps the low-latency depth 2.
@@ -131,7 +128,14 @@ final class VideoSettingsController: @unchecked Sendable {
     private let fileURL: URL
     private let hostExecutablePattern: String
     private let restartOverride: (() -> Bool)?
+    private let answerWithin: UInt64
     private let mainDisplay: () -> (width: Int, height: Int)?
+
+    /// With maxEncodePixels in use an ACK waits for the video service that
+    /// serves it, at most this long after the request came in (ns). The viewer
+    /// waits 4000 ms for the answer when it starts and 1500 ms later on; the
+    /// rest is for the network.
+    static let defaultAnswerWithin: UInt64 = 1_200_000_000
 
     static var defaultFileURL: URL {
         if let path = ProcessInfo.processInfo.environment["JERISLINK_VIDEO_SETTINGS"], !path.isEmpty {
@@ -145,11 +149,14 @@ final class VideoSettingsController: @unchecked Sendable {
     /// `restart` replaces the launchd restart (self-test); it returns whether
     /// the video service was restarted. Setting
     /// JERISLINK_NO_VIDEO_RESTART=1 logs instead of restarting (private test hosts).
-    /// `mainDisplay`: the main display's framebuffer size (self-test).
+    /// `answerWithin` (self-test), `mainDisplay`: the main display's framebuffer
+    /// size (self-test).
     init(fileURL: URL = VideoSettingsController.defaultFileURL, restart: (() -> Bool)? = nil,
+         answerWithin: UInt64 = VideoSettingsController.defaultAnswerWithin,
          mainDisplay: @escaping () -> (width: Int, height: Int)? = VideoSettingsController.currentMainDisplaySize) {
         self.fileURL = fileURL
         self.restartOverride = restart
+        self.answerWithin = answerWithin
         self.mainDisplay = mainDisplay
         // Fallback for a video host started by hand from this executable.
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
@@ -158,13 +165,24 @@ final class VideoSettingsController: @unchecked Sendable {
 
     /// ACK for a request that was not applied (not the configured viewer): the
     /// current persisted settings, status 0, flag 0x10 = ignored. Nothing is
-    /// written and nothing restarts.
+    /// written and nothing restarts. With maxEncodePixels in use: the settings
+    /// of the serving video service, or status 2 when none serves right now.
     func currentAck(ignored: Bool) -> VideoSettingsAck {
-        let current: (codec: String, bitrateMbps: Int)
         lock.lock()
-        current = readCurrent()
+        let file = PersistedVideoSettings.load(from: fileURL)
         lock.unlock()
-        let (framebufferWidth, framebufferHeight) = negotiatedStreamSize(servedLimit())
+        var current = (codec: file.codec, bitrateMbps: file.bitrateMbps)
+        var limit = EncodeLimit()
+        let serving = VideoEncodeState.adopted(for: fileURL)
+        if Self.usesLowerCap(file, serving) {
+            guard let serving else {
+                print("Video settings: no video service serves maxEncodePixels yet; answered status=2")
+                return Self.failedAck
+            }
+            current = (serving.codec, serving.bitrateMbps)
+            limit = serving.limit
+        }
+        let (framebufferWidth, framebufferHeight) = negotiatedStreamSize(limit)
         var flags: UInt8 = 0x02 // host HEVC
         if framebufferWidth > 0 && framebufferHeight > 0 { flags |= 0x08 }
         if ignored { flags |= 0x10 }
@@ -214,13 +232,8 @@ final class VideoSettingsController: @unchecked Sendable {
         return out
     }
 
-    /// Codec and bitrate persisted by the control service; h264 / 25 Mbps by default.
-    static func readPersisted(from url: URL = defaultFileURL) -> (codec: String, bitrateMbps: Int) {
-        let settings = PersistedVideoSettings.load(from: url)
-        return (settings.codec, settings.bitrateMbps)
-    }
-
     func apply(request payload: [UInt8]) -> VideoSettingsAck {
+        let deadline = VideoEncodeState.now() + answerWithin
         guard payload.count == 6, payload[0] == 1 else {
             return VideoSettingsAck(status: 1, codec: 1, flags: 0, bitrateMbps: 25)
         }
@@ -275,25 +288,9 @@ final class VideoSettingsController: @unchecked Sendable {
 
         let codecName = selectedCodec == 2 ? "hevc" : "h264"
 
-        lock.lock()
-        defer { lock.unlock() }
-
         do {
-            let old = readCurrent()
-            let changed = old.codec != codecName || old.bitrateMbps != Int(selectedBitrate)
-            if changed {
-                try persist(codec: codecName, bitrateMbps: Int(selectedBitrate))
-            }
-
-            // The video service that takes over after a restart reads the file;
-            // without one, the running service keeps what it adopted.
-            var restarted = false
-            if changed {
-                restarted = requestVideoRestart()
-            } else {
-                print("Video settings unchanged codec=\(codecName) bitrate_mbps=\(selectedBitrate); no restart")
-            }
-            let (framebufferWidth, framebufferHeight) = negotiatedStreamSize(restarted ? fileLimit() : servedLimit())
+            let (changed, limit) = try adopt(codec: codecName, bitrateMbps: Int(selectedBitrate), deadline: deadline)
+            let (framebufferWidth, framebufferHeight) = negotiatedStreamSize(limit)
 
             var flags: UInt8 = 0
             if changed { flags |= 0x01 }
@@ -314,12 +311,66 @@ final class VideoSettingsController: @unchecked Sendable {
             )
         } catch {
             print("Video settings apply failed: \(error)")
-            return VideoSettingsAck(status: 2, codec: 1, flags: hostHEVC ? 0x02 : 0, bitrateMbps: 25)
+            return Self.failedAck
         }
     }
 
-    private func readCurrent() -> (codec: String, bitrateMbps: Int) {
-        Self.readPersisted(from: fileURL)
+    /// Status 2: nothing in it is agreed. The viewer goes on with H.264, 25 Mbps
+    /// and its default size until it connects again.
+    private static let failedAck = VideoSettingsAck(status: 2, codec: 1, flags: 0x02, bitrateMbps: 25)
+
+    private struct ApplyError: Error, CustomStringConvertible { let description: String }
+
+    /// Whether the size of the picture depends on maxEncodePixels: it is in the
+    /// file, or the serving video service still has it.
+    private static func usesLowerCap(_ file: PersistedVideoSettings, _ serving: AdoptedVideoSettings?) -> Bool {
+        file.maxEncodePixels != nil || serving?.limit.lowerCap != nil
+    }
+
+    /// Stores the settings, restarts the video service when they changed, and
+    /// returns the limit it encodes under.
+    ///
+    /// Without maxEncodePixels every video service encodes under the default
+    /// limit, so nothing has to be waited for. With it, only the serving
+    /// process knows what it read, so this returns once that process has
+    /// announced the requested codec and bitrate (after the restart, if there
+    /// was one), and throws when the restart failed or the deadline passed.
+    private func adopt(codec: String, bitrateMbps: Int, deadline: UInt64) throws -> (changed: Bool, limit: EncodeLimit) {
+        func matches(_ s: AdoptedVideoSettings) -> Bool { s.codec == codec && s.bitrateMbps == bitrateMbps }
+
+        lock.lock()
+        let file = PersistedVideoSettings.load(from: fileURL)
+        let serving = VideoEncodeState.adopted(for: fileURL)
+        let lowerCap = Self.usesLowerCap(file, serving)
+        let stored = file.codec == codec && file.bitrateMbps == bitrateMbps
+        // A restart that failed earlier leaves the file right and the video
+        // service on the old settings: ask again.
+        let changed = !stored || (lowerCap && serving.map { !matches($0) } ?? false)
+        var restarted = false
+        var restartAt: UInt64 = 0
+        do {
+            defer { lock.unlock() }
+            if !stored { try persist(codec: codec, bitrateMbps: bitrateMbps) }
+            if changed {
+                restartAt = VideoEncodeState.now()
+                restarted = requestVideoRestart(deadline: lowerCap ? deadline : nil)
+            } else {
+                print("Video settings unchanged codec=\(codec) bitrate_mbps=\(bitrateMbps); no restart")
+            }
+        }
+        guard lowerCap else { return (changed, EncodeLimit()) }
+        if changed && !restarted { throw ApplyError(description: "the video service was not restarted") }
+
+        // Not under the lock: other viewers' requests go on meanwhile.
+        while true {
+            if let now = VideoEncodeState.adopted(for: fileURL), now.readAt >= restartAt, matches(now) {
+                return (changed, now.limit)
+            }
+            guard VideoEncodeState.now() < deadline else {
+                throw ApplyError(description: "no video service serves codec=\(codec) bitrate_mbps=\(bitrateMbps) yet")
+            }
+            usleep(20_000)
+        }
     }
 
     /// ACK flag 0x20: the video service answers MRM1 0x41 NACKs (plist `nack`).
@@ -335,23 +386,6 @@ final class VideoSettingsController: @unchecked Sendable {
     /// ACK flag 0x80: the video service streams MRA1 audio on MRM1 0x45 (plist `audio`).
     private func audioEnabled() -> Bool {
         PersistedVideoSettings.load(from: fileURL).audio
-    }
-
-    /// What the next video service will adopt.
-    private func fileLimit() -> EncodeLimit {
-        PersistedVideoSettings.load(from: fileURL).encodeLimit
-    }
-
-    /// What the running video service adopted when it started. The file may have
-    /// changed since; it only counts while no video service runs, because the
-    /// next one will read it.
-    private func servedLimit() -> EncodeLimit {
-        let file = fileLimit()
-        guard let adopted = VideoEncodeState.adopted(for: fileURL) else { return file }
-        if adopted.lowerCap != file.lowerCap {
-            print("Video settings maxEncodePixels changed in the file; the running video service keeps \(adopted.lowerCap.map(String.init) ?? "the default") until it restarts")
-        }
-        return adopted
     }
 
     private func persist(codec: String, bitrateMbps: Int) throws {
@@ -382,8 +416,9 @@ final class VideoSettingsController: @unchecked Sendable {
     /// normally runs as the launchd agent org.jeris.jerislink.agent.video, so
     /// `launchctl kickstart -k` stops it and launchd starts it again at once.
     /// A video host started by hand is stopped with pkill instead.
-    /// False: nothing was restarted or stopped.
-    private func requestVideoRestart() -> Bool {
+    /// False: nothing was restarted or stopped, or not known by `deadline`
+    /// (nil = wait for launchctl and pkill as long as they take).
+    private func requestVideoRestart(deadline: UInt64?) -> Bool {
         if let restartOverride { return restartOverride() }
         if ProcessInfo.processInfo.environment["JERISLINK_NO_VIDEO_RESTART"] == "1" {
             print("Video settings restart skipped (JERISLINK_NO_VIDEO_RESTART=1)")
@@ -395,7 +430,10 @@ final class VideoSettingsController: @unchecked Sendable {
         kickstart.standardOutput = FileHandle.nullDevice
         kickstart.standardError = FileHandle.nullDevice
         if (try? kickstart.run()) != nil {
-            kickstart.waitUntilExit()
+            guard Self.finished(kickstart, by: deadline) else {
+                print("Video settings restart request: launchctl has not finished in time")
+                return false
+            }
             if kickstart.terminationStatus == 0 {
                 print("Video settings restarted the video agent before ACK")
                 return true
@@ -407,7 +445,10 @@ final class VideoSettingsController: @unchecked Sendable {
         process.arguments = ["-TERM", "-f", pattern]
         do {
             try process.run()
-            process.waitUntilExit()
+            guard Self.finished(process, by: deadline) else {
+                print("Video settings restart request: pkill has not finished in time")
+                return false
+            }
             if process.terminationStatus == 0 {
                 print("Video settings stopped current Host before ACK")
                 return true
@@ -417,5 +458,18 @@ final class VideoSettingsController: @unchecked Sendable {
             print("Video settings restart request failed: \(error)")
         }
         return false
+    }
+
+    /// Waits for `process` to end; false when it still runs at `deadline`.
+    static func finished(_ process: Process, by deadline: UInt64?) -> Bool {
+        guard let deadline else {
+            process.waitUntilExit()
+            return true
+        }
+        while process.isRunning {
+            guard VideoEncodeState.now() < deadline else { return false }
+            usleep(10_000)
+        }
+        return true
     }
 }
