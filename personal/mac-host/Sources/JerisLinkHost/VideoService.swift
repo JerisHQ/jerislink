@@ -59,6 +59,9 @@ enum VideoService {
     // ISO8601DateFormatter is thread-safe; make it once, not per line.
     nonisolated(unsafe) private static let stampFormatter = ISO8601DateFormatter()
 
+    /// Tells the control service what this process encodes under, until it ends.
+    nonisolated(unsafe) private static var encodeState: VideoEncodeState.Holder?
+
     static func log(_ message: String) {
         let stamp = stampFormatter.string(from: Date())
         print("\(stamp) video-service: \(message)")
@@ -105,7 +108,12 @@ enum VideoService {
         o.keyframeInterval = 600
         o.h264Profile = "constrained-high"
         o.captureQueueDepth = settings.captureQueueDepth
-        if let pixels = settings.maxEncodePixels { o.maxEncodePixels = pixels }
+        o.lowerEncodeCap = settings.maxEncodePixels
+        do {
+            encodeState = try VideoEncodeState.publish(o.encodeLimit, for: VideoSettingsController.defaultFileURL)
+        } catch {
+            log("could not write the adopted encode limit (\(error.localizedDescription)); the control service uses the settings file")
+        }
         o.bindIP = bindIP
         // PR-C: the viewer comes from the control service over the session
         // link (any whitelisted viewer, or the password session), so

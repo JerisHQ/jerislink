@@ -57,12 +57,12 @@ struct PersistedVideoSettings: Equatable {
     /// maxEncodePixels: missing = the default ceiling
     /// (DisplayModeResolver.defaultMaxEncodePixels). It only lowers the ceiling:
     /// a viewer smaller than the Mac's display gets a smaller picture, which the
-    /// encoder finishes sooner. Read by the video service (what it encodes) and
-    /// by the control service (remote_size in the ACK), so the two agree.
+    /// encoder finishes sooner. EncodeLimit turns it into a size.
     var maxEncodePixels: Int?
     static let maxEncodePixelsRange = (1280 * 720)...DisplayModeResolver.defaultMaxEncodePixels
 
-    var encodeCeiling: Int { maxEncodePixels ?? DisplayModeResolver.defaultMaxEncodePixels }
+    /// What a video service that starts now adopts.
+    var encodeLimit: EncodeLimit { EncodeLimit(lowerCap: maxEncodePixels) }
 
     /// Apple's ScreenCaptureKit 60 fps sample uses queueDepth 5. With depth 2 a
     /// BetterDisplay 4K virtual screen stops delivering frames after the first
@@ -81,7 +81,7 @@ struct PersistedVideoSettings: Equatable {
         nack = Self.bool(dict["nack"]) ?? true
         abr = Self.bool(dict["abr"]) ?? true
         audio = Self.bool(dict["audio"]) ?? true
-        if let pixels = Self.int(dict["maxEncodePixels"]), Self.maxEncodePixelsRange.contains(pixels) {
+        if let pixels = Self.wholeNumber(dict["maxEncodePixels"]), Self.maxEncodePixelsRange.contains(pixels) {
             maxEncodePixels = pixels
         }
     }
@@ -111,6 +111,13 @@ struct PersistedVideoSettings: Equatable {
         return nil
     }
 
+    /// Like `int`, but a number that is not whole is refused, not cut:
+    /// 8294400.5 is above the limit, not 8294400.
+    private static func wholeNumber(_ value: Any?) -> Int? {
+        if let n = value as? NSNumber, !isBool(n) { return Int(exactly: n) }
+        return int(value)
+    }
+
     /// `<true/>`, `1`, "true" or "1" mean true, like the old watchdog.
     private static func bool(_ value: Any?) -> Bool? {
         if let n = value as? NSNumber { return isBool(n) ? n.boolValue : n.intValue == 1 }
@@ -123,7 +130,8 @@ final class VideoSettingsController: @unchecked Sendable {
     private let lock = NSLock()
     private let fileURL: URL
     private let hostExecutablePattern: String
-    private let restartOverride: (() -> Void)?
+    private let restartOverride: (() -> Bool)?
+    private let mainDisplay: () -> (width: Int, height: Int)?
 
     static var defaultFileURL: URL {
         if let path = ProcessInfo.processInfo.environment["JERISLINK_VIDEO_SETTINGS"], !path.isEmpty {
@@ -134,11 +142,15 @@ final class VideoSettingsController: @unchecked Sendable {
             .appendingPathComponent("video-settings.plist")
     }
 
-    /// `restart` replaces the launchd restart (self-test). Setting
+    /// `restart` replaces the launchd restart (self-test); it returns whether
+    /// the video service was restarted. Setting
     /// JERISLINK_NO_VIDEO_RESTART=1 logs instead of restarting (private test hosts).
-    init(fileURL: URL = VideoSettingsController.defaultFileURL, restart: (() -> Void)? = nil) {
+    /// `mainDisplay`: the main display's framebuffer size (self-test).
+    init(fileURL: URL = VideoSettingsController.defaultFileURL, restart: (() -> Bool)? = nil,
+         mainDisplay: @escaping () -> (width: Int, height: Int)? = VideoSettingsController.currentMainDisplaySize) {
         self.fileURL = fileURL
         self.restartOverride = restart
+        self.mainDisplay = mainDisplay
         // Fallback for a video host started by hand from this executable.
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
         self.hostExecutablePattern = "^" + Self.extendedRegexEscaped(executable) + " --duration 86400( |$)"
@@ -152,7 +164,7 @@ final class VideoSettingsController: @unchecked Sendable {
         lock.lock()
         current = readCurrent()
         lock.unlock()
-        let (framebufferWidth, framebufferHeight) = Self.negotiatedStreamSize(maxPixels: encodeCeiling())
+        let (framebufferWidth, framebufferHeight) = negotiatedStreamSize(servedLimit())
         var flags: UInt8 = 0x02 // host HEVC
         if framebufferWidth > 0 && framebufferHeight > 0 { flags |= 0x08 }
         if ignored { flags |= 0x10 }
@@ -173,19 +185,21 @@ final class VideoSettingsController: @unchecked Sendable {
     /// native framebuffer. Above the ceiling the stream is scaled down (for
     /// example 4352x2448 -> 3840x2160). A viewer that starts its H.264 decoder
     /// at the native size showed green where the smaller picture did not cover
-    /// the decoder surface. Same rule as the video service: streamSize with
-    /// the ceiling from the settings file.
-    static func negotiatedStreamSize(maxPixels: Int) -> (width: UInt16, height: UInt16) {
-        guard let mode = try? DisplayModeResolver.currentMainDisplay() else { return (0, 0) }
-        return streamSizeForNegotiation(pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
-                                        maxPixels: maxPixels)
+    /// the decoder surface. Same rule as the video service: EncodeLimit.
+    private func negotiatedStreamSize(_ limit: EncodeLimit) -> (width: UInt16, height: UInt16) {
+        guard let display = mainDisplay() else { return (0, 0) }
+        return Self.streamSizeForNegotiation(pixelWidth: display.width, pixelHeight: display.height, limit: limit)
+    }
+
+    static func currentMainDisplaySize() -> (width: Int, height: Int)? {
+        guard let mode = try? DisplayModeResolver.currentMainDisplay() else { return nil }
+        return (mode.pixelWidth, mode.pixelHeight)
     }
 
     static func streamSizeForNegotiation(pixelWidth: Int, pixelHeight: Int,
-                                         maxPixels: Int = DisplayModeResolver.defaultMaxEncodePixels)
-        -> (width: UInt16, height: UInt16) {
+                                         limit: EncodeLimit = EncodeLimit()) -> (width: UInt16, height: UInt16) {
         guard pixelWidth > 0, pixelHeight > 0 else { return (0, 0) }
-        let stream = DisplayModeResolver.streamSize(width: pixelWidth, height: pixelHeight, maxPixels: maxPixels)
+        let stream = limit.streamSize(width: pixelWidth, height: pixelHeight)
         guard stream.width > 0, stream.height > 0,
               stream.width <= Int(UInt16.max), stream.height <= Int(UInt16.max) else { return (0, 0) }
         return (UInt16(stream.width), UInt16(stream.height))
@@ -260,7 +274,6 @@ final class VideoSettingsController: @unchecked Sendable {
         }
 
         let codecName = selectedCodec == 2 ? "hevc" : "h264"
-        let (framebufferWidth, framebufferHeight) = Self.negotiatedStreamSize(maxPixels: encodeCeiling())
 
         lock.lock()
         defer { lock.unlock() }
@@ -272,6 +285,16 @@ final class VideoSettingsController: @unchecked Sendable {
                 try persist(codec: codecName, bitrateMbps: Int(selectedBitrate))
             }
 
+            // The video service that takes over after a restart reads the file;
+            // without one, the running service keeps what it adopted.
+            var restarted = false
+            if changed {
+                restarted = requestVideoRestart()
+            } else {
+                print("Video settings unchanged codec=\(codecName) bitrate_mbps=\(selectedBitrate); no restart")
+            }
+            let (framebufferWidth, framebufferHeight) = negotiatedStreamSize(restarted ? fileLimit() : servedLimit())
+
             var flags: UInt8 = 0
             if changed { flags |= 0x01 }
             if hostHEVC { flags |= 0x02 }
@@ -280,12 +303,6 @@ final class VideoSettingsController: @unchecked Sendable {
             if nackEnabled() { flags |= 0x20 }
             if abrEnabled() { flags |= 0x40 }
             if audioEnabled() { flags |= 0x80 }
-
-            if changed {
-                requestVideoRestart()
-            } else {
-                print("Video settings unchanged codec=\(codecName) bitrate_mbps=\(selectedBitrate); no restart")
-            }
 
             return VideoSettingsAck(
                 status: 0,
@@ -320,9 +337,21 @@ final class VideoSettingsController: @unchecked Sendable {
         PersistedVideoSettings.load(from: fileURL).audio
     }
 
-    /// The ceiling the video service encodes under (plist `maxEncodePixels`).
-    func encodeCeiling() -> Int {
-        PersistedVideoSettings.load(from: fileURL).encodeCeiling
+    /// What the next video service will adopt.
+    private func fileLimit() -> EncodeLimit {
+        PersistedVideoSettings.load(from: fileURL).encodeLimit
+    }
+
+    /// What the running video service adopted when it started. The file may have
+    /// changed since; it only counts while no video service runs, because the
+    /// next one will read it.
+    private func servedLimit() -> EncodeLimit {
+        let file = fileLimit()
+        guard let adopted = VideoEncodeState.adopted(for: fileURL) else { return file }
+        if adopted.lowerCap != file.lowerCap {
+            print("Video settings maxEncodePixels changed in the file; the running video service keeps \(adopted.lowerCap.map(String.init) ?? "the default") until it restarts")
+        }
+        return adopted
     }
 
     private func persist(codec: String, bitrateMbps: Int) throws {
@@ -353,14 +382,12 @@ final class VideoSettingsController: @unchecked Sendable {
     /// normally runs as the launchd agent org.jeris.jerislink.agent.video, so
     /// `launchctl kickstart -k` stops it and launchd starts it again at once.
     /// A video host started by hand is stopped with pkill instead.
-    private func requestVideoRestart() {
-        if let restartOverride {
-            restartOverride()
-            return
-        }
+    /// False: nothing was restarted or stopped.
+    private func requestVideoRestart() -> Bool {
+        if let restartOverride { return restartOverride() }
         if ProcessInfo.processInfo.environment["JERISLINK_NO_VIDEO_RESTART"] == "1" {
             print("Video settings restart skipped (JERISLINK_NO_VIDEO_RESTART=1)")
-            return
+            return false
         }
         let kickstart = Process()
         kickstart.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -371,7 +398,7 @@ final class VideoSettingsController: @unchecked Sendable {
             kickstart.waitUntilExit()
             if kickstart.terminationStatus == 0 {
                 print("Video settings restarted the video agent before ACK")
-                return
+                return true
             }
         }
         let pattern = hostExecutablePattern
@@ -383,11 +410,12 @@ final class VideoSettingsController: @unchecked Sendable {
             process.waitUntilExit()
             if process.terminationStatus == 0 {
                 print("Video settings stopped current Host before ACK")
-            } else {
-                print("Video settings found no running Host to stop")
+                return true
             }
+            print("Video settings found no running Host to stop")
         } catch {
             print("Video settings restart request failed: \(error)")
         }
+        return false
     }
 }
