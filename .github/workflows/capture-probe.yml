@@ -81,7 +81,6 @@ jobs:
   # tests, for this commit, on an Intel machine: they come sooner than Apple
   # silicon ones. The encode benches are left out.
   checks:
-    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
@@ -120,7 +119,6 @@ jobs:
 
   # Each part of the fix left out once: the tests for it have to fail.
   mutants:
-    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -143,6 +141,23 @@ jobs:
             tail -1 "$m.log"
             if [ "$m" = none ]; then [ "$n" = 0 ] || bad=1; else [ "$n" != 0 ] || bad=1; fi
           done
+          exit $bad
+      - name: The tests as they are, on a machine that is far too busy
+        if: always()
+        run: |
+          host="$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          for i in $(seq $(($(sysctl -n hw.ncpu) * 6))); do yes > /dev/null & done
+          bad=0
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            s=$(date +%s)
+            JL_MUTANT=none "$host" --area-tests > busy.log 2>&1 || true
+            n=$(grep '^FAIL' busy.log | grep -vc 'ProfileLevel: -12902' || true)
+            echo "== round $i: $(grep -c '^PASS' busy.log) PASS, $n FAIL, $(($(date +%s) - s)) s, load $(sysctl -n vm.loadavg)"
+            grep '^FAIL' busy.log | grep -v 'ProfileLevel: -12902' || true
+            grep 'nobody reads' busy.log || true
+            [ "$n" = 0 ] || bad=1
+          done
+          kill $(jobs -p) || true
           exit $bad
 
   # The self-test has to notice when the relay places UDP moves by its own
@@ -174,6 +189,7 @@ jobs:
           grep -q '^FAIL picture area: hosts on one address, all capture' self-test.log
 
   pointer:
+    if: false # not in this commit's run
     strategy:
       fail-fast: false
       matrix:
