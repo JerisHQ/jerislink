@@ -256,6 +256,7 @@ jobs:
             # of the resolution than the capture log has lines.
             again services 1920x1080 --beside 1280x1024
             again services 1920x1080 --kill video
-            again one 2560x1440 --encode 1920x1080 --flip 1920x1080 --then 2560x1600 ;;
+            again one 2560x1440 --encode 1920x1080 --flip 1920x1080 --then 2560x1600
+            again services 1920x1080 --kill capture ;;
           esac
           exit $failed

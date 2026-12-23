@@ -19,10 +19,12 @@
 //                                           a round again, and one more when that host was killed
 //     [--kill video]                        (only --mode services) after a round, the video service is
 //                                           killed, then started again
+//     [--kill capture]                      (only --mode services) after a round, the system's own capture
+//                                           process is killed: ScreenCaptureKit ends the capture
 //     --expect fixed | before | old         old: a border must show the error; before: only reported
 //     --out <folder>                        logs and result.json
 'use strict';
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const dgram = require('dgram');
 const fs = require('fs');
 const net = require('net');
@@ -351,25 +353,35 @@ async function main() {
     const { w: W, h: H } = pictures.at(-1), fit = Math.min(W / display.w, H / display.h);
     const x = Math.round(W / 2), y = Math.floor((H + display.h * fit) / 2) - 1;
     const at = [x / (W - 1) * (display.pointsW - 1), y / (H - 1) * (display.pointsH - 1)];
-    const video = children.find(c => c.spawnargs.includes('video') && c.spawnargs.includes('--service'));
-    video.meant = true;
-    video.kill('SIGKILL');
+    const capture = opt.kill === 'capture', log = path.join(opt.out, 'video.log');
+    if (capture) {
+      const k = spawnSync('killall', ['-9', 'replayd'], { encoding: 'utf8' });
+      console.log(`killall replayd: ${k.status} ${(k.stderr || '').trim()}`);
+      const said = await until('end of the capture', 20, () => /^ScreenCaptureKit stopped: .*$/m.exec(fs.readFileSync(log, 'utf8')));
+      console.log(`host: ${said[0]}`);
+    } else {
+      const video = children.find(c => c.spawnargs.includes('video') && c.spawnargs.includes('--service'));
+      video.meant = true;
+      video.kill('SIGKILL');
+    }
     await sleep(1500);
     line.write(control(0x24, [...u16(Math.round(W / 4)), ...u16(Math.round(H / 4))]));
     await sleep(300);
     line.write(control(0x24, [...u16(Math.round(x / (W - 1) * 65535)), ...u16(Math.round(y / (H - 1) * 65535))]));
     await sleep(500);
     const got = await where(), off = Math.max(Math.abs(got.x - at[0]), Math.abs(got.y - at[1]));
-    console.log(`the video service was killed: the picture's last row ${y} puts the pointer on ${got.x},${got.y}; as sent it is ` +
-      `${at.map(v => v.toFixed(2)).join(',')}: ${off < 0.6 ? 'no area is in use' : 'the area of the dead one is STILL IN USE'}`);
+    console.log(`${capture ? 'the capture was ended by the system' : 'the video service was killed'}: the picture's last row ${y} puts the pointer on ${got.x},${got.y}; as sent it is ` +
+      `${at.map(v => v.toFixed(2)).join(',')}: ${off < 0.6 ? 'no area is in use' : `the area of the ${capture ? 'ended capture' : 'dead one'} is STILL IN USE`}`);
     if (off >= 0.6) rounds.push({ ok: opt.expect === 'before' });
-    const count = pictures.length;
-    needKey = true;
-    startVideo('video-again');
-    await until('picture of the new video service', 30, () => { askKeyframe(); return pictures.length > count; });
-    await sleep(1500);
-    console.log('the video service runs again');
-    rounds.push(await round());
+    if (!capture) {
+      const count = pictures.length;
+      needKey = true;
+      startVideo('video-again');
+      await until('picture of the new video service', 30, () => { askKeyframe(); return pictures.length > count; });
+      await sleep(1500);
+      console.log('the video service runs again');
+      rounds.push(await round());
+    }
   }
   if (flip) {
     for (let i = 0; i < 10; i++) {
