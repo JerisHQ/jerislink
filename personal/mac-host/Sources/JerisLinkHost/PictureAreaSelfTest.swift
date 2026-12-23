@@ -491,16 +491,22 @@ enum PictureAreaSelfTest {
         defer { last.stop() }
         let connected = waitFor { connections.value == 1 }
         usleep(200_000)
-        let t0 = Date()
-        for _ in 0..<500 { last.announce(nil, bindIP: loopback) }
-        last.announce(c.area, bindIP: loopback)
-        let took = Date().timeIntervalSince(t0)
+        // On a thread of its own: one that waits for the reader fails this
+        // check, and does not hold up the whole self-test.
+        let area = c.area, took = Box<Double?>(nil), t0 = Date()
+        Thread.detachNewThread {
+            for _ in 0..<500 { last.announce(nil, bindIP: loopback) }
+            last.announce(area, bindIP: loopback)
+            let s = Date().timeIntervalSince(t0)
+            took.update { $0 = s }
+        }
+        let returned = waitFor(5) { took.value != nil }
         reads.update { $0 = true }
         // More bytes than a socket holds: the last one comes over a new connection.
-        let arrived = connected && waitFor(10) { busy.latest() == c.area }
-        expect(took < 1 && arrived && connections.value > 1,
-               String(format: "session link: 501 announcements that nobody reads take %.3f s, and the last one arrives in the end (%d connections)",
-                      took, connections.value))
+        let arrived = connected && waitFor(10) { busy.latest() == area }
+        let time = returned ? String(format: "take %.3f s", took.value ?? -1) : "wait for the reader"
+        expect(returned && (took.value ?? 5) < 1 && arrived && connections.value > 1,
+               "session link: 501 announcements that nobody reads \(time), and the last one arrives in the end (\(connections.value) connections)")
     }
 
     /// The control service that launchd starts, as a process of its own, takes

@@ -638,14 +638,24 @@ final class SessionLinkClient: @unchecked Sendable {
         if fd >= 0 { sendPicture(fd) }
     }
 
-    /// Under `lock`. A frame that does not go out whole ends the connection:
-    /// the area goes with it, and the next connection starts with this one. (A
-    /// control service from before picture frames never reads them, so its
-    /// socket is full after some 250 of them; that costs one reconnect.)
+    /// Under `lock`, and for `announce` on the thread that sends the video, so
+    /// it must not wait for a reader. A socket without room, or a frame that
+    /// does not go out whole, ends the connection: the area goes with it, and
+    /// the next connection starts with this one. (A control service from
+    /// before picture frames never reads them, so its socket is full after some
+    /// 250 of them; that costs one reconnect.) `poll` asks for the room,
+    /// because on macOS a send on a blocking socket waits in spite of
+    /// MSG_DONTWAIT; `sendLimitMicroseconds` is the bound should it be wrong.
     private func sendPicture(_ s: Int32) {
         guard let picture else { return }
-        if Darwin.send(s, picture, picture.count, MSG_DONTWAIT) != picture.count { Darwin.shutdown(s, SHUT_RDWR) }
+        var room = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+        guard Darwin.poll(&room, 1, 0) == 1, Darwin.send(s, picture, picture.count, 0) == picture.count else {
+            Darwin.shutdown(s, SHUT_RDWR)
+            return
+        }
     }
+
+    private static let sendLimitMicroseconds: Int32 = 10_000
 
     private func run() {
         var logged = false
@@ -676,7 +686,9 @@ final class SessionLinkClient: @unchecked Sendable {
         _ = fcntl(s, F_SETFD, FD_CLOEXEC)
         var one: Int32 = 1
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        guard var addr = SendWire.address(path) else { Darwin.close(s); return nil }
+        var limit = timeval(tv_sec: 0, tv_usec: Self.sendLimitMicroseconds)
+        guard setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              var addr = SendWire.address(path) else { Darwin.close(s); return nil }
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
