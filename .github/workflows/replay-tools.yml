@@ -1,0 +1,36 @@
+name: replay-tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'personal/tools/replay/**'
+      - '.github/workflows/replay-tools.yml'
+  pull_request:
+    paths:
+      - 'personal/tools/replay/**'
+      - '.github/workflows/replay-tools.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Analysis on made-up recordings (Node)
+        run: node --test personal/tools/replay/test/*.test.mjs
+
+  recorder:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build (ad hoc signature)
+        run: personal/tools/replay/recorder/build.sh "$RUNNER_TEMP/out"
+      # Draws the test views off screen. Nothing is captured, here or in any
+      # other step: that needs a permission only a person can give.
+      - name: Self-test
+        run: '"$RUNNER_TEMP/out/JerisLink Replay Recorder.app/Contents/MacOS/recorder" --self-test "$RUNNER_TEMP/made-up"'
+      - name: The analysis finds what the self-test planted
+        run: node personal/tools/replay/test/selftest-check.mjs "$RUNNER_TEMP/made-up"

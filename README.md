@@ -82,7 +82,7 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the kno
 | `personal/mac-host/` | macOS host: ScreenCaptureKit capture, VideoToolbox H.264/HEVC encode, input helper (Swift) |
 | `personal/windows-host/` | Windows host (experimental, dev builds only): DXGI DDA / GDI capture, Media Foundation software H.264 with NACK/ABR, WASAPI Opus audio, input, clipboard and file transfer (C++, CMake). See [Windows host usage guide](personal/windows-host/USAGE.md). |
 | `personal/windows-client/` | Windows viewer: Media Foundation decode, D3D11 presentation, keyboard/mouse/clipboard channels (C++, CMake, Inno Setup installer) |
-| `personal/tools/` | Developer tools (bitrate A/B script) |
+| `personal/tools/` | Developer tools (bitrate A/B script, smoothness measuring, [replay recorder and analysis](personal/tools/replay/README.md)) |
 | `support/` | JerisLink Support: one-time remote-support flow on the same transport. Session broker, support agent and controller (Go), macOS Support Agent app (Swift), Windows helper script. Not part of the releases. |
 
 `support/agent/macos/build-app.sh` builds on top of `personal/mac-host`, which is why both live in one repository.
