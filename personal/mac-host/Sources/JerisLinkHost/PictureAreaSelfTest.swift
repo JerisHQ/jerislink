@@ -313,8 +313,9 @@ enum PictureAreaSelfTest {
          Point(nx: viewer(c.frame.x - 1 - c.border.x, of: c.frame.x), ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y)))
     }
 
-    /// A quarter in from the left and the top. Every area has the corners at
-    /// the same positions, and not this one.
+    /// A quarter in from the left and the top. An area with a thicker border
+    /// puts the first and the last pixel at the display's edges as well, but
+    /// not this one.
     private static func inside(_ c: Case) -> Point {
         Point(nx: viewer(c.frame.x / 4, of: c.frame.x), ny: viewer(c.frame.y / 4, of: c.frame.y))
     }
@@ -453,7 +454,7 @@ enum PictureAreaSelfTest {
         if let installed = hosts.first { hosts += areas[2...].compactMap { Host(singleProcess: $0, installed: installed) } }
         defer { hosts.forEach { $0.stop() }; links.forEach { $0.stop() } }
         guard links.count == 2, hosts.count == 4 else { return expect(false, "hosts on one address: they start and viewers connect") }
-        let videos = paths.map(videoLink)
+        let videos = paths.map { videoLink($0) }
         defer { videos.forEach { $0.stop() } }
         var captures = zip(videos, own).map { video, own in CapturedPicture { own.set($0); video.announce($0, bindIP: loopback) } }
         captures += areas[2...].map { area in CapturedPicture { area.set($0) } }
