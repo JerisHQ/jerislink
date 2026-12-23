@@ -31,6 +31,7 @@ enum EncodeLimitSelfTest {
             try twoAnnouncementChecks(plist, expect)
             try handoverChecks(plist, expect)
             try twoServiceChecks(plist, expect)
+            try launchdChecks(dir.appendingPathComponent("launchd/video-settings.plist"), expect)
             try waitChecks(expect)
         } catch {
             expect(false, "test files (\(error))")
@@ -639,30 +640,246 @@ enum EncodeLimitSelfTest {
         try ask("asks for what its video service has", request(25), want: "2048x1152")
     }
 
+    // MARK: with launchd
+
+    /// The second pair next to agents that launchd really runs: from the job files
+    /// in the app, restarted by the control service itself, asked over TCP. The
+    /// jobs have the labels of an installed JerisLink, so this runs only with
+    /// JERISLINK_SELFTEST_LAUNCHD=1, and never when launchd already has one of them.
+    private static func launchdChecks(_ plist: URL, _ expect: (Bool, String) -> Void) throws {
+        guard ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_LAUNCHD"] == "1" else {
+            print("SKIP encode limit: agents that launchd runs (JERISLINK_SELFTEST_LAUNCHD not 1)")
+            return
+        }
+        try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let control = try Job("control", JerisLinkAgents.controlLabel, plist)
+        let video = try Job("video", JerisLinkAgents.videoLabel, plist)
+        let others = ListenConfig.localAddresses().map(\.ip).filter { $0 != loopback && inputPortIsFree(on: $0) }
+        guard let other = others.first, inputPortIsFree(), control.state == nil, video.state == nil else {
+            expect(false, "launchd: needs UDP port \(inputPort) free on two addresses and no JerisLink agents in launchd")
+            return
+        }
+        var byHand: [Agent] = []
+        var failed = false
+        func check(_ ok: Bool, _ name: String) {
+            failed = failed || !ok
+            expect(ok, "launchd: \(name)")
+        }
+        defer {
+            byHand.forEach { $0.stop() }
+            video.unload()
+            control.unload()
+            check(video.state == nil && control.state == nil, "its agents are out of launchd again")
+            if failed {
+                for (name, log) in [("its control", control.log), ("its video", video.log)] + byHand.map({ ("by hand", $0.log) }) {
+                    print("--- log, \(name):\n\(log.suffix(3_000))\n---")
+                }
+            }
+        }
+        func states() -> [AdoptedVideoSettings?] { [loopback, other].map { VideoEncodeState.adopted(for: plist, on: $0) } }
+        func file() -> PersistedVideoSettings { PersistedVideoSettings.load(from: plist) }
+        func restarts(since before: Job.State?) -> Int { (video.state?.runs ?? 0) - (before?.runs ?? 0) }
+        func text(_ answer: Reply?) -> String { answer.map { "status \($0.ack.status) after \($0.ms) ms" } ?? "no answer" }
+        /// launchd lets a job run this long before it starts it again at once
+        /// (ThrottleInterval of the video agent: 2 s).
+        func settle() { usleep(3_000_000) }
+
+        try write(plist, cap: 2_359_296)
+        let loaded = control.load() && video.load()
+        byHand.append(try Agent(plist, ["--relay-port", "0"], service: "control", on: other, label: nil))
+        byHand.append(try Agent(plist, on: other, label: nil))
+        let listening = " control-service: listening: "
+        let serve = waitFor(30) {
+            !states().contains(nil) && control.log.contains(listening) && byHand[0].log.contains(listening)
+        }
+        let announced = states().map { $0?.byLaunchd }
+        check(loaded && serve && announced == [true, false], "both pairs serve, only its own video agent is announced as that")
+        guard serve else { return }
+
+        /// The second pair's viewer asks. Nothing may change for either pair.
+        func ask(_ name: String, _ payload: [UInt8], status: UInt8) throws {
+            let bytes = try Data(contentsOf: plist), before = states(), job = video.state
+            let answer = viewerAsks(payload, on: other)
+            let sameFile = try Data(contentsOf: plist) == bytes
+            let same = states() == before && video.state == job && byHand.allSatisfy { $0.isRunning }
+            let answered = answer.map { status == 2 ? refused($0.ack) : $0.ack.status == 0 && $0.ack.flags & 0x01 == 0 } ?? false
+            check(answered && sameFile && same, "second pair by hand, \(name): \(text(answer)), "
+                  + "file \(sameFile ? "unchanged" : "written"), \(restarts(since: job)) restarts, "
+                  + "both video services \(same ? "as before" : "not as before")")
+        }
+        for name in ["asks for another bitrate", "asks for it again"] { try ask(name, request(20), status: 2) }
+        for name in ["asks for HEVC", "asks for it again"] { try ask(name, request(25, codec: 2), status: 2) }
+
+        /// The viewer of launchd's pair asks, and connects again until it is served.
+        /// `stored`: the file had the bitrate when the first answer came.
+        func change(to bitrate: UInt8) -> (first: Reply?, stored: Bool, served: Bool) {
+            let first = viewerAsks(request(bitrate), on: loopback)
+            let stored = file().bitrateMbps == Int(bitrate) && file().maxEncodePixels == 2_359_296
+            var last = first
+            let served = waitFor(15) {
+                if last?.ack.status != 0 { last = viewerAsks(request(bitrate), on: loopback) }
+                return last?.ack.status == 0
+            }
+            let state = states()[0]
+            return (first, stored, served && state?.bitrateMbps == Int(bitrate) && state?.byLaunchd == true)
+        }
+        settle()
+        let second = states()[1]
+        var job = video.state
+        let own = change(to: 20)
+        check(own.stored && own.served && restarts(since: job) == 1 && states()[1] == second,
+              "its own pair changes the bitrate: \(text(own.first)), then served, \(restarts(since: job)) restart")
+        for name in ["asks for launchd's new bitrate", "asks for it again"] { try ask(name, request(20), status: 2) }
+        try ask("asks for what its video service has", request(25), status: 0)
+
+        // Asked while launchd has just started its video agent again and nothing is
+        // announced yet. That is over in a moment, so it gets three chances.
+        var early = false
+        for bitrate in UInt8(21)...23 where !early {
+            settle()
+            job = video.state
+            let restarted = video.restart()
+            early = states()[0] == nil
+            let again = change(to: bitrate)
+            check(restarted && again.stored && again.served && states()[1] == second,
+                  "its own pair asks right after a restart, \(early ? "nothing" : "already") announced: \(text(again.first)), "
+                  + "stored, then served, \(restarts(since: job)) restarts in all")
+        }
+        check(early, "one of these came before the announcement")
+
+        // The same for certain, with no video agent at all: stored, not refused.
+        video.unload()
+        let gone = states()[0] == nil && video.state == nil
+        let nobody = viewerAsks(request(24), on: loopback)
+        let kept = file().bitrateMbps == 24 && file().maxEncodePixels == 2_359_296
+        let back = video.load() && waitFor(15) { states()[0] != nil }
+        let later = change(to: 24)
+        check(gone && nobody.map { refused($0.ack) } == true && kept && back && later.served,
+              "its own pair asks without a video agent: \(text(nobody)), \(kept ? "stored" : "not stored"); "
+              + "\(text(later.first)) once there is one")
+
+        // Without the key nothing is checked, as before there was one: the second
+        // pair's viewer has launchd's agent restarted.
+        try write(plist, cap: nil)
+        byHand.removeLast().stop()
+        byHand.append(try Agent(plist, on: other, label: nil))
+        settle()
+        let plain = video.restart() && waitFor(15) { states().allSatisfy { $0 != nil && $0?.limit.lowerCap == nil } }
+        settle()
+        job = video.state
+        let unchecked = viewerAsks(request(22), on: other)
+        let once = waitFor(15) { restarts(since: job) == 1 && states()[0]?.bitrateMbps == 22 }
+        check(plain && unchecked?.ack.status == 0 && file().bitrateMbps == 22 && once && states()[1]?.bitrateMbps == 25,
+              "no key, second pair by hand asks for another bitrate: \(text(unchecked)), \(restarts(since: job)) restart of launchd's")
+    }
+
+    private typealias Reply = (ack: VideoSettingsAck, ms: Int)
+
+    /// A viewer connects to the control service on `bindIP`, asks and leaves.
+    private static func viewerAsks(_ payload: [UInt8], on bindIP: String) -> Reply? {
+        let start = VideoEncodeState.now()
+        guard let viewer = MRC1Client(port: Options().controlPort, on: bindIP) else { return nil }
+        defer { viewer.close() }
+        guard viewer.send(type: 0x40, payload: payload) else { return nil }
+        while let (type, p) = viewer.receive(timeout: 10) {
+            guard type == 0x41, p.count == 10 else { continue }
+            func word(_ i: Int) -> UInt16 { UInt16(p[i]) << 8 | UInt16(p[i + 1]) }
+            let ack = VideoSettingsAck(status: p[1], codec: p[2], flags: p[3], bitrateMbps: word(4),
+                                       framebufferWidth: word(6), framebufferHeight: word(8))
+            return (ack, Int((VideoEncodeState.now() - start) / 1_000_000))
+        }
+        return nil
+    }
+
+    private static func launchctl(_ arguments: String...) -> (status: Int32, output: String) {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return (-1, "launchctl did not start") }
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: output, as: UTF8.self))
+    }
+
+    /// One of the app's agents in launchd, from a copy of its job file: the same,
+    /// except for the full path of the program and the test's environment and log.
+    private final class Job {
+        struct State: Equatable { let pid, runs: Int? }
+
+        private let label: String
+        private let file: URL
+        private let logFile: URL
+        private let domain = "gui/\(getuid())"
+        private var target: String { "\(domain)/\(label)" }
+
+        init(_ service: String, _ label: String, _ settings: URL) throws {
+            self.label = label
+            let dir = settings.deletingLastPathComponent()
+            file = dir.appendingPathComponent("\(label).plist")
+            logFile = dir.appendingPathComponent("\(service).log")
+            let app = JerisLinkBundle.appURL
+            let shipped = try Data(contentsOf: app.appendingPathComponent("Contents/Library/LaunchAgents/\(label).plist"))
+            guard var job = try PropertyListSerialization.propertyList(from: shipped, options: [], format: nil) as? [String: Any],
+                  let program = job.removeValue(forKey: "BundleProgram") as? String else {
+                throw CocoaError(.propertyListReadCorrupt)
+            }
+            job["Program"] = app.appendingPathComponent(program).path
+            job["EnvironmentVariables"] = Agent.environment(settings, service, on: ListenConfig.loopbackIP)
+            job["StandardOutPath"] = logFile.path
+            job["StandardErrorPath"] = logFile.path
+            try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0).write(to: file)
+        }
+
+        var log: String { (try? String(contentsOf: logFile, encoding: .utf8)) ?? "" }
+
+        /// nil = launchd does not have the job. `runs`: how often it has started
+        /// it. launchctl promises no format for this; if it changes, checks fail.
+        var state: State? {
+            let printed = EncodeLimitSelfTest.launchctl("print", target)
+            guard printed.status == 0 else { return nil }
+            let lines = printed.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            func number(_ key: String) -> Int? {
+                lines.first { $0.hasPrefix("\(key) = ") }.flatMap { Int($0.dropFirst(key.count + 3)) }
+            }
+            return State(pid: number("pid"), runs: number("runs"))
+        }
+
+        func load() -> Bool { run("bootstrap", domain, file.path) }
+        func restart() -> Bool { run("kickstart", "-k", target) }
+
+        func unload() {
+            guard state != nil else { return }
+            _ = run("bootout", target)
+            _ = EncodeLimitSelfTest.waitFor(15) { state == nil }
+        }
+
+        private func run(_ command: String, _ first: String, _ second: String? = nil) -> Bool {
+            let result = second.map { EncodeLimitSelfTest.launchctl(command, first, $0) }
+                ?? EncodeLimitSelfTest.launchctl(command, first)
+            if result.status != 0 { print("launchctl \(command) \(label): \(result.status) \(result.output)") }
+            return result.status == 0
+        }
+    }
+
     // MARK: handover between real video services
 
     private static let inputPort: UInt16 = 38412
 
-    /// A `--service video` process of this program with all its files in the
-    /// test directory. It takes a viewer only from a control service on its
-    /// session socket, and there is none, so it captures nothing and needs no
-    /// permission.
+    /// A `--service` process of this program with all its files in the test
+    /// directory. A video service takes a viewer only from a control service on
+    /// its session socket, and nobody listens there, so it captures nothing and
+    /// needs no permission.
     private final class Agent {
         private let process = Process()
         private let logFile: URL
 
-        /// `label`: launchd gives a process it starts for a job the job's label
-        /// in XPC_SERVICE_NAME. In a shell it is another value, such as 0.
-        init(_ plist: URL, _ arguments: [String] = [], on bindIP: String = ListenConfig.loopbackIP,
-             label: String = "0") throws {
+        static func environment(_ plist: URL, _ service: String, on bindIP: String) -> [String: String] {
             let dir = plist.deletingLastPathComponent()
-            logFile = dir.appendingPathComponent("agent-\(UUID().uuidString).log")
-            guard let executable = Bundle.main.executableURL,
-                  FileManager.default.createFile(atPath: logFile.path, contents: nil) else { throw CocoaError(.fileNoSuchFile) }
-            let output = try FileHandle(forWritingTo: logFile)
-            process.executableURL = executable
-            process.arguments = ["--service", "video"] + arguments
-            process.environment = ProcessInfo.processInfo.environment.merging([
+            // Each control service listens on its own socket, never on the video services'.
+            let session = service == "video" ? "s" : bindIP == ListenConfig.loopbackIP ? "c" : "d"
+            return [
                 "JERISLINK_VIDEO_SETTINGS": plist.path,
                 // Neither file is there: the two addresses below count.
                 "JERISLINK_LISTEN_PLIST": dir.appendingPathComponent("listen.plist").path,
@@ -670,9 +887,24 @@ enum EncodeLimitSelfTest {
                 "JERISLINK_BIND_IP": bindIP,
                 "JERISLINK_CLIENT_IP": bindIP,
                 "JERISLINK_AUTH_PENDING": dir.appendingPathComponent("pending").path,
-                "JERISLINK_SESSION_SOCKET": dir.appendingPathComponent("s").path,
-                "XPC_SERVICE_NAME": label
-            ]) { $1 }
+                "JERISLINK_SESSION_SOCKET": dir.appendingPathComponent(session).path
+            ]
+        }
+
+        /// `label`: launchd gives a process it starts for a job the job's label
+        /// in XPC_SERVICE_NAME. In a shell it is another value, such as 0. nil:
+        /// what this process has.
+        init(_ plist: URL, _ arguments: [String] = [], service: String = "video",
+             on bindIP: String = ListenConfig.loopbackIP, label: String? = "0") throws {
+            logFile = plist.deletingLastPathComponent().appendingPathComponent("agent-\(UUID().uuidString).log")
+            guard let executable = Bundle.main.executableURL,
+                  FileManager.default.createFile(atPath: logFile.path, contents: nil) else { throw CocoaError(.fileNoSuchFile) }
+            let output = try FileHandle(forWritingTo: logFile)
+            var environment = Self.environment(plist, service, on: bindIP)
+            environment["XPC_SERVICE_NAME"] = label
+            process.executableURL = executable
+            process.arguments = ["--service", service] + arguments
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
             process.standardError = output

@@ -28,6 +28,9 @@ jobs:
           # The pointer-at test writes its helper streams here; the input
           # helper self-test below replays them through the real helper.
           JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
+          # Loads the control and the video agent into launchd under their real
+          # labels and removes them again. No JerisLink is installed here.
+          JERISLINK_SELFTEST_LAUNCHD: '1'
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
       - name: Encode latency bench (capture handoff, queue depth; names the encoder VideoToolbox picked)
         timeout-minutes: 15

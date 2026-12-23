@@ -2337,7 +2337,7 @@ final class MRC1Client {
 
     /// `receiveBuffer` (r9): a small SO_RCVBUF, set before connecting, so a
     /// test viewer that stops reading holds the host's sends back.
-    init?(port: UInt16, receiveBuffer: Int32? = nil) {
+    init?(port: UInt16, on ip: String = ListenConfig.loopbackIP, receiveBuffer: Int32? = nil) {
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard s >= 0 else { return nil }
         var noSigPipe: Int32 = 1
@@ -2346,6 +2346,7 @@ final class MRC1Client {
             setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
         }
         var addr = ControlServiceSelfTest.loopbackAddress(port: port)
+        _ = inet_pton(AF_INET, ip, &addr.sin_addr)
         let rc = withUnsafePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
