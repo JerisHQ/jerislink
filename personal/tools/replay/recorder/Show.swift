@@ -13,8 +13,7 @@ import AppKit
     private static let size = NSSize(width: 1100, height: 640)
 
     private let screen = NSScreen.screens[0].frame
-    private let menuBar: Double
-    private let room: CGRect                    // for the test windows: the menu bar, the label and the Dock stay free
+    private let room: CGRect                    // for the test windows
     private let stream: [Int]
     private let recording: Recording
     private let backdrop: Backdrop
@@ -29,11 +28,9 @@ import AppKit
         self.stop = stop
         let width = min(3840, mode.pixelWidth) & ~1
         stream = [width, Int((Double(width) * screen.height / screen.width).rounded()) & ~1]
-        let visible = NSScreen.screens[0].visibleFrame
-        menuBar = screen.maxY - visible.maxY
-        room = CGRect(x: visible.minX, y: menuBar, width: visible.width, height: visible.height - Self.labelHeight)
+        room = Self.room(screen: screen, visible: NSScreen.screens[0].visibleFrame)
         recording = try Recording(folder: folder, meta: Meta(
-            kind: "capture", stream: stream, scale: Double(width) / screen.width, menuBar: menuBar,
+            kind: "capture", stream: stream, scale: Double(width) / screen.width, menuBar: room.minY,
             title: dragged.titleHeight, patches: Look.patches(screen.size),
             display: "\(mode.pixelWidth)x\(mode.pixelHeight), \(mode.refreshRate) Hz"))
         backdrop = Backdrop(frame: NSRect(origin: .zero, size: screen.size))
@@ -88,33 +85,42 @@ import AppKit
     private func drag(count: Int) async throws {
         present(dragged)
         try await begin("drag", "拖視窗", with: mark)
-        let sampler = Sampler(window: CGWindowID(dragged.windowNumber), recording: recording)
+        let window = CGWindowID(dragged.windowNumber)
+        let sampler = Sampler(until: { [recording, capture] in (recording.problem ?? capture?.problem) != nil }) { [recording] in
+            Follower(window: window, recording: recording)
+        }
         defer { sampler.stop() }
         var done = 0
         aim(done, of: count)
-        for await distance in sampler.releases where distance >= Self.farEnough {
+        for await drag in sampler.drags {
+            // The analysis has to see the square where a drag begins and where it ends.
+            let seen = [drag.from, drag.to].allSatisfy { Self.isSeen($0, title: dragged.titleHeight, on: screen.size) }
+            if seen, drag.distance < Self.farEnough { continue }
             let presses = sampler.presses
             try await pause(0.4)
             // Taken again at once: no telling where it would have come to rest.
             if sampler.presses != presses { continue }
-            done += 1
+            if seen { done += 1 }
             if done == count { break }
-            aim(done, of: count)
+            aim(done, of: count, again: !seen)  // first, because the drag's rest ends with it
+            if !seen { present(dragged) }
         }
         try Task.checkCancellation()
+        try check()
         if done < count { throw Problem("兩分鐘冇人掂過測試視窗。") }
         backdrop.target = nil
-        try recording.end(complete: true)
+        try end()
     }
 
-    private func aim(_ i: Int, of count: Int) {
+    /// again: the last drag took the square off the screen and does not count.
+    private func aim(_ i: Int, of count: Int, again: Bool = false) {
         let (x, y) = Self.targets[i]
         let size = dragged.frame.size
         let box = CGRect(x: (room.minX + x * (room.width - size.width)).rounded(),
                          y: (room.minY + y * (room.height - size.height)).rounded(),
                          width: size.width, height: size.height)
         backdrop.target = (i + 1, box)
-        backdrop.label = "撳住標題列，將個視窗拖去綠色框\(i % 3 == 2 ? "，今次快啲" : "")（\(i + 1)/\(count)）"
+        backdrop.label = "\(again ? "嗰次拖咗出畫面，唔計。" : "")撳住標題列，將個視窗拖去綠色框\(i % 3 == 2 ? "，今次快啲" : "")（\(i + 1)/\(count)）"
         recording.event(Event(e: "target", n: i + 1, box: [box.minX, box.minY, box.width, box.height]))
     }
 
@@ -130,7 +136,7 @@ import AppKit
         for _ in 0 ..< 1200 where !started { try await pause(0.1) }
         if !started { throw Problem("兩分鐘冇人掂過測試視窗。") }
         try await pause(Double(seconds))
-        try recording.end(complete: true)
+        try end()
     }
 
     private func type(_ document: Typist.Document, _ label: String, keys: Int = .max) async throws {
@@ -160,7 +166,7 @@ import AppKit
             try check()
         }
         try await pause(1)
-        try recording.end(complete: true)
+        try end()
     }
 
     private func switchFilter(rounds: Int) async throws {
@@ -168,8 +174,8 @@ import AppKit
         try await begin("filter", "測試緊畫面切換，請唔好掂滑鼠同鍵盤", with: mark)
         let with = try await Capture.filter()
         let without = try await Capture.filter(without: CGWindowID(dragged.windowNumber))
-        backdrop.moving = true                  // so that there is always a new picture
-        defer { backdrop.moving = false }
+        backdrop.track = Self.track(beside: fromTop(dragged.frame))
+        defer { backdrop.track = nil }
         for n in 1 ... 2 * rounds {
             let window = n % 2 == 0
             let next = ContinuousClock.now + .milliseconds(350)
@@ -180,7 +186,34 @@ import AppKit
             try await Task.sleep(until: next, tolerance: .zero)
             try check()
         }
-        try recording.end(complete: true)
+        try end()
+    }
+
+    // MARK: places, in points from the top left
+
+    /// For the test windows: the menu bar, the label and the Dock stay free.
+    static func room(screen: CGRect, visible: CGRect) -> CGRect {
+        CGRect(x: visible.minX, y: screen.maxY - visible.maxY, width: visible.width, height: visible.height - labelHeight)
+    }
+
+    static func middle(of room: CGRect, _ size: CGSize) -> CGRect {
+        CGRect(x: (room.midX - size.width / 2).rounded(), y: (room.midY - size.height / 2).rounded(),
+               width: size.width, height: size.height)
+    }
+
+    /// For the backdrop's moving square. While the window is away the analysis
+    /// looks for the plain backdrop in its whole place.
+    static func track(beside window: CGRect) -> CGRect {
+        CGRect(x: window.minX - 60, y: window.midY - 110, width: 20, height: 220)
+    }
+
+    /// The square in the drag window.
+    private static func square(of window: CGRect, title: Double) -> CGRect {
+        CGRect(x: window.minX + DragContent.mark.x, y: window.minY + title + DragContent.mark.y, width: Look.mark, height: Look.mark)
+    }
+
+    static func isSeen(_ window: CGRect, title: Double, on screen: CGSize) -> Bool {
+        CGRect(origin: .zero, size: screen).contains(square(of: window, title: title))
     }
 
     // MARK: windows
@@ -189,8 +222,8 @@ import AppKit
     private func present(_ window: StageWindow) {
         if front !== window { front?.orderOut(nil) }
         front = window
-        window.setFrameOrigin(NSPoint(x: (room.midX - window.frame.width / 2).rounded(),
-                                      y: (screen.maxY - room.midY - window.frame.height / 2).rounded()))
+        let place = Self.middle(of: room, window.frame.size)
+        window.setFrameOrigin(NSPoint(x: place.minX, y: screen.maxY - place.maxY))
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -200,9 +233,8 @@ import AppKit
 
     /// The middle of the drag window's square.
     private var mark: Look.Patch {
-        let corner = fromTop(dragged.contentRect(forFrameRect: dragged.frame)).origin
-        let half = Look.mark / 2
-        return Look.Patch(colour: Look.magenta, x: corner.x + DragContent.mark.x + half, y: corner.y + DragContent.mark.y + half)
+        let square = Self.square(of: fromTop(dragged.frame), title: dragged.titleHeight)
+        return Look.Patch(colour: Look.magenta, x: square.midX, y: square.midY)
     }
 
     /// Starts a scene once its picture is the right one: the four patches of
@@ -226,9 +258,20 @@ import AppKit
         }
     }
 
-    private func pause(_ seconds: Double) async throws {
-        try await Task.sleep(for: .seconds(seconds))
+    /// Ends a scene that went well up to its last picture.
+    private func end() throws {
         try check()
+        try recording.end(complete: true)
+        try check()
+    }
+
+    /// Looks every quarter of a second whether the recording can go on.
+    private func pause(_ seconds: Double) async throws {
+        let end = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < end {
+            try await Task.sleep(until: min(end, .now + .milliseconds(250)))
+            try check()
+        }
     }
 
     private func check() throws {

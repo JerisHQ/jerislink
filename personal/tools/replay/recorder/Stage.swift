@@ -28,22 +28,26 @@ final class Backdrop: NSView {
     var label = "" { didSet { needsDisplay = true } }
     var labelAt = CGPoint.zero                  // its middle
     var target: (n: Int, box: CGRect)? { didSet { needsDisplay = true } }
-    /// Keeps a small square moving, one step in every screen refresh.
-    var moving = false {
+    /// Where a small square moves up and down, one step in every screen
+    /// refresh, so that there is always a new picture.
+    var track: NSRect? {
         didSet {
             link?.invalidate()
-            link = moving ? displayLink(target: self, selector: #selector(step)) : nil
+            link = track == nil ? nil : displayLink(target: self, selector: #selector(step))
             link?.add(to: .main, forMode: .common)
+            needsDisplay = true
         }
     }
     private var link: CADisplayLink?
-    private var square = 0.0 { didSet { for x in [oldValue, square] { setNeedsDisplay(box(x)) } } }
+    private var square = NSRect.zero { didSet { for box in [oldValue, square] { setNeedsDisplay(box) } } }
 
     override var isFlipped: Bool { true }
 
-    @objc private func step(_ link: CADisplayLink) { square = 200 * (1 + sin(link.timestamp * 3)) }
-
-    private func box(_ x: Double) -> NSRect { NSRect(x: 100 + x, y: 100, width: 20, height: 20) }
+    @objc private func step(_ link: CADisplayLink) {
+        guard let track else { return }
+        let way = (track.height - track.width) * (1 + sin(link.timestamp * 6)) / 2
+        square = NSRect(x: track.minX, y: track.minY + way, width: track.width, height: track.width)
+    }
 
     override func draw(_ dirty: NSRect) {
         Look.colour(Look.backdrop).setFill()
@@ -55,9 +59,9 @@ final class Backdrop: NSView {
             Look.colour(patch.colour).setFill()
             NSRect(x: patch.x - 10, y: patch.y - 10, width: 20, height: 20).fill()
         }
-        if moving {
+        if track != nil {
             NSColor.white.setFill()
-            box(square).fill()
+            square.fill()
         }
         if let target {
             Look.colour([80, 230, 120]).setStroke()

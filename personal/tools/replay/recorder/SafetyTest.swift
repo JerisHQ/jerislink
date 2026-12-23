@@ -3,7 +3,8 @@ import os
 
 /// What the recorder must not do: touch files it has not made, write past its
 /// limits, look at the pointer when its own window is not being dragged, or go
-/// on after it was told to stop. Part of the self-test.
+/// on when it was told to stop, cannot write any more or is alone. And whether
+/// its windows go where the analysis needs them. Part of the self-test.
 @MainActor struct SafetyTest {
     let room: URL                               // a new folder; everything here happens in it
 
@@ -21,7 +22,10 @@ import os
         try sizeLimit()
         try diskLimit()
         try pointer()
+        try patience()
+        try waiting()
         try stopping()
+        try places()
     }
 
     private func check(_ what: String, _ passed: Bool) throws {
@@ -170,15 +174,15 @@ import os
         }
         var follower = follow()
         /// In 40 steps. The window goes along when it is told to.
-        func move(_ far: Double, window along: Bool = false) -> Double? {
-            var dragged: Double?
+        func move(_ far: Double, window along: Bool = false) -> Drag? {
+            var drag: Drag?
             for _ in 0 ..< 40 {
                 time += 1_000_000
-                if let distance = follower.step(at: time) { dragged = distance }
+                if let ended = follower.step(at: time) { drag = ended }
                 hand.x += far / 40
                 if along { window.origin.x += far / 40 }
             }
-            return dragged
+            return drag
         }
 
         _ = move(-80)
@@ -196,16 +200,16 @@ import os
         for n in 1 ... 2 {
             (moves, looks) = ([], 0)
             hand = CGPoint(x: window.minX + 50, y: 110)
-            let from = Double(hand.x)
+            let from = window
             down = true
             _ = move(120, window: true)
             down = false
-            let distance = move(400)
-            let way: [Double?] = (0 ... 40).map { from + 3 * Double($0) }
+            let drag = move(400)
+            let way: [Double?] = (0 ... 40).map { from.minX + 50 + 3 * Double($0) }
             let button: [Bool?] = (0 ... 40).map { $0 < 40 }
             let written = moves.map(\.x) == way && moves.map(\.down) == button
-            try check("drag \(n) of the window is written down from the press to the release, and no more",
-                      written && distance == 120 && looks == 41)
+            try check("drag \(n) of the window is written down from the press to the release, and no more", written && looks == 41)
+            try check("it says from where to where, and how far", drag == Drag(from: from, to: window) && drag?.distance == 120)
         }
         (moves, looks) = ([], 0)
         hand = CGPoint(x: window.minX + 50, y: 110)
@@ -216,6 +220,58 @@ import os
     }
 
     // MARK: stopping
+
+    /// On a made-up clock.
+    private func patience() throws {
+        var down = false
+        var hand = CGPoint(x: 150, y: 110)
+        let window = CGRect(x: 100, y: 100, width: 200, height: 80)
+        var follower = Follower(isDown: { down }, pointer: { hand }, place: { window }, write: { _, _ in })
+        func press(at second: UInt64) {
+            for (i, pressed) in [false, true, false].enumerated() {
+                down = pressed
+                _ = follower.step(at: second * 1_000_000_000 + UInt64(i))
+            }
+        }
+        func ends(at second: UInt64) -> Bool {
+            !follower.isIdle(at: second * 1_000_000_000 - 1) && follower.isIdle(at: second * 1_000_000_000 + 1)
+        }
+        _ = follower.step(at: 7_000_000_000)
+        try check("two minutes without a hand on the window are enough", ends(at: 127))
+        hand.x = 900
+        press(at: 60)
+        try check("a press beside it does not start them again", ends(at: 127))
+        hand.x = 150
+        press(at: 70)
+        try check("a press on it does", ends(at: 190))
+    }
+
+    private func waiting() throws {
+        let over = OSAllocatedUnfairLock(initialState: false)
+        /// Whether somebody who waits for drags is let go.
+        func ends(within seconds: Double, patience: UInt64 = 120_000_000_000,
+                  after act: (Sampler, Task<Void, Never>) -> Void = { _, _ in }) -> Bool {
+            let sampler = Sampler(until: { over.withLock { $0 } }) {
+                Follower(patience: patience, isDown: { false }, pointer: { .zero }, place: { nil }, write: { _, _ in })
+            }
+            defer { sampler.stop() }
+            let done = DispatchSemaphore(value: 0)
+            let wait = Task.detached {
+                for await _ in sampler.drags {}
+                done.signal()
+            }
+            act(sampler, wait)
+            return done.wait(timeout: .now() + seconds) == .success
+        }
+        try check("the wait for a drag goes on while nothing is wrong", !ends(within: 0.2))
+        try check("it ends when nobody is there", ends(within: 5, patience: 50_000_000))
+        try check("when the recording is over", ends(within: 5) { sampler, _ in sampler.stop() })
+        try check("when it is told to stop", ends(within: 5) { _, wait in wait.cancel() })
+        try check("and when the recording cannot go on", ends(within: 5) { _, _ in
+            usleep(50_000)
+            over.withLock { $0 = true }
+        })
+    }
 
     @MainActor private final class Stops { var count = 0 }
 
@@ -252,6 +308,34 @@ import os
         escape()
         tell(NSApplication.didResignActiveNotification, NSApplication.shared)
         try check("after the recording none of them does anything", stopped.count == 3)
+    }
+
+    // MARK: the screen
+
+    private func places() throws {
+        let size = CGSize(width: DragContent.size.width, height: DragContent.size.height + 32)
+        func fits(_ screen: CGRect, _ visible: CGRect) -> Bool {
+            let room = Show.room(screen: screen, visible: visible)
+            let window = Show.middle(of: room, size)
+            let track = Show.track(beside: window)
+            let patches = Look.patches(screen.size).map { CGRect(x: $0.x - 10, y: $0.y - 10, width: 20, height: 20) }
+            return room.contains(window) && room.contains(track) && !window.intersects(track)
+                && !patches.contains { $0.intersects(window) || $0.intersects(track) }
+        }
+        let screens = [(1008, 567), (1024, 640), (1280, 720), (1512, 982), (1920, 1080), (3840, 2160)].map {
+            CGRect(x: 0, y: 0, width: $0.0, height: $0.1)
+        }
+        try check("the drag window has room on every screen, with the backdrop's moving square beside it", screens.allSatisfy {
+            // A menu bar, and a Dock below, on the left or on the right. From the bottom left, as macOS has it.
+            fits($0, CGRect(x: 0, y: 100, width: $0.width, height: $0.height - 124))
+                && fits($0, CGRect(x: 100, y: 0, width: $0.width - 100, height: $0.height - 24))
+                && fits($0, CGRect(x: 0, y: 0, width: $0.width - 100, height: $0.height - 24))
+        })
+        func seen(_ x: Double, _ y: Double) -> Bool {
+            Show.isSeen(CGRect(origin: CGPoint(x: x, y: y), size: size), title: 32, on: screens[1].size)
+        }
+        try check("a drag counts as long as the window's square stays on the screen as a whole",
+                  seen(-40, 100) && !seen(-41, 100) && seen(944, 100) && !seen(945, 100) && seen(100, 528) && !seen(100, 529))
     }
 
     // MARK: helpers

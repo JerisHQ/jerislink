@@ -62,7 +62,7 @@ extension FrameInfo {
     private let stream: SCStream
 
     /// Why macOS ended the capture, when it did.
-    var problem: String? { output.ended.withLock { $0 } }
+    nonisolated var problem: String? { output.ended.withLock { $0 } }
 
     init(size: [Int], queue: DispatchQueue, handler: @escaping Handler) async throws {
         let configuration = SCStreamConfiguration()
@@ -98,11 +98,20 @@ extension FrameInfo {
     func stop() async { try? await stream.stopCapture() }
 }
 
+/// A drag of the window: its place at the press, and at the release.
+struct Drag: Equatable, Sendable {
+    let from: CGRect
+    let to: CGRect
+    /// In points.
+    var distance: Double { Double(hypot(to.minX - from.minX, to.minY - from.minY)) }
+}
+
 /// Follows one window, and the pointer while that window is dragged. Outside a
 /// drag it only asks whether the left button is down. After a press on the
 /// window it looks at the pointer until the release, and writes that down once
 /// the window has moved with it.
 struct Follower {
+    let patience: UInt64                        // ns
     let isDown: () -> Bool
     let pointer: () -> CGPoint
     let place: () -> CGRect?                    // the window's
@@ -110,6 +119,7 @@ struct Follower {
 
     private(set) var presses = 0                // on the window
     private var ticks = 0
+    private var used: UInt64?                   // when somebody last took hold of the window, or the first step
     private var down = true                     // a press from before the start is not on the window
     private var last: CGRect?                   // the window's place
     private var grabbed: CGRect?                // its place at the press, until the release
@@ -117,16 +127,21 @@ struct Follower {
     private var moved = false                   // the window, since the press
     private var waiting: [(Event, UInt64)] = [] // to be written when it moves
 
-    init(isDown: @escaping () -> Bool, pointer: @escaping () -> CGPoint, place: @escaping () -> CGRect?,
-         write: @escaping (Event, UInt64) -> Void) {
+    init(patience: UInt64 = 120_000_000_000, isDown: @escaping () -> Bool, pointer: @escaping () -> CGPoint,
+         place: @escaping () -> CGRect?, write: @escaping (Event, UInt64) -> Void) {
+        self.patience = patience
         self.isDown = isDown
         self.pointer = pointer
         self.place = place
         self.write = write
     }
 
-    /// Returns how far the window went, in points, when a drag of it ends.
-    mutating func step(at time: UInt64) -> Double? {
+    /// Whether nobody has taken hold of the window for two minutes.
+    func isIdle(at time: UInt64) -> Bool { time >= (used ?? time) + patience }
+
+    /// Returns the drag of the window that ends with this step.
+    mutating func step(at time: UInt64) -> Drag? {
+        if used == nil { used = time }
         let before = down
         down = isDown()
         if ticks % 4 == 0 || down != before, let box = place(), box != last {
@@ -146,6 +161,7 @@ struct Follower {
             guard last.contains(point) else { return nil }
             grabbed = last
             presses += 1
+            used = time
         }
         if point != at || !down {
             at = point
@@ -154,37 +170,44 @@ struct Follower {
         }
         guard !down, let from = grabbed else { return nil }
         defer { (grabbed, at, moved, waiting) = (nil, nil, false, []) }
-        return moved ? Double(hypot(last.minX - from.minX, last.minY - from.minY)) : nil
+        return moved ? Drag(from: from, to: last) : nil
     }
 }
 
-/// Follows one of this app's windows a thousand times a second.
+extension Follower {
+    /// Of a real window, with the real pointer.
+    init(window: CGWindowID, recording: Recording) {
+        self.init(
+            isDown: { CGEventSource.buttonState(.combinedSessionState, button: .left) },
+            pointer: { CGEvent(source: nil)?.location ?? .zero },
+            place: {
+                let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], window) as? [[String: Any]]
+                guard let bounds = list?.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
+                return CGRect(dictionaryRepresentation: bounds)
+            },
+            write: { recording.event($0, at: $1) })
+    }
+}
+
+/// Takes a follower's steps, a thousand in a second, on a thread of its own.
 final class Sampler: Sendable {
-    /// How far the window went, in points, each time it was dragged. Ends when
-    /// nobody has taken hold of it for two minutes.
-    let releases: AsyncStream<Double>
+    /// Every drag of the window. Ends when the sampler is stopped, when the
+    /// recording cannot go on, and when nobody seems to be there.
+    let drags: AsyncStream<Drag>
     private let state = OSAllocatedUnfairLock(initialState: (presses: 0, stopped: false))
 
     var presses: Int { state.withLock { $0.presses } }
 
-    init(window: CGWindowID, recording: Recording) {
-        let (stream, continuation) = AsyncStream.makeStream(of: Double.self)
-        releases = stream
+    /// over: whether the recording cannot go on.
+    init(until over: @escaping @Sendable () -> Bool, _ make: @escaping @Sendable () -> Follower) {
+        let (stream, continuation) = AsyncStream.makeStream(of: Drag.self)
+        drags = stream
         let thread = Thread { [state] in
-            var follower = Follower(
-                isDown: { CGEventSource.buttonState(.combinedSessionState, button: .left) },
-                pointer: { CGEvent(source: nil)?.location ?? .zero },
-                place: { Self.bounds(of: window) },
-                write: { recording.event($0, at: $1) })
+            var follower = make()
             var next = now()
-            var used = next
-            while !state.withLock({ $0.stopped }), next < used + 120_000_000_000 {
-                let presses = follower.presses
-                if let distance = follower.step(at: now()) { continuation.yield(distance) }
-                if follower.presses != presses {
-                    used = next
-                    state.withLock { [presses = follower.presses] in $0.presses = presses }
-                }
+            while !state.withLock({ $0.stopped }), !over(), !follower.isIdle(at: next) {
+                if let drag = follower.step(at: now()) { continuation.yield(drag) }
+                state.withLock { [presses = follower.presses] in $0.presses = presses }
                 next += 1_000_000
                 let ahead = Int64(next) - Int64(now())
                 if ahead > 0 { usleep(UInt32(ahead / 1000)) }
@@ -196,10 +219,4 @@ final class Sampler: Sendable {
     }
 
     func stop() { state.withLock { $0.stopped = true } }
-
-    private static func bounds(of window: CGWindowID) -> CGRect? {
-        let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], window) as? [[String: Any]]
-        guard let bounds = list?.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
-        return CGRect(dictionaryRepresentation: bounds)
-    }
 }
