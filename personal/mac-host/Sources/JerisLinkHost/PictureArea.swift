@@ -81,11 +81,11 @@ struct PictureArea: Equatable, Sendable {
     }
 }
 
-/// The area this process converts pointer positions with. One per control
-/// service (its video service announces it over the session link) and one per
-/// host in a single process (its own capture sets it), so hosts on one
-/// address do not see each other's. nil: no capture is known to be running,
-/// positions go on as they came.
+/// The area this process converts pointer positions with. A process that
+/// captures sets its own; a control service, which gets clicks, scrolls and
+/// moves over TCP, has the one its video service announces over the session
+/// link. So hosts on one address do not see each other's. nil: no capture is
+/// known to be running, positions go on as they came.
 final class PictureAreaInUse: @unchecked Sendable {
     private let lock = NSLock()
     private var area: PictureArea?

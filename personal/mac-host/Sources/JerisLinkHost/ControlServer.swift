@@ -1336,10 +1336,12 @@ final class ControlServer: @unchecked Sendable {
         }
     }
 
+    /// The relay's moves can come from any host on this Mac, each with its own
+    /// picture: the one that sent it here has converted it (MouseMoveUDPServer).
     private func handleMouseMoveNormalized(nx: UInt16, ny: UInt16) {
         mouseEvents += 1
         guard injectRequested, let helper = inputHelper else { return }
-        if !helper.sendMouseMoveNormalized(nx: nx, ny: ny) {
+        if !helper.sendMouseMoveNormalized(nx: nx, ny: ny, converted: relayMouseOnly) {
             warnSendFailed("normalized mouse-move")
         }
     }

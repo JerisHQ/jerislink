@@ -506,19 +506,26 @@ final class MouseMoveUDPServer: @unchecked Sendable {
         }
     }
 
+    /// Where the picture of this host's own capture is in the frame. Moves are
+    /// converted here, not behind the relay: every host on this Mac relays to
+    /// the same control service, which knows only its own video service's area.
+    private let pictureArea: PictureAreaInUse?
+
     /// Told about every valid datagram from the allowed client (video
     /// service: capture runs only while a viewer is heard).
     private let presence: ViewerPresence?
     /// A new source port not yet passed to `presence` (receive loop only).
     private var presenceNewSession = false
 
+    /// `pictureArea` nil: moves go on as they come.
     init(bindIP: String, allowedClientIP: String?, port: UInt16, presence: ViewerPresence? = nil,
-         relayPort: UInt16 = 38411,
+         relayPort: UInt16 = 38411, pictureArea: PictureAreaInUse? = nil,
          inputAllowed: @escaping @Sendable () -> Bool = { true },
          outputAllowed: @escaping @Sendable () -> Bool = { true },
          udpSession: UDPSessionState? = nil) {
         self.udpSession = udpSession
         self.relayPort = relayPort
+        self.pictureArea = pictureArea
         self.controlRelay = LocalControlMouseClient(port: relayPort)
         self.presence = presence
         self.inputAllowed = inputAllowed
@@ -911,9 +918,10 @@ final class MouseMoveUDPServer: @unchecked Sendable {
                     }
                     continue
                 }
-                let nx = UInt16(buffer[10]) << 8 | UInt16(buffer[11])
-                let ny = UInt16(buffer[12]) << 8 | UInt16(buffer[13])
-                if controlRelay.sendMouseMoveNormalized(nx: nx, ny: ny) {
+                let sent = InputHelperClient.NormalizedPoint(nx: UInt16(buffer[10]) << 8 | UInt16(buffer[11]),
+                                                             ny: UInt16(buffer[12]) << 8 | UInt16(buffer[13]))
+                let at = pictureArea?.latest()?.onDisplay(sent) ?? sent
+                if controlRelay.sendMouseMoveNormalized(nx: at.nx, ny: at.ny) {
                     forwarded &+= 1
                     scheduleCursorShapeProbe(peer: peer)
                 }

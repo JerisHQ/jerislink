@@ -284,9 +284,11 @@ final class InputHelperClient: @unchecked Sendable {
         return deliver(bytes)
     }
 
-    /// `nx`, `ny`: over the whole encoded frame, as the viewer sent them.
-    func sendMouseMoveNormalized(nx: UInt16, ny: UInt16) -> Bool {
-        let at = onDisplay(NormalizedPoint(nx: nx, ny: ny))
+    /// `nx`, `ny`: over the whole encoded frame, as the viewer sent them, or
+    /// `converted`: over the display already (a move from the relay).
+    func sendMouseMoveNormalized(nx: UInt16, ny: UInt16, converted: Bool = false) -> Bool {
+        let sent = NormalizedPoint(nx: nx, ny: ny)
+        let at = converted ? sent : onDisplay(sent)
         let bytes = packet(type: 0x24, payload: uint16Bytes(at.nx) + uint16Bytes(at.ny))
         return deliver(bytes)
     }
@@ -307,7 +309,8 @@ final class InputHelperClient: @unchecked Sendable {
 
     /// The helper spreads positions over the display, the viewer over the
     /// frame: they differ when the picture has a border (PictureArea). Every
-    /// 0x24 and 0x26 position goes through here once, right before it is sent.
+    /// position from a viewer's own connection goes through here once, right
+    /// before it is sent. A move over UDP does so in the host that got it.
     private func onDisplay(_ at: NormalizedPoint) -> NormalizedPoint {
         pictureArea?.latest()?.onDisplay(at) ?? at
     }
