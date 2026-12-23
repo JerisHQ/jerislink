@@ -595,18 +595,27 @@ Section 'outage set: failed blocks, rules left and the planned count' {
 
 # A probe with no screen: frames, focus and keys come from script blocks.
 # Before a J press the patch is white with key count 3; after it the flip
-# frame is what $st.Flip says. Digit presses switch the page mode.
+# frame is what $st.Flip says. A digit that reaches the page switches its mode
+# and empties its lag mean ($st.Lag, in 0.1 ms). Optional: the first $st.Lost
+# digits never reach the page, $st.Late frames after a digit still show the
+# page as it was, $st.Old frames after a digit were on the screen before it,
+# and with $st.Frozen no new frame comes.
 function New-FakeProbe($st) {
     $p = New-Object JlSmooth.Probe
     $p.Target = [IntPtr]1
     $p.Source = [Func[int, JlSmooth.FrameRec]] {
         param([int]$ms)
         Start-Sleep -Milliseconds 3
+        if ($st['Frozen']) { return $null }
         $r = New-Object JlSmooth.FrameRec
         $r.Qpc = [System.Diagnostics.Stopwatch]::GetTimestamp(); $r.Accum = 1
+        if ($st['OldLeft'] -gt 0) { $st['OldLeft']--; $r.Qpc = $st['PressedAt'] - [JlSmooth.Probe]::Freq }
+        elseif ($st['LateLeft'] -gt 0) { $st['LateLeft']-- }
+        elseif ($null -ne $st['Next']) { $st.Mode = $st['Next']; $st['Lag'] = 0; $st['Next'] = $null }
         $r.R = New-Object JlSmooth.FrameRead
         $st.Id = ($st.Id + 1) -band 0xFFFF
         $r.R.Valid = $true; $r.R.Id16 = [uint32]$st.Id; $r.R.Mode = $st.Mode; $r.R.PatchLuma = 250; $r.R.Keys = 3
+        $r.R.Lag10 = [int]$st['Lag']
         if ($st.Taps -gt 0) {
             $r.R.PatchLuma = 10
             switch ($st.Flip) {
@@ -620,7 +629,13 @@ function New-FakeProbe($st) {
     $p.IsForeground = [Func[IntPtr, bool]] { param($h) return [bool]$st.Fg }.GetNewClosure()
     $p.Focus = [Func[IntPtr, bool]] { param($h) $st.Focuses++; if ($st.FocusOk) { $st.Fg = $true }; return [bool]$st.FocusOk }.GetNewClosure()
     $p.Tap = [Func[uint16, int, long]] { param($s, $hold) $st.Taps++; return [System.Diagnostics.Stopwatch]::GetTimestamp() }.GetNewClosure()
-    $p.TapNow = [Action[uint16, int]] { param($s, $hold) $st.Digits++; $st.Mode = $(if ($s -eq 0x0B) { 0 } else { [int]$s - 1 }) }.GetNewClosure()
+    $p.TapNow = [Action[uint16, int]] {
+        param($s, $hold)
+        $st.Digits++
+        if (-not $st['PressedAt']) { $st['PressedAt'] = [System.Diagnostics.Stopwatch]::GetTimestamp() }
+        $st['OldLeft'] = [int]$st['Old']; $st['LateLeft'] = [int]$st['Late']
+        if ($st.Digits -gt [int]$st['Lost']) { $st['Next'] = $(if ($s -eq 0x0B) { 0 } else { [int]$s - 1 }) }
+    }.GetNewClosure()
     return $p
 }
 function Fake-Trial($st) {
@@ -671,6 +686,50 @@ Section 'page mode switch: no key without focus' {
     $p = New-FakeProbe $st
     Eq 'focus lost: no switch' $p.SetMode(2, 1000) $false
     Eq 'focus lost: no digit sent' $st.Digits 0
+}
+
+# The page is in mode 0 with the mean of an earlier set (12.0 ms), and the
+# next set is mode 0 too: only the empty mean tells the new set from the old.
+Section 'new set in the same page mode: waits for the empty lag mean' {
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok'; Lag = 120 }
+    $p = New-FakeProbe $st
+    [void]$p.Next(20)
+    Eq 'same mode: the mean of the set before shows' $p.LastValid.R.Lag10 120
+    Eq 'same mode: a new set' $p.SetMode(0, 1000) $true
+    Eq 'same mode: one digit, an empty mean' ([string]$st.Digits + ' ' + $p.LastValid.R.Lag10) '1 0'
+
+    # Frames sent before the page got the digit still come in after it.
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok'; Lag = 120; Late = 10 }
+    $p = New-FakeProbe $st
+    [void]$p.Next(20)
+    Eq 'old frames: a new set' $p.SetMode(0, 1400) $true
+    Eq 'old frames: all 10 passed over, one digit, an empty mean' ([string]$st.Id + ' ' + $st.Digits + ' ' + $p.LastValid.R.Lag10) '12 1 0'
+
+    # A frame that was on the screen before the key says nothing about the
+    # key, not even with the wanted mode and an empty mean.
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok'; Lag = 0; Old = 10 }
+    $p = New-FakeProbe $st
+    [void]$p.Next(20)
+    Eq 'frames from before the key: a new set' $p.SetMode(0, 1400) $true
+    Eq 'frames from before the key: all 10 passed over' ([string]$st.Id + ' ' + ($p.LastValid.Qpc -gt $st['PressedAt'])) '12 True'
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok'; Lag = 120; Lost = 1 }
+    $p = New-FakeProbe $st
+    [void]$p.Next(20)
+    Eq 'lost digit: a new set' $p.SetMode(0, 6000) $true
+    Eq 'lost digit: sent again, an empty mean' ([string]$st.Digits + ' ' + $p.LastValid.R.Lag10) '2 0'
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok'; Lag = 120; Lost = 99 }
+    $p = New-FakeProbe $st
+    [void]$p.Next(20)
+    Eq 'every digit lost: no new set' $p.SetMode(0, 1800) $false
+    Eq 'every digit lost: sent twice, the old mean still shows' ([string]$st.Digits + ' ' + $p.LastValid.R.Lag10) '2 120'
+
+    $st = @{ Id = 0; Mode = 0; Taps = 0; Digits = 0; Focuses = 0; Fg = $true; FocusOk = $true; Flip = 'ok'; Lag = 0 }
+    $p = New-FakeProbe $st
+    [void]$p.Next(20)
+    $st['Frozen'] = $true
+    Eq 'no new frame after the digit: no new set' $p.SetMode(0, 400) $false
 }
 
 # ---------------------------------------------------------------- outage
