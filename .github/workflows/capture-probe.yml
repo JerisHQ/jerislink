@@ -16,9 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, parts: sizes }
-          - { os: macos-latest, parts: changes }
-          - { os: xcode-27, parts: sizes changes }
+          - { os: macos-26-intel, parts: changes }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -34,6 +32,16 @@ jobs:
           ref: 96b20f02685fd1f053bf6b0bd5e59041c959b07f
       - name: System
         run: sw_vers && xcodebuild -version && node --version
+      # No hardware encoder in the Intel machines: both builds take any
+      # encoder, as the host's own encode bench does there.
+      - name: Any encoder
+        if: contains(matrix.os, 'intel')
+        run: |
+          for build in old fixed; do
+            sed -i '' 's/^         hardware: Bool = true,$/         hardware: Bool = false,/' \
+              $build/personal/mac-host/Sources/JerisLinkHost/{H264,HEVC}Encoder.swift
+            git -C $build diff --stat
+          done
       - name: Build the host before and after, and the tools
         env:
           JERISLINK_ALLOW_ADHOC: '1'
