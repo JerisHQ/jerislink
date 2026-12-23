@@ -334,9 +334,12 @@ async function main() {
 
   const rounds = [await round()];
   if (beside) {
-    // Nobody watches that host; it captures as soon as it runs.
+    // That host captures while it hears a viewer. Its picture is taken and not shown.
     const at = { control: 48400, mouse: 48412, video: 48402, relay: 48411 };
+    const sink = dgram.createSocket('udp4');
+    await new Promise(r => sink.bind(at.video, lo, r));
     const other = single('beside', at, beside, 30), log = path.join(opt.out, 'beside.log');
+    const heard = setInterval(() => mouse.send(datagram(0x43, [0, 0, 0, 0, 0, 0, 0, 0]), at.mouse, lo), 1000);
     await until('capture of the other host', 30, () => /^capture\.buffer /m.test(fs.readFileSync(log, 'utf8')));
     await sleep(2000);
     console.log(`a host in one process on the same address, encoding at ${beside[1]}x${beside[2]}, now captures too`);
@@ -358,6 +361,8 @@ async function main() {
     console.log(`${worst <= 1 ? 'ok' : 'NOT OK'}: ${opt.expect} build, moves by UDP to the host beside go by its own picture`);
     if (worst > 1) rounds.push({ ok: opt.expect === 'before' });
     rounds.push(await round());
+    clearInterval(heard);
+    sink.close();
     other.meant = true;
     other.kill('SIGKILL');
     await sleep(1000);

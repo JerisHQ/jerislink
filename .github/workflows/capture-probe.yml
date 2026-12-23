@@ -145,12 +145,11 @@ jobs:
           grep -q '^FAIL picture area: hosts on one address, all capture' self-test.log
 
   pointer:
-    if: false # only the self-test changed since the last run
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, parts: 'review sizes changes' }
+          - { os: macos-latest, parts: 'review' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
