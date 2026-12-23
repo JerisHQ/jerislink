@@ -12,7 +12,14 @@
 //     --mode services | one                 two services, or capture and control in one process
 //     [--encode <w>x<h>]                    a fixed picture size (only --mode one)
 //     [--codec h264 | hevc]
-//     --expect fixed | old                  old: a border must show the error
+//     [--flip <w>x<h>]                      (only with --encode) ten changes of the resolution, to this one
+//                                           and back, before --then
+//     [--beside <w>x<h>]                    (only --mode services) after a round, a host in one process on
+//                                           the same address and other ports, encoding at this size; then
+//                                           a round again, and one more when that host was killed
+//     [--kill video]                        (only --mode services) after a round, the video service is
+//                                           killed, then started again
+//     --expect fixed | before | old         old: a border must show the error; before: only reported
 //     --out <folder>                        logs and result.json
 'use strict';
 const { spawn } = require('child_process');
@@ -53,13 +60,13 @@ function fail(why) {
 }
 process.on('unhandledRejection', e => fail(e.stack || String(e)));
 process.on('uncaughtException', e => fail(e.stack || String(e)));
-setTimeout(() => fail('not finished in 240 s'), 240000).unref();
+setTimeout(() => fail('not finished in 300 s'), 300000).unref();
 const began = Date.now();
 
 function start(name, file, args, env = {}, stdio) {
   const log = fs.openSync(path.join(opt.out, `${name}.log`), 'w');
   const child = spawn(file, args, { env: { ...process.env, ...env }, stdio: stdio || ['ignore', log, log] });
-  child.on('exit', (code, signal) => { if (running) fail(`${name} ended: ${code ?? signal}`); });
+  child.on('exit', (code, signal) => { if (running && !child.meant) fail(`${name} ended: ${code ?? signal}`); });
   child.on('error', e => fail(`${name}: ${e.message}`));
   children.push(child);
   return child;
@@ -143,8 +150,9 @@ const same = (a, b) => ['w', 'h', 'left', 'right', 'top', 'bottom'].every(k => M
 
 async function main() {
   // The display and the window to point at.
-  const size = /^(\d+)x(\d+)(@2x)?$/.exec(opt.size), then = /^(\d+)x(\d+)$/.exec(opt.then || '');
-  const stage = start('stage', opt.stage, size ? [size[1], size[2], size[3] ? '1' : '0', ...(then ? then.slice(1) : [])] : ['main'],
+  const pair = text => /^(\d+)x(\d+)$/.exec(text || '');
+  const size = /^(\d+)x(\d+)(@2x)?$/.exec(opt.size), then = pair(opt.then), flip = pair(opt.flip), beside = pair(opt.beside);
+  const stage = start('stage', opt.stage, size ? [size[1], size[2], size[3] ? '1' : '0', ...(then ? then.slice(1) : []), ...(flip ? flip.slice(1) : [])] : ['main'],
     {}, ['pipe', 'pipe', 'inherit']);
   let stageText = '', display;
   stage.stdout.on('data', d => { stageText += d; fs.appendFileSync(path.join(opt.out, 'stage.log'), d); });
@@ -170,6 +178,14 @@ async function main() {
   start('helper', opt.helper, []);
   await until('input helper', 15, async () => { const s = await connect(38410); if (s) s.destroy(); return s; });
   await sleep(300);
+  let startVideo;
+  const single = (name, at, encode, fps) => start(name, name === 'beside' ? opt.host.replace(/\/Contents\/.*/, '/Contents/MacOS/JerisLinkHost') : opt.host,
+    ['--duration', '86400', '--fps', String(fps), '--bitrate-mbps', '25', '--codec', opt.codec, '--range', 'full',
+      '--keyframe-interval', '600', '--capture-queue-depth', '2', '--capture-handoff', 'queue',
+      '--bind-ip', lo, '--client-ip', lo, '--client-port', String(at.video), '--packet-bytes', '1200',
+      '--control-port', String(at.control), '--relay-port', String(at.relay), '--mouse-udp-port', String(at.mouse),
+      '--control-client-ip', lo, '--control-inject', '--hide-cursor', '--output', '/dev/null',
+      ...(encode ? ['--width', encode[1], '--height', encode[2]] : [])], { JERISLINK_VIDEO_SETTINGS: settings });
   if (services) {
     fs.writeFileSync(settings, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
       `<key>codec</key><string>${opt.codec}</string></dict></plist>\n`);
@@ -182,15 +198,10 @@ async function main() {
       JERISLINK_BIND_IP: lo, JERISLINK_CLIENT_IP: lo, XPC_SERVICE_NAME: '0',
     };
     start('control', opt.host, ['--service', 'control', '--control-inject'], env);
-    start('video', opt.host, ['--service', 'video'], env);
+    startVideo = name => start(name, opt.host, ['--service', 'video'], env);
+    startVideo('video');
   } else {
-    const fixed = /^(\d+)x(\d+)$/.exec(opt.encode || '');
-    start('host', opt.host, ['--duration', '86400', '--fps', '60', '--bitrate-mbps', '25', '--codec', opt.codec, '--range', 'full',
-      '--keyframe-interval', '600', '--capture-queue-depth', '2', '--capture-handoff', 'queue',
-      '--bind-ip', lo, '--client-ip', lo, '--client-port', String(ports.video), '--packet-bytes', '1200',
-      '--control-port', String(ports.control), '--relay-port', String(ports.relay), '--mouse-udp-port', String(ports.mouse),
-      '--control-client-ip', lo, '--control-inject', '--hide-cursor', '--output', '/dev/null',
-      ...(fixed ? ['--width', fixed[1], '--height', fixed[2]] : [])], { JERISLINK_VIDEO_SETTINGS: settings });
+    single('host', ports, pair(opt.encode), 60);
   }
 
   // The viewer: the control connection, then the video.
@@ -199,6 +210,7 @@ async function main() {
   line.on('close', () => { if (running) fail('control connection closed'); });
   const mouse = dgram.createSocket('udp4'), video = dgram.createSocket({ type: 'udp4', recvBufferSize: 4 << 20 });
   askKeyframe = () => mouse.send(datagram(0x40), ports.mouse, lo);
+  mouse.on('error', () => {});
   startDecoder();
   video.on('message', videoPacket);
   await new Promise(r => video.bind(ports.video, lo, r));
@@ -310,14 +322,67 @@ async function main() {
     // A pointer on the last point is one pixel short of the last pixel at 2x.
     const limit = display.w > display.pointsW ? 1.3 : 0.6, wrong = opt.expect === 'old' && border;
     const kinds = new Set(events.map(e => `${e.place} ${e.name}`)).size, off = Math.max(0, ...clicks.map(e => e.off));
-    const ok = places.every(p => p.came) && kinds === 9 && off < 0.01 && (wrong ? worst > 2.5 : worst <= limit);
-    console.log(`${ok ? 'ok' : 'NOT OK'}: ${opt.expect} build, ${opt.mode}, ${opt.codec}, ${display.w}x${display.h} in ${W}x${H}: at most ` +
+    const right = places.every(p => p.came) && kinds === 9 && off < 0.01 && (wrong ? worst > 2.5 : worst <= limit);
+    const ok = right || opt.expect === 'before';
+    console.log(`${right ? 'ok' : 'NOT OK'}: ${opt.expect} build, ${opt.mode}, ${opt.codec}, ${display.w}x${display.h} in ${W}x${H}: at most ` +
       `${worst.toFixed(2)} picture pixels off (${wrong ? 'more than 2.5 expected' : `limit ${limit}`}), ${kinds} of 9 clicks and scrolls, ` +
       `slowest picture ${Math.max(...places.map(p => p.ms))} ms`);
     return { ok, display, picture: [W, H], worst, places, events };
   };
 
   const rounds = [await round()];
+  if (beside) {
+    // Nobody watches that host; it captures as soon as it runs.
+    const at = { control: 48400, mouse: 48412, video: 48402, relay: 48411 };
+    const other = single('beside', at, beside, 30), log = path.join(opt.out, 'beside.log');
+    await until('capture of the other host', 30, () => /^capture\.buffer /m.test(fs.readFileSync(log, 'utf8')));
+    await sleep(2000);
+    console.log(`a host in one process on the same address, encoding at ${beside[1]}x${beside[2]}, now captures too`);
+    rounds.push(await round());
+    other.meant = true;
+    other.kill('SIGKILL');
+    await sleep(1000);
+    console.log('that host was killed');
+    rounds.push(await round());
+  }
+  if (opt.kill) {
+    // The picture's last row, with nobody capturing: the pointer goes where
+    // the position is on the whole display, as before pictures had an area.
+    const { w: W, h: H } = pictures.at(-1), fit = Math.min(W / display.w, H / display.h);
+    const x = Math.round(W / 2), y = Math.floor((H + display.h * fit) / 2) - 1;
+    const at = [x / (W - 1) * (display.pointsW - 1), y / (H - 1) * (display.pointsH - 1)];
+    const video = children.find(c => c.spawnargs.includes('video') && c.spawnargs.includes('--service'));
+    video.meant = true;
+    video.kill('SIGKILL');
+    await sleep(1500);
+    line.write(control(0x24, [...u16(Math.round(W / 4)), ...u16(Math.round(H / 4))]));
+    await sleep(300);
+    line.write(control(0x24, [...u16(Math.round(x / (W - 1) * 65535)), ...u16(Math.round(y / (H - 1) * 65535))]));
+    await sleep(500);
+    const got = await where(), off = Math.max(Math.abs(got.x - at[0]), Math.abs(got.y - at[1]));
+    console.log(`the video service was killed: the picture's last row ${y} puts the pointer on ${got.x},${got.y}; as sent it is ` +
+      `${at.map(v => v.toFixed(2)).join(',')}: ${off < 0.6 ? 'no area is in use' : 'the area of the dead one is STILL IN USE'}`);
+    if (off >= 0.6) rounds.push({ ok: opt.expect === 'before' });
+    const count = pictures.length;
+    needKey = true;
+    startVideo('video-again');
+    await until('picture of the new video service', 30, () => { askKeyframe(); return pictures.length > count; });
+    await sleep(1500);
+    console.log('the video service runs again');
+    rounds.push(await round());
+  }
+  if (flip) {
+    for (let i = 0; i < 10; i++) {
+      const to = i % 2 ? size : flip, from = stageText.length;
+      stage.stdin.write(`mode ${to[1]} ${to[2]}\n`);
+      await ready(from);
+      asked(to[1], to[2]);
+      await sleep(1000);
+    }
+    const lines = fs.readFileSync(path.join(opt.out, 'host.log'), 'utf8').split('\n');
+    console.log(`ten changes between ${opt.size} and ${opt.flip}: ${lines.filter(l => l.startsWith('capture.buffer ')).length} capture.buffer lines, ` +
+      `${lines.filter(l => l.startsWith('Capture session ') && l.includes('target=')).length} capture session(s)`);
+  }
   if (then) {
     const before = pictures.at(-1), from = stageText.length, since = Date.now();
     stage.stdin.write(`mode ${then[1]} ${then[2]}\n`);
@@ -326,7 +391,7 @@ async function main() {
     const other = q => q.w !== before.w || q.h !== before.h, resized = () => other(pictures.at(-1));
     const changed = Date.now();
     if (opt.encode) await sleep(8000);  // the picture keeps its size: time to follow the display
-    else if (opt.expect === 'fixed') await until('picture of the new size', 30, resized);
+    else if (opt.expect !== 'old') await until('picture of the new size', 30, resized);
     else while (!resized() && Date.now() - changed < 12000) await sleep(20);
     console.log(opt.encode ? 'the display changed, the picture keeps its size'
       : resized() ? `the picture followed the display after ${pictures.find(q => q.t >= since && other(q)).t - since} ms`
@@ -337,8 +402,8 @@ async function main() {
 
   running = false;
   clearInterval(pinging);
-  const hostLog = ['video', 'host'].map(n => path.join(opt.out, `${n}.log`)).filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8')).join('');
-  for (const l of hostLog.split('\n').filter(l => /^Picture area:|^Capture session \d+: |^capture\.buffer |^Display changed: |^encoder\.format /.test(l)).slice(0, 10)) {
+  const hostLog = ['video', 'video-again', 'control', 'host', 'beside'].map(n => path.join(opt.out, `${n}.log`)).filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8')).join('');
+  for (const l of hostLog.split('\n').filter(l => /^Picture area:|^Capture session \d+: |^capture\.buffer |^Display changed: |^encoder\.format /.test(l)).slice(0, 24)) {
     console.log(`host: ${l.slice(0, 330)}`);
   }
   fs.writeFileSync(path.join(opt.out, 'result.json'), JSON.stringify(rounds, null, 1));

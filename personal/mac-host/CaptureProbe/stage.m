@@ -6,8 +6,8 @@
 // the middle of the display is the pointer, so a picture of the display shows
 // where the pointer is, to a fraction of a pixel.
 //
-//   stage main | stage <width> <height> <hidpi 0|1> [<width> <height>]
-//                                       (pixels; the second size: a mode to change to, not HiDPI)
+//   stage main | stage <width> <height> <hidpi 0|1> [<width> <height>]...
+//                                       (pixels; the other sizes: modes to change to, not HiDPI)
 //   prints  ready points=<w>x<h> pixels=<w>x<h>
 //   stdin   where                ->  where <x> <y>      (points from the top left)
 //           mode <width> <height>  ->  ready ...
@@ -82,7 +82,7 @@ static void Pump(double seconds) {
   } while ([end timeIntervalSinceNow] > 0);
 }
 
-static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI, int nextWidth, int nextHeight) {
+static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI, int others, const int *other) {
   Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor"), displayClass = NSClassFromString(@"CGVirtualDisplay");
   Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings"), modeClass = NSClassFromString(@"CGVirtualDisplayMode");
   if (!descriptorClass || !displayClass || !settingsClass || !modeClass) return nil;
@@ -93,8 +93,13 @@ static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI, int nextW
   d.bluePrimary = CGPointMake(0.1494, 0.0557);
   d.greenPrimary = CGPointMake(0.2559, 0.6983);
   d.redPrimary = CGPointMake(0.6797, 0.3203);
-  d.maxPixelsWide = (unsigned int)MAX(width, nextWidth);
-  d.maxPixelsHigh = (unsigned int)MAX(height, nextHeight);
+  int wide = width, high = height;
+  for (int i = 0; i < others; i++) {
+    wide = MAX(wide, other[2 * i]);
+    high = MAX(high, other[2 * i + 1]);
+  }
+  d.maxPixelsWide = (unsigned int)wide;
+  d.maxPixelsHigh = (unsigned int)high;
   int ppi = hiDPI ? 220 : 110;
   d.sizeInMillimeters = CGSizeMake(25.4 * width / ppi, 25.4 * height / ppi);
   d.vendorID = 505;
@@ -112,8 +117,8 @@ static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI, int nextW
   [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)(hiDPI ? width / 2 : width)
                                              height:(unsigned int)(hiDPI ? height / 2 : height)
                                         refreshRate:60]];
-  if (nextWidth) {
-    [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)nextWidth height:(unsigned int)nextHeight refreshRate:60]];
+  for (int i = 0; i < others; i++) {
+    [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)other[2 * i] height:(unsigned int)other[2 * i + 1] refreshRate:60]];
   }
   settings.modes = modes;
   return [display applySettings:settings] ? display : nil;
@@ -225,8 +230,9 @@ int main(int argc, const char *argv[]) {
 
     CGVirtualDisplay *added = nil;
     if (argc >= 4) {
-      int nextWidth = argc == 6 ? atoi(argv[4]) : 0, nextHeight = argc == 6 ? atoi(argv[5]) : 0;
-      added = AddDisplay(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]) != 0, nextWidth, nextHeight);
+      int other[8] = {0}, others = MIN((argc - 4) / 2, 4);
+      for (int i = 0; i < 2 * others; i++) other[i] = atoi(argv[4 + i]);
+      added = AddDisplay(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]) != 0, others, other);
       if (!added) {
         printf("failed: no display added\n");
         return 1;

@@ -78,16 +78,13 @@ jobs:
         run: '"$RUNNER_TEMP/placement"'
 
   # The build and the self-tests of the macos workflow and the core workflow's
-  # tests, for the pull request's last commit, on an Intel machine: no Apple
-  # silicon one is free. The encode benches are left out.
+  # tests, for this commit, on an Intel machine: they come sooner than Apple
+  # silicon ones. The encode benches are left out.
   checks:
-    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: 396078b0463a72cc5cffd70b4eadeed0eaa16a59
       - name: System
         run: git rev-parse HEAD && uname -m && sw_vers && xcodebuild -version
       - name: Shared core tests
@@ -125,9 +122,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, parts: 'sizes changes' }
+          - { os: macos-latest, parts: 'review sizes changes' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -139,6 +136,11 @@ jobs:
         with:
           path: old
           ref: 96b20f02685fd1f053bf6b0bd5e59041c959b07f
+      # The pull request before the review: hosts share one area.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: before
+          ref: 396078b0463a72cc5cffd70b4eadeed0eaa16a59
       - name: System
         run: sw_vers && xcodebuild -version && node --version
       # No hardware encoder in the Intel machines: both builds take any
@@ -147,7 +149,7 @@ jobs:
       - name: Any encoder
         if: contains(matrix.os, 'intel')
         run: |
-          for build in old fixed; do
+          for build in old before fixed; do
             sed -i '' 's/^         hardware: Bool = true,$/         hardware: Bool = false,/' \
               $build/personal/mac-host/Sources/JerisLinkHost/{H264,HEVC}Encoder.swift
             sed -i '' 's/^            profileLevel = kVTProfileLevel_H264_ConstrainedHigh_AutoLevel$/            profileLevel = kVTProfileLevel_H264_High_AutoLevel/' \
@@ -159,6 +161,7 @@ jobs:
           JERISLINK_ALLOW_ADHOC: '1'
         run: |
           (cd old/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/old" > "$RUNNER_TEMP/old.log" 2>&1) & old=$!
+          (cd before/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/before" > "$RUNNER_TEMP/before.log" 2>&1) & before=$!
           (cd fixed/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/fixed" > "$RUNNER_TEMP/fixed.log" 2>&1) & fixed=$!
           cd fixed/personal/mac-host/CaptureProbe
           clang -fobjc-arc -Wall stage.m -o "$RUNNER_TEMP/stage" -framework AppKit -framework CoreGraphics
@@ -166,6 +169,7 @@ jobs:
             -framework CoreMedia -framework CoreVideo -framework VideoToolbox
           swiftc -parse-as-library listen.swift -o "$RUNNER_TEMP/listen" || echo "listen does not build; the rest goes on"
           wait $old || { tail -40 "$RUNNER_TEMP/old.log"; exit 1; }
+          wait $before || { tail -40 "$RUNNER_TEMP/before.log"; exit 1; }
           wait $fixed || { tail -40 "$RUNNER_TEMP/fixed.log"; exit 1; }
           # The pointer goes into the corners: no Quick Note there.
           defaults write com.apple.dock wvous-br-corner -int 1 && killall Dock || true
@@ -198,7 +202,7 @@ jobs:
             grep -E '^(Capture session|Picture area|Display changed|Display changes|capture.buffer|ScreenCaptureKit|Fatal)' $f | cut -c1-420 || tail -20 $f
           done
       - name: Point at the picture
-        timeout-minutes: 30
+        timeout-minutes: 40
         env:
           PARTS: ${{ matrix.parts }}
         run: |
@@ -217,6 +221,9 @@ jobs:
             echo "::endgroup::"
           }
           both() { point old "$@"; point fixed "$@"; }
+          # The rounds against main are in earlier runs; main has not changed.
+          fixed() { point fixed "$@"; }
+          again() { point before "$@"; point fixed "$@"; }
           # Without a border both builds put the pointer on the same places.
           identical() {
             node -e '
@@ -229,19 +236,26 @@ jobs:
           }
           case "$PARTS" in *sizes*)
             both services 1024x768
-            both services 1920x1080
-            both services 2880x1800@2x
-            both services 5120x2160@2x --codec hevc
+            fixed services 1920x1080
+            fixed services 2880x1800@2x
+            fixed services 5120x2160@2x --codec hevc
             both services 3840x2160@2x
             identical services 1024x768
             identical services 3840x2160@2x ;;
           esac
           case "$PARTS" in *changes*)
-            both one 1920x1080
+            fixed one 1920x1080
             # Another resolution during the session: the picture follows, or keeps its size.
-            both services 1920x1080 --then 2560x1440
-            both services 2560x1440 --then 1920x1080
-            both services 1680x1050 --then 1920x1080
-            both one 2560x1600 --then 2560x1440 --encode 1920x1080 ;;
+            fixed services 1920x1080 --then 2560x1440
+            fixed services 2560x1440 --then 1920x1080
+            fixed services 1680x1050 --then 1920x1080
+            fixed one 2560x1600 --then 2560x1440 --encode 1920x1080 ;;
+          esac
+          case "$PARTS" in *review*)
+            # Two hosts on one address; a killed video service; more changes
+            # of the resolution than the capture log has lines.
+            again services 1920x1080 --beside 1280x1024
+            again services 1920x1080 --kill video
+            again one 2560x1440 --encode 1920x1080 --flip 1920x1080 --then 2560x1600 ;;
           esac
           exit $failed
