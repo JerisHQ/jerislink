@@ -393,10 +393,13 @@ final class SessionLinkServer: @unchecked Sendable {
     /// One connected video service. Used in `sendQueue`, which also reads.
     private final class Client {
         let source: DispatchSourceRead
+        /// Counts the connections: a later one has a higher number.
+        let number: UInt64
         var unread: [UInt8] = []
-        init(_ source: DispatchSourceRead) { self.source = source }
+        init(_ source: DispatchSourceRead, number: UInt64) { self.source = source; self.number = number }
     }
     private var clients: [Int32: Client] = [:]
+    private var connections: UInt64 = 0
     /// Serializes frames so every client sees the changes in order.
     private let sendQueue = DispatchQueue(label: "JerisLink.SessionLink.send")
     private(set) var refusedPeers: UInt64 = 0
@@ -458,13 +461,12 @@ final class SessionLinkServer: @unchecked Sendable {
 
     private func acceptLoop(_ fd: Int32) {
         while true {
+            // Every time: once stopped, the number of this descriptor can be another listener's.
+            lock.lock(); let open = listenFD == fd; lock.unlock()
+            if !open { return }
             let c = Darwin.accept(fd, nil, nil)
             if c < 0 {
-                let reason = errno
-                // First: once stopped, the number of this descriptor can be another listener's.
-                lock.lock(); let open = listenFD == fd; lock.unlock()
-                if !open { return }
-                if reason != EINTR, reason != ECONNABORTED { usleep(100_000) }
+                if errno != EINTR, errno != ECONNABORTED { usleep(100_000) }
                 continue
             }
             _ = fcntl(c, F_SETFD, FD_CLOEXEC)
@@ -486,7 +488,10 @@ final class SessionLinkServer: @unchecked Sendable {
                 source.setCancelHandler { Darwin.close(c) }
                 lock.lock()
                 let running = listenFD == fd
-                if running { clients[c] = Client(source) }
+                if running {
+                    connections &+= 1
+                    clients[c] = Client(source, number: connections)
+                }
                 lock.unlock()
                 source.activate()
                 guard running else { source.cancel(); return }
@@ -541,13 +546,16 @@ final class SessionLinkServer: @unchecked Sendable {
         drop(c)
     }
 
-    /// The newest area counts. "No capture" only from the connection whose
-    /// area is in use.
+    /// The newest area counts, but not one from a connection older than the
+    /// one in use: a video service that connected again can have left frames
+    /// in its old one. "No capture" only from the connection whose area is in
+    /// use.
     private func take(_ area: PictureArea?, bindIP: String, from client: Client) {
         guard bindIP == self.bindIP else { return }
         lock.lock(); defer { lock.unlock() }
         guard clients.values.contains(where: { $0 === client }) else { return }
         if let area {
+            guard client.number >= pictureFrom?.number ?? 0 else { return }
             pictureFrom = client
             pictureArea?.set(area)
         } else if client === pictureFrom {
