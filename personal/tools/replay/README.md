@@ -39,10 +39,12 @@ changes the host, the viewer or the protocol.
   is on that window. If so, it follows the pointer until the button is let go, and
   writes that down only when the window has moved with it. A press anywhere else
   is not written down.
-- Four things end a recording at once: Esc in any window of this app, another app
-  in front, no test window with the keyboard, and two minutes in which nobody took
-  hold of the test window. While the button is held, macOS may hold Esc back until
-  it is let go.
+- Esc in any window of this app, another app in front, or no test window with the
+  keyboard ends a recording at once. While the button is held, macOS may hold Esc
+  back until it is let go. A recording also ends by itself: after two minutes in
+  which nobody touched the test window, when a limit is reached (below), and when
+  macOS stops the capture. That takes a quarter of a second at most in the scenes
+  done by hand, and about a second in the ones that run by themselves.
 - Every recording makes a folder of its own and does not start when there already
   is something with that name. It creates all its files and never writes into one
   that is there. The app's delete button takes only folders whose `meta.json`
@@ -82,24 +84,29 @@ which has the size of the host's video (3840 wide on a 4K-class screen).
 Percentiles are nearest rank. When the data a verdict needs is missing, the
 verdict is "cannot tell", never "pass".
 
-The pass lines are as first written. Five definitions were loosened after
-self-tests and a review, also before any recording. So window drag and typing get
-two verdicts from the same recording, one by the rules as first written and one by
-the rules as they are now. Each is worked out from the start, with a delay and
-learned characters of its own, and both are printed. Where they differ, both have
-to be reported.
+The pass lines are as first written. Seven definitions were loosened after
+self-tests and reviews, also before any recording. So window drag, the filter
+switch and typing get two verdicts from the same recording, one by the rules as
+first written and one by the rules as they are now. Each is worked out from the
+start, with a square, a delay and learned characters of its own, and both are
+printed. Where they differ, both have to be reported.
 
 | | As first written | Now |
 | --- | --- | --- |
 | Drag: the host reads the mouse | exactly *L* before the picture | up to 4 ms earlier or later |
 | Drag: the constant delay *L* | 0–50 ms | 0–100 ms |
 | Drag: less than 250 ms of rest after a drag | whole scene: cannot tell | that drag is left out, and counted |
+| Drag: the newest picture does not show the square when a drag starts or ends | the place where it was last seen counts | that drag is left out, and counted |
+| Drag, filter switch: the square's colour | 200 of 255 or more, its size measured against full magenta | 175 or more, its size measured against its own strongest pixel |
 | Typing: ink in the outer 2 px of a cell or line | counts | may be a neighbour's, does not count |
 | Typing: the two characters | compared as they are | softened by one pixel first |
 
-What was added since then can only take a pass away, and holds for both: more than
-5 % of the way of the mouse without a picture is "cannot tell". The filter switch
-has one set of rules; it only became stricter.
+What was added since then can only take a pass away, and holds for both sets: more
+than 5 % of the way of the mouse without a picture is "cannot tell"; so is a drag
+from or to a place that no picture shows, by the first rules always, by the present
+ones when the scene would not pass if each of these drags had been a bounce; and a
+window that was taken out of the capture is gone only when the plain backdrop is in
+its place.
 
 ### Window drag
 
@@ -121,6 +128,11 @@ window), not from the window list.
   count. The error without *L*, and without the menu-bar rule, is printed too.
 - **Bounce.** After the release and 250 ms of rest, the window is more than 4 px
   from the prediction for the mouse at the release (now: or up to 4 ms before it).
+  The rest ends with the next press or the next target.
+- **A drag that takes the square off the screen** does not count. The recorder says
+  so, puts the window back in the middle and asks for the same drag again. The
+  analysis counts it as one from or to a place that no picture shows, so by the
+  first rules one of these is enough for "cannot tell", by the present ones two.
 - **Pass:** error p95 ≤ 4 px, and at most 1 bounce per 20 drags. Fewer than 20
   drags, or more than 5 % of the way of the mouse without a picture of the square
   within 25 ms: cannot tell.
@@ -139,9 +151,12 @@ filter to the callback of the first frame without the window. The window is gone
 only when the plain backdrop shows everywhere in its place. A picture that shows
 neither that nor the whole square does not count, because something may cover the
 square, or a part of the window may be left. Neither does one without the four
-patches (a black one, say). **Pass:** p95 ≤ 50 ms over 20 switches. Putting it back
-is printed too. The recorder's filter includes one app; a host's filter would
-exclude one window, which may differ.
+patches (a black one, say). As first written, a picture without the whole square was
+enough; a pass by the first rules has to hold with all of this too. **Pass:** p95 ≤
+50 ms over 20 switches. Putting it back is printed too. So that there is always a
+new picture, a small square moves up and down on the backdrop, beside the window's
+place. The recorder's filter includes one app; a host's filter would exclude one
+window, which may differ.
 
 ### Typing
 
@@ -256,7 +271,16 @@ node personal/tools/replay/test/selftest-check.mjs <new folder>
 
 It proves the format, the text views, the drawing and the analysis together.
 Before that it tries what the recorder must not do, in a folder it removes again:
-start in a folder that is there, write into or remove files that are not its own,
-go past either limit, follow the pointer outside a drag, or go on after one of
-the things that end a recording. It does not prove the capture itself, nor how
-macOS passes on a real pointer and real keys: the trial does that.
+
+- start in a folder that is there, write into or remove files that are not its own;
+- go past either limit;
+- follow the pointer outside a drag of the window (made-up pointer and window);
+- wait on for a drag when it was told to stop, when the recording cannot go on, and
+  after two minutes without a hand on the window (made-up clock);
+- take no notice of Esc, of another app in front or of a lost keyboard (made-up key
+  and notifications).
+
+It also checks where the test windows go on screens of six sizes, and which drags
+take the square off the screen. It does not run the scenes themselves: neither the
+capture, nor real windows, nor how macOS passes on a real pointer and real keys.
+That takes the permission; the trial shows it.
