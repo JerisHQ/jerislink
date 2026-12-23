@@ -154,6 +154,14 @@ when the window's level is higher: start the viewer at the probe's level or
 lower (an elevated viewer with a probe that is not elevated cannot be
 driven).
 
+Every set starts with a content key. The page then starts a new mean of its
+key lag, and the probe waits for a frame from after the key that shows the
+wanted content and an empty mean. It sends the key again every 1.5 s and
+stops with an error after 8 s, so a lost key cannot leave the keys of an
+earlier set in the page lag of this one. Take the page and the probe from the
+same commit: an older page never empties the mean, and the first set after a
+`latency` set stops with that error.
+
 ## Elevation
 
 The probe task has run level Limited. Windows then gives the probe the

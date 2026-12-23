@@ -343,7 +343,7 @@ function Open-Probe([string]$a) {
 }
 
 function Set-PageMode($p, [int]$mode) {
-    if (-not $p.SetMode($mode, 8000)) { throw ('the page did not switch to mode ' + $mode + ' (is the app window focused?)') }
+    if (-not $p.SetMode($mode, 8000)) { throw ('the page did not start a new set in mode ' + $mode + ' (is the app window focused, and is the page on the host the one that came with this probe?)') }
     Log ('page mode ' + $mode)
 }
 

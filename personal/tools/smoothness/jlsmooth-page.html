@@ -22,7 +22,7 @@
 //   w0 = Gray(frame id & 0xFFFF) << 4 | mode
 //   w1 = (missed vsyncs & 0xFFFF) << 4 | (J key count & 15)
 //   w2 = (mean keydown-to-frame lag since the last content key, in 0.1 ms,
-//         max 65535) << 4 | 0xA
+//         1 to 65535; 0: no J key since then) << 4 | 0xA
 //   w3 = canvas width << 4 | round(devicePixelRatio * 4)
 //   w4 = canvas height << 4 | page version
 // - a latency patch that turns black/white on the frame after each J key;
@@ -321,7 +321,8 @@ if (typeof module !== 'undefined') module.exports = JLS;
   function frame(ts) {
     if (last && ts - last > 1.5 * PERIOD) st.missed = (st.missed + Math.round((ts - last) / PERIOD) - 1) & 0xFFFF;
     last = ts;
-    // A probe sends a content key before every set, so each set gets its own mean.
+    // A probe sends a content key before every set, so each set gets its own
+    // mean; the 0 of an empty mean tells the probe that the key arrived.
     if (pendingMode >= 0) { st.mode = pendingMode; pendingMode = -1; lagSum = 0; lagN = 0; }
     while (pendingKeys.length) {
       var t = pendingKeys.shift();
@@ -329,7 +330,7 @@ if (typeof module !== 'undefined') module.exports = JLS;
       st.keyCount = (st.keyCount + 1) & 15;
       lagSum += Math.max(0, ts - t); lagN++;
     }
-    st.lag10 = lagN ? Math.round(lagSum / lagN * 10) : 0;
+    st.lag10 = lagN ? Math.max(1, Math.round(lagSum / lagN * 10)) : 0;
     st.id = (st.id + 1) >>> 0;
     JLS.drawFrame(ctx, st, tiles);
     requestAnimationFrame(frame);

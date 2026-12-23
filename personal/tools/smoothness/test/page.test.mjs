@@ -168,6 +168,20 @@ test('page runtime: a digit key starts a new lag average', () => {
   assert.equal(lag10(), 100, 'a J key on the same frame counts for the new set');
 });
 
+test('page runtime: only an empty lag average reads 0', () => {
+  const p = loadPage({ search: '?mode=0', dpr: 1, innerWidth: 1000, innerHeight: 600 });
+  const L = JLS.layout(1000, 600, 4);
+  const lag10 = () => readWords(p.canvas.data, 1000, L)[2] >>> 4;
+  p.frame(1000);
+  assert.equal(lag10(), 0, 'no key yet');
+  p.key('KeyJ', 1017); p.frame(1016);
+  assert.equal(lag10(), 1, 'a key with no lag at all');
+  p.frame(1032);
+  assert.equal(lag10(), 1, 'and it stays');
+  p.key('Digit0', 1040); p.frame(1048);
+  assert.equal(lag10(), 0, 'empty again after a content key');
+});
+
 test('page runtime: size, J key, digits, missed frames, lag', () => {
   const p = loadPage({ search: '?mode=2', dpr: 2, innerWidth: 1000, innerHeight: 600 });
   assert.equal(p.canvas.width, 2000); assert.equal(p.canvas.height, 1200);
