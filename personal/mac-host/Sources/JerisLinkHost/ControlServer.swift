@@ -16,7 +16,7 @@ final class ControlServer: @unchecked Sendable {
     private var resetFDs: Set<Int32> = []
     private var stopping = false
     private var inputHelper: InputHelperClient?
-    private let videoSettings = VideoSettingsController()
+    private let videoSettings: VideoSettingsController
     private var shiftDown = false
     private var capsAlphaMode = false
     private var capsTemporaryInputSourceID: String?
@@ -181,6 +181,7 @@ final class ControlServer: @unchecked Sendable {
          relayCaller: @escaping (_ clientPort: UInt16, _ serverPort: UInt16) -> RelayCaller.Decision = RelayCaller.check,
          fileStagingRoot: URL = FileUploadReceiver.defaultRoot,
          fileSendFolder: FileSendFolder = .shared,
+         videoSettingsURL: URL = VideoSettingsController.defaultFileURL,
          clipboard: ClipboardBackend = SystemClipboard.shared,
          inputSources: InputSourceCache = .shared,
          pushBroker: PushBroker = .shared,
@@ -191,6 +192,8 @@ final class ControlServer: @unchecked Sendable {
          sessionBroker: SessionBroker? = nil,
          frontmostApp: @escaping () -> String? = { FrontmostApp.bundleID() }) {
         self.bindIP = bindIP
+        // The video service sends pictures only to viewers a broker announces.
+        videoSettings = VideoSettingsController(fileURL: videoSettingsURL, bindIP: sessionBroker == nil ? nil : bindIP)
         self.clipboard = clipboard
         self.inputSources = inputSources
         self.pushBroker = pushBroker

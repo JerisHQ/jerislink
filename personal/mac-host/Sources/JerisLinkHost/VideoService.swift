@@ -59,6 +59,9 @@ enum VideoService {
     // ISO8601DateFormatter is thread-safe; make it once, not per line.
     nonisolated(unsafe) private static let stampFormatter = ISO8601DateFormatter()
 
+    /// Keeps the adopted settings published until this process ends (`announce`).
+    nonisolated(unsafe) private static var encodeState: VideoEncodeState.Holder?
+
     static func log(_ message: String) {
         let stamp = stampFormatter.string(from: Date())
         print("\(stamp) video-service: \(message)")
@@ -81,6 +84,7 @@ enum VideoService {
         ListenConfig.exitWhenEndpointChanges(from: endpoint, log: log) {
             ListenConfig.passwordState() != startedPasswordState ? "config.auth_changed keys=passwordSet" : nil
         }
+        let readAt = VideoEncodeState.now()
         let settings = PersistedVideoSettings.load(from: VideoSettingsController.defaultFileURL)
         let codec: VideoCodec = settings.codec == "hevc" ? .hevc : .h264
         log("starting video \(endpoint.summary) \(settings.summary)")
@@ -105,6 +109,8 @@ enum VideoService {
         o.keyframeInterval = 600
         o.h264Profile = "constrained-high"
         o.captureQueueDepth = settings.captureQueueDepth
+        o.lowerEncodeCap = settings.maxEncodePixels
+        o.settingsReadAt = readAt
         o.bindIP = bindIP
         // PR-C: the viewer comes from the control service over the session
         // link (any whitelisted viewer, or the password session), so
@@ -125,6 +131,29 @@ enum VideoService {
         o.captureCursor = false
         o.outputPath = "/dev/null"
         return o
+    }
+
+    /// Tells the control service on `bindIP` what this process serves. Called
+    /// once the input port is bound there: a viewer only gets pictures from the
+    /// process that holds that port on the address it connected to, and only
+    /// one can. A video service that ends before this point leaves the file of
+    /// the one that is still serving alone.
+    ///
+    /// Returns the lower cap to encode under: none when it could not be
+    /// announced, because no viewer would be told the smaller size.
+    static func announce(_ o: Options, on bindIP: String, for settings: URL = VideoSettingsController.defaultFileURL) -> Int? {
+        guard let readAt = o.settingsReadAt else { return o.lowerEncodeCap }
+        do {
+            encodeState = try VideoEncodeState.publish(
+                AdoptedVideoSettings(limit: o.encodeLimit, codec: o.codec.rawValue, bitrateMbps: o.bitrateMbps, readAt: readAt,
+                                     byLaunchd: JerisLinkAgents.isAgent(JerisLinkAgents.videoLabel)),
+                for: settings, on: bindIP)
+            return o.lowerEncodeCap
+        } catch {
+            log("could not announce the adopted settings (\(error.localizedDescription))"
+                + (o.lowerEncodeCap.map { "; maxEncodePixels=\($0) not used" } ?? ""))
+            return nil
+        }
     }
 }
 

@@ -73,6 +73,11 @@ struct Options {
     var displayID: UInt32?
     /// Ceiling on the encoded area when the size follows the display; 0 = none.
     var maxEncodePixels: Int = DisplayModeResolver.defaultMaxEncodePixels
+    /// video-settings.plist `maxEncodePixels` (`--service video`).
+    var lowerEncodeCap: Int?
+    /// When `--service video` read that file (VideoEncodeState.now()).
+    var settingsReadAt: UInt64?
+    var encodeLimit: EncodeLimit { EncodeLimit(maxPixels: maxEncodePixels, lowerCap: lowerEncodeCap) }
     var showVersion = false
     var showVideoConfig = false
     var registerAgents = false
@@ -239,6 +244,7 @@ struct JerisLinkHostMain {
             let display = await DisplayFollowerSelfTest.run()
             let presence = await ViewerPresenceSelfTest.run()
             let video = VideoDiagSelfTest.run()
+            let encodeLimit = EncodeLimitSelfTest.run()
             let files = FileProtocolSelfTest.run()
             let auth = AuthSelfTest.run()
             let udpAuth = UDPAuthSelfTest.run()
@@ -246,7 +252,7 @@ struct JerisLinkHostMain {
             let handoff = CaptureHandoffSelfTest.run()
             let inputProbe = InputProbeSelfTest.run()
             let bundle = JerisLinkBundle.selfTest()
-            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
+            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && encodeLimit == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
         }
         // PR-C: the 連線設定 window on its own (also a button in the launcher).
         if rawArgs.count == 2, rawArgs[1] == "--connection-settings" {
@@ -390,7 +396,7 @@ struct JerisLinkHostMain {
         print("JerisLink Host v\(hostVersion)")
         print("Output: \(outputURL.path)")
         if autoResolution {
-            print("Resolution: auto-native framebuffer, encoded area <= \(o.maxEncodePixels > 0 ? String(o.maxEncodePixels) : "unlimited") px")
+            print("Resolution: auto-native framebuffer, encoded area <= \(o.maxEncodePixels > 0 ? String(o.maxEncodePixels) : "unlimited") px\(o.lowerEncodeCap.map { ", maxEncodePixels=\($0)" } ?? "")")
         } else {
             print("Resolution override: \(o.width!)x\(o.height!)")
         }
@@ -497,6 +503,7 @@ struct JerisLinkHostMain {
                     }
                     try server.start()
                     mouseUDP = server
+                    o.lowerEncodeCap = VideoService.announce(o, on: bindIP)
                 }
                 if o.controlServerEnabled && !legacy.isOpen {
                     print("config.refused reason=legacy_listener_without_auth entry=video-control cause=\(legacy.reason ?? "-") (use --service control)")
@@ -578,12 +585,14 @@ struct JerisLinkHostMain {
                 let target = try await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID)
                 // Capture follows the native framebuffer; ScreenCaptureKit scales
                 // it down to the encoded size when it is over the ceiling.
-                let stream = DisplayModeResolver.streamSize(width: target.pixelWidth, height: target.pixelHeight,
-                                                            maxPixels: o.maxEncodePixels)
+                let stream = o.encodeLimit.streamSize(width: target.pixelWidth, height: target.pixelHeight)
                 let targetWidth = o.width ?? Int32(stream.width)
                 let targetHeight = o.height ?? Int32(stream.height)
                 let capped = autoResolution && (stream.width != target.pixelWidth || stream.height != target.pixelHeight)
 
+                if autoResolution, let note = o.encodeLimit.unusedCapNote(width: target.pixelWidth, height: target.pixelHeight) {
+                    print(note)
+                }
                 print("Capture session \(sessionIndex): \(target.summary) target=\(targetWidth)x\(targetHeight)\(capped ? " (capped from \(target.pixelWidth)x\(target.pixelHeight))" : "") refresh=\(String(format: "%.2f", target.refreshRate))Hz")
 
                 let baseEncoder: any FrameEncoder

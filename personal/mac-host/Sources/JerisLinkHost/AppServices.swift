@@ -86,6 +86,13 @@ enum JerisLinkAgents {
     /// Registration order: input helper first, then control, then video.
     static let labels = [inputHelperLabel, controlLabel, videoLabel]
 
+    /// Whether launchd started this process as its job `label`. launchd puts a
+    /// job's label into XPC_SERVICE_NAME of the process it starts for the job;
+    /// in one started by hand that is not set or has another value, such as 0.
+    static func isAgent(_ label: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment["XPC_SERVICE_NAME"] == label
+    }
+
     static func service(_ label: String) -> SMAppService {
         SMAppService.agent(plistName: label + ".plist")
     }
