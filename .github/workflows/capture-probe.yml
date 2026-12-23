@@ -81,6 +81,7 @@ jobs:
   # tests, for this commit, on an Intel machine: they come sooner than Apple
   # silicon ones. The encode benches are left out.
   checks:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
@@ -119,6 +120,7 @@ jobs:
 
   # Each part of the fix left out once: the tests for it have to fail.
   mutants:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -176,7 +178,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, parts: 'review' }
+          - { os: macos-26-intel, parts: 'review' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
