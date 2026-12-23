@@ -134,7 +134,7 @@ jobs:
         run: |
           host="$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost"
           bad=0
-          for m in none shared early keep number sender link budget first; do
+          for m in none shared early keep number late sender link budget first; do
             JL_MUTANT=$m "$host" --area-tests > "$m.log" 2>&1 || true
             n=$(grep '^FAIL' "$m.log" | grep -vc 'ProfileLevel: -12902' || true)
             echo "== $m: $(grep -c '^PASS' "$m.log") PASS, $n FAIL"

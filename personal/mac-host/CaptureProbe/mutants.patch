@@ -53,7 +53,7 @@ index 1d1a7d8..b7154f9 100644
      func firstFrameSent(_ capture: UInt64) {
          lock.lock(); defer { lock.unlock() }
 -        guard capture == self.capture, let area else { return }
-+        guard capture == self.capture || benchMutant == "number", let area else { return }
++        guard capture == self.capture || benchMutant == "number" || benchMutant == "late", let area else { return }
          publish(area)
      }
  
