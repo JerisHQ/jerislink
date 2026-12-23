@@ -17,7 +17,9 @@ import Security
 /// signature (by audit token) against this executable's own designated
 /// requirement, so only another JerisLinkHost of this build can read K_s.
 ///
-/// Wire, one frame per change and one on connect:
+/// Wire: a session or none frame per change and one on connect, a picture
+/// frame when a capture's area comes into use or ends, and the last one again
+/// on connect:
 ///
 ///     "JLS1" type(1) len(2, BE) body
 ///     type 1 session: gen(8) boot(8) ipLen(1) ip(ASCII) hasKey(1) [key(32)]
