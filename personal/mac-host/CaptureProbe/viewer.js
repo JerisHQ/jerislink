@@ -217,7 +217,8 @@ async function main() {
       if (Date.now() - asked > 1500) { askKeyframe(); asked = Date.now(); }
       await sleep(10);
     }
-    return { pointer: await where(), shown: pictures.at(-1), came: there(), ms: newestAt - sent };
+    const came = there(), ms = newestAt - sent;
+    return { pointer: await where(), shown: pictures.at(-1), came, ms };
   };
 
   const round = async () => {
@@ -302,8 +303,12 @@ async function main() {
     const before = pictures.at(-1), from = stageText.length;
     stage.stdin.write(`mode ${then[1]} ${then[2]}\n`);
     await ready(from);
+    const changed = Date.now(), resized = () => pictures.at(-1).w !== before.w || pictures.at(-1).h !== before.h;
     if (opt.encode) await sleep(8000);  // the picture keeps its size: time to follow the display
-    else await until('picture of the new size', 30, () => pictures.at(-1).w !== before.w || pictures.at(-1).h !== before.h);
+    else if (opt.expect === 'fixed') await until('picture of the new size', 30, resized);
+    else while (!resized() && Date.now() - changed < 12000) await sleep(20);
+    console.log(opt.encode ? 'the display changed, the picture keeps its size'
+      : resized() ? `the picture followed the display after ${Date.now() - changed} ms` : 'the picture did NOT follow the display in 12 s');
     await sleep(1500);
     rounds.push(await round());
   }

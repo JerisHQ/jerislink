@@ -44,16 +44,38 @@ jobs:
           clang -fobjc-arc -Wall stage.m -o "$RUNNER_TEMP/stage" -framework AppKit -framework CoreGraphics
           clang -O2 -fobjc-arc -Wall decode.m -o "$RUNNER_TEMP/decode" -framework Foundation \
             -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+          swiftc -parse-as-library listen.swift -o "$RUNNER_TEMP/listen"
           wait $old || { tail -40 "$RUNNER_TEMP/old.log"; exit 1; }
           wait $fixed || { tail -40 "$RUNNER_TEMP/fixed.log"; exit 1; }
           # The pointer goes into the corners: no Quick Note there.
           defaults write com.apple.dock wvous-br-corner -int 1 && killall Dock || true
-      - name: What the encoders take
+      # Shows who hears of it; never fails the job.
+      - name: Who hears of a display change
+        timeout-minutes: 5
+        continue-on-error: true
         run: |
-          for codec in h264 hevc; do
-            for size in "4096 1856" "4112 1856" "4432 1856"; do
-              "$RUNNER_TEMP/decode" encoder $codec $size || echo " (ended with $?)"
-            done
+          set +e
+          cd "$RUNNER_TEMP"
+          mkfifo say
+          ./stage 1680 1050 0 1920 1080 < say > stage-said & stage=$!
+          exec 3> say
+          for i in $(seq 100); do grep -q ready stage-said && break; sleep 0.2; done
+          for kind in plain load app; do ./listen $kind 24 > "listen-$kind" 2>&1 & done
+          # The host as well: its last line has the number of callbacks.
+          for build in old fixed; do
+            "$build/JerisLink.app/Contents/MacOS/JerisLinkHost" --duration 24 --output /dev/null > "host-$build" 2>&1 &
+          done
+          sleep 8
+          echo "mode 1920 1080" >&3
+          sleep 8
+          # The display goes away, another one becomes the main one.
+          kill $stage
+          sleep 12
+          cat stage-said
+          for f in listen-plain listen-load listen-app; do echo "--- $f"; cat $f; done
+          for f in host-old host-fixed; do
+            echo "--- $f"
+            grep -E '^(Capture session|Picture area|Display changed|Display changes|capture.buffer|ScreenCaptureKit|Fatal)' $f | cut -c1-420 || tail -20 $f
           done
       - name: Point at the picture
         timeout-minutes: 20
@@ -98,6 +120,7 @@ jobs:
             # Another resolution during the session: the picture follows, or keeps its size.
             both services 1920x1080 --then 2560x1440
             both services 2560x1440 --then 1920x1080
+            both services 1680x1050 --then 1920x1080
             both one 2560x1600 --then 2560x1440 --encode 1920x1080 ;;
           esac
           exit $failed
