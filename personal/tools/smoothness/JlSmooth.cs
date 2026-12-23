@@ -1287,21 +1287,28 @@ namespace JlSmooth
             return l;
         }
 
-        // Presses the digit for the content mode until the page shows it.
+        // Starts a new set on the page: presses the digit for the content mode
+        // until a frame from after the press shows that mode and an empty lag
+        // mean. The page empties the mean only when it gets a digit, and a
+        // mean of any key reads as more than 0. So neither a frame from before
+        // the press nor a digit that was lost passes for a new set, also when
+        // the page was in that mode already.
         public bool SetMode(int mode, double timeoutMs)
         {
-            long start = Stopwatch.GetTimestamp(); int presses = 0;
-            while (Ms(Stopwatch.GetTimestamp() - start) < timeoutMs)
+            long start = Stopwatch.GetTimestamp(), pressed = 0; int presses = 0;
+            while (true)
             {
-                if (LastValid != null && LastValid.R.Mode == mode && presses > 0) return true;
-                if (presses == 0 || Ms(Stopwatch.GetTimestamp() - start) > presses * 1500)
+                double ms = Ms(Stopwatch.GetTimestamp() - start);
+                if (ms >= timeoutMs) return false;
+                if (presses == 0 || ms > presses * 1500)
                 {
                     if (FocusFor() == "lost") return false; // never a key into another window
+                    if (presses == 0) pressed = Stopwatch.GetTimestamp();
                     TapNow(Ui.ScanDigit(mode), 30); presses++;
                 }
-                Next(20);
+                var r = Next(20);
+                if (r != null && r.R.Valid && r.Qpc > pressed && r.R.Mode == mode && r.R.Lag10 == 0) return true;
             }
-            return LastValid != null && LastValid.R.Mode == mode;
         }
 
         // "ok" or "refocused" when the target window has the focus (only

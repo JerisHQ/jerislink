@@ -152,6 +152,36 @@ test('page ?selftest=1 reports the golden hashes', () => {
   assert.deepEqual(r.cases, golden.cases.map((c) => ({ name: c.name, sha256: c.sha256 })));
 });
 
+test('page runtime: a digit key starts a new lag average', () => {
+  const p = loadPage({ search: '?mode=0', dpr: 1, innerWidth: 1000, innerHeight: 600 });
+  const L = JLS.layout(1000, 600, 4);
+  const lag10 = () => readWords(p.canvas.data, 1000, L)[2] >>> 4;
+  p.frame(1000);
+  p.key('KeyJ', 1000); p.frame(1016);
+  p.key('KeyJ', 1024); p.frame(1032);
+  assert.equal(lag10(), 120, 'mean of 16 and 8 ms');
+  p.key('Digit0', 1040); p.frame(1048);
+  assert.equal(lag10(), 0, 'the same content key again clears it');
+  p.key('KeyJ', 1060); p.frame(1064);
+  assert.equal(lag10(), 40, 'only the keys of this set');
+  p.key('KeyJ', 1070); p.key('Digit2', 1075); p.frame(1080);
+  assert.equal(lag10(), 100, 'a J key on the same frame counts for the new set');
+});
+
+test('page runtime: only an empty lag average reads 0', () => {
+  const p = loadPage({ search: '?mode=0', dpr: 1, innerWidth: 1000, innerHeight: 600 });
+  const L = JLS.layout(1000, 600, 4);
+  const lag10 = () => readWords(p.canvas.data, 1000, L)[2] >>> 4;
+  p.frame(1000);
+  assert.equal(lag10(), 0, 'no key yet');
+  p.key('KeyJ', 1017); p.frame(1016);
+  assert.equal(lag10(), 1, 'a key with no lag at all');
+  p.frame(1032);
+  assert.equal(lag10(), 1, 'and it stays');
+  p.key('Digit0', 1040); p.frame(1048);
+  assert.equal(lag10(), 0, 'empty again after a content key');
+});
+
 test('page runtime: size, J key, digits, missed frames, lag', () => {
   const p = loadPage({ search: '?mode=2', dpr: 2, innerWidth: 1000, innerHeight: 600 });
   assert.equal(p.canvas.width, 2000); assert.equal(p.canvas.height, 1200);
