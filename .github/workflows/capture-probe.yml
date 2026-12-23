@@ -11,50 +11,52 @@ permissions:
   contents: read
 
 jobs:
-  # The machine's own display, no display added: which modes it has, and who
-  # hears that another process changed the mode.
-  own-display:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26-intel, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+  # Who hears that the display changed: small programs, without the host.
+  listeners:
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: System
-        run: sw_vers && uname -m && system_profiler SPDisplaysDataType
       - name: Build
         working-directory: personal/mac-host/CaptureProbe
         run: |
+          sw_vers
           clang -fobjc-arc -Wall stage.m -o "$RUNNER_TEMP/stage" -framework AppKit -framework CoreGraphics
           swiftc -parse-as-library listen.swift -o "$RUNNER_TEMP/listen"
-      - name: Measure
-        timeout-minutes: 5
+      - name: Another program changes the mode, then the display goes away
+        timeout-minutes: 3
         shell: bash
         run: |
           set +e
           cd "$RUNNER_TEMP"
-          # A mode it does not have: prints the ones it has, and ends.
-          (sleep 4; echo "mode 1 1"; sleep 4) | ./stage main > modes
-          sort -u modes
-          first=$(sed -nE 's/^ready .*pixels=([0-9]+)x([0-9]+)$/\1 \2/p' modes | head -1)
-          next=$(awk '/^has mode/ && $3 == $5 { sub("x", " ", $3); print $3 }' modes | grep -vx "$first" | sort -n | tail -1)
-          echo "now: $first, next: $next"
-          [ -n "$next" ] || exit 1
           mkfifo say
-          ./stage main < say > stage-said & stage=$!
+          ./stage 1680 1050 0 1920 1080 < say > stage-said & stage=$!
           exec 3> say
-          for i in $(seq 50); do grep -q ready stage-said && break; sleep 0.2; done
-          for kind in plain load app; do ./listen $kind 24 > "listen-$kind" 2>&1 & done
+          for i in $(seq 100); do grep -q ready stage-said && break; sleep 0.2; done
+          for kind in plain load app run; do ./listen $kind 24 > "listen-$kind" 2>&1 & done
           sleep 8
-          echo "mode $next" >&3
+          echo "mode 1920 1080" >&3
           sleep 8
-          echo "mode $first" >&3
+          kill $stage
           sleep 12
+          cat stage-said
+          for f in listen-*; do echo "--- $f"; cat $f; done
+      - name: One of them changes the mode itself
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set +e
+          cd "$RUNNER_TEMP"
+          rm -f listen-* say
+          mkfifo say
+          ./stage 1680 1050 0 1920 1080 < say > stage-said & stage=$!
+          exec 3> say
+          for i in $(seq 100); do grep -q ready stage-said && break; sleep 0.2; done
+          for kind in self plain run; do ./listen $kind 16 > "listen-$kind" 2>&1 & done
+          sleep 20
           kill $stage
           cat stage-said
-          for f in listen-plain listen-load listen-app; do echo "--- $f"; cat $f; done
+          for f in listen-*; do echo "--- $f"; cat $f; done
 
   # Where ScreenCaptureKit puts the picture on an older macOS: the host runs
   # from macOS 14 on, the measurements so far are from macOS 26 and 27.
@@ -118,12 +120,12 @@ jobs:
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
 
   pointer:
-    if: false # not in this commit's run
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: macos-26-intel, parts: changes }
+          - { os: macos-26-intel, parts: sizes }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -140,13 +142,16 @@ jobs:
       - name: System
         run: sw_vers && xcodebuild -version && node --version
       # No hardware encoder in the Intel machines: both builds take any
-      # encoder, as the host's own encode bench does there.
+      # encoder, as the host's own encode bench does there, and the high
+      # profile, as the software encoder has no constrained-high one.
       - name: Any encoder
         if: contains(matrix.os, 'intel')
         run: |
           for build in old fixed; do
             sed -i '' 's/^         hardware: Bool = true,$/         hardware: Bool = false,/' \
               $build/personal/mac-host/Sources/JerisLinkHost/{H264,HEVC}Encoder.swift
+            sed -i '' 's/^            profileLevel = kVTProfileLevel_H264_ConstrainedHigh_AutoLevel$/            profileLevel = kVTProfileLevel_H264_High_AutoLevel/' \
+              $build/personal/mac-host/Sources/JerisLinkHost/H264Encoder.swift
             git -C $build diff --stat
           done
       - name: Build the host before and after, and the tools
@@ -203,6 +208,7 @@ jobs:
             shift 3
             local host="$app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost"
             [ "$mode" = one ] && host="$app/Contents/MacOS/JerisLinkHost"
+            sleep 3  # the display of the round before goes away
             echo "::group::$build build, $mode, $size $*"
             node fixed/personal/mac-host/CaptureProbe/viewer.js --host "$host" \
               --helper "$app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" \
@@ -222,12 +228,12 @@ jobs:
             ' "$RUNNER_TEMP/out/old $*" "$RUNNER_TEMP/out/fixed $*" || failed=1
           }
           case "$PARTS" in *sizes*)
-            both services main
+            both services 1024x768
             both services 1920x1080
             both services 2880x1800@2x
             both services 5120x2160@2x --codec hevc
             both services 3840x2160@2x
-            identical services main
+            identical services 1024x768
             identical services 3840x2160@2x ;;
           esac
           case "$PARTS" in *changes*)
