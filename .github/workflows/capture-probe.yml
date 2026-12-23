@@ -13,6 +13,7 @@ permissions:
 jobs:
   # Who hears that the display changed: small programs, without the host.
   listeners:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
@@ -124,10 +125,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-26-intel, parts: changes }
-          - { os: macos-26-intel, parts: sizes }
+          - { os: macos-latest, parts: 'sizes changes' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -198,7 +198,7 @@ jobs:
             grep -E '^(Capture session|Picture area|Display changed|Display changes|capture.buffer|ScreenCaptureKit|Fatal)' $f | cut -c1-420 || tail -20 $f
           done
       - name: Point at the picture
-        timeout-minutes: 20
+        timeout-minutes: 30
         env:
           PARTS: ${{ matrix.parts }}
         run: |

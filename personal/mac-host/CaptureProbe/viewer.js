@@ -132,8 +132,8 @@ function startDecoder() {
       const m = /^shown (\d+)x(\d+) x=([-\d.]+),([-\d.]+) y=([-\d.]+),([-\d.]+)$/.exec(line);
       if (!m) { fs.appendFileSync(path.join(opt.out, 'decode.log'), `${line}\n`); needKey = true; askKeyframe(); continue; }
       const [w, h, left, right, top, bottom] = m.slice(1).map(Number);
-      pictures.push({ w, h, left, right, top, bottom });
       newestAt = Date.now();
+      pictures.push({ w, h, left, right, top, bottom, t: newestAt });
     }
   });
 }
@@ -244,7 +244,14 @@ async function main() {
     const go = p => settle(() => line.write(move(p)));
     await go(place('off centre'));
     await go(place('centre'));
-    for (const p of places) Object.assign(p, await go(p));
+    for (const p of places) {
+      Object.assign(p, await go(p));
+      if (p.came) continue;
+      // No new picture in 10 s: once more, from the middle, and said so.
+      console.log(`no new picture at ${p.name}, once more`);
+      await go(place('centre'));
+      Object.assign(p, await go(p));
+    }
 
     // The same place by UDP, through the video process and the relay.
     if (services) {
@@ -265,8 +272,16 @@ async function main() {
       line.write(Buffer.concat([move(p), control(0x25, [0, 0, 1])]));
       await sleep(60);
       line.write(Buffer.concat([move(p), control(0x22, [...u16(0), ...u16(-30 & 0xffff)])]));
+      const sent = Date.now();
       await sleep(500);
-      for (const m of stageText.slice(from).matchAll(/^event (\S+) ([-\d.]+) ([-\d.]+)/gm)) {
+      // Late ones count, and it says how late: a virtual machine stops for a moment now and then.
+      const got = () => [...stageText.slice(from).matchAll(/^event (\S+) ([-\d.]+) ([-\d.]+) window=\d waited=(-?\d+)$/gm)];
+      while (got().length < 3 && p.name !== 'top left corner' && Date.now() - sent < 5000) await sleep(10);
+      if (Date.now() - sent > 600) {
+        console.log(`clicks at ${p.name}: ${got().length} of 3 there ${Date.now() - sent} ms after the last was sent, ` +
+          `between posting and the window ${got().map(m => m[4]).join(', ')} ms`);
+      }
+      for (const m of got()) {
         const at = { x: Number(m[2]), y: Number(m[3]) };
         clicks.push({ place: p.name, name: m[1], at, off: Math.max(Math.abs(at.x - p.pointer.x), Math.abs(at.y - p.pointer.y)) });
       }
@@ -300,15 +315,17 @@ async function main() {
 
   const rounds = [await round()];
   if (then) {
-    const before = pictures.at(-1), from = stageText.length;
+    const before = pictures.at(-1), from = stageText.length, asked = Date.now();
     stage.stdin.write(`mode ${then[1]} ${then[2]}\n`);
     await ready(from);
-    const changed = Date.now(), resized = () => pictures.at(-1).w !== before.w || pictures.at(-1).h !== before.h;
+    const other = q => q.w !== before.w || q.h !== before.h, resized = () => other(pictures.at(-1));
+    const changed = Date.now();
     if (opt.encode) await sleep(8000);  // the picture keeps its size: time to follow the display
     else if (opt.expect === 'fixed') await until('picture of the new size', 30, resized);
     else while (!resized() && Date.now() - changed < 12000) await sleep(20);
     console.log(opt.encode ? 'the display changed, the picture keeps its size'
-      : resized() ? `the picture followed the display after ${Date.now() - changed} ms` : 'the picture did NOT follow the display in 12 s');
+      : resized() ? `the picture followed the display after ${pictures.find(q => q.t >= asked && other(q)).t - asked} ms`
+        : 'the picture did NOT follow the display in 12 s');
     await sleep(1500);
     rounds.push(await round());
   }

@@ -11,7 +11,8 @@
 //   prints  ready points=<w>x<h> pixels=<w>x<h>
 //   stdin   where                ->  where <x> <y>      (points from the top left)
 //           mode <width> <height>  ->  ready ...
-//   and for every click and scroll it gets:  event <name> <x> <y> window=<0|1>
+//   and for every click and scroll it gets:  event <name> <x> <y> window=<0|1> waited=<ms>
+//                                       (from the time in the event, when it was posted, to here)
 //
 //   clang -fobjc-arc stage.m -o stage -framework AppKit -framework CoreGraphics
 
@@ -61,7 +62,8 @@ static void Say(NSEvent *event) {
     default: return;
   }
   CGPoint at = event.CGEvent ? CGEventGetLocation(event.CGEvent) : CGPointMake(-1, -1);
-  printf("event %s %.4f %.4f window=%d\n", name, at.x, at.y, event.window != nil);
+  printf("event %s %.4f %.4f window=%d waited=%.0f\n", name, at.x, at.y, event.window != nil,
+         (NSProcessInfo.processInfo.systemUptime - event.timestamp) * 1000);
 }
 
 static void Pump(double seconds) {
