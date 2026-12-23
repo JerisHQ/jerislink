@@ -466,9 +466,10 @@ enum PictureAreaSelfTest {
             ok = ok && SendWire.send(second, Array(other[0..<9])) && stays(c.area)
             ok = ok && SendWire.send(second, Array(other[9...])) && holds(bordered[2].area)
             expect(ok, "session link: an area counts once its frame is whole, and the newest one counts")
-            ok = SendWire.send(first, none) && stays(bordered[2].area)
+            // As when frames sent before a reconnect are read after it.
+            ok = SendWire.send(first, frame + none) && stays(bordered[2].area)
             Darwin.close(first)
-            expect(ok && stays(bordered[2].area), "session link: the older connection does not take the newer one's area away")
+            expect(ok && stays(bordered[2].area), "session link: the older connection does not replace the newer one's area or take it away")
             let refused = SendWire.send(second, Array("nonsense".utf8)) && holds(nil)
             // It ends after the session frame that every connection gets first.
             // (0 is the end; the time limit gives -1.)
@@ -493,17 +494,17 @@ enum PictureAreaSelfTest {
         usleep(200_000)
         // On a thread of its own: one that waits for the reader fails this
         // check, and does not hold up the whole self-test.
-        let area = c.area, took = Box<Double?>(nil), t0 = Date()
+        let wanted = c.area, took = Box<Double?>(nil), t0 = Date()
         Thread.detachNewThread {
             for _ in 0..<500 { last.announce(nil, bindIP: loopback) }
-            last.announce(area, bindIP: loopback)
+            last.announce(wanted, bindIP: loopback)
             let s = Date().timeIntervalSince(t0)
             took.update { $0 = s }
         }
         let returned = waitFor(5) { took.value != nil }
         reads.update { $0 = true }
         // More bytes than a socket holds: the last one comes over a new connection.
-        let arrived = connected && waitFor(10) { busy.latest() == area }
+        let arrived = connected && waitFor(10) { busy.latest() == wanted }
         let time = returned ? String(format: "take %.3f s", took.value ?? -1) : "wait for the reader"
         expect(returned && (took.value ?? 5) < 1 && arrived && connections.value > 1,
                "session link: 501 announcements that nobody reads \(time), and the last one arrives in the end (\(connections.value) connections)")
