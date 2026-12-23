@@ -81,7 +81,6 @@ jobs:
   # tests, for this commit, on an Intel machine: they come sooner than Apple
   # silicon ones. The encode benches are left out.
   checks:
-    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
@@ -120,7 +119,6 @@ jobs:
 
   # Each part of the fix left out once: the tests for it have to fail.
   mutants:
-    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -135,7 +133,7 @@ jobs:
         run: |
           host="$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost"
           bad=0
-          for m in none shared early keep number late sender link budget first; do
+          for m in none shared early keep number late sender whole empty link budget first; do
             JL_MUTANT=$m "$host" --area-tests > "$m.log" 2>&1 || true
             n=$(grep '^FAIL' "$m.log" | grep -vc 'ProfileLevel: -12902' || true)
             echo "== $m: $(grep -c '^PASS' "$m.log") PASS, $n FAIL"

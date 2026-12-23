@@ -83,13 +83,14 @@ diff --git a/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift b/pers
 index fb2e5cf..2d5e659 100644
 --- a/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift
 +++ b/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift
-@@ -392,10 +392,11 @@ final class UDPFrameSender: @unchecked Sendable {
+@@ -392,10 +392,12 @@ final class UDPFrameSender: @unchecked Sendable {
          paceWaits &+= frameWaits
          paceWaitNanos &+= frameWaitNanos
          if !frameHadError { sentFrames &+= 1 }
--        let notify = !frameHadError && notice != nil && notice === frameNotice
+-        let notify = packetsOut > 0 && notice != nil && notice === frameNotice
 +        let out = benchMutant == "sender" ? frameNotice : notice
-+        let notify = !frameHadError && out != nil && out === frameNotice
++        let left = benchMutant == "whole" ? !frameHadError : benchMutant == "empty" || packetsOut > 0
++        let notify = left && out != nil && out === frameNotice
          if notify { frameNotice = nil }
          lock.unlock()
 -        if notify { notice?.run() }
