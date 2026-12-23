@@ -680,6 +680,9 @@ enum EncodeLimitSelfTest {
         func file() -> PersistedVideoSettings { PersistedVideoSettings.load(from: plist) }
         func restarts(since before: Job.State?) -> Int { (video.state?.runs ?? 0) - (before?.runs ?? 0) }
         func text(_ answer: Reply?) -> String { answer.map { "status \($0.ack.status) after \($0.ms) ms" } ?? "no answer" }
+        func text(of change: Change) -> String {
+            "\(text(change.first)), \(change.stored ? "stored" : "not stored"), \(change.served ? "then served" : "never served")"
+        }
         /// launchd lets a job run this long before it starts it again at once
         /// (ThrottleInterval of the video agent: 2 s).
         func settle() { usleep(3_000_000) }
@@ -711,43 +714,49 @@ enum EncodeLimitSelfTest {
         for name in ["asks for HEVC", "asks for it again"] { try ask(name, request(25, codec: 2), status: 2) }
 
         /// The viewer of launchd's pair asks, and connects again until it is served.
-        /// `stored`: the file had the bitrate when the first answer came.
-        func change(to bitrate: UInt8) -> (first: Reply?, stored: Bool, served: Bool) {
+        func change(to bitrate: UInt8) -> Change {
             let first = viewerAsks(request(bitrate), on: loopback)
             let stored = file().bitrateMbps == Int(bitrate) && file().maxEncodePixels == 2_359_296
+            let runs = video.state?.runs
             var last = first
             let served = waitFor(15) {
                 if last?.ack.status != 0 { last = viewerAsks(request(bitrate), on: loopback) }
                 return last?.ack.status == 0
             }
-            let state = states()[0]
-            return (first, stored, served && state?.bitrateMbps == Int(bitrate) && state?.byLaunchd == true)
+            let announced = waitFor(5) { states()[0].map { $0.bitrateMbps == Int(bitrate) && $0.byLaunchd } ?? false }
+            return (first, stored, runs, served && announced)
         }
         settle()
         let second = states()[1]
         var job = video.state
         let own = change(to: 20)
         check(own.stored && own.served && restarts(since: job) == 1 && states()[1] == second,
-              "its own pair changes the bitrate: \(text(own.first)), then served, \(restarts(since: job)) restart")
+              "its own pair changes the bitrate: \(text(of: own)), \(restarts(since: job)) restart")
         for name in ["asks for launchd's new bitrate", "asks for it again"] { try ask(name, request(20), status: 2) }
         try ask("asks for what its video service has", request(25), status: 0)
 
-        // Asked while launchd has just started its video agent again and nothing is
-        // announced yet. That is over in a moment, so it gets three chances.
-        var early = false
-        for bitrate in UInt8(21)...23 where !early {
-            settle()
-            job = video.state
-            let restarted = video.restart()
-            early = states()[0] == nil
-            let again = change(to: bitrate)
-            check(restarted && again.stored && again.served && states()[1] == second,
-                  "its own pair asks right after a restart, \(early ? "nothing" : "already") announced: \(text(again.first)), "
-                  + "stored, then served, \(restarts(since: job)) restarts in all")
-        }
-        check(early, "one of these came before the announcement")
+        // Changed again before the video agent has run for as long as launchd wants:
+        // this start has to wait. The settings are stored, not refused.
+        job = video.state
+        let again = change(to: 21)
+        check(again.stored && again.served && states()[1] == second,
+              "its own pair changes it again at once: \(text(of: again)), \(restarts(since: job)) restart")
 
-        // The same for certain, with no video agent at all: stored, not refused.
+        // Asked while such a start waits. The old video agent is gone and the new
+        // one not there yet, so nothing is announced.
+        settle()
+        job = video.state
+        let started = video.restart() && waitFor(15) { states()[0] != nil }
+        let next = video.beginRestart()
+        let nothing = waitFor(15) { states()[0] == nil }
+        let waiting = video.state
+        let early = change(to: 22)
+        next?.waitUntilExit()
+        check(started && next != nil && nothing && early.stored && early.served && states()[1] == second,
+              "its own pair asks in the middle of a restart, \(nothing ? "nothing" : "still") announced: \(text(of: early)); "
+              + "\((early.runs ?? 0) - (waiting?.runs ?? 0)) starts before the answer, \(restarts(since: job)) in all")
+
+        // The same with no video agent at all.
         video.unload()
         let gone = states()[0] == nil && video.state == nil
         let nobody = viewerAsks(request(24), on: loopback)
@@ -774,6 +783,9 @@ enum EncodeLimitSelfTest {
     }
 
     private typealias Reply = (ack: VideoSettingsAck, ms: Int)
+    /// `stored`: the file had the bitrate when the first answer came. `runs`: how
+    /// often launchd had started its video agent by then.
+    private typealias Change = (first: Reply?, stored: Bool, runs: Int?, served: Bool)
 
     /// A viewer connects to the control service on `bindIP`, asks and leaves.
     private static func viewerAsks(_ payload: [UInt8], on bindIP: String) -> Reply? {
@@ -848,6 +860,14 @@ enum EncodeLimitSelfTest {
 
         func load() -> Bool { run("bootstrap", domain, file.path) }
         func restart() -> Bool { run("kickstart", "-k", target) }
+
+        /// The same, without the wait until launchd has started it again.
+        func beginRestart() -> Process? {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.arguments = ["kickstart", "-k", target]
+            return (try? process.run()) == nil ? nil : process
+        }
 
         func unload() {
             guard state != nil else { return }
