@@ -117,6 +117,33 @@ jobs:
         if: always()
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
 
+  # The self-test has to notice when the relay places UDP moves by its own
+  # service's picture, as this branch did until 2eab6c9.
+  without-fix:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Take the fix out
+        working-directory: personal/mac-host/Sources/JerisLinkHost
+        run: |
+          sed -i '' 's/ny: ny, converted: relayMouseOnly)/ny: ny)/' ControlServer.swift
+          sed -i '' 's/let at = pictureArea?.latest()?.onDisplay(sent) ?? sent/let at = sent/' MouseMoveUDPServer.swift
+          git diff
+          test "$(git diff --numstat | awk '{ n += $1 } END { print n }')" = 2
+      - name: Build
+        working-directory: personal/mac-host
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: ./Deploy/build-apps.sh "$RUNNER_TEMP/build"
+      - name: The self-test fails, and where
+        env:
+          JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
+        run: |
+          "$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test > self-test.log 2>&1 && exit 1
+          grep -E '^(PASS|FAIL) picture area: (hosts|listeners)|^picture area: |^FAIL' self-test.log
+          grep -q '^FAIL picture area: hosts on one address, all capture' self-test.log
+
   pointer:
     strategy:
       fail-fast: false

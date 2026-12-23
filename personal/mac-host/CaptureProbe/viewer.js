@@ -340,6 +340,23 @@ async function main() {
     await until('capture of the other host', 30, () => /^capture\.buffer /m.test(fs.readFileSync(log, 'utf8')));
     await sleep(2000);
     console.log(`a host in one process on the same address, encoding at ${beside[1]}x${beside[2]}, now captures too`);
+    // Its own moves by UDP: through the relay of the two services, which show
+    // another picture. Asked while both capture.
+    const w = Number(beside[1]), h = Number(beside[2]), fit = Math.min(w / display.w, h / display.h);
+    const left = Math.round((w - display.w * fit) / 2), top = Math.round((h - display.h * fit) / 2);
+    let worst = 0;
+    for (const [name, x, y, atX, atY] of [['first', left, top, 0, 0],
+      ['last', w - 1 - left, h - 1 - top, display.pointsW - 1, display.pointsH - 1]]) {
+      line.write(control(0x24, [...u16(32768), ...u16(32768)]));
+      await sleep(300);
+      mouse.send(datagram(0x24, [...u16(Math.round(x / (w - 1) * 65535)), ...u16(Math.round(y / (h - 1) * 65535))]), at.mouse, lo);
+      await sleep(500);
+      const got = await where(), off = Math.max(Math.abs(got.x - atX), Math.abs(got.y - atY));
+      worst = Math.max(worst, off);
+      console.log(`that host's ${name} picture pixel ${x},${y} by UDP puts the pointer on ${got.x},${got.y}; the display's is ${atX},${atY}: ${off.toFixed(2)} points off`);
+    }
+    console.log(`${worst <= 1 ? 'ok' : 'NOT OK'}: ${opt.expect} build, moves by UDP to the host beside go by its own picture`);
+    if (worst > 1) rounds.push({ ok: opt.expect === 'before' });
     rounds.push(await round());
     other.meant = true;
     other.kill('SIGKILL');
