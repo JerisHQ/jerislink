@@ -524,7 +524,9 @@ enum PictureAreaSelfTest {
                 return expect(false, "--service control: a viewer connects")
             }
             defer { client.close() }
-            guard let socket = EncodeLimitSelfTest.Agent.environment(plist, "control", on: loopback)["JERISLINK_SESSION_SOCKET"] else { return }
+            guard let socket = EncodeLimitSelfTest.Agent.environment(plist, "control", on: loopback)["JERISLINK_SESSION_SOCKET"] else {
+                return expect(false, "--service control: its session link has a path")
+            }
             let video = videoLink(URL(fileURLWithPath: socket))
             defer { video.stop() }
             func logged(_ text: String) -> Bool { waitFor(15) { service.log.contains("Picture area: \(text)") } }
