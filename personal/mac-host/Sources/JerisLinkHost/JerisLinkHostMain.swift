@@ -430,8 +430,8 @@ struct JerisLinkHostMain {
             // PR-C: the session link state, when on (audio follows it, r3).
             var sessionState: UDPSessionState?
             var sessionLink: SessionLinkClient?
-            // Where the picture of this process's capture is, for its own
-            // control listener.
+            // Where the picture of this process's capture is, for the moves it
+            // gets over UDP and for its own control listener.
             let pictureArea = PictureAreaInUse()
             if let bindIP = o.bindIP, let clientIP = o.clientIP {
                 sender = try UDPFrameSender(bindIP: bindIP, clientIP: clientIP,
@@ -489,6 +489,7 @@ struct JerisLinkHostMain {
                         // (transition) input still asks LegacyAuthWatch.
                         server = MouseMoveUDPServer(bindIP: bindIP, allowedClientIP: nil,
                                                     port: mouseUDPPort, presence: viewer,
+                                                    pictureArea: pictureArea,
                                                     inputAllowed: {
                                                         guard let s = udpSession.session else { return false }
                                                         return (s.tagged || legacy.check()) && journalHold.reason(for: s.peerIP) == nil
@@ -499,10 +500,14 @@ struct JerisLinkHostMain {
                             legacy.onClose { reason in server.revokeInput(reason: reason) }
                         }
                     } else {
+                        // With the control listener in another process
+                        // (--no-control-server) clicks go on as they came, so
+                        // moves do too.
                         let udpViewer = o.controlClientIP ?? clientIP
                         server = MouseMoveUDPServer(bindIP: bindIP,
                                                     allowedClientIP: udpViewer,
                                                     port: mouseUDPPort, presence: viewer,
+                                                    pictureArea: o.controlServerEnabled ? pictureArea : nil,
                                                     inputAllowed: PendingJournalHold.udpInputAllowed(legacy: legacy, hold: journalHold,
                                                                                                      viewerIP: udpViewer),
                                                     outputAllowed: { journalHold.reason(for: udpViewer) == nil })
@@ -578,14 +583,12 @@ struct JerisLinkHostMain {
             if let presence {
                 print("Viewer presence: capture runs while the viewer is heard; stops after \(Int(ViewerPresence.idleSeconds)) s without a datagram (\(Int(ViewerPresence.fallbackSeconds)) s before the session's first keep-alive)")
             }
-            // Tells the control side where the picture is in the frame: the
-            // control service over the session link, or the listener in this
-            // process.
+            // Tells the input side where the picture is in the frame: this
+            // process, and the control service over the session link.
             let capturedPicture: CapturedPicture
             if let sessionLink, let bindIP = o.bindIP {
                 capturedPicture = CapturedPicture { area in
-                    print("Picture area: \(area?.text ?? "none"), for the control service")
-                    fflush(stdout)
+                    pictureArea.set(area)
                     sessionLink.announce(area, bindIP: bindIP)
                 }
             } else {

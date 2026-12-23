@@ -220,31 +220,75 @@ enum PictureAreaSelfTest {
         helper.snapshot().filter { $0.type != InputHelperClient.sessionStartType && $0.type != InputHelperClient.sessionEndType }
     }
 
-    /// The viewer moves to `at`, presses and scrolls there; with `relay` the
-    /// video service passes on a move from UDP as well. True when all of it
-    /// reaches the helper at `want`.
+    /// The viewer moves to `at`, presses and scrolls there, and with `udp`
+    /// moves there over UDP as well. True when all of it reaches a helper at
+    /// `want`.
     private static func arrives(_ at: Point, as want: Point, _ helper: FakeInputHelper, _ viewer: MRC1Client,
-                                relay: LocalControlMouseClient? = nil) -> Bool {
+                                udp: UDPMoves? = nil) -> Bool {
         func bytes(_ p: Point) -> [UInt8] { [UInt8(p.nx >> 8), UInt8(p.nx & 0xff), UInt8(p.ny >> 8), UInt8(p.ny & 0xff)] }
         let move = Event(type: 0x24, payload: bytes(want)), pinned = Event(type: InputHelperClient.pointerAtType, payload: bytes(want))
         let press = Event(type: 0x25, payload: [0, 1, 1]), scroll = Event(type: 0x22, payload: [0, 0, 0, 120])
+        let expected = [move, pinned, press, move, pinned, scroll]
         let before = input(helper).count
-        var expected = [move, pinned, press, move, pinned, scroll]
         for event in [press, scroll] {
             guard viewer.send(type: 0x24, payload: bytes(at)), viewer.send(type: event.type, payload: event.payload) else { return false }
         }
         _ = waitFor { input(helper).count >= before + expected.count }
-        if let relay {
-            expected.append(move)
-            _ = relay.sendMouseMoveNormalized(nx: at.nx, ny: at.ny)
-            _ = waitFor { input(helper).count >= before + expected.count }
-        }
         let got = Array(input(helper).dropFirst(before))
         func hex(_ events: [Event]) -> String {
             events.map { ([$0.type] + $0.payload).map { String(format: "%02x", $0) }.joined() }.joined(separator: " ")
         }
         if got != expected { print("picture area: helper got \(hex(got)), not \(hex(expected))") }
-        return got == expected
+        guard got == expected, let udp else { return got == expected }
+        let earlier = input(udp.helper).count
+        udp.send(at)
+        _ = waitFor { input(udp.helper).count > earlier }
+        let moved = Array(input(udp.helper).dropFirst(earlier))
+        if moved != [move] { print("picture area: over UDP the helper got \(hex(moved)), not \(hex([move]))") }
+        return moved == [move]
+    }
+
+    /// The UDP listener of a host that captures, and a viewer's socket for it.
+    /// It passes moves on to a control service's relay.
+    private final class UDPMoves {
+        /// The one behind that control service.
+        let helper: FakeInputHelper
+        private let server: MouseMoveUDPServer, socket: Int32, port: UInt16
+        private var sequence: UInt8 = 0
+
+        init?(_ area: PictureAreaInUse, relayPort: UInt16, helper: FakeInputHelper) {
+            let socket = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+            guard socket >= 0 else { return nil }
+            guard let (server, port) = UDPMoves.listen(area, relayPort) else { Darwin.close(socket); return nil }
+            self.helper = helper
+            self.server = server
+            self.socket = socket
+            self.port = port
+        }
+
+        /// A port that is free for TCP can be in use for UDP: tries a few.
+        private static func listen(_ area: PictureAreaInUse, _ relayPort: UInt16) -> (MouseMoveUDPServer, UInt16)? {
+            for _ in 0..<5 {
+                guard let port = ControlServiceSelfTest.freeLoopbackPort() else { return nil }
+                let server = MouseMoveUDPServer(bindIP: loopback, allowedClientIP: loopback, port: port, relayPort: relayPort, pictureArea: area)
+                if (try? server.start()) != nil { return (server, port) }
+            }
+            return nil
+        }
+
+        func send(_ at: Point) {
+            sequence += 1
+            let bytes: [UInt8] = [0x4d, 0x52, 0x4d, 0x31, 1, 0x24, 0, 0, 0, sequence,
+                                  UInt8(at.nx >> 8), UInt8(at.nx & 0xff), UInt8(at.ny >> 8), UInt8(at.ny & 0xff)]
+            var to = ControlServiceSelfTest.loopbackAddress(port: port)
+            _ = withUnsafePointer(to: &to) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.sendto(socket, bytes, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
+        func stop() { server.stop(); Darwin.close(socket) }
     }
 
     /// The viewer's positions for the first and the last pixel of the picture.
@@ -256,26 +300,31 @@ enum PictureAreaSelfTest {
     /// The control side of a host with an input helper of its own, and a
     /// viewer connected to it.
     private final class Host {
-        let helper: FakeInputHelper, viewer: MRC1Client
-        let relay: LocalControlMouseClient?
+        let helper: FakeInputHelper, viewer: MRC1Client, relayPort: UInt16
         private let servers: [ControlServer]
+        private var udp: UDPMoves?
 
-        /// A control service.
-        init?(_ area: PictureAreaInUse) {
+        /// A control service, and the UDP listener of its video service.
+        init?(_ area: PictureAreaInUse, video: PictureAreaInUse) {
             guard let helper = FakeInputHelper.start() else { return nil }
             guard let port = ControlServiceSelfTest.freeLoopbackPort(), let relayPort = ControlServiceSelfTest.freeLoopbackPort(), port != relayPort,
                   let servers = try? ControlService.startServers(bindIP: loopback, clientIP: loopback, port: port, relayPort: relayPort,
                                                                  inject: true, helper: InputHelperClient(port: helper.port, pictureArea: area))
             else { helper.stop(); return nil }
-            guard let viewer = MRC1Client(port: port) else { helper.stop(); servers.forEach { $0.stop() }; return nil }
+            guard let viewer = MRC1Client(port: port), let udp = UDPMoves(video, relayPort: relayPort, helper: helper) else {
+                helper.stop(); servers.forEach { $0.stop() }; return nil
+            }
             self.helper = helper
             self.viewer = viewer
             self.servers = servers
-            relay = LocalControlMouseClient(port: relayPort)
+            self.relayPort = relayPort
+            self.udp = udp
         }
 
-        /// The listener of a host that captures in the same process.
-        init?(singleProcess area: PictureAreaInUse) {
+        /// The listeners of a host that captures in the same process. Its
+        /// moves over UDP go to the relay of `installed`, as they do on a Mac
+        /// where launchd runs the services.
+        init?(singleProcess area: PictureAreaInUse, installed: Host) {
             guard let helper = FakeInputHelper.start() else { return nil }
             setenv("JERISLINK_INPUT_HELPER_PORT", "\(helper.port)", 1)
             defer { unsetenv("JERISLINK_INPUT_HELPER_PORT") }
@@ -283,26 +332,33 @@ enum PictureAreaSelfTest {
             let listener = ControlServer.legacyListener(bindIP: loopback, allowedClientIP: loopback, port: port, inject: true,
                                                         clipboard: FakeClipboard(text: nil), pictureArea: area)
             guard (try? listener.start()) != nil else { helper.stop(); return nil }
-            guard let viewer = MRC1Client(port: port) else { helper.stop(); listener.stop(); return nil }
+            guard let viewer = MRC1Client(port: port),
+                  let udp = UDPMoves(area, relayPort: installed.relayPort, helper: installed.helper) else {
+                helper.stop(); listener.stop(); return nil
+            }
             self.helper = helper
             self.viewer = viewer
+            self.udp = udp
             servers = [listener]
-            relay = nil
+            relayPort = installed.relayPort
         }
 
-        func stop() { viewer.close(); servers.forEach { $0.stop() }; helper.stop() }
+        /// The video service ends, its UDP listener with it.
+        func stopUDP() { udp?.stop(); udp = nil }
+
+        func stop() { viewer.close(); stopUDP(); servers.forEach { $0.stop() }; helper.stop() }
 
         /// The picture's first and last pixel reach the helper as the display's.
         func maps(_ c: Case) -> Bool {
             let at = corners(c)
-            return arrives(at.first, as: Point(nx: 0, ny: 0), helper, viewer, relay: relay)
-                && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, viewer, relay: relay)
+            return arrives(at.first, as: Point(nx: 0, ny: 0), helper, viewer, udp: udp)
+                && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, viewer, udp: udp)
         }
 
         /// The same positions reach it as the viewer sent them.
         func passes(_ c: Case) -> Bool {
             let at = corners(c)
-            return arrives(at.first, as: at.first, helper, viewer, relay: relay) && arrives(at.last, as: at.last, helper, viewer, relay: relay)
+            return arrives(at.first, as: at.first, helper, viewer, udp: udp) && arrives(at.last, as: at.last, helper, viewer, udp: udp)
         }
     }
 
@@ -320,16 +376,16 @@ enum PictureAreaSelfTest {
     }
 
     /// One control service and one video service, joined by the real session
-    /// link: direct listener, loopback relay, ControlServer and
+    /// link: direct listener, UDP listener, loopback relay, ControlServer and
     /// InputHelperClient, all on one connection while captures come and go.
     private static func listenerChecks(_ dir: URL, _ expect: (Bool, String) -> Void) {
-        let area = PictureAreaInUse(), path = dir.appendingPathComponent("a")
-        guard let server = linkServer(path, area), let host = Host(area) else {
+        let area = PictureAreaInUse(), own = PictureAreaInUse(), path = dir.appendingPathComponent("a")
+        guard let server = linkServer(path, area), let host = Host(area, video: own) else {
             return expect(false, "listeners: they start and a viewer connects")
         }
         let video = videoLink(path)
         defer { video.stop(); host.stop(); server.stop() }
-        let picture = CapturedPicture { video.announce($0, bindIP: loopback) }
+        let picture = CapturedPicture { own.set($0); video.announce($0, bindIP: loopback) }
 
         expect(bordered.allSatisfy(host.passes), "listeners, nothing announced: positions reach the helper as sent")
         var shown: Case?
@@ -362,17 +418,20 @@ enum PictureAreaSelfTest {
     }
 
     /// Hosts on one address with different ports and encoded sizes: each one
-    /// places the pointer by its own picture, whichever captures last.
+    /// places the pointer by its own picture, whichever captures last. The
+    /// moves that the hosts in one process get over UDP go through the first
+    /// control service, which has another picture.
     private static func hostChecks(_ dir: URL, _ expect: (Bool, String) -> Void) {
-        let areas = (0..<4).map { _ in PictureAreaInUse() }
+        let areas = (0..<4).map { _ in PictureAreaInUse() }, own = (0..<2).map { _ in PictureAreaInUse() }
         let paths = ["b", "c"].map { dir.appendingPathComponent($0) }
         let links = zip(paths, areas).compactMap { linkServer($0, $1) }
-        let hosts = [Host(areas[0]), Host(areas[1]), Host(singleProcess: areas[2]), Host(singleProcess: areas[3])].compactMap { $0 }
+        var hosts = zip(areas, own).compactMap { Host($0, video: $1) }
+        if let installed = hosts.first { hosts += areas[2...].compactMap { Host(singleProcess: $0, installed: installed) } }
         defer { hosts.forEach { $0.stop() }; links.forEach { $0.stop() } }
         guard links.count == 2, hosts.count == 4 else { return expect(false, "hosts on one address: they start and viewers connect") }
         let videos = paths.map(videoLink)
         defer { videos.forEach { $0.stop() } }
-        var captures = videos.map { video in CapturedPicture { video.announce($0, bindIP: loopback) } }
+        var captures = zip(videos, own).map { video, own in CapturedPicture { own.set($0); video.announce($0, bindIP: loopback) } }
         captures += areas[2...].map { area in CapturedPicture { area.set($0) } }
         // Two pairs of services, then two hosts in one process each.
         let cases = [bordered[0], bordered[2], bordered[1], bordered[3]]
@@ -388,6 +447,7 @@ enum PictureAreaSelfTest {
                "hosts on one address, one restarts at another size: only its own positions change")
         captures[3].end(numbers[3])
         videos[1].stop()
+        hosts[1].stopUDP()
         expect(waitFor { areas[1].latest() == nil && areas[3].latest() == nil } && hosts[1].passes(cases[1]) && hosts[3].passes(cases[3])
                && hosts[0].maps(cases[1]) && hosts[2].maps(cases[2]),
                "hosts on one address, two stop: only their positions are as sent again")
