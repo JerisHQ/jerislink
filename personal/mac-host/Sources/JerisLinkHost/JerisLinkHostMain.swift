@@ -429,6 +429,10 @@ struct JerisLinkHostMain {
             var presence: ViewerPresence?
             // PR-C: the session link state, when on (audio follows it, r3).
             var sessionState: UDPSessionState?
+            var sessionLink: SessionLinkClient?
+            // Where the picture of this process's capture is, for its own
+            // control listener.
+            let pictureArea = PictureAreaInUse()
             if let bindIP = o.bindIP, let clientIP = o.clientIP {
                 sender = try UDPFrameSender(bindIP: bindIP, clientIP: clientIP,
                                             clientPort: o.clientPort, packetBytes: o.packetBytes,
@@ -460,7 +464,9 @@ struct JerisLinkHostMain {
                     udpSession = state
                     sessionState = state
                     sender?.setSession(state)
-                    SessionLinkClient(state: state).start()
+                    let link = SessionLinkClient(state: state)
+                    link.start()
+                    sessionLink = link
                 }
                 // r9: nor does video, audio or a NACK resend go to a blocked
                 // viewer (or while the journal does not read): asked per frame.
@@ -511,6 +517,7 @@ struct JerisLinkHostMain {
                 } else if o.controlServerEnabled {
                     let legacyControl = ControlServer.legacyListener(bindIP: bindIP, allowedClientIP: o.controlClientIP,
                                                                      port: o.controlPort, inject: o.controlInject,
+                                                                     pictureArea: pictureArea,
                                                                      admit: { legacy.check() })
                     legacy.onClose { reason in
                         print("config.refused reason=legacy_listener_without_auth entry=video-control cause=\(reason); listener stopped")
@@ -571,12 +578,26 @@ struct JerisLinkHostMain {
             if let presence {
                 print("Viewer presence: capture runs while the viewer is heard; stops after \(Int(ViewerPresence.idleSeconds)) s without a datagram (\(Int(ViewerPresence.fallbackSeconds)) s before the session's first keep-alive)")
             }
-            // Tells the control side where the picture is in the frame.
-            let pictureSignal = o.bindIP.map { PictureAreaSignal(bindIP: $0) }
+            // Tells the control side where the picture is in the frame: the
+            // control service over the session link, or the listener in this
+            // process.
+            let capturedPicture: CapturedPicture
+            if let sessionLink, let bindIP = o.bindIP {
+                capturedPicture = CapturedPicture { area in
+                    print("Picture area: \(area?.text ?? "none"), for the control service")
+                    fflush(stdout)
+                    sessionLink.announce(area, bindIP: bindIP)
+                }
+            } else {
+                capturedPicture = CapturedPicture { pictureArea.set($0) }
+            }
+            /// The capture last started; its area can still be in use.
+            var captureNumber: UInt64?
             var sessionIndex = 0
             while deadline.map({ Date() < $0 }) ?? true {
                 if let presence, !presence.isActive() {
                     // No viewer: no capture, no encode, nothing sent.
+                    if let captureNumber { capturedPicture.end(captureNumber) }
                     print("video.viewer_wait capture=off")
                     fflush(stdout)
                     guard await presence.wait(active: true, deadline: deadline) else { break }
@@ -635,7 +656,14 @@ struct JerisLinkHostMain {
                 } else {
                     captureEncoder = encoder
                 }
-                let capture = ScreenCaptureHost(encoder: captureEncoder)
+                let picture = PictureArea(displayWidth: target.pixelWidth, displayHeight: target.pixelHeight,
+                                          width: Int(targetWidth), height: Int(targetHeight))
+                // After a display change the area of the capture before stays
+                // in use until this one's first frame is sent.
+                let number = capturedPicture.begin(picture)
+                captureNumber = number
+                sender?.whenNextFrameIsSent { capturedPicture.firstFrameSent(number) }
+                let capture = ScreenCaptureHost(encoder: captureEncoder, onError: { capturedPicture.end(number) })
                 mouseUDP?.setKeyframeRequestHandler {
                     // The viewer asks again every ~100 ms while it waits, and each
                     // forced IDR is ~250 UDP packets at 4K, so forward at most one
@@ -692,18 +720,15 @@ struct JerisLinkHostMain {
                     keyframeGate.markForced()
                 }
                 let sessionStart = Date()
-                let picture = PictureArea(displayWidth: target.pixelWidth, displayHeight: target.pixelHeight,
-                                          width: Int(targetWidth), height: Int(targetHeight))
-                // Without a border too: it replaces what an earlier session announced.
-                let announced = pictureSignal?.announce(picture) == true
-                if picture.hasBorder {
-                    let r = picture.rect
-                    print("Picture area: \(Int(r.width))x\(Int(r.height)) at \(picture.borderX),\(picture.borderY) in \(targetWidth)x\(targetHeight), announced to the control side: \(announced ? "yes" : "no")")
+                do {
+                    try await capture.start(display: target.display,
+                                            targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
+                                            fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
+                                            queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
+                } catch {
+                    capturedPicture.end(number)
+                    throw error
                 }
-                try await capture.start(display: target.display,
-                                        targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
-                                        fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
-                                        queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
                 print("Capture started. Move windows around to create motion.")
 
                 // Follow display changes (a display added or removed, the main
@@ -733,6 +758,7 @@ struct JerisLinkHostMain {
                     print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture\(autoResolution ? " at native framebuffer size" : "")")
                     continue
                 }
+                capturedPicture.end(number)
                 if viewerIdle {
                     print("video.viewer_idle silence_s=\(String(format: "%.1f", silence)) capture=stopped encode=stopped udp=stopped")
                     fflush(stdout)

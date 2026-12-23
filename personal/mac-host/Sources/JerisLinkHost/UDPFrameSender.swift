@@ -299,12 +299,13 @@ final class UDPFrameSender: @unchecked Sendable {
             cache.insert(frameID: frameID, data: data, keyFrame: keyFrame, packetCount: packetCount,
                          now: DispatchTime.now().uptimeNanoseconds)
         }
+        let notice = frameNotice
         lock.unlock()
 
         let enqueuedNanos = DispatchTime.now().uptimeNanoseconds
         guard pacing.enabled else {
             sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
-                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: false)
+                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: false, notice: notice)
             return
         }
 
@@ -318,7 +319,7 @@ final class UDPFrameSender: @unchecked Sendable {
 
         sendQueue.async { [self] in
             sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
-                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush)
+                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
             lock.lock(); queuedFrames -= 1; lock.unlock()
         }
     }
@@ -345,7 +346,7 @@ final class UDPFrameSender: @unchecked Sendable {
     }
 
     private func sendFrame(frameID: UInt64, data: Data, keyFrame: Bool, packetCount: Int,
-                           enqueuedNanos: UInt64, paced: Bool) {
+                           enqueuedNanos: UInt64, paced: Bool, notice: FrameNotice?) {
         // r9: a frame queued before a block does not leave after it.
         guard streamOpen() else { return }
         // r10: a paced frame can take many ms; it asks again every
@@ -391,7 +392,24 @@ final class UDPFrameSender: @unchecked Sendable {
         paceWaits &+= frameWaits
         paceWaitNanos &+= frameWaitNanos
         if !frameHadError { sentFrames &+= 1 }
+        let notify = !frameHadError && notice != nil && notice === frameNotice
+        if notify { frameNotice = nil }
         lock.unlock()
+        if notify { notice?.run() }
+    }
+
+    private final class FrameNotice: Sendable {
+        let run: @Sendable () -> Void
+        init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+    }
+    private var frameNotice: FrameNotice?
+
+    /// Calls `run` once, on the sending thread, when a frame handed to `send`
+    /// from now on has gone out whole. A frame that is still queued from
+    /// before does not count, nor one the stream gate held back or that had a
+    /// send error: then the next one does. Replaces an earlier notice.
+    func whenNextFrameIsSent(_ run: @escaping @Sendable () -> Void) {
+        lock.lock(); frameNotice = FrameNotice(run); lock.unlock()
     }
 
     /// Resend the packets a viewer NACKed (MRM1 0x41). Called on the mouse UDP

@@ -3,8 +3,9 @@ import Foundation
 @preconcurrency import ScreenCaptureKit
 
 /// `JerisLinkHost --self-test` part for PictureArea: where the picture is in
-/// the encoded frame, and that a position on its edge is on the display's edge
-/// by the time the input helper gets it.
+/// the encoded frame, that a position on its edge is on the display's edge by
+/// the time the input helper gets it, and that this holds for the host the
+/// viewer is on, for as long as its capture runs.
 enum PictureAreaSelfTest {
     private typealias Point = InputHelperClient.NormalizedPoint
     private typealias Event = FakeInputHelper.Event
@@ -20,9 +21,15 @@ enum PictureAreaSelfTest {
         borderChecks(expect)
         noBorderChecks(expect)
         captureChecks(expect)
-        signalChecks(expect)
-        listenerChecks(expect)
-        productChecks(expect)
+        frameChecks(expect)
+        lifecycleChecks(expect)
+        senderChecks(expect)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jlpa-\(getpid())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        listenerChecks(dir, expect)
+        hostChecks(dir, expect)
+        linkChecks(dir, expect)
+        productChecks(dir, expect)
         print("picture area self-test: \(failures == 0 ? "ok" : "\(failures) failed")")
         return failures == 0 ? 0 : 1
     }
@@ -122,24 +129,91 @@ enum PictureAreaSelfTest {
         }
     }
 
+    // MARK: which capture the area belongs to
+
+    private final class Box<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: T
+        init(_ value: T) { stored = value }
+        var value: T { lock.lock(); defer { lock.unlock() }; return stored }
+        func update(_ change: (inout T) -> Void) { lock.lock(); change(&stored); lock.unlock() }
+    }
+
+    private static func lifecycleChecks(_ expect: (Bool, String) -> Void) {
+        let a = bordered[0].area, b = bordered[2].area
+        let published = Box<[PictureArea?]>([])
+        let picture = CapturedPicture { area in published.update { $0.append(area) } }
+        let first = picture.begin(a)
+        expect(published.value.isEmpty, "a capture that starts: no area before its first frame")
+        picture.firstFrameSent(first)
+        expect(published.value == [a], "its first frame is sent: the area is in use")
+        let second = picture.begin(b)
+        expect(published.value == [a], "a restart for a new display mode: the old area until the first new frame")
+        picture.end(first)
+        expect(published.value == [a], "the old capture stops late: nothing changes for the new one")
+        picture.firstFrameSent(second)
+        expect(published.value == [a, b], "the first new frame is sent: the new area")
+        picture.end(second)
+        picture.end(second)
+        picture.firstFrameSent(second)
+        expect(published.value == [a, b, nil], "the capture ends: no area, and a late frame does not bring it back")
+        picture.firstFrameSent(picture.begin(a))
+        let failed = picture.begin(b)
+        picture.end(failed)
+        picture.firstFrameSent(failed)
+        expect(published.value == [a, b, nil, a, nil], "a restart that fails: the old area is gone as well")
+    }
+
+    /// `whenNextFrameIsSent` on the real sender: the moment the area above
+    /// comes into use.
+    private static func senderChecks(_ expect: (Bool, String) -> Void) {
+        guard let rx = UDPAuthSelfTest.udpSocket() else { return expect(false, "sender: socket") }
+        defer { Darwin.close(rx.fd) }
+        guard let sender = try? UDPFrameSender(bindIP: loopback, clientIP: loopback, clientPort: rx.port, packetBytes: 1200,
+                                               pacing: UDPPacing(mbps: 10, burstBytes: 2400)) else { return expect(false, "sender: starts") }
+        let gate = Box(false), notices = Box<[String]>([])
+        sender.setStreamGate { gate.value }
+        /// Sends a frame and counts the packets until none comes for 300 ms.
+        func packets(_ id: UInt64, bytes: Int = 3000, meanwhile: () -> Void = {}) -> Int {
+            sender.send(frameID: id, data: Data(repeating: UInt8(id), count: bytes), keyFrame: id == 1)
+            meanwhile()
+            var n = 0
+            while UDPAuthSelfTest.receiveUDP(rx.fd) != nil { n += 1 }
+            return n
+        }
+        sender.whenNextFrameIsSent { notices.update { $0.append("a") } }
+        expect(packets(1) == 0 && notices.value.isEmpty, "sender: a frame the viewer may not have does not count as sent")
+        gate.update { $0 = true }
+        expect(packets(2) == 3 && notices.value == ["a"], "sender: the next one that goes out does")
+        expect(packets(3) == 3 && notices.value == ["a"], "sender: only the first one")
+        // 100 kB take 80 ms at this pace, so this frame is still on its way.
+        let old = packets(4, bytes: 100_000) { sender.whenNextFrameIsSent { notices.update { $0.append("b") } } }
+        expect(old > 80 && notices.value == ["a"], "sender: a frame from before does not count for the new capture (\(old) packets)")
+        expect(packets(5) == 3 && notices.value == ["a", "b"], "sender: the new capture's first frame does")
+    }
+
     // MARK: from the capturing process to the one that sends input
 
-    private static func signalChecks(_ expect: (Bool, String) -> Void) {
-        let name = PictureAreaSignal.name(bindIP: "selftest-signal.\(getpid())")
-        let video = PictureAreaSignal(name: name), control = PictureAreaSignal(name: name)
-        let another = PictureAreaSignal(name: name + ".another")
-        expect(control.latest() == nil, "nothing announced: no area")
-        for c in bordered + borderless {
-            expect(c.area.packed.flatMap(PictureArea.init(packed:)) == c.area && video.announce(c.area)
-                   && waitFor { control.latest() == c.area }, "\(c.name): the area arrives")
+    private static func frameChecks(_ expect: (Bool, String) -> Void) {
+        func received(_ area: PictureArea?) -> (bindIP: String, area: PictureArea?)? {
+            guard let f = SessionLinkWire.encodePicture(area, bindIP: loopback), f.count >= 7, Array(f[0..<4]) == SessionLinkWire.magic,
+                  f[4] == SessionLinkWire.typePicture, Int(f[5]) << 8 | Int(f[6]) == f.count - 7,
+                  f.count - 7 <= SessionLinkWire.maxBody else { return nil }
+            return SessionLinkWire.decodePicture(Array(f[7...]))
         }
-        let late = PictureAreaSignal(name: name)
-        expect(late.latest() == borderless.last?.area && control.latest() == late.latest(),
-               "a control service that starts later has it too")
-        expect(another.latest() == nil, "a host on another address does not")
-        let large = PictureArea(displayWidth: 1920, displayHeight: 1080, width: 70_000, height: 40_000)
-        expect(!video.announce(large) && control.latest() == borderless.last?.area, "an area that does not fit is not announced")
+        expect((bordered + borderless).allSatisfy { c in received(c.area).map { $0.bindIP == loopback && $0.area == c.area } == true },
+               "session link: every area arrives as it was, with the address")
+        expect(received(nil).map { $0.bindIP == loopback && $0.area == nil } == true, "session link: so does \"no capture\"")
+        let ip = [UInt8(loopback.utf8.count)] + Array(loopback.utf8), size: [UInt8] = [7, 128, 4, 64, 0, 0, 0, 4]
+        func body(_ numbers: [UInt8]) -> [UInt8] { ip + numbers }
+        let noAddress: [[UInt8]] = [[], [9], Array(ip.dropLast()), [9] + Array("127-0-0-1".utf8)]
+        let noArea: [[UInt8]] = [Array(size.dropLast()), size + [0], [0, 8, 0, 8, 0, 0, 0, 4], [0, 0, 0, 0, 0, 0, 0, 0]]
+        let malformed = noAddress + noArea.map(body)
+        expect(SessionLinkWire.decodePicture(body(size))?.area == bordered[0].area
+               && malformed.allSatisfy { SessionLinkWire.decodePicture($0) == nil }, "session link: \(malformed.count) malformed frames are refused")
+        expect(SessionLinkWire.encodePicture(tooLarge, bindIP: loopback) == nil, "session link: an area that does not fit is not sent")
     }
+    private static let tooLarge = PictureArea(displayWidth: 1920, displayHeight: 1080, width: 70_000, height: 40_000)
 
     /// The input the helper got: all events but the start and end of a session.
     private static func input(_ helper: FakeInputHelper) -> [Event] {
@@ -173,93 +247,294 @@ enum PictureAreaSelfTest {
         return got == expected
     }
 
-    /// Through the real direct listener, loopback relay, ControlServer and
-    /// InputHelperClient, all on one connection while the area changes.
-    private static func listenerChecks(_ expect: (Bool, String) -> Void) {
-        let name = PictureAreaSignal.name(bindIP: "selftest-listener.\(getpid())")
-        let video = PictureAreaSignal(name: name), control = PictureAreaSignal(name: name)
-        guard let helper = FakeInputHelper.start() else { return expect(false, "listeners: fake input helper listens") }
-        defer { helper.stop() }
-        guard let port = ControlServiceSelfTest.freeLoopbackPort(), let relayPort = ControlServiceSelfTest.freeLoopbackPort(),
-              port != relayPort,
-              let servers = try? ControlService.startServers(bindIP: loopback, clientIP: loopback, port: port, relayPort: relayPort,
-                                                             inject: true, helper: InputHelperClient(port: helper.port, pictureArea: control)),
-              let client = MRC1Client(port: port) else { return expect(false, "listeners: they start and a viewer connects") }
-        defer { client.close(); servers.forEach { $0.stop() } }
-        let relay = LocalControlMouseClient(port: relayPort)
-
-        let positions = bordered.map { c in
-            (first: Point(nx: viewer(c.border.x, of: c.frame.x), ny: viewer(c.border.y, of: c.frame.y)),
-             last: Point(nx: viewer(c.frame.x - 1 - c.border.x, of: c.frame.x), ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y)))
-        }
-        func unchanged() -> Bool {
-            positions.allSatisfy { arrives($0.first, as: $0.first, helper, client, relay: relay) && arrives($0.last, as: $0.last, helper, client, relay: relay) }
-        }
-        expect(unchanged(), "listeners, nothing announced: positions reach the helper as sent")
-        for (c, at) in zip(bordered, positions) {
-            let known = video.announce(c.area) && waitFor { control.latest() == c.area }
-            expect(known && arrives(at.first, as: Point(nx: 0, ny: 0), helper, client, relay: relay)
-                   && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, client, relay: relay),
-                   "listeners, \(c.name): the picture's first and last pixel reach the helper as the display's")
-        }
-        let plain = borderless[0]
-        expect(video.announce(plain.area) && waitFor { control.latest() == plain.area } && unchanged(),
-               "listeners, \(plain.name) after that: positions reach the helper as sent")
+    /// The viewer's positions for the first and the last pixel of the picture.
+    private static func corners(_ c: Case) -> (first: Point, last: Point) {
+        (Point(nx: viewer(c.border.x, of: c.frame.x), ny: viewer(c.border.y, of: c.frame.y)),
+         Point(nx: viewer(c.frame.x - 1 - c.border.x, of: c.frame.x), ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y)))
     }
 
-    /// The input clients the product makes itself read the area announced for
-    /// their address: the control service that launchd starts, and the listener
-    /// of a host that captures in the same process. The announcement goes out
-    /// under the real name and the service takes the send socket's real path,
-    /// both of which an installed host uses, so this runs only with
-    /// JERISLINK_SELFTEST_LAUNCHD=1, and never when launchd has such a host.
-    private static func productChecks(_ expect: (Bool, String) -> Void) {
+    /// The control side of a host with an input helper of its own, and a
+    /// viewer connected to it.
+    private final class Host {
+        let helper: FakeInputHelper, viewer: MRC1Client
+        let relay: LocalControlMouseClient?
+        private let servers: [ControlServer]
+
+        /// A control service.
+        init?(_ area: PictureAreaInUse) {
+            guard let helper = FakeInputHelper.start() else { return nil }
+            guard let port = ControlServiceSelfTest.freeLoopbackPort(), let relayPort = ControlServiceSelfTest.freeLoopbackPort(), port != relayPort,
+                  let servers = try? ControlService.startServers(bindIP: loopback, clientIP: loopback, port: port, relayPort: relayPort,
+                                                                 inject: true, helper: InputHelperClient(port: helper.port, pictureArea: area))
+            else { helper.stop(); return nil }
+            guard let viewer = MRC1Client(port: port) else { helper.stop(); servers.forEach { $0.stop() }; return nil }
+            self.helper = helper
+            self.viewer = viewer
+            self.servers = servers
+            relay = LocalControlMouseClient(port: relayPort)
+        }
+
+        /// The listener of a host that captures in the same process.
+        init?(singleProcess area: PictureAreaInUse) {
+            guard let helper = FakeInputHelper.start() else { return nil }
+            setenv("JERISLINK_INPUT_HELPER_PORT", "\(helper.port)", 1)
+            defer { unsetenv("JERISLINK_INPUT_HELPER_PORT") }
+            guard let port = ControlServiceSelfTest.freeLoopbackPort() else { helper.stop(); return nil }
+            let listener = ControlServer.legacyListener(bindIP: loopback, allowedClientIP: loopback, port: port, inject: true,
+                                                        clipboard: FakeClipboard(text: nil), pictureArea: area)
+            guard (try? listener.start()) != nil else { helper.stop(); return nil }
+            guard let viewer = MRC1Client(port: port) else { helper.stop(); listener.stop(); return nil }
+            self.helper = helper
+            self.viewer = viewer
+            servers = [listener]
+            relay = nil
+        }
+
+        func stop() { viewer.close(); servers.forEach { $0.stop() }; helper.stop() }
+
+        /// The picture's first and last pixel reach the helper as the display's.
+        func maps(_ c: Case) -> Bool {
+            let at = corners(c)
+            return arrives(at.first, as: Point(nx: 0, ny: 0), helper, viewer, relay: relay)
+                && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, viewer, relay: relay)
+        }
+
+        /// The same positions reach it as the viewer sent them.
+        func passes(_ c: Case) -> Bool {
+            let at = corners(c)
+            return arrives(at.first, as: at.first, helper, viewer, relay: relay) && arrives(at.last, as: at.last, helper, viewer, relay: relay)
+        }
+    }
+
+    private static func linkServer(_ path: URL, _ area: PictureAreaInUse,
+                                   peerCheck: @escaping SessionLinkServer.PeerCheck = { SessionLinkServer.isSameProgram($0) }) -> SessionLinkServer? {
+        let server = SessionLinkServer(path: path.path, broker: SessionBroker(passwordMode: false) { _ in }, bindIP: loopback,
+                                       pictureArea: area, peerCheck: peerCheck)
+        return (try? server.start()) == nil ? nil : server
+    }
+
+    private static func videoLink(_ path: URL) -> SessionLinkClient {
+        let client = SessionLinkClient(path: path.path, state: UDPSessionState(requireTags: false), retry: 0.05)
+        client.start()
+        return client
+    }
+
+    /// One control service and one video service, joined by the real session
+    /// link: direct listener, loopback relay, ControlServer and
+    /// InputHelperClient, all on one connection while captures come and go.
+    private static func listenerChecks(_ dir: URL, _ expect: (Bool, String) -> Void) {
+        let area = PictureAreaInUse(), path = dir.appendingPathComponent("a")
+        guard let server = linkServer(path, area), let host = Host(area) else {
+            return expect(false, "listeners: they start and a viewer connects")
+        }
+        let video = videoLink(path)
+        defer { video.stop(); host.stop(); server.stop() }
+        let picture = CapturedPicture { video.announce($0, bindIP: loopback) }
+
+        expect(bordered.allSatisfy(host.passes), "listeners, nothing announced: positions reach the helper as sent")
+        var shown: Case?
+        for c in bordered {
+            let capture = picture.begin(c.area)
+            let before = shown.map(host.maps) ?? host.passes(c)
+            picture.firstFrameSent(capture)
+            expect(before && waitFor { area.latest() == c.area } && host.maps(c),
+                   "listeners, \(c.name): the picture's first and last pixel reach the helper as the display's, from the first frame on")
+            shown = c
+        }
+        let plain = borderless[0]
+        picture.firstFrameSent(picture.begin(plain.area))
+        expect(waitFor { area.latest() == plain.area } && bordered.allSatisfy(host.passes),
+               "listeners, \(plain.name) after that: positions reach the helper as sent")
+
+        func start(_ c: Case) -> UInt64? {
+            let capture = picture.begin(c.area)
+            picture.firstFrameSent(capture)
+            return waitFor { area.latest() == c.area } && host.maps(c) ? capture : nil
+        }
+        let c = bordered[0]
+        var running = start(c)
+        if let running { picture.end(running) }
+        expect(running != nil && waitFor { area.latest() == nil } && host.passes(c), "listeners, the capture stops: positions reach the helper as sent")
+        running = start(c)
+        picture.end(picture.begin(bordered[1].area))
+        expect(running != nil && waitFor { area.latest() == nil } && host.passes(c),
+               "listeners, the capture fails to start again: positions reach the helper as sent")
+    }
+
+    /// Hosts on one address with different ports and encoded sizes: each one
+    /// places the pointer by its own picture, whichever captures last.
+    private static func hostChecks(_ dir: URL, _ expect: (Bool, String) -> Void) {
+        let areas = (0..<4).map { _ in PictureAreaInUse() }
+        let paths = ["b", "c"].map { dir.appendingPathComponent($0) }
+        let links = zip(paths, areas).compactMap { linkServer($0, $1) }
+        let hosts = [Host(areas[0]), Host(areas[1]), Host(singleProcess: areas[2]), Host(singleProcess: areas[3])].compactMap { $0 }
+        defer { hosts.forEach { $0.stop() }; links.forEach { $0.stop() } }
+        guard links.count == 2, hosts.count == 4 else { return expect(false, "hosts on one address: they start and viewers connect") }
+        let videos = paths.map(videoLink)
+        defer { videos.forEach { $0.stop() } }
+        var captures = videos.map { video in CapturedPicture { video.announce($0, bindIP: loopback) } }
+        captures += areas[2...].map { area in CapturedPicture { area.set($0) } }
+        // Two pairs of services, then two hosts in one process each.
+        let cases = [bordered[0], bordered[2], bordered[1], bordered[3]]
+        let numbers = zip(captures, cases).map { $0.begin($1.area) }
+        captures[0].firstFrameSent(numbers[0])
+        expect(waitFor { areas[0].latest() == cases[0].area } && hosts[0].maps(cases[0]) && zip(hosts, cases).dropFirst().allSatisfy { $0.passes($1) },
+               "hosts on one address: one captures, the others' positions stay as sent")
+        zip(captures, numbers).dropFirst().forEach { $0.firstFrameSent($1) }
+        expect(waitFor { zip(areas, cases).allSatisfy { $0.latest() == $1.area } } && zip(hosts, cases).allSatisfy { $0.maps($1) },
+               "hosts on one address, all capture: moves, clicks and scrolls go by each host's own picture")
+        captures[0].firstFrameSent(captures[0].begin(cases[1].area))
+        expect(waitFor { areas[0].latest() == cases[1].area } && hosts[0].maps(cases[1]) && zip(hosts, cases).dropFirst().allSatisfy { $0.maps($1) },
+               "hosts on one address, one restarts at another size: only its own positions change")
+        captures[3].end(numbers[3])
+        videos[1].stop()
+        expect(waitFor { areas[1].latest() == nil && areas[3].latest() == nil } && hosts[1].passes(cases[1]) && hosts[3].passes(cases[3])
+               && hosts[0].maps(cases[1]) && hosts[2].maps(cases[2]),
+               "hosts on one address, two stop: only their positions are as sent again")
+    }
+
+    /// The area ends with the video service that announced it, however that ends.
+    private static func linkChecks(_ dir: URL, _ expect: (Bool, String) -> Void) {
+        let c = bordered[0], path = dir.appendingPathComponent("d")
+        var area = PictureAreaInUse()
+        // Any program: nc stands in for the video service below.
+        guard var server = linkServer(path, area, peerCheck: { _ in true }) else { return expect(false, "session link: it listens") }
+        defer { server.stop() }
+        func holds(_ want: PictureArea?) -> Bool { waitFor { area.latest() == want } }
+        /// Still so after a while, for what must not happen.
+        func stays(_ want: PictureArea?) -> Bool { usleep(300_000); return area.latest() == want }
+        func connect() -> Int32? {
+            let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard s >= 0, var addr = SendWire.address(path.path) else { return nil }
+            SendWire.setTimeouts(s, seconds: 2)
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            guard rc == 0 else { Darwin.close(s); return nil }
+            return s
+        }
+        guard let frame = SessionLinkWire.encodePicture(c.area, bindIP: loopback) else { return expect(false, "session link: a frame") }
+
+        var video = videoLink(path)
+        video.announce(c.area, bindIP: loopback)
+        expect(holds(c.area), "session link: the control service has the area")
+        video.announce(tooLarge, bindIP: loopback)
+        expect(holds(nil), "session link: an area that cannot be sent takes the one before away")
+        video.announce(c.area, bindIP: "127.0.0.2")
+        expect(stays(nil), "session link: a video service on another address is not listened to")
+        video.announce(c.area, bindIP: loopback)
+        let again = holds(c.area)
+        server.stop()
+        let gone = area.latest() == nil
+        area = PictureAreaInUse()
+        guard let restarted = linkServer(path, area, peerCheck: { _ in true }) else { return expect(false, "session link: it listens again") }
+        server = restarted
+        expect(again && gone && holds(c.area), "session link: a restarted control service gets the area without a new capture")
+        video.stop()
+        expect(holds(nil), "session link: the video service ends: no area")
+
+        // Killed: it cannot say anything any more.
+        let nc = Process(), input = Pipe()
+        nc.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
+        nc.arguments = ["-U", path.path]
+        nc.standardInput = input
+        nc.standardOutput = FileHandle.nullDevice
+        nc.standardError = FileHandle.nullDevice
+        if (try? nc.run()) != nil {
+            input.fileHandleForWriting.write(Data(frame))
+            let announced = holds(c.area)
+            kill(nc.processIdentifier, SIGKILL)
+            nc.waitUntilExit()
+            expect(announced && nc.terminationReason == .uncaughtSignal && holds(nil), "session link: a process that announced an area is killed: no area")
+        } else { expect(false, "session link: nc runs") }
+
+        // A video service from before picture frames takes over from a new one.
+        video = videoLink(path)
+        video.announce(c.area, bindIP: loopback)
+        let new = holds(c.area)
+        video.stop()
+        let old = videoLink(path)
+        expect(new && holds(nil) && stays(nil), "session link: a video service that announces nothing after one that did: no area")
+        old.stop()
+
+        // The newest announcement counts, and only its own end takes it away.
+        if let first = connect(), let second = connect(), let other = SessionLinkWire.encodePicture(bordered[2].area, bindIP: loopback),
+           let none = SessionLinkWire.encodePicture(nil, bindIP: loopback) {
+            var ok = SendWire.send(first, frame) && holds(c.area)
+            ok = ok && SendWire.send(second, Array(other[0..<9])) && stays(c.area)
+            ok = ok && SendWire.send(second, Array(other[9...])) && holds(bordered[2].area)
+            expect(ok, "session link: an area counts once its frame is whole, and the newest one counts")
+            ok = SendWire.send(first, none) && stays(bordered[2].area)
+            Darwin.close(first)
+            expect(ok && stays(bordered[2].area), "session link: the older connection does not take the newer one's area away")
+            let refused = SendWire.send(second, Array("nonsense".utf8)) && holds(nil)
+            // It ends after the session frame that every connection gets first.
+            var fds: [Int32] = [], end = false
+            for _ in 0..<64 where !end { end = SendWire.receive(second, 1, fds: &fds) == nil }
+            expect(refused && end, "session link: a malformed frame ends the connection and its area")
+            Darwin.close(second)
+        } else { expect(false, "session link: two connections") }
+
+        // A control service that does not read, such as one from before
+        // picture frames: the capture goes on at once.
+        let reads = Box(false), busy = PictureAreaInUse(), busyPath = dir.appendingPathComponent("e")
+        guard let slow = linkServer(busyPath, busy, peerCheck: { _ in
+            while !reads.value { usleep(10_000) }
+            return true
+        }) else { return expect(false, "session link: a second one listens") }
+        defer { slow.stop() }
+        let last = videoLink(busyPath)
+        defer { last.stop() }
+        usleep(200_000)
+        let t0 = Date()
+        for _ in 0..<500 { last.announce(nil, bindIP: loopback) }
+        last.announce(c.area, bindIP: loopback)
+        let took = Date().timeIntervalSince(t0)
+        reads.update { $0 = true }
+        expect(took < 1 && waitFor(10) { busy.latest() == c.area },
+               String(format: "session link: 501 announcements that nobody reads take %.3f s, and the last one arrives in the end", took))
+    }
+
+    /// The control service that launchd starts, as a process of its own, takes
+    /// the area from the video service on its session link. It also takes the
+    /// send socket's real path, which an installed host uses, so this runs only
+    /// with JERISLINK_SELFTEST_LAUNCHD=1, and never when launchd has such a host.
+    private static func productChecks(_ dir: URL, _ expect: (Bool, String) -> Void) {
         guard ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_LAUNCHD"] == "1" else {
-            print("SKIP picture area: the product's own input clients (JERISLINK_SELFTEST_LAUNCHD not 1)")
+            print("SKIP picture area: --service control as its own process (JERISLINK_SELFTEST_LAUNCHD not 1)")
             return
         }
         guard !EncodeLimitSelfTest.agentsInLaunchd() else {
-            return expect(false, "the product's own input clients: needs no JerisLink agents in launchd")
+            return expect(false, "--service control: needs no JerisLink agents in launchd")
         }
-        let c = bordered[0], video = PictureAreaSignal(bindIP: loopback)
-        let last = Point(nx: 65535, ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y))
-        // Afterwards the address has the area it had, or one that leaves positions as sent.
-        let before = video.latest() ?? borderless[0].area
-        defer { unsetenv("JERISLINK_INPUT_HELPER_PORT"); _ = video.announce(before) }
-        /// `start`: a host on `port`, whose input client finds the fake helper. Returns how to stop it.
-        func check(_ name: String, _ start: (_ port: UInt16) throws -> () -> Void) {
-            guard let helper = FakeInputHelper.start(), let port = ControlServiceSelfTest.freeLoopbackPort() else {
-                return expect(false, "\(name): fake input helper listens")
+        let c = bordered[0], at = corners(c)
+        guard let helper = FakeInputHelper.start(), let port = ControlServiceSelfTest.freeLoopbackPort() else {
+            return expect(false, "--service control: fake input helper listens")
+        }
+        defer { helper.stop() }
+        setenv("JERISLINK_INPUT_HELPER_PORT", "\(helper.port)", 1)
+        defer { unsetenv("JERISLINK_INPUT_HELPER_PORT") }
+        let home = dir.appendingPathComponent("p", isDirectory: true), plist = home.appendingPathComponent("video-settings.plist")
+        do {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            let service = try EncodeLimitSelfTest.Agent(plist, ["--control-inject", "--control-port", "\(port)", "--relay-port", "0"], service: "control")
+            defer { service.stop() }
+            var client: MRC1Client?
+            guard waitFor(15, { client = MRC1Client(port: port); return client != nil }), let client else {
+                return expect(false, "--service control: a viewer connects")
             }
-            defer { helper.stop() }
-            setenv("JERISLINK_INPUT_HELPER_PORT", "\(helper.port)", 1)
-            do {
-                let stop = try start(port)
-                defer { stop() }
-                var client: MRC1Client?
-                guard waitFor(15, { client = MRC1Client(port: port); return client != nil }), let client else {
-                    return expect(false, "\(name): a viewer connects")
-                }
-                defer { client.close() }
-                expect(arrives(last, as: Point(nx: 65535, ny: 65535), helper, client),
-                       "\(name): the picture's last pixel reaches the helper as the display's")
-            } catch { expect(false, "\(name): starts (\(error))") }
-        }
-        expect(video.announce(c.area), "announced for \(loopback)")
-        check("host in one process") { port in
-            let listener = ControlServer.legacyListener(bindIP: loopback, allowedClientIP: loopback, port: port, inject: true)
-            try listener.start()
-            return { listener.stop() }
-        }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jerislink-picture-area-\(getpid())", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        check("--service control") { port in
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let service = try EncodeLimitSelfTest.Agent(dir.appendingPathComponent("video-settings.plist"),
-                                                        ["--control-inject", "--control-port", "\(port)", "--relay-port", "0"],
-                                                        service: "control")
-            return { service.stop() }
-        }
+            defer { client.close() }
+            guard let socket = EncodeLimitSelfTest.Agent.environment(plist, "control", on: loopback)["JERISLINK_SESSION_SOCKET"] else { return }
+            let video = videoLink(URL(fileURLWithPath: socket))
+            defer { video.stop() }
+            func logged(_ text: String) -> Bool { waitFor(15) { service.log.contains("Picture area: \(text)") } }
+            video.announce(c.area, bindIP: loopback)
+            expect(logged(c.area.text) && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, client),
+                   "--service control: the picture's last pixel reaches the helper as the display's")
+            video.stop()
+            expect(logged("none") && arrives(at.last, as: at.last, helper, client),
+                   "--service control: the video service ends, the position reaches the helper as sent")
+        } catch { expect(false, "--service control: starts (\(error))") }
     }
 
     private static func waitFor(_ seconds: Double = 5, _ condition: () -> Bool) -> Bool {

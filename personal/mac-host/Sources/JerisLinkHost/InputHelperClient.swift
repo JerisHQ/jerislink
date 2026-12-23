@@ -48,11 +48,11 @@ final class InputHelperClient: @unchecked Sendable {
     /// stamps input times for the video service (InputSignal). Nil by default.
     private let probe: InputSignal.Poster?
     /// Where the picture is in the frame that viewers point at.
-    private let pictureArea: PictureAreaSignal?
+    private let pictureArea: PictureAreaInUse?
 
     /// `port` nil: JERISLINK_INPUT_HELPER_PORT, else 38410.
     /// `pictureArea` nil: positions go to the helper as they come.
-    init(port: UInt16? = nil, probe: InputSignal.Poster? = nil, pictureArea: PictureAreaSignal? = nil) {
+    init(port: UInt16? = nil, probe: InputSignal.Poster? = nil, pictureArea: PictureAreaInUse? = nil) {
         self.probe = probe
         self.pictureArea = pictureArea
         if let port {

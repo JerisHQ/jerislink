@@ -17,19 +17,31 @@ import Security
 /// signature (by audit token) against this executable's own designated
 /// requirement, so only another JerisLinkHost of this build can read K_s.
 ///
-/// Wire, server to client only, one frame per change and one on connect:
+/// Wire, one frame per change and one on connect:
 ///
 ///     "JLS1" type(1) len(2, BE) body
 ///     type 1 session: gen(8) boot(8) ipLen(1) ip(ASCII) hasKey(1) [key(32)]
 ///     type 0 none:    gen(8) boot(8)
+///     type 2 picture: ipLen(1) ip(ASCII) [width(2) height(2) borderX(2) borderY(2)]
 ///
 /// r4: boot is the control service's random start number
 /// (UDPPeerSession.boot), so a session after a restart never has the same
 /// identity as one before it.
+///
+/// Session and none go from the control service to the video service, picture
+/// goes the other way: where the running capture puts the display in the
+/// encoded frame (PictureArea), so the control service can place the pointer;
+/// without the numbers: no capture. The address is the one the video service
+/// listens on, and only the control service on the same one takes it. The
+/// area holds as long as the connection does, so nothing has to be cleaned up
+/// after a video service that crashed. A video service from before this frame
+/// sends none (positions go on as they came), and a control service from
+/// before it does not read them.
 enum SessionLinkWire {
     static let magic: [UInt8] = Array("JLS1".utf8)
     static let typeNone: UInt8 = 0
     static let typeSession: UInt8 = 1
+    static let typePicture: UInt8 = 2
     static let maxBody = 8 + 8 + 1 + 15 + 1 + ConnAuth.keyBytes
 
     static var socketPath: String {
@@ -92,6 +104,31 @@ enum SessionLinkWire {
         default:
             return nil
         }
+    }
+
+    /// `area` nil: no capture. nil when the address or a size does not fit.
+    static func encodePicture(_ area: PictureArea?, bindIP: String) -> [UInt8]? {
+        guard ListenConfig.isIPv4(bindIP), bindIP.utf8.count <= 15 else { return nil }
+        var body = [UInt8(bindIP.utf8.count)] + Array(bindIP.utf8)
+        if let area {
+            for n in [area.width, area.height, area.borderX, area.borderY] {
+                guard let n = UInt16(exactly: n) else { return nil }
+                body += [UInt8(n >> 8), UInt8(n & 0xff)]
+            }
+        }
+        return magic + [typePicture, 0, UInt8(body.count)] + body
+    }
+
+    /// nil: malformed (the server drops the link).
+    static func decodePicture(_ body: [UInt8]) -> (bindIP: String, area: PictureArea?)? {
+        guard let ipLen = body.first.map(Int.init), ipLen >= 7, ipLen <= 15, body.count >= 1 + ipLen,
+              let ip = String(bytes: body[1..<(1 + ipLen)], encoding: .ascii), ListenConfig.isIPv4(ip) else { return nil }
+        let rest = Array(body[(1 + ipLen)...])
+        if rest.isEmpty { return (ip, nil) }
+        guard rest.count == 8 else { return nil }
+        let n = (0..<4).map { Int(rest[2 * $0]) << 8 | Int(rest[2 * $0 + 1]) }
+        guard let area = PictureArea(width: n[0], height: n[1], borderX: n[2], borderY: n[3]) else { return nil }
+        return (ip, area)
     }
 
     private static func be64(_ v: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: v >> (56 - 8 * $0)) } }
@@ -353,15 +390,30 @@ final class SessionLinkServer: @unchecked Sendable {
     private let peerCheck: PeerCheck
     private let lock = NSLock()
     private var listenFD: Int32 = -1
-    private var clients: Set<Int32> = []
+    /// One connected video service. Used in `sendQueue`, which also reads.
+    private final class Client {
+        let source: DispatchSourceRead
+        var unread: [UInt8] = []
+        init(_ source: DispatchSourceRead) { self.source = source }
+    }
+    private var clients: [Int32: Client] = [:]
     /// Serializes frames so every client sees the changes in order.
     private let sendQueue = DispatchQueue(label: "JerisLink.SessionLink.send")
     private(set) var refusedPeers: UInt64 = 0
+    /// The address this control service listens on, and where the picture area
+    /// its video service announces goes.
+    private let bindIP: String?
+    private let pictureArea: PictureAreaInUse?
+    /// The connection the area in use came from.
+    private var pictureFrom: Client?
 
     init(path: String = SessionLinkWire.socketPath, broker: SessionBroker,
+         bindIP: String? = nil, pictureArea: PictureAreaInUse? = nil,
          peerCheck: @escaping PeerCheck = { SessionLinkServer.isSameProgram($0) }) {
         self.path = path
         self.broker = broker
+        self.bindIP = bindIP
+        self.pictureArea = pictureArea
         self.peerCheck = peerCheck
     }
 
@@ -398,8 +450,9 @@ final class SessionLinkServer: @unchecked Sendable {
         listenFD = -1
         let open = clients
         clients.removeAll()
+        if pictureFrom != nil { pictureFrom = nil; pictureArea?.set(nil) }
         lock.unlock()
-        for c in open { Darwin.shutdown(c, SHUT_RDWR); Darwin.close(c) }
+        for (c, client) in open { Darwin.shutdown(c, SHUT_RDWR); client.source.cancel() }
         if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR); Darwin.close(fd); unlink(path) }
     }
 
@@ -426,7 +479,16 @@ final class SessionLinkServer: @unchecked Sendable {
             // Registered and sent the current state in the send queue, so a
             // change made meanwhile is never sent before it.
             sendQueue.async { [self] in
-                lock.lock(); clients.insert(c); lock.unlock()
+                let source = DispatchSource.makeReadSource(fileDescriptor: c, queue: sendQueue)
+                source.setEventHandler { [weak self] in self?.read(c) }
+                // The descriptor stays open until the source is done with it.
+                source.setCancelHandler { Darwin.close(c) }
+                lock.lock()
+                let running = listenFD == fd
+                if running { clients[c] = Client(source) }
+                lock.unlock()
+                source.activate()
+                guard running else { source.cancel(); return }
                 let (session, gen) = broker.current
                 if !SendWire.send(c, SessionLinkWire.encode(session, generation: gen, boot: broker.boot)) { drop(c) }
             }
@@ -436,14 +498,61 @@ final class SessionLinkServer: @unchecked Sendable {
     private func broadcast(_ session: UDPPeerSession?, _ gen: UInt64) {
         let frame = SessionLinkWire.encode(session, generation: gen, boot: broker.boot)
         sendQueue.async { [self] in
-            lock.lock(); let open = clients; lock.unlock()
+            lock.lock(); let open = clients.keys.sorted(); lock.unlock()
             for c in open where !SendWire.send(c, frame) { drop(c) }
         }
     }
 
+    /// Ends a connection and withdraws the area that came over it.
     private func drop(_ c: Int32) {
-        lock.lock(); let had = clients.remove(c) != nil; lock.unlock()
-        if had { Darwin.close(c) }
+        lock.lock()
+        let client = clients.removeValue(forKey: c)
+        if let client, client === pictureFrom { pictureFrom = nil; pictureArea?.set(nil) }
+        lock.unlock()
+        guard let client else { return }
+        Darwin.shutdown(c, SHUT_RDWR)
+        client.source.cancel()
+    }
+
+    /// What a video service sent: its picture area. Runs in `sendQueue`.
+    private func read(_ c: Int32) {
+        lock.lock(); let client = clients[c]; lock.unlock()
+        guard let client else { return }
+        var buffer = [UInt8](repeating: 0, count: 512)
+        let n = Darwin.recv(c, &buffer, buffer.count, MSG_DONTWAIT)
+        if n < 0, errno == EAGAIN || errno == EINTR { return }
+        guard n > 0 else { drop(c); return }
+        client.unread += buffer[0..<n]
+        while client.unread.count >= 7 {
+            let head = Array(client.unread[0..<7])
+            let len = Int(head[5]) << 8 | Int(head[6])
+            guard Array(head[0..<4]) == SessionLinkWire.magic, head[4] == SessionLinkWire.typePicture,
+                  len <= SessionLinkWire.maxBody else { return refuse(c) }
+            guard client.unread.count >= 7 + len else { return }
+            guard let picture = SessionLinkWire.decodePicture(Array(client.unread[7..<(7 + len)])) else { return refuse(c) }
+            client.unread.removeFirst(7 + len)
+            take(picture.area, bindIP: picture.bindIP, from: client)
+        }
+    }
+
+    private func refuse(_ c: Int32) {
+        print("session.link frame=malformed; connection closed")
+        drop(c)
+    }
+
+    /// The newest area counts. "No capture" only from the connection whose
+    /// area is in use.
+    private func take(_ area: PictureArea?, bindIP: String, from client: Client) {
+        guard bindIP == self.bindIP else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard clients.values.contains(where: { $0 === client }) else { return }
+        if let area {
+            pictureFrom = client
+            pictureArea?.set(area)
+        } else if client === pictureFrom {
+            pictureFrom = nil
+            pictureArea?.set(nil)
+        }
     }
 
     // MARK: Peer check
@@ -490,6 +599,8 @@ final class SessionLinkClient: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var fd: Int32 = -1
+    /// The last `announce`, for every new connection too.
+    private var picture: [UInt8]?
     private let serverCheck: @Sendable (Int32) -> Bool
 
     init(path: String = SessionLinkWire.socketPath, state: UDPSessionState, retry: TimeInterval = 0.5,
@@ -513,11 +624,33 @@ final class SessionLinkClient: @unchecked Sendable {
 
     private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 
+    /// Tells the control service where the running capture puts the display in
+    /// the encoded frame; nil: no capture. Does not wait for it.
+    func announce(_ area: PictureArea?, bindIP: String) {
+        let frame = SessionLinkWire.encodePicture(area, bindIP: bindIP)
+        if frame == nil {
+            print("session.link_client picture=not_sent (it does not fit a frame); the control service has none")
+            fflush(stdout)
+        }
+        lock.lock(); defer { lock.unlock() }
+        picture = frame ?? SessionLinkWire.encodePicture(nil, bindIP: bindIP)
+        if fd >= 0 { sendPicture(fd) }
+    }
+
+    /// Under `lock`. A frame that does not go out whole ends the connection:
+    /// the area goes with it, and the next connection starts with this one. (A
+    /// control service from before picture frames never reads them, so its
+    /// socket is full after some 250 of them; that costs one reconnect.)
+    private func sendPicture(_ s: Int32) {
+        guard let picture else { return }
+        if Darwin.send(s, picture, picture.count, MSG_DONTWAIT) != picture.count { Darwin.shutdown(s, SHUT_RDWR) }
+    }
+
     private func run() {
         var logged = false
         while !isStopped {
             if let s = connect() {
-                lock.lock(); fd = s; lock.unlock()
+                lock.lock(); fd = s; sendPicture(s); lock.unlock()
                 print("session.link_client=connected")
                 fflush(stdout)
                 logged = false

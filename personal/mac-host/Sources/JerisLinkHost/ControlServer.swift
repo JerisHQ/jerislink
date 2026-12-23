@@ -220,14 +220,17 @@ final class ControlServer: @unchecked Sendable {
 
     /// The legacy listeners: `--control-only`, and control inside the video
     /// host (--bind-ip/--client-ip). `globalClientIP` is the network.conf
-    /// viewer (a fixed value in the self-test).
+    /// viewer (a fixed value in the self-test). `pictureArea`: set by the
+    /// capture of this same process; nil: positions go on as they come.
     static func legacyListener(bindIP: String, allowedClientIP: String?, port: UInt16, inject: Bool,
                                globalClientIP: @escaping () -> String? = { ListenConfig.configuredClientIP() },
                                clipboard: ClipboardBackend = SystemClipboard.shared,
+                               pictureArea: PictureAreaInUse? = nil,
                                admit: (@Sendable () -> Bool)? = nil) -> ControlServer {
         // The listener's own --control-client-ip wins; network.conf only decides when it is not set.
         ControlServer(bindIP: bindIP, allowedClientIP: allowedClientIP, port: port, inject: inject,
-                      settingsClientIP: { allowedClientIP ?? globalClientIP() }, clipboard: clipboard,
+                      settingsClientIP: { allowedClientIP ?? globalClientIP() },
+                      inputHelper: inject ? InputHelperClient(pictureArea: pictureArea) : nil, clipboard: clipboard,
                       admitConnection: admit, admitMessage: admit)
     }
 
@@ -278,7 +281,7 @@ final class ControlServer: @unchecked Sendable {
             // boot-order dependency where the Host had to start after the app.
             // A caller running several servers passes one shared client: the
             // helper serves a single connection at a time.
-            let helper = inputHelper ?? InputHelperClient(pictureArea: PictureAreaSignal(bindIP: bindIP))
+            let helper = inputHelper ?? InputHelperClient()
             inputHelper = helper
             helperOK = helper.ping()
         }

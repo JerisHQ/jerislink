@@ -188,7 +188,9 @@ enum ControlService {
         // PR-C: the video service serves only the viewer this broker
         // announces over the session link.
         let broker = SessionBroker(passwordMode: gate?.requiresPassword == true) { log($0) }
-        let sessionLink = SessionLinkServer(broker: broker)
+        // The other way, that service announces where its picture is in the frame.
+        let pictureArea = PictureAreaInUse()
+        let sessionLink = SessionLinkServer(broker: broker, bindIP: endpoint.bindIP, pictureArea: pictureArea)
         do { try sessionLink.start() } catch {
             // Without the link the video service sends nothing: say so.
             log("session.link_socket=off (\(error.localizedDescription)); no video, audio or UDP input until it works")
@@ -200,7 +202,7 @@ enum ControlService {
                                        // Either input flag stamps input: the video service needs the
                                        // stamps for the probe fields and for early release.
                                        helper: InputHelperClient(probe: (o.inputProbe || o.inputCapture) ? InputSignal.Poster() : nil,
-                                                                 pictureArea: PictureAreaSignal(bindIP: endpoint.bindIP)),
+                                                                 pictureArea: pictureArea),
                                        gate: gate,
                                        broker: broker,
                                        admit: { watch.admitNew() },

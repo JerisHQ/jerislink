@@ -78,7 +78,8 @@ enum VideoDiagSelfTest {
         expect(PixelBufferGeometry.fourCC(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) == "420f", "geometry: fourCC 420f")
 
         // Capture log: one line per change, then quiet when the budget is used.
-        // A change also wakes the look-up of the display, the first frame does not.
+        // The look-up of the display is woken by the first frame and by every
+        // change, also when the budget is used.
         var woken = 0
         let log = CaptureGeometryLog(targetWidth: 3840, targetHeight: 2160, maxLines: 2) { woken += 1 }
         let a = synthetic
@@ -86,18 +87,37 @@ enum VideoDiagSelfTest {
         b.extended = [0, 0, 0, 0]
         var c = synthetic
         c.width = 3392
-        let info = CaptureGeometryLog.frameInfoText(contentRect: CGRect(x: 0, y: 0, width: 2432, height: 1368),
-                                                    contentScale: 0.7895, scaleFactor: 2)
-        let first = log.note(a, frameInfo: info)
-        let same = log.note(a, frameInfo: info)
-        let wokenBefore = woken
-        let changed = log.note(b, frameInfo: info)
-        let overBudget = log.note(c, frameInfo: info)
-        expect(first?.hasPrefix("capture.buffer size=3840x2160") == true && first?.contains("content_rect=0,0,2432x1368") == true,
+        func frame(_ width: Double, _ scale: Double, _ factor: Double = 2) -> CaptureFrameInfo {
+            CaptureFrameInfo(contentRect: CGRect(x: 0, y: 0, width: width, height: 1368), contentScale: scale, scaleFactor: factor)
+        }
+        let info = frame(2432, 0.7895)
+        let first = log.note(a, info: info)
+        let wokenFirst = woken
+        let same = log.note(a, info: info) == nil && log.note(a, info: frame(2432.0001, 0.78951, 2.001)) == nil
+        let wokenSame = woken
+        let changed = log.note(b, info: info)
+        let overBudget = log.note(c, info: info)
+        expect(first?.hasPrefix("capture.buffer size=3840x2160") == true && first?.hasSuffix("content_rect=0,0,2432x1368 content_scale=0.7895 scale_factor=2.00") == true,
                "capture log: first frame is logged with the content rect")
-        expect(same == nil && changed != nil && overBudget == nil && log.changes == 2 && log.lines == 2,
+        expect(same && changed != nil && overBudget == nil && log.changes == 2 && log.lines == 2,
                "capture log: repeats are quiet, changes are counted, the line budget holds")
-        expect(wokenBefore == 0 && woken == 1, "capture log: a change wakes the display look-up, within the budget (\(wokenBefore), \(woken))")
+        expect(wokenFirst == 1 && wokenSame == 1 && woken == 3,
+               "capture log: the first frame and each change wake the display look-up, a repeat does not (\(wokenFirst), \(wokenSame), \(woken))")
+        let noNumber = CaptureFrameInfo(contentRect: .null, contentScale: .nan, scaleFactor: nil)
+        expect(noNumber == noNumber && noNumber.text == "content_rect=na content_scale=na scale_factor=na",
+               "capture log: a value that is no number is left out and is no change")
+
+        // As in the host, with its line budget: twenty display modes on one
+        // capture, seen by nobody but the frames.
+        let monitor = DisplayChangeMonitor()
+        let host = CaptureGeometryLog(targetWidth: 3840, targetHeight: 2160) { monitor.signal() }
+        var printed = 0, missed = 0
+        for mode in 0..<20 {
+            let before = monitor.currentGeneration
+            if host.note(a, info: frame(2432, 0.7895 - Double(mode) / 100)) != nil { printed += 1 }
+            if monitor.currentGeneration != before + 1 { missed += 1 }
+        }
+        expect(printed == 8 && missed == 0, "capture log: \(printed) of 20 modes are logged, all wake the look-up (\(missed) missed)")
 
         // Slice/NAL summary: golden slice headers (first_mb_in_slice, slice_type).
         let sps: [UInt8] = [0x67, 0x64, 0x00, 0x34, 0xac, 0xda, 0x00, 0xf0, 0x01, 0x0f, 0x90]
