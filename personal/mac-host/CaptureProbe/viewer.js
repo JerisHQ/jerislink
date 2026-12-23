@@ -152,7 +152,11 @@ async function main() {
     const m = await until('display', 30, () => /^ready points=(\d+)x(\d+) pixels=(\d+)x(\d+)$/m.exec(stageText.slice(from)));
     display = { pointsW: Number(m[1]), pointsH: Number(m[2]), w: Number(m[3]), h: Number(m[4]) };
   };
+  const asked = (w, h) => {
+    if (display.w !== Number(w) || display.h !== Number(h)) fail(`the display is ${display.w}x${display.h}, not ${w}x${h}`);
+  };
   await ready(0);
+  if (size) asked(size[1], size[2]);
   const where = async () => {
     const from = stageText.length;
     stage.stdin.write('where\n');
@@ -315,16 +319,17 @@ async function main() {
 
   const rounds = [await round()];
   if (then) {
-    const before = pictures.at(-1), from = stageText.length, asked = Date.now();
+    const before = pictures.at(-1), from = stageText.length, since = Date.now();
     stage.stdin.write(`mode ${then[1]} ${then[2]}\n`);
     await ready(from);
+    asked(then[1], then[2]);
     const other = q => q.w !== before.w || q.h !== before.h, resized = () => other(pictures.at(-1));
     const changed = Date.now();
     if (opt.encode) await sleep(8000);  // the picture keeps its size: time to follow the display
     else if (opt.expect === 'fixed') await until('picture of the new size', 30, resized);
     else while (!resized() && Date.now() - changed < 12000) await sleep(20);
     console.log(opt.encode ? 'the display changed, the picture keeps its size'
-      : resized() ? `the picture followed the display after ${pictures.find(q => q.t >= asked && other(q)).t - asked} ms`
+      : resized() ? `the picture followed the display after ${pictures.find(q => q.t >= since && other(q)).t - since} ms`
         : 'the picture did NOT follow the display in 12 s');
     await sleep(1500);
     rounds.push(await round());

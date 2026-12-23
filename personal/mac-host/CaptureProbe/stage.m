@@ -99,8 +99,10 @@ static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI, int nextW
   d.sizeInMillimeters = CGSizeMake(25.4 * width / ppi, 25.4 * height / ppi);
   d.vendorID = 505;
   d.productID = 0;
-  d.serialNum = 1;
-  if ([d respondsToSelector:@selector(setSerialNumber:)]) d.serialNumber = 1;
+  // One number for each size: macOS gives a display it knows the mode it had last.
+  unsigned int serial = (unsigned int)width << 16 | (unsigned int)height << 1 | (hiDPI ? 1 : 0);
+  d.serialNum = serial;
+  if ([d respondsToSelector:@selector(setSerialNumber:)]) d.serialNumber = serial;
   CGVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:d];
   if (!display) return nil;
   CGVirtualDisplaySettings *settings = [[settingsClass alloc] init];
@@ -134,15 +136,16 @@ static BOOL MakeMain(CGDirectDisplayID wanted) {
   return CGCompleteDisplayConfiguration(change, kCGConfigureForSession) == kCGErrorSuccess;
 }
 
-/// Another resolution for the main display, as System Settings does it.
-static BOOL SetMode(size_t width, size_t height) {
+/// Another resolution for the main display, as System Settings does it (width
+/// and height in pixels; a HiDPI mode has half as many points).
+static BOOL SetMode(size_t width, size_t height, BOOL hiDPI) {
   CGDirectDisplayID main = CGMainDisplayID();
   NSDictionary *all = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
   NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(main, (__bridge CFDictionaryRef)all));
   for (id each in modes) {
     CGDisplayModeRef mode = (__bridge CGDisplayModeRef)each;
     if (CGDisplayModeGetPixelWidth(mode) == width && CGDisplayModeGetPixelHeight(mode) == height &&
-        CGDisplayModeGetWidth(mode) == width) {
+        CGDisplayModeGetWidth(mode) == (hiDPI ? width / 2 : width)) {
       return CGDisplaySetDisplayMode(main, mode, NULL) == kCGErrorSuccess;
     }
   }
@@ -235,9 +238,8 @@ int main(int argc, const char *argv[]) {
         printf("failed: main display is %u, not %u\n", CGMainDisplayID(), added.displayID);
         return 1;
       }
-      if (nextWidth && !SetMode((size_t)atoi(argv[1]), (size_t)atoi(argv[2]))) {
-        printf("failed: the first mode is not there\n");
-        return 1;
+      if (!SetMode((size_t)atoi(argv[1]), (size_t)atoi(argv[2]), atoi(argv[3]) != 0)) {
+        printf("the first mode could not be set; the size below tells which one it has\n");
       }
       Pump(1);
     }
@@ -270,7 +272,7 @@ int main(int argc, const char *argv[]) {
     while (1) {
       unsigned next = atomic_exchange(&wanted, 0);
       if (next) {
-        if (!SetMode(next >> 16, next & 0xffff)) {
+        if (!SetMode(next >> 16, next & 0xffff, NO)) {
           printf("failed: the mode is not there\n");
           return 1;
         }
