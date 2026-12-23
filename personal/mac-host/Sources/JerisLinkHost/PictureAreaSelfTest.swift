@@ -106,6 +106,11 @@ enum PictureAreaSelfTest {
             expect(off < 0.1 && asSent > 2.9,
                    String(format: "\(c.name): every pixel hits the display pixel it shows (off by %.2f, as sent by %.2f)", off, asSent))
         }
+        expect(bordered.allSatisfy { c in
+            let sent = inside(c), once = c.area.onDisplay(sent)
+            return once != sent && c.area.onDisplay(once) != once
+                && bordered.allSatisfy { $0.name == c.name || $0.area.onDisplay(sent) != once }
+        }, "inside the picture, another host's area or a second conversion gives another position")
         let wide = bordered[2].area, high = bordered[0].area
         expect((0...UInt16.max).allSatisfy { wide.onDisplay(Point(nx: 0, ny: $0)).ny == $0 && high.onDisplay(Point(nx: $0, ny: 0)).nx == $0 },
                "along the axis without a border every position stays as it is")
@@ -173,23 +178,26 @@ enum PictureAreaSelfTest {
                                                pacing: UDPPacing(mbps: 10, burstBytes: 2400)) else { return expect(false, "sender: starts") }
         let gate = Box(false), notices = Box<[String]>([])
         sender.setStreamGate { gate.value }
-        /// Sends a frame and counts the packets until none comes for 300 ms.
-        func packets(_ id: UInt64, bytes: Int = 3000, meanwhile: () -> Void = {}) -> Int {
+        /// Sends a frame of 1180 bytes a packet and counts the packets until
+        /// none comes for 300 ms; a slow machine has 5 s for the `wanted`.
+        func packets(_ id: UInt64, _ wanted: Int, bytes: Int = 3000, meanwhile: () -> Void = {}) -> Int {
             sender.send(frameID: id, data: Data(repeating: UInt8(id), count: bytes), keyFrame: id == 1)
             meanwhile()
+            let deadline = Date().addingTimeInterval(5)
             var n = 0
-            while UDPAuthSelfTest.receiveUDP(rx.fd) != nil { n += 1 }
-            return n
+            while true {
+                if UDPAuthSelfTest.receiveUDP(rx.fd) != nil { n += 1 } else if n >= wanted || Date() > deadline { return n }
+            }
         }
         sender.whenNextFrameIsSent { notices.update { $0.append("a") } }
-        expect(packets(1) == 0 && notices.value.isEmpty, "sender: a frame the viewer may not have does not count as sent")
+        expect(packets(1, 0) == 0 && notices.value.isEmpty, "sender: a frame the viewer may not have does not count as sent")
         gate.update { $0 = true }
-        expect(packets(2) == 3 && notices.value == ["a"], "sender: the next one that goes out does")
-        expect(packets(3) == 3 && notices.value == ["a"], "sender: only the first one")
+        expect(packets(2, 3) == 3 && notices.value == ["a"], "sender: the next one that goes out does")
+        expect(packets(3, 3) == 3 && notices.value == ["a"], "sender: only the first one")
         // 100 kB take 80 ms at this pace, so this frame is still on its way.
-        let old = packets(4, bytes: 100_000) { sender.whenNextFrameIsSent { notices.update { $0.append("b") } } }
-        expect(old > 80 && notices.value == ["a"], "sender: a frame from before does not count for the new capture (\(old) packets)")
-        expect(packets(5) == 3 && notices.value == ["a", "b"], "sender: the new capture's first frame does")
+        let old = packets(4, 85, bytes: 100_000) { sender.whenNextFrameIsSent { notices.update { $0.append("b") } } }
+        expect(old == 85 && notices.value == ["a"], "sender: a frame from before does not count for the new capture (\(old) packets)")
+        expect(packets(5, 3) == 3 && notices.value == ["a", "b"], "sender: the new capture's first frame does")
     }
 
     // MARK: from the capturing process to the one that sends input
@@ -297,6 +305,12 @@ enum PictureAreaSelfTest {
          Point(nx: viewer(c.frame.x - 1 - c.border.x, of: c.frame.x), ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y)))
     }
 
+    /// A quarter in from the left and the top. Every area has the corners at
+    /// the same positions, and not this one.
+    private static func inside(_ c: Case) -> Point {
+        Point(nx: viewer(c.frame.x / 4, of: c.frame.x), ny: viewer(c.frame.y / 4, of: c.frame.y))
+    }
+
     /// The control side of a host with an input helper of its own, and a
     /// viewer connected to it.
     private final class Host {
@@ -348,17 +362,19 @@ enum PictureAreaSelfTest {
 
         func stop() { viewer.close(); stopUDP(); servers.forEach { $0.stop() }; helper.stop() }
 
-        /// The picture's first and last pixel reach the helper as the display's.
+        /// The picture's first and last pixel reach the helper as the display's,
+        /// and one inside it converted once with this picture's area.
         func maps(_ c: Case) -> Bool {
-            let at = corners(c)
+            let at = corners(c), within = inside(c)
             return arrives(at.first, as: Point(nx: 0, ny: 0), helper, viewer, udp: udp)
                 && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, viewer, udp: udp)
+                && arrives(within, as: c.area.onDisplay(within), helper, viewer, udp: udp)
         }
 
         /// The same positions reach it as the viewer sent them.
         func passes(_ c: Case) -> Bool {
             let at = corners(c)
-            return arrives(at.first, as: at.first, helper, viewer, udp: udp) && arrives(at.last, as: at.last, helper, viewer, udp: udp)
+            return [at.first, at.last, inside(c)].allSatisfy { arrives($0, as: $0, helper, viewer, udp: udp) }
         }
     }
 
@@ -551,7 +567,8 @@ enum PictureAreaSelfTest {
         let last = videoLink(busyPath)
         defer { last.stop() }
         let connected = waitFor { connections.value == 1 }
-        usleep(200_000)
+        // The client looks at the server's signature before it sends.
+        usleep(1_000_000)
         // On a thread of its own: one that waits for the reader fails this
         // check, and does not hold up the whole self-test.
         let wanted = c.area, took = Box<Double?>(nil), t0 = Date()
@@ -582,7 +599,7 @@ enum PictureAreaSelfTest {
         guard !EncodeLimitSelfTest.agentsInLaunchd() else {
             return expect(false, "--service control: needs no JerisLink agents in launchd")
         }
-        let c = bordered[0], at = corners(c)
+        let c = bordered[0], at = inside(c)
         guard let helper = FakeInputHelper.start(), let port = ControlServiceSelfTest.freeLoopbackPort() else {
             return expect(false, "--service control: fake input helper listens")
         }
@@ -606,10 +623,10 @@ enum PictureAreaSelfTest {
             defer { video.stop() }
             func logged(_ text: String) -> Bool { waitFor(15) { service.log.contains("Picture area: \(text)") } }
             video.announce(c.area, bindIP: loopback)
-            expect(logged(c.area.text) && arrives(at.last, as: Point(nx: 65535, ny: 65535), helper, client),
-                   "--service control: the picture's last pixel reaches the helper as the display's")
+            expect(logged(c.area.text) && arrives(at, as: c.area.onDisplay(at), helper, client),
+                   "--service control: a pixel of the picture reaches the helper as the display's")
             video.stop()
-            expect(logged("none") && arrives(at.last, as: at.last, helper, client),
+            expect(logged("none") && arrives(at, as: at, helper, client),
                    "--service control: the video service ends, the position reaches the helper as sent")
         } catch { expect(false, "--service control: starts (\(error))") }
     }
