@@ -1,6 +1,6 @@
-# Temporary, for this branch only, removed before review: measures where
-# ScreenCaptureKit puts a display's picture in a frame of another shape, and
-# runs the host self-test on both macOS versions.
+# Temporary, for this branch only, removed before review: a viewer points at
+# places in the picture it gets from the host, before and after the change,
+# and checks that the picture shows the pointer there.
 name: capture-probe
 
 on:
@@ -11,45 +11,67 @@ permissions:
   contents: read
 
 jobs:
-  placement:
-    runs-on: xcode-27
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: System
-        run: sw_vers && uname -m && xcrun --show-sdk-version && system_profiler SPDisplaysDataType
-      - name: Build
-        run: >
-          clang -fobjc-arc -Wall personal/mac-host/CaptureProbe/placement.m -o "$RUNNER_TEMP/placement"
-          -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics
-      - name: Measure
-        timeout-minutes: 8
-        run: '"$RUNNER_TEMP/placement"'
-  selftest:
+  pointer:
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, xcode-27]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: fixed
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: old
+          ref: 96b20f02685fd1f053bf6b0bd5e59041c959b07f
       - name: System
-        run: sw_vers && xcodebuild -version && swift --version
-      - name: Build
-        working-directory: personal/mac-host
+        run: sw_vers && xcodebuild -version && node --version
+      - name: Build the host before and after, and the tools
         env:
           JERISLINK_ALLOW_ADHOC: '1'
-        run: ./Deploy/build-apps.sh "$RUNNER_TEMP/build"
-      - name: Host self-test
-        timeout-minutes: 8
-        env:
-          JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
-          JERISLINK_SELFTEST_KEYCHAIN: '1'
-          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
-          JERISLINK_SELFTEST_LAUNCHD: '1'
-        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
-      - name: Input helper self-test
-        env:
-          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
-        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
+        run: |
+          (cd old/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/old" > "$RUNNER_TEMP/old.log" 2>&1) & old=$!
+          (cd fixed/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/fixed" > "$RUNNER_TEMP/fixed.log" 2>&1) & fixed=$!
+          wait $old || { tail -40 "$RUNNER_TEMP/old.log"; exit 1; }
+          wait $fixed || { tail -40 "$RUNNER_TEMP/fixed.log"; exit 1; }
+          cd fixed/personal/mac-host/CaptureProbe
+          clang -fobjc-arc -Wall stage.m -o "$RUNNER_TEMP/stage" -framework AppKit -framework CoreGraphics
+          clang -O2 -fobjc-arc -Wall decode.m -o "$RUNNER_TEMP/decode" -framework Foundation \
+            -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+          # The pointer goes into the corners: no Quick Note there.
+          defaults write com.apple.dock wvous-br-corner -int 1 && killall Dock || true
+      - name: Point at the picture
+        timeout-minutes: 15
+        run: |
+          failed=0
+          point() { # build mode size
+            local app="$RUNNER_TEMP/$1/JerisLink.app" out="$RUNNER_TEMP/out/$1-$2-$3"
+            local host="$app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost"
+            [ "$2" = one ] && host="$app/Contents/MacOS/JerisLinkHost"
+            echo "::group::$1 build, $2, $3"
+            node fixed/personal/mac-host/CaptureProbe/viewer.js --host "$host" \
+              --helper "$app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" \
+              --stage "$RUNNER_TEMP/stage" --decode "$RUNNER_TEMP/decode" --mode "$2" --size "$3" --expect "$1" --out "$out" || failed=1
+            echo "::endgroup::"
+          }
+          for size in main 1920x1080 2880x1800@2x 5120x2160@2x 3840x2160@2x; do
+            point old services "$size"
+            point fixed services "$size"
+          done
+          point old one 1920x1080
+          point fixed one 1920x1080
+          # Without a border both builds put the pointer on the same places.
+          for size in main 3840x2160@2x; do
+            node -e '
+              const [a, b] = process.argv.slice(1).map(d => JSON.parse(require("fs").readFileSync(d + "/result.json")));
+              const at = r => JSON.stringify([r.places, r.events].map(l => l.map(p => [p.name, p.pointer, p.at])));
+              console.log(`${a.display.join("x")} without a border: ${a.places.length} places, pointer ${at(a) === at(b) ? "identical" : "DIFFERENT"} before and after`);
+              process.exit(at(a) === at(b) ? 0 : 1);
+            ' "$RUNNER_TEMP/out/old-services-$size" "$RUNNER_TEMP/out/fixed-services-$size" || failed=1
+          done
+          exit $failed
