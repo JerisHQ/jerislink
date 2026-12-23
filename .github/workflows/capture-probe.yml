@@ -1,0 +1,30 @@
+# Temporary, for this branch only, removed before review: measures where
+# ScreenCaptureKit puts a display's picture in a frame of another shape.
+name: capture-probe
+
+on:
+  push:
+    branches: [fix/mac-host-pointer-border]
+
+permissions:
+  contents: read
+
+jobs:
+  placement:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: System
+        run: sw_vers && uname -m && xcrun --show-sdk-version && system_profiler SPDisplaysDataType
+      - name: Build
+        run: >
+          clang -fobjc-arc -Wall personal/mac-host/CaptureProbe/placement.m -o "$RUNNER_TEMP/placement"
+          -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+      - name: Measure
+        timeout-minutes: 8
+        run: '"$RUNNER_TEMP/placement"'
