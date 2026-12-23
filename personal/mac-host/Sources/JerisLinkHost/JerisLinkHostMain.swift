@@ -729,7 +729,7 @@ struct JerisLinkHostMain {
                 print("Capture session \(sessionIndex) complete: \(encoder.statsLine()) seconds=\(String(format: "%.1f", Date().timeIntervalSince(sessionStart))) \(keyframeGate.statsLine()) display_reconfigurations=\(DisplayChangeMonitor.shared.reconfigurationCount)")
 
                 if let changedTarget {
-                    print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture at native framebuffer size")
+                    print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture\(autoResolution ? " at native framebuffer size" : "")")
                     continue
                 }
                 if viewerIdle {

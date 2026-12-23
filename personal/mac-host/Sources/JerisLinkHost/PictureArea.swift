@@ -87,11 +87,11 @@ struct PictureArea: Equatable, Sendable {
 
 /// Carries the PictureArea from the process that captures to the one that
 /// sends input: a Darwin notify state, like InputSignal, so nothing changes on
-/// the wire. The name is per user, which notifyd enforces, and per address, all
-/// that a control and a video service know of each other. Two hosts on one
-/// address (JerisLink Support's and one that listens on 127.0.0.1) share it:
-/// the capture that started last counts for both. That is right as long as they
-/// encode the display at the same size.
+/// the wire. The name is per user, which notifyd enforces, and per address the
+/// host listens on, which its control and its video service share. So do two
+/// hosts on one address (JerisLink Support's and one that listens on
+/// 127.0.0.1): the capture that started last counts for both. That is right as
+/// long as they encode the display at the same size.
 final class PictureAreaSignal: @unchecked Sendable {
     static func name(bindIP: String, uid: uid_t = getuid()) -> String {
         "user.uid.\(uid).com.jerislink.host.picture-area.\(bindIP)"

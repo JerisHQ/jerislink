@@ -223,8 +223,9 @@ enum PictureAreaSelfTest {
         }
         let c = bordered[0], video = PictureAreaSignal(bindIP: loopback)
         let last = Point(nx: 65535, ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y))
-        // Positions go on as sent again for whoever listens on this address next.
-        defer { unsetenv("JERISLINK_INPUT_HELPER_PORT"); _ = video.announce(borderless[0].area) }
+        // Afterwards the address has the area it had, or one that leaves positions as sent.
+        let before = video.latest() ?? borderless[0].area
+        defer { unsetenv("JERISLINK_INPUT_HELPER_PORT"); _ = video.announce(before) }
         /// `start`: a host on `port`, whose input client finds the fake helper. Returns how to stop it.
         func check(_ name: String, _ start: (_ port: UInt16) throws -> () -> Void) {
             guard let helper = FakeInputHelper.start(), let port = ControlServiceSelfTest.freeLoopbackPort() else {

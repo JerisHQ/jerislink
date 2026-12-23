@@ -78,7 +78,9 @@ enum VideoDiagSelfTest {
         expect(PixelBufferGeometry.fourCC(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) == "420f", "geometry: fourCC 420f")
 
         // Capture log: one line per change, then quiet when the budget is used.
-        let log = CaptureGeometryLog(targetWidth: 3840, targetHeight: 2160, maxLines: 2)
+        // A change also wakes the look-up of the display, the first frame does not.
+        var woken = 0
+        let log = CaptureGeometryLog(targetWidth: 3840, targetHeight: 2160, maxLines: 2) { woken += 1 }
         let a = synthetic
         var b = synthetic
         b.extended = [0, 0, 0, 0]
@@ -88,12 +90,14 @@ enum VideoDiagSelfTest {
                                                     contentScale: 0.7895, scaleFactor: 2)
         let first = log.note(a, frameInfo: info)
         let same = log.note(a, frameInfo: info)
+        let wokenBefore = woken
         let changed = log.note(b, frameInfo: info)
         let overBudget = log.note(c, frameInfo: info)
         expect(first?.hasPrefix("capture.buffer size=3840x2160") == true && first?.contains("content_rect=0,0,2432x1368") == true,
                "capture log: first frame is logged with the content rect")
         expect(same == nil && changed != nil && overBudget == nil && log.changes == 2 && log.lines == 2,
                "capture log: repeats are quiet, changes are counted, the line budget holds")
+        expect(wokenBefore == 0 && woken == 1, "capture log: a change wakes the display look-up, within the budget (\(wokenBefore), \(woken))")
 
         // Slice/NAL summary: golden slice headers (first_mb_in_slice, slice_type).
         let sps: [UInt8] = [0x67, 0x64, 0x00, 0x34, 0xac, 0xda, 0x00, 0xf0, 0x01, 0x0f, 0x90]

@@ -51,7 +51,12 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
             config.queueDepth = min(8, queueDepth + 1)
         }
 
-        geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight)
+        // The picture changes size or place inside the frame when the display's
+        // mode changes. CoreGraphics may not report that to this process, so
+        // the frames wake the look-up as well.
+        geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight) {
+            DisplayChangeMonitor.shared.signal()
+        }
         print("Display source: id=\(display.displayID) logical=\(display.width)x\(display.height)")
         print("Capture output: \(targetWidth)x\(targetHeight) @ \(fps) fps, \(fullRange ? "420f" : "420v"), cursor=\(showsCursor ? "on" : "off"), queueDepth=\(queueDepth)")
         if inputCapture {

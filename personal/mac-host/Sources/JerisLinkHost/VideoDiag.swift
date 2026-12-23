@@ -112,19 +112,22 @@ struct PixelBufferGeometry: Equatable {
 
 /// Logs the captured buffer geometry and the SCK frame info (content rect and
 /// scale) on the first frame and whenever it changes, at most `maxLines`
-/// times per capture session. Used on the capture queue only.
+/// times per capture session. `onChange` is called for every line but the
+/// first. Used on the capture queue only.
 final class CaptureGeometryLog {
     private let targetWidth: Int
     private let targetHeight: Int
     private let maxLines: Int
+    private let onChange: (() -> Void)?
     private var last: String?
     private(set) var lines = 0
     private(set) var changes = 0
 
-    init(targetWidth: Int, targetHeight: Int, maxLines: Int = 8) {
+    init(targetWidth: Int, targetHeight: Int, maxLines: Int = 8, onChange: (() -> Void)? = nil) {
         self.targetWidth = targetWidth
         self.targetHeight = targetHeight
         self.maxLines = maxLines
+        self.onChange = onChange
     }
 
     /// Returns the line to print, or nil when nothing changed or the budget is used.
@@ -135,6 +138,7 @@ final class CaptureGeometryLog {
         last = text
         guard lines < maxLines else { return nil }
         lines += 1
+        if changes > 0 { onChange?() }
         return "capture.buffer \(text)"
     }
 
