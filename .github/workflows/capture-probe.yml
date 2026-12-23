@@ -1,5 +1,6 @@
 # Temporary, for this branch only, removed before review: measures where
-# ScreenCaptureKit puts a display's picture in a frame of another shape.
+# ScreenCaptureKit puts a display's picture in a frame of another shape, and
+# runs the host self-test on both macOS versions.
 name: capture-probe
 
 on:
@@ -11,11 +12,7 @@ permissions:
 
 jobs:
   placement:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: xcode-27
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -28,3 +25,31 @@ jobs:
       - name: Measure
         timeout-minutes: 8
         run: '"$RUNNER_TEMP/placement"'
+  selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: System
+        run: sw_vers && xcodebuild -version && swift --version
+      - name: Build
+        working-directory: personal/mac-host
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: ./Deploy/build-apps.sh "$RUNNER_TEMP/build"
+      - name: Host self-test
+        timeout-minutes: 8
+        env:
+          JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
+          JERISLINK_SELFTEST_KEYCHAIN: '1'
+          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
+          JERISLINK_SELFTEST_LAUNCHD: '1'
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
+      - name: Input helper self-test
+        env:
+          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
