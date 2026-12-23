@@ -10,9 +10,12 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var receivedFrames: UInt64 = 0
     private var geometryLog: CaptureGeometryLog?
+    private let onError: @Sendable () -> Void
 
-    init(encoder: any FrameEncoder) {
+    /// `onError`: ScreenCaptureKit ended the stream by itself.
+    init(encoder: any FrameEncoder, onError: @escaping @Sendable () -> Void) {
         self.encoder = encoder
+        self.onError = onError
     }
 
     /// `display` comes from `DisplayModeResolver.captureTarget`, so the capture
@@ -53,7 +56,9 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // A new display mode shows in the frames: another scale, and another
         // place when the shape changes. CoreGraphics may not report it to this
-        // process, so the frames wake the look-up as well.
+        // process, so the frames wake the look-up as well. The first frame
+        // does too: the mode can change between the look-up this capture was
+        // set up with and that frame, and later frames then show no change.
         geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight) {
             DisplayChangeMonitor.shared.signal()
         }
@@ -109,11 +114,11 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         receivedFrames &+= 1
         if let geometryLog {
             let rect = (attachments[.contentRect] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
-            let info = CaptureGeometryLog.frameInfoText(
+            let info = CaptureFrameInfo(
                 contentRect: rect,
                 contentScale: (attachments[.contentScale] as? NSNumber)?.doubleValue,
                 scaleFactor: (attachments[.scaleFactor] as? NSNumber)?.doubleValue)
-            if let line = geometryLog.note(PixelBufferGeometry(imageBuffer), frameInfo: info) {
+            if let line = geometryLog.note(PixelBufferGeometry(imageBuffer), info: info) {
                 print(line)
                 fflush(stdout)
             }
@@ -128,5 +133,6 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         fputs("ScreenCaptureKit stopped: \(error.localizedDescription)\n", stderr)
+        onError()
     }
 }

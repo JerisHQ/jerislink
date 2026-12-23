@@ -1,7 +1,5 @@
 import CoreGraphics
-import Darwin
 import Foundation
-import notify
 
 /// Where the display's picture is inside the encoded frame.
 ///
@@ -42,6 +40,16 @@ struct PictureArea: Equatable, Sendable {
         borderY = border(height, picture: Double(width) / shape)
     }
 
+    /// An area as another process announced it (SessionLinkWire); nil when no
+    /// picture is left between the borders.
+    init?(width: Int, height: Int, borderX: Int, borderY: Int) {
+        guard borderX >= 0, borderY >= 0, width > 2 * borderX, height > 2 * borderY else { return nil }
+        self.width = width
+        self.height = height
+        self.borderX = borderX
+        self.borderY = borderY
+    }
+
     var hasBorder: Bool { borderX > 0 || borderY > 0 }
 
     /// Whether the picture of a display of this size goes to the same place.
@@ -67,70 +75,74 @@ struct PictureArea: Equatable, Sendable {
         return .init(nx: along(at.nx, size: width, border: borderX), ny: along(at.ny, size: height, border: borderY))
     }
 
-    /// The four numbers in one notify state; nil when one does not fit.
-    var packed: UInt64? {
-        guard let w = UInt16(exactly: width), let h = UInt16(exactly: height),
-              let x = UInt16(exactly: borderX), let y = UInt16(exactly: borderY) else { return nil }
-        return UInt64(w) << 48 | UInt64(h) << 32 | UInt64(x) << 16 | UInt64(y)
-    }
-
-    /// nil when `packed` is not an area (0: nothing was announced).
-    init?(packed: UInt64) {
-        func part(_ shift: UInt64) -> Int { Int(packed >> shift & 0xffff) }
-        guard part(48) > 2 * part(16), part(32) > 2 * part(0) else { return nil }
-        width = part(48)
-        height = part(32)
-        borderX = part(16)
-        borderY = part(0)
+    /// For the logs: "1920x1080 at 0,4 in 1920x1088".
+    var text: String {
+        "\(width - 2 * borderX)x\(height - 2 * borderY) at \(borderX),\(borderY) in \(width)x\(height)"
     }
 }
 
-/// Carries the PictureArea from the process that captures to the one that
-/// sends input: a Darwin notify state, like InputSignal, so nothing changes on
-/// the wire. The name is per user, which notifyd enforces, and per address the
-/// host listens on, which its control and its video service share. So do two
-/// hosts on one address (JerisLink Support's and one that listens on
-/// 127.0.0.1): the capture that started last counts for both. That is right as
-/// long as they encode the display at the same size.
-final class PictureAreaSignal: @unchecked Sendable {
-    static func name(bindIP: String, uid: uid_t = getuid()) -> String {
-        "user.uid.\(uid).com.jerislink.host.picture-area.\(bindIP)"
-    }
-
-    private let name: String
-    private let token: Int32?
+/// The area this process converts pointer positions with. One per control
+/// service (its video service announces it over the session link) and one per
+/// host in a single process (its own capture sets it), so hosts on one
+/// address do not see each other's. nil: no capture is known to be running,
+/// positions go on as they came.
+final class PictureAreaInUse: @unchecked Sendable {
     private let lock = NSLock()
     private var area: PictureArea?
 
-    /// `name`: self-tests use their own.
-    init(name: String) {
-        var t: Int32 = 0
-        token = notify_register_check(name, &t) == 0 ? t : nil
-        self.name = name
+    func set(_ new: PictureArea?) {
+        lock.lock()
+        let changed = new != area
+        area = new
+        lock.unlock()
+        guard changed else { return }
+        print("Picture area: \(new?.text ?? "none, pointer positions go on as they came")")
+        fflush(stdout)
     }
 
-    convenience init(bindIP: String) { self.init(name: Self.name(bindIP: bindIP)) }
-
-    deinit { if let token { _ = notify_cancel(token) } }
-
-    /// Capture side, at every capture start. The state is set before the post,
-    /// so who sees the post reads this area or a newer one.
-    func announce(_ area: PictureArea) -> Bool {
-        guard let token, let packed = area.packed else { return false }
-        return notify_set_state(token, packed) == 0 && notify_post(name) == 0
-    }
-
-    /// Input side, for every position: a look at shared memory, and a call to
-    /// notifyd only after an announcement. nil: nothing was announced (a video
-    /// service from before this), positions go on as they came.
+    /// Input side, for every position.
     func latest() -> PictureArea? {
-        guard let token else { return nil }
         lock.lock(); defer { lock.unlock() }
-        var changed: Int32 = 0
-        var state: UInt64 = 0
-        if notify_check(token, &changed) == 0, changed != 0, notify_get_state(token, &state) == 0 {
-            area = PictureArea(packed: state)
-        }
         return area
+    }
+}
+
+/// Ties the area to the capture it belongs to. It counts from the moment the
+/// capture's first frame is on its way to the viewer until the capture ends;
+/// before that the viewer still shows the picture of the capture before.
+///
+/// A restart for a new display mode calls `begin` without `end`, so that the
+/// old area holds until the first new frame. Every other end (the start
+/// failed, the viewer left, ScreenCaptureKit stopped) withdraws it.
+final class CapturedPicture: @unchecked Sendable {
+    private let lock = NSLock()
+    private let publish: @Sendable (PictureArea?) -> Void
+    private var capture: UInt64 = 0
+    /// The current capture's; nil once it ended.
+    private var area: PictureArea?
+
+    /// `publish` runs under the lock, so its calls keep their order.
+    init(publish: @escaping @Sendable (PictureArea?) -> Void) { self.publish = publish }
+
+    /// Before a capture starts. The number names it below; calls with an
+    /// older capture's number do nothing.
+    func begin(_ area: PictureArea) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        capture &+= 1
+        self.area = area
+        return capture
+    }
+
+    func firstFrameSent(_ capture: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard capture == self.capture, let area else { return }
+        publish(area)
+    }
+
+    func end(_ capture: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard capture == self.capture, area != nil else { return }
+        area = nil
+        publish(nil)
     }
 }

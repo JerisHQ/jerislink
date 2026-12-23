@@ -110,16 +110,49 @@ struct PixelBufferGeometry: Equatable {
     }
 }
 
-/// Logs the captured buffer geometry and the SCK frame info (content rect and
-/// scale) on the first frame and whenever it changes, at most `maxLines`
-/// times per capture session. `onChange` is called for every line but the
-/// first. Used on the capture queue only.
+/// The SCStreamFrameInfo fields that tell whether SCK scaled or letterboxed,
+/// rounded to what the log prints. Rounding keeps noise from counting as a
+/// change, and a value that is not finite is left out (NaN never equals itself).
+struct CaptureFrameInfo: Equatable {
+    let contentRect: CGRect?
+    let contentScale: Double?
+    let scaleFactor: Double?
+
+    init(contentRect: CGRect?, contentScale: Double?, scaleFactor: Double?) {
+        func rounded(_ value: Double, _ steps: Double) -> Double? {
+            value.isFinite ? (value * steps).rounded() / steps : nil
+        }
+        self.contentRect = contentRect.flatMap { r in
+            guard let x = rounded(r.origin.x, 1), let y = rounded(r.origin.y, 1),
+                  let w = rounded(r.size.width, 1), let h = rounded(r.size.height, 1) else { return nil }
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+        self.contentScale = contentScale.flatMap { rounded($0, 10000) }
+        self.scaleFactor = scaleFactor.flatMap { rounded($0, 100) }
+    }
+
+    var text: String {
+        let rect = contentRect.map {
+            String(format: "%.0f,%.0f,%.0fx%.0f", $0.origin.x, $0.origin.y, $0.size.width, $0.size.height)
+        } ?? "na"
+        let cs = contentScale.map { String(format: "%.4f", $0) } ?? "na"
+        let sf = scaleFactor.map { String(format: "%.2f", $0) } ?? "na"
+        return "content_rect=\(rect) content_scale=\(cs) scale_factor=\(sf)"
+    }
+}
+
+/// Watches the captured buffer geometry and the SCK frame info (content rect
+/// and scale). `onChange` is called for the first frame of a capture session
+/// and for every change after it. The log gets the same moments, but at most
+/// `maxLines` lines per session; that limit does not touch `onChange`.
+/// Used on the capture queue only. A frame that changed nothing costs one
+/// comparison of numbers: the text is only made for a line that is printed.
 final class CaptureGeometryLog {
     private let targetWidth: Int
     private let targetHeight: Int
     private let maxLines: Int
     private let onChange: (() -> Void)?
-    private var last: String?
+    private var last: (geometry: PixelBufferGeometry, info: CaptureFrameInfo)?
     private(set) var lines = 0
     private(set) var changes = 0
 
@@ -131,25 +164,16 @@ final class CaptureGeometryLog {
     }
 
     /// Returns the line to print, or nil when nothing changed or the budget is used.
-    func note(_ geometry: PixelBufferGeometry, frameInfo: String) -> String? {
-        let text = geometry.line(targetWidth: targetWidth, targetHeight: targetHeight) + " " + frameInfo
-        guard text != last else { return nil }
-        if last != nil { changes += 1 }
-        last = text
+    func note(_ geometry: PixelBufferGeometry, info: CaptureFrameInfo) -> String? {
+        if let last {
+            if last.info == info, last.geometry == geometry { return nil }
+            changes += 1
+        }
+        last = (geometry, info)
+        onChange?()
         guard lines < maxLines else { return nil }
         lines += 1
-        if changes > 0 { onChange?() }
-        return "capture.buffer \(text)"
-    }
-
-    /// SCStreamFrameInfo fields that tell whether SCK scaled or letterboxed.
-    static func frameInfoText(contentRect: CGRect?, contentScale: Double?, scaleFactor: Double?) -> String {
-        let rect = contentRect.map {
-            String(format: "%.0f,%.0f,%.0fx%.0f", $0.origin.x, $0.origin.y, $0.size.width, $0.size.height)
-        } ?? "na"
-        let cs = contentScale.map { String(format: "%.4f", $0) } ?? "na"
-        let sf = scaleFactor.map { String(format: "%.2f", $0) } ?? "na"
-        return "content_rect=\(rect) content_scale=\(cs) scale_factor=\(sf)"
+        return "capture.buffer \(geometry.line(targetWidth: targetWidth, targetHeight: targetHeight)) \(info.text)"
     }
 }
 
