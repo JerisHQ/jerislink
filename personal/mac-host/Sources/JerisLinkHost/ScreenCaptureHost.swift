@@ -51,9 +51,9 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
             config.queueDepth = min(8, queueDepth + 1)
         }
 
-        // The picture changes size or place inside the frame when the display's
-        // mode changes. CoreGraphics may not report that to this process, so
-        // the frames wake the look-up as well.
+        // A new display mode shows in the frames: another scale, and another
+        // place when the shape changes. CoreGraphics may not report it to this
+        // process, so the frames wake the look-up as well.
         geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight) {
             DisplayChangeMonitor.shared.signal()
         }

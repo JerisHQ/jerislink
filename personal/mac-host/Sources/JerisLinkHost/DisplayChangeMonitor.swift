@@ -37,7 +37,8 @@ final class DisplayChangeMonitor: @unchecked Sendable {
         signal()
     }
 
-    /// Wakes the waiter; also used for the `--duration` deadline.
+    /// Wakes the waiter; also used for the `--duration` deadline and for
+    /// captured frames that show a new display mode.
     func signal() {
         lock.lock()
         generation &+= 1

@@ -566,7 +566,7 @@ struct JerisLinkHostMain {
             // is for benches.
             let deadline: Date? = o.durationSeconds.isFinite ? Date().addingTimeInterval(o.durationSeconds) : nil
             let displayEvents = DisplayChangeMonitor.shared.register()
-            print("Display changes: \(displayEvents ? "CoreGraphics reconfiguration callback" : "callback not registered; capture will not follow display changes")")
+            print("Display changes: \(displayEvents ? "CoreGraphics reconfiguration callback" : "callback not registered; only the captured frames show them")")
             let keyframeGate = KeyframeRequestGate(minimumInterval: 0.15)
             if let presence {
                 print("Viewer presence: capture runs while the viewer is heard; stops after \(Int(ViewerPresence.idleSeconds)) s without a datagram (\(Int(ViewerPresence.fallbackSeconds)) s before the session's first keep-alive)")
@@ -708,8 +708,9 @@ struct JerisLinkHostMain {
 
                 // Follow display changes (a display added or removed, the main
                 // display changing, a resolution or HiDPI change). Sleeps until
-                // CoreGraphics reports a reconfiguration, with no timer, then
-                // looks up ScreenCaptureKit a few times while it settles.
+                // CoreGraphics reports a reconfiguration or the frames show one
+                // (ScreenCaptureHost), with no timer, then looks up
+                // ScreenCaptureKit a few times while it settles.
                 // The viewer going quiet wakes it too (a watcher signals on every idle
                 // transition, not only the first).
                 let changedTarget: CaptureTarget? = await DisplayFollower.waitForChangeOrViewerIdle(
