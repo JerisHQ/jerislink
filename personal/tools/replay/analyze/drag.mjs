@@ -1,12 +1,15 @@
 // Window drag and filter switch. Definitions and pass lines: ../README.md.
-import { Picture, percentile, verdict } from './recording.mjs';
+import { PASS, Picture, percentile, verdict } from './recording.mjs';
 
+const TOLERANCE = 40;      // of 255, for a colour the recorder checks; the same there
 // The rules as they are now, and as they were first written. Both are applied
 // to every recording, each on its own; what was loosened and why: ../README.md.
 //   maxDelay: ms, the largest constant delay that is tried
 //   slack: us, how much earlier or later the host may read the mouse
-const NOW = { maxDelay: 100, slack: 4_000 };
-const FIRST = { maxDelay: 50, slack: 0 };
+//   least: of 255, how magenta a pixel of the mark is at least
+//   full: of 255, how magenta all of it is (null: as its strongest pixel)
+const NOW = { maxDelay: 100, slack: 4_000, least: 255 - 2 * TOLERANCE, full: null };
+const FIRST = { maxDelay: 50, slack: 0, least: 200, full: 255 };
 const NEAR = 25_000;       // us, a picture this near shows a part of the way
 const UNSEEN = 0.05;       // of the way
 const LIMIT = 4;           // px
@@ -16,14 +19,12 @@ const DRAGS = 20;
 const BOUNCES = 1 / 20;
 const SWITCHES = 20;
 const SWITCH_LIMIT = 50;   // ms
-const TOLERANCE = 40;      // of 255, for a colour the recorder checks; the same there
-const MAGENTA = 255 - 2 * TOLERANCE;    // the least there is in a square the recorder accepts
 const LINES = 0.10;        // of a part of the plain backdrop: the thin lines on it
 const OFF = 32;            // of 255: a pixel this far off has changed
 const SAMPLE = 8;          // every 8th frame of a drag is compared with the window at rest
 
 // Centre of the window's magenta square, or null when it is not (all) there.
-export function findMark(picture, size) {
+function findMark(picture, size, { least, full }) {
   const { data, width, height } = picture;
   const magenta = (x, y) => {
     const i = (y * width + x) * 4;
@@ -32,7 +33,7 @@ export function findMark(picture, size) {
   const step = Math.max(1, Math.floor(size / 2));
   for (let y = step; y < height; y += step) {
     for (let x = step; x < width; x += step) {
-      if (magenta(x, y) < MAGENTA) continue;
+      if (magenta(x, y) < least) continue;
       const reach = Math.ceil(size) + 2;
       let most = 0;
       let sum = 0;
@@ -47,7 +48,7 @@ export function findMark(picture, size) {
           sumY += m * (v + 0.5);
         }
       }
-      const whole = Math.abs(sum / most - size * size) <= 0.05 * size * size;
+      const whole = Math.abs(sum / (full ?? most) - size * size) <= 0.05 * size * size;
       return whole ? { x: sumX / sum, y: sumY / sum } : null;
     }
   }
@@ -66,7 +67,12 @@ function lastAt(list, t) {
   return low - 1;
 }
 
-function findDrags(scene, places) {
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// Every time the window was taken and let go. from, to: where its mark was last
+// seen before the press, and before the end of the rest after the release.
+// known: the newest picture shows the mark at both times, so it still is there.
+function findDrags(scene, looks, places) {
   const mouse = scene.events.filter((e) => e.e === 'mouse');
   const windows = scene.events.filter((e) => e.e === 'window');
   const targets = scene.events.filter((e) => e.e === 'target');
@@ -82,15 +88,14 @@ function findDrags(scene, places) {
     const nextPress = mouse.slice(j + 1).find((m) => m.down);
     const nextTarget = targets.find((e) => e.t > release.t);
     const end = Math.min(nextPress?.t ?? last, nextTarget?.t ?? last);
-    const from = places[lastAt(places, press.t)];
+    const [from, to] = [press.t, end].map((t) => places[lastAt(places, t)]);
     const window = windows[lastAt(windows, press.t)];
-    const to = places[lastAt(places, end)];
-    if (!from || !window || !to) continue;
-    if (Math.hypot(to.x - from.x, to.y - from.y) <= MOVED) continue;
     const moves = mouse.slice(i, j + 1).find((m) => m.x !== press.x || m.y !== press.y);
     drags.push({
       press, release, from, to, window, end,
       moved: moves?.t ?? release.t,
+      far: Boolean(from && window && to) && distance(from, to) > MOVED,
+      known: Boolean(window) && [press.t, end].every((t) => looks[lastAt(looks, t)]?.mark),
       rested: end - release.t >= REST,
       samples: mouse.slice(i, j + 1),
     });
@@ -107,8 +112,6 @@ function predict(drag, m, { scale, menuBar }, clamp = true) {
     y: drag.from.y + (top - drag.window.y) * scale,
   };
 }
-
-const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
 // How far the window is from where the viewer would have drawn it for the
 // mouse at time t, or up to `slack` earlier or later.
@@ -209,25 +212,38 @@ function repainted(rest, picture, drag, place, scene, title) {
 export function analyzeDrag(scene, meta) {
   const size = meta.mark * scene.scale;
   const picture = new Picture(scene);
-  const places = [];
-  let lost = 0;
+  const [byNow, byFirst] = [NOW, FIRST].map((rules) => ({ rules, looks: [] }));
   for (const frame of scene.frames) {
     picture.apply(frame);
-    const mark = findMark(picture, size);
-    if (mark) places.push({ t: frame.t, x: mark.x, y: mark.y });
-    else lost++;
+    for (const { rules, looks } of [byNow, byFirst]) looks.push({ t: frame.t, mark: findMark(picture, size, rules) });
   }
-  const all = findDrags(scene, places);
-  const drags = all.filter((d) => d.rested);
-  const withoutRest = all.length - drags.length;
+  for (const by of [byNow, byFirst]) {
+    by.places = by.looks.filter((l) => l.mark).map(({ t, mark }) => ({ t, ...mark }));
+    by.lost = by.looks.length - by.places.length;
+    by.all = findDrags(scene, by.looks, by.places);
+  }
   const enough = (m) => scene.complete && m.drags >= DRAGS && m.frames >= DRAGS * 10;
+
+  const { places } = byNow;
+  const whole = byNow.all.filter((d) => d.known && d.far);
+  const drags = whole.filter((d) => d.rested);
+  const withoutRest = whole.length - drags.length;
+  const withoutPlace = byNow.all.filter((d) => !d.known).length;
   const { ok, ...now } = measure(drags, places, scene, NOW);
-  now.verdict = verdict(enough(now) && now.unseen <= UNSEEN, ok);
-  // As first written: every drag counts, and has to have its rest. What was
-  // added since, that nearly all of the way has to be seen, only takes a pass away.
-  const { ok: firstOk, ...first } = measure(all, places, scene, FIRST);
-  first.verdict = verdict(enough(first) && withoutRest === 0 && !(firstOk && first.unseen > UNSEEN), firstOk);
-  const result = { ...now, withoutRest, framesWithoutMark: lost, first };
+  // A drag from or to a place that is not known may have been a bounce.
+  const sure = now.bounces + withoutPlace <= BOUNCES * (now.drags + withoutPlace);
+  now.verdict = verdict(enough(now) && now.unseen <= UNSEEN && (sure || !ok), ok);
+
+  // As first written: the place where the mark was last seen counts, so does
+  // every drag, and each has to have its rest. What was added since only takes
+  // a pass away: nearly all of the way has to be seen, and every place known.
+  const all = byFirst.all.filter((d) => d.far);
+  const { ok: firstOk, ...first } = measure(all, byFirst.places, scene, FIRST);
+  const firstSure = first.unseen <= UNSEEN && byFirst.all.every((d) => d.known);
+  first.verdict = verdict(enough(first) && all.every((d) => d.rested) && (firstSure || !firstOk), firstOk);
+  first.framesWithoutMark = byFirst.lost;
+
+  const result = { ...now, withoutRest, withoutPlace, framesWithoutMark: byNow.lost, first };
   if (drags.length === 0) return result;
 
   // Second pass: the window's own picture while it moves.
@@ -288,35 +304,50 @@ function plain({ data, width, height }, { backdrop: [r, g, b], mark, scale }, pl
   return true;
 }
 
-// What one picture says about the window. A mark that is not (all) there is not
-// enough for "gone": something may cover it, or half of the window may be left.
-function windowIn(picture, meta, place) {
-  if (!right(picture, meta)) return 'wrong';
-  if (findMark(picture, meta.mark * meta.scale)) return 'there';
-  return place && plain(picture, meta, place) ? 'gone' : 'unclear';
-}
-
-export function analyzeFilter(scene, meta) {
-  const picture = new Picture(scene);
+// How long every switch took to the first picture that shows it.
+// windowIn(look): what a picture says about the window.
+function timeSwitches(scene, looks, windowIn) {
   const switches = scene.events.filter((e) => e.e === 'filter');
-  const windows = scene.events.filter((e) => e.e === 'window');
-  const seen = scene.frames.map((frame) => {
-    picture.apply(frame);
-    return { cb: frame.cb, window: windowIn(picture, meta, windows[lastAt(windows, frame.cb)]) };
-  });
   const times = { out: [], back: [] };
   let missed = 0;
   switches.forEach((s, i) => {
     const until = switches[i + 1]?.t ?? Infinity;
-    const first = seen.find((f) => f.cb > s.t && f.cb <= until && f.window === (s.window ? 'there' : 'gone'));
+    const first = looks.find((l) => l.cb > s.t && l.cb <= until && windowIn(l) === (s.window ? 'there' : 'gone'));
     if (first) times[s.window ? 'back' : 'out'].push((first.cb - s.t) / 1000);
     else missed++;
   });
   const p = (list) => ({ n: list.length, ...spread(list) });
   const out = p(times.out);
-  const count = (what) => seen.filter((f) => f.window === what).length;
   return {
-    out, back: p(times.back), missed, wrong: count('wrong'), unclear: count('unclear'),
+    out, back: p(times.back), missed,
     verdict: verdict(scene.complete && missed === 0 && out.n >= SWITCHES, out.p95 <= SWITCH_LIMIT),
   };
+}
+
+export function analyzeFilter(scene, meta) {
+  const size = meta.mark * scene.scale;
+  const picture = new Picture(scene);
+  const windows = scene.events.filter((e) => e.e === 'window');
+  const looks = scene.frames.map((frame) => {
+    picture.apply(frame);
+    const [now, first] = [NOW, FIRST].map((rules) => findMark(picture, size, rules) !== null);
+    const place = windows[lastAt(windows, frame.cb)];
+    return {
+      cb: frame.cb, now, first, right: right(picture, meta),
+      empty: !(now && first) && Boolean(place) && plain(picture, meta, place),
+    };
+  });
+  // A mark that is not (all) there is not enough for "gone": something may
+  // cover it, or half of the window may be left.
+  const by = (rules) => (look) => {
+    if (!look.right) return 'wrong';
+    if (look[rules]) return 'there';
+    return look.empty ? 'gone' : 'unclear';
+  };
+  const now = timeSwitches(scene, looks, by('now'));
+  // As first written it was enough. What was added since only takes a pass away.
+  const asWritten = timeSwitches(scene, looks, (look) => (look.first ? 'there' : 'gone'));
+  const first = asWritten.verdict === PASS ? timeSwitches(scene, looks, by('first')) : asWritten;
+  const count = (what) => looks.filter((look) => by('now')(look) === what).length;
+  return { ...now, wrong: count('wrong'), unclear: count('unclear'), first };
 }

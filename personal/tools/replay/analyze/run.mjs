@@ -52,7 +52,7 @@ function describe(result) {
   const { drag, filter, scroll } = scenes;
   if (drag) {
     say();
-    say(`window drag: ${drag.drags} drags (${drag.withoutRest} more without a rest after them), ${drag.frames} frames, ${drag.framesWithoutMark} without the mark`);
+    say(`window drag: ${drag.drags} drags; left out: ${drag.withoutRest} without a rest after them, ${drag.withoutPlace} from or to a place that no picture shows`);
     for (const [rules, d, slack] of [[NOW, drag, ', +-4 ms'], [FIRST, drag.first, '']]) {
       say(`  ${rules}: ${d.verdict}`);
       if (!d.error) continue;
@@ -61,7 +61,7 @@ function describe(result) {
       line('error without the delay', d.errorWithoutDelay);
       line('error without the menu-bar rule', d.errorWithoutMenuBarRule);
       line('off at rest after the release', d.atRest);
-      say(`    bounces ${d.bounces} of ${d.drags}; no picture of ${percent(d.unseen)} of the way; ${d.frames} frames`);
+      say(`    bounces ${d.bounces} of ${d.drags}; no picture of ${percent(d.unseen)} of the way; ${d.frames} frames, ${d.framesWithoutMark} pictures without the mark`);
     }
     if (drag.repainted) {
       say(`  window's own pixels changed by moving: title bar p50 ${percent(drag.repainted.title.p50)} p95 ${percent(drag.repainted.title.p95)}, content p50 ${percent(drag.repainted.content.p50)} p95 ${percent(drag.repainted.content.p95)} (${drag.repainted.frames} frames)`);
@@ -69,10 +69,13 @@ function describe(result) {
   }
   if (filter) {
     say();
-    const line = (what, p) => say(`  ${what.padEnd(16)} n ${p.n}  p50 ${number(p.p50)}  p95 ${number(p.p95)}  max ${number(p.max)} ms`);
-    say(`filter switch: ${filter.missed} without a picture before the next switch; ${filter.wrong} pictures without the patches, ${filter.unclear} that show neither the whole mark nor the plain backdrop`);
-    line('window out', filter.out);
-    line('window back', filter.back);
+    const line = (what, p) => say(`    ${what.padEnd(14)} n ${p.n}  p50 ${number(p.p50)}  p95 ${number(p.p95)}  max ${number(p.max)} ms`);
+    say(`filter switch: ${filter.wrong} pictures without the patches, ${filter.unclear} that show neither the whole mark nor the plain backdrop`);
+    for (const [rules, f] of [[NOW, filter], [FIRST, filter.first]]) {
+      say(`  ${rules}: ${f.verdict}; ${f.missed} switches without a picture of them`);
+      line('window out', f.out);
+      line('window back', f.back);
+    }
   }
   for (const name of TYPING) {
     const t = scenes[name];
@@ -133,6 +136,7 @@ export function analyze(dir) {
       'window drag': scenes.drag?.verdict ?? UNKNOWN,
       'window drag, first rules': scenes.drag?.first.verdict ?? UNKNOWN,
       'filter switch': scenes.filter?.verdict ?? UNKNOWN,
+      'filter switch, first rules': scenes.filter?.first.verdict ?? UNKNOWN,
       typing: typing((t) => t.verdict),
       'typing, first rules': typing((t) => t.first.verdict),
       'small updates': typing((t) => t.small.verdict),

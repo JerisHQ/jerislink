@@ -62,7 +62,7 @@ test('a box that does not fit its pixels is an error, and the scene is no pass',
   fs.writeFileSync(file, frames.map((f) => JSON.stringify(f) + '\n').join(''));
   assert.throws(() => run(m, 'filter', analyzeFilter), /does not fit/);
   const r = analyze(m.dir);
-  assert.equal(r.verdicts['filter switch'], 'cannot tell');
+  assert.deepEqual([r.verdicts['filter switch'], r.verdicts['filter switch, first rules']], ['cannot tell', 'cannot tell']);
   assert.match(r.text, /NOT READ filter: .*does not fit/);
 });
 
@@ -70,7 +70,7 @@ test('run: one result for each scene, and a missing scene is not a pass', () => 
   const m = maker();
   makeSwitches(m, Array.from({ length: 40 }, () => 20));
   const r = analyze(m.dir);
-  assert.equal(r.scenes.filter.verdict, 'pass');
+  assert.deepEqual([r.verdicts['filter switch'], r.verdicts['filter switch, first rules']], ['pass', 'pass']);
   assert.equal(r.scenes.drag, undefined);
   for (const name of ['window drag', 'window drag, first rules', 'typing', 'typing, first rules', 'small updates', 'small updates, trimmed']) {
     assert.equal(r.verdicts[name], 'cannot tell', name);
@@ -81,6 +81,7 @@ test('run: one result for each scene, and a missing scene is not a pass', () => 
 test('run: the first rules and the present ones each give their own verdict for the same recording', () => {
   const m = maker();
   makeDrags(m, { lag: 80_000 });
+  makeSwitches(m, Array.from({ length: 40 }, () => 60), { out: 'half' });
   for (const name of ['typing-english', 'typing-code', 'typing-terminal']) makeTyping(m, name, text, { thin: name === 'typing-code' });
   const r = analyze(m.dir);
   assert.equal(r.verdicts['window drag'], 'pass');
@@ -89,8 +90,25 @@ test('run: the first rules and the present ones each give their own verdict for 
   assert.equal(r.verdicts['typing, first rules'], 'fail', 'as bad as the worst of the three');
   assert.equal(r.scenes['typing-english'].first.verdict, 'pass');
   assert.match(r.text, /^window drag +pass\nwindow drag, first rules +fail$/m);
+  assert.match(r.text, /^filter switch +cannot tell\nfilter switch, first rules +fail$/m);
   assert.match(r.text, /^typing +pass\ntyping, first rules +fail$/m);
-  for (const rules of ['as they are now: pass', 'as first written: fail']) assert.match(r.text, new RegExp(`by the rules ${rules}`));
+  const said = (part) => [...r.text.split('\n\n').find((s) => s.startsWith(part)).matchAll(/by the rules as (?:they are now|first written): .*/g)].map(String);
+  assert.deepEqual(said('window drag:'), ['by the rules as they are now: pass', 'by the rules as first written: fail']);
+  assert.deepEqual(said('typing-code:'), ['by the rules as they are now: pass', 'by the rules as first written: fail']);
+  assert.deepEqual(said('filter switch:'), ['by the rules as they are now: cannot tell; 20 switches without a picture of them',
+    'by the rules as first written: fail; 0 switches without a picture of them']);
+});
+
+test('run: a recording that was not finished is no pass anywhere, and the report says so first', () => {
+  const m = maker();
+  makeDrags(m, { complete: false });
+  makeSwitches(m, Array.from({ length: 40 }, () => 20), { complete: false });
+  for (const name of ['typing-english', 'typing-code', 'typing-terminal']) makeTyping(m, name, text, { complete: false });
+  const r = analyze(m.dir);
+  assert.equal(r.complete, false);
+  assert.equal(Object.keys(r.verdicts).length, 8);
+  for (const [name, v] of Object.entries(r.verdicts)) assert.equal(v, 'cannot tell', name);
+  assert.match(r.text, /^recording: .*, NOT COMPLETE\n/);
 });
 
 test('run: a scene that cannot be read is no result, and the others stay', () => {

@@ -110,6 +110,7 @@ export class Maker {
         fs.writeFileSync(path.join(this.dir, `${name}.frames.jsonl`), lines(frames));
         fs.writeFileSync(path.join(this.dir, `${name}.pixels`), Buffer.concat(packs));
         this.meta.scenes.push({ name, complete, frames: frames.length });
+        this.meta.complete &&= complete;
         fs.writeFileSync(path.join(this.dir, 'meta.json'), JSON.stringify(this.meta));
       },
     };
@@ -121,23 +122,28 @@ const FRAME = 1e6 / 60;
 // Drags of a small window. `host` says where the host puts it:
 // host({ drag, t, dx, dy, part, released }) returns the window's move in points
 // (part: how much of the drag's time is over), and may add { hidden: true }
-// (the mark is not in the picture), { half: true } (half of it is covered) or
-// { lost: true } (no picture at all).
-export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, host = (h) => h, up = [], colour = [255, 0, 255] } = {}) {
+// (the mark is not in the picture), { half: true } (half of it is covered),
+// { lost: true } (no picture at all) or { colour } (of the mark in this one).
+// back: after these drags there is a new target, and then the window is put
+// back in the middle.
+// window: whether the place of the window is written down.
+export function makeDrags(maker, {
+  drags = 20, lag = 23_000, rest = 400_000, host = (h) => h, up = [], back = [], colour = [255, 0, 255], window = true, complete = true,
+} = {}) {
   const { scale, mark, menuBar } = maker.meta;
   const scene = maker.scene('drag');
   const next = random(7);
   let at = { x: 30, y: 60 };
   let t = 100_000;
-  const paint = (x, y, hidden, half) => {
+  const show = (when, { x, y }, look = {}) => {
     const c = new Canvas(...maker.meta.stream, BACKDROP);
     c.fill(x * scale, y * scale, WINDOW.w * scale, WINDOW.h * scale, WHITE);
-    if (!hidden) c.fill((x + MARK) * scale, (y + MARK) * scale, mark * scale, mark * scale, colour);
-    if (half) c.fill((x + MARK + mark / 2) * scale, (y + MARK) * scale, mark * scale / 2, mark * scale, WHITE);
-    return c;
+    if (!look.hidden) c.fill((x + MARK) * scale, (y + MARK) * scale, mark * scale, mark * scale, look.colour ?? colour);
+    if (look.half) c.fill((x + MARK + mark / 2) * scale, (y + MARK) * scale, mark * scale / 2, mark * scale, WHITE);
+    scene.show(when, c);
+    if (window) scene.event(Math.max(0, when - 2000), 'window', { x, y, ...WINDOW });
   };
-  scene.event(0, 'window', { ...at, ...WINDOW });
-  scene.show(1000, paint(at.x, at.y));
+  show(1000, at);
   let frame = 50_000;
   for (let n = 0; n < drags; n++) {
     const to = up.includes(n) ? { x: 60 + 40 * next(), y: 2 } : { x: 20 + 180 * next(), y: 20 + 80 * next() };
@@ -163,14 +169,18 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
       const place = { x: at.x + move.dx, y: Math.max(menuBar, at.y + move.dy) };
       if (move.lost || (place.x === shown.x && place.y === shown.y)) continue;
       shown = place;
-      scene.show(frame, paint(place.x, place.y, move.hidden, move.half));
-      scene.event(frame - 2000, 'window', { ...place, ...WINDOW });
+      show(frame, place, move);
     }
     at = shown;
     if (end - release.t >= 250_000 && n + 1 < drags) scene.event(end, 'target', { n: n + 1 });
     t = end + 1000;
+    if (back.includes(n)) {
+      at = { x: 110, y: 60 };
+      show(end + 20_000, at);
+      t = end + 500_000;
+    }
   }
-  scene.end(t);
+  scene.end(t, complete);
 }
 
 // Filter switches with the given delays in milliseconds: out, back, out, ...
@@ -182,7 +192,8 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
 // part of the window left (points from the window's corner).
 // first: [ms, one of these], a picture that comes before the right one.
 // out: what the pictures show from then on instead of 'gone'.
-export function makeSwitches(maker, delays, { first, out = 'gone', window = true } = {}) {
+// colour: of the mark.
+export function makeSwitches(maker, delays, { first, out = 'gone', window = true, colour = [255, 0, 255], complete = true } = {}) {
   const { scale, mark, patches } = maker.meta;
   const scene = maker.scene('filter');
   const place = { x: 80, y: 40, ...WINDOW };
@@ -193,12 +204,12 @@ export function makeSwitches(maker, delays, { first, out = 'gone', window = true
     for (let x = 63; x < c.width / scale; x += 63) fill(x, 0, 1 / scale, c.height / scale, [90, 110, 120]);
     for (let y = 63; y < c.height / scale; y += 63) fill(0, y, c.width / scale, 1 / scale, [90, 110, 120]);
     fill(5 + (tick % 20) / 2, 5, 4, 4, [250, 250, 250]);
-    for (const { colour, x, y } of patches) fill(x - 4, y - 4, 8, 8, colour);
+    for (const patch of patches) fill(patch.x - 4, patch.y - 4, 8, 8, patch.colour);
     if (what === 'gone') return c;
     const [left, top, w, h] = Array.isArray(what) ? what : [0, 0, place.w, place.h];
     fill(place.x + left, place.y + top, w, h, WHITE);
     const [x, y] = [place.x + MARK, place.y + MARK];
-    if (what === 'there' || what === 'half') fill(x, y, mark, mark, [255, 0, 255]);
+    if (what === 'there' || what === 'half') fill(x, y, mark, mark, colour);
     if (what === 'half') fill(x, y, mark / 2, mark, WHITE);
     if (what === 'hole') fill(x, y, mark, mark, BACKDROP);
     return c;
@@ -218,7 +229,7 @@ export function makeSwitches(maker, delays, { first, out = 'gone', window = true
     if (delay !== null) show(t + delay * 1000, after);
     t += 350_000;
   }
-  scene.end(t);
+  scene.end(t, complete);
 }
 
 // A character: four bars whose place depends on the character, inside its line.
