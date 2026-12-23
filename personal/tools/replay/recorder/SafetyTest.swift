@@ -217,8 +217,10 @@ import os
 
     // MARK: stopping
 
+    @MainActor private final class Stops { var count = 0 }
+
     private func stopping() throws {
-        var stopped: [String] = []
+        let stopped = Stops()
         func press(_ key: UInt16, _ text: String) {
             NSApp.sendEvent(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
@@ -231,11 +233,11 @@ import os
         }
         let window = StageWindow(NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 40)), title: "")
         var brakes: [Brake] = []                // kept, so that only what they were told ends them
-        func arm() { brakes.append(Brake { stopped.append($0) }) }
+        func arm() { brakes.append(Brake { _ in stopped.count += 1 }) }
         arm()
         press(0, "a")
         tell(NSWindow.didResignKeyNotification, NSWindow())
-        try check("another key, or another window, does not stop a recording", stopped.isEmpty)
+        try check("another key, or another window, does not stop a recording", stopped.count == 0)
         escape()
         escape()
         try check("Esc does, once", stopped.count == 1)
