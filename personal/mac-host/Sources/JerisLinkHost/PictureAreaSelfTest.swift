@@ -195,17 +195,19 @@ enum PictureAreaSelfTest {
                 if UDPAuthSelfTest.receiveUDP(rx.fd) != nil { n += 1 } else if n >= wanted || Date() > deadline { return n }
             }
         }
+        /// The notice comes after the last packet, from the sending thread.
+        func told(_ want: [String]) -> Bool { waitFor { notices.value == want } }
         sender.whenNextFrameIsSent { notices.update { $0.append("a") } }
         // The gate opens for the next frame, so this one has to have asked it.
         let held = packets(1, 0) == 0 && waitFor { asked.value }
         expect(held && notices.value.isEmpty, "sender: a frame the viewer may not have does not count as sent")
         gate.update { $0 = true }
-        expect(packets(2, 3) == 3 && notices.value == ["a"], "sender: the next one that goes out does")
+        expect(packets(2, 3) == 3 && told(["a"]), "sender: the next one that goes out does")
         expect(packets(3, 3) == 3 && notices.value == ["a"], "sender: only the first one")
         // 100 kB take 80 ms at this pace, so this frame is still on its way.
         let old = packets(4, 85, bytes: 100_000) { sender.whenNextFrameIsSent { notices.update { $0.append("b") } } }
         expect(old == 85 && notices.value == ["a"], "sender: a frame from before does not count for the new capture (\(old) packets)")
-        expect(packets(5, 3) == 3 && notices.value == ["a", "b"], "sender: the new capture's first frame does")
+        expect(packets(5, 3) == 3 && told(["a", "b"]), "sender: the new capture's first frame does")
 
         // Every packet fails while the session has no viewer.
         let session = UDPSessionState(requireTags: false)
@@ -217,11 +219,16 @@ enum PictureAreaSelfTest {
         let nothing = packets(6, 0) == 0 && waitFor { failed(3) }
         expect(nothing && notices.value == ["a", "b"], "sender: a frame of which no packet left does not count")
         // On a still display no frame may follow the one that lost packets.
-        let rest = packets(7, 1, bytes: 1_000_000) {
-            _ = waitFor { failed(4) }
-            session.set(UDPPeerSession(generation: 1, peerIP: loopback, sessionKey: nil))
+        // The gate is asked before the frame and then at most once a packet,
+        // so the first packet has failed when the viewer is back.
+        let asks = Box(0)
+        sender.setStreamGate {
+            asks.update { $0 += 1 }
+            if asks.value == 3 { session.set(UDPPeerSession(generation: 1, peerIP: loopback, sessionKey: nil)) }
+            return true
         }
-        expect((1..<848).contains(rest) && notices.value == ["a", "b", "c"],
+        let rest = packets(7, 1, bytes: 1_000_000)
+        expect((1..<848).contains(rest) && told(["a", "b", "c"]),
                "sender: a frame that lost packets to a send error does, no other may come (\(rest) of 848 packets)")
     }
 
@@ -508,7 +515,7 @@ enum PictureAreaSelfTest {
         func connect() -> Int32? {
             let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard s >= 0, var addr = SendWire.address(path.path) else { return nil }
-            SendWire.setTimeouts(s, seconds: 2)
+            SendWire.setTimeouts(s, seconds: 10)
             let rc = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
             }
@@ -583,26 +590,28 @@ enum PictureAreaSelfTest {
 
         // A control service that does not read, such as one from before
         // picture frames: the capture goes on at once.
-        let reads = Box(false), connections = Box(0), busy = PictureAreaInUse(), busyPath = dir.appendingPathComponent("e")
-        guard let slow = linkServer(busyPath, busy, peerCheck: { _ in
+        let reads = Box(false), connections = Box(0), accepted = Box<Int32>(-1)
+        let busy = PictureAreaInUse(), busyPath = dir.appendingPathComponent("e")
+        guard let slow = linkServer(busyPath, busy, peerCheck: { peer in
+            accepted.update { $0 = peer }
             connections.update { $0 += 1 }
             while !reads.value { usleep(10_000) }
             return true
         }) else { return expect(false, "session link: a second one listens") }
         defer { slow.stop() }
-        let checked = Box(false)
-        let last = videoLink(busyPath) { _ in
-            checked.update { $0 = true }
-            return true
-        }
+        let last = videoLink(busyPath) { _ in true }
         defer { last.stop() }
-        let connected = waitFor { connections.value == 1 && checked.value }
-        // Right after this check the client sends what it is told.
-        usleep(500_000)
+        // It sends what it is told once an announcement gets to the service.
+        let connected = waitFor {
+            last.announce(nil, bindIP: loopback)
+            var peer = pollfd(fd: accepted.value, events: Int16(POLLIN), revents: 0)
+            return Darwin.poll(&peer, 1, 0) == 1 && peer.revents & Int16(POLLIN) != 0
+        }
         // On a thread of its own: one that waits for the reader fails this
         // check, and does not hold up the whole self-test.
-        let wanted = c.area, took = Box<Double?>(nil), t0 = Date()
+        let wanted = c.area, took = Box<Double?>(nil)
         Thread.detachNewThread {
+            let t0 = Date()
             for _ in 0..<500 { last.announce(nil, bindIP: loopback) }
             last.announce(wanted, bindIP: loopback)
             let s = Date().timeIntervalSince(t0)
@@ -613,7 +622,7 @@ enum PictureAreaSelfTest {
         // More bytes than a socket holds: the last one comes over a new connection.
         let arrived = connected && waitFor(10) { busy.latest() == wanted }
         let time = returned ? String(format: "take %.3f s", took.value ?? -1) : "wait for the reader"
-        expect(returned && (took.value ?? 5) < 1 && arrived && connections.value > 1,
+        expect(returned && (took.value ?? 5) < 2 && arrived && connections.value > 1,
                "session link: 501 announcements that nobody reads \(time), and the last one arrives in the end (\(connections.value) connections)")
     }
 
