@@ -20,7 +20,7 @@ index 1d1a7d8..b7154f9 100644
 @@ -86,11 +86,16 @@ struct PictureArea: Equatable, Sendable {
  /// moves over TCP, has the one its video service announces over the session
  /// link. So hosts on one address do not see each other's. nil: no capture is
- /// known to be running, positions go on as they came.
+ /// known to have sent a frame, positions go on as they came.
 +/// Temporary: which part of the fix to leave out in this run.
 +let benchMutant = ProcessInfo.processInfo.environment["JL_MUTANT"] ?? ""
 +
