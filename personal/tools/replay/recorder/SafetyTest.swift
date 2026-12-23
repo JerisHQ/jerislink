@@ -234,7 +234,9 @@ import os
             }
         }
         func ends(at second: UInt64) -> Bool {
-            !follower.isIdle(at: second * 1_000_000_000 - 1) && follower.isIdle(at: second * 1_000_000_000 + 1)
+            let before = follower.isIdle(at: second * 1_000_000_000 - 1)
+            let after = follower.isIdle(at: second * 1_000_000_000 + 1)
+            return !before && after
         }
         _ = follower.step(at: 7_000_000_000)
         try check("two minutes without a hand on the window are enough", ends(at: 127))
