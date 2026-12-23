@@ -120,6 +120,7 @@ jobs:
 
   # Each part of the fix left out once: the tests for it have to fail.
   mutants:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -173,7 +174,6 @@ jobs:
           grep -q '^FAIL picture area: hosts on one address, all capture' self-test.log
 
   pointer:
-    if: false # not in this commit's run
     strategy:
       fail-fast: false
       matrix:

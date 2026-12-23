@@ -181,7 +181,7 @@ async function main() {
   await until('input helper', 15, async () => { const s = await connect(38410); if (s) s.destroy(); return s; });
   await sleep(300);
   let startVideo;
-  const single = (name, at, encode, fps) => start(name, name === 'beside' ? opt.host.replace(/\/Contents\/.*/, '/Contents/MacOS/JerisLinkHost') : opt.host,
+  const single = (name, at, encode, fps) => start(name, opt.host,
     ['--duration', '86400', '--fps', String(fps), '--bitrate-mbps', '25', '--codec', opt.codec, '--range', 'full',
       '--keyframe-interval', '600', '--capture-queue-depth', '2', '--capture-handoff', 'queue',
       '--bind-ip', lo, '--client-ip', lo, '--client-port', String(at.video), '--packet-bytes', '1200',
@@ -334,6 +334,7 @@ async function main() {
 
   const rounds = [await round()];
   if (beside) {
+    // The same program file as the services: the relay takes moves from no other.
     // That host captures while it hears a viewer. Its picture is taken and not shown.
     const at = { control: 48400, mouse: 48412, video: 48402, relay: 48411 };
     const sink = dgram.createSocket('udp4');
