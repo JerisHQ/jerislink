@@ -11,7 +11,50 @@ permissions:
   contents: read
 
 jobs:
+  # The build and the self-tests of the macos workflow and the core workflow's
+  # tests, for the pull request's last commit, on an Intel machine: no Apple
+  # silicon one is free. The encode benches are left out.
+  checks:
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: 396078b0463a72cc5cffd70b4eadeed0eaa16a59
+      - name: System
+        run: git rev-parse HEAD && uname -m && sw_vers && xcodebuild -version
+      - name: Shared core tests
+        run: |
+          cmake -S personal/core -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          ctest --test-dir build -C Release -V
+      - name: Build JerisLink.app (ad-hoc signed)
+        if: always()
+        working-directory: personal/mac-host
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: ./Deploy/build-apps.sh "$RUNNER_TEMP/build"
+      - name: Verify bundle layout, signature and both executables
+        working-directory: personal/mac-host
+        run: ./Deploy/verify-bundle.sh "$RUNNER_TEMP/build/JerisLink.app"
+      - name: Host self-test
+        env:
+          JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
+          JERISLINK_SELFTEST_KEYCHAIN: '1'
+          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
+          JERISLINK_SELFTEST_LAUNCHD: '1'
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
+      - name: Input helper self-test
+        if: always()
+        env:
+          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
+      - name: Send helper self-test
+        if: always()
+        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
+
   pointer:
+    if: false # not in this commit's run
     strategy:
       fail-fast: false
       matrix:
