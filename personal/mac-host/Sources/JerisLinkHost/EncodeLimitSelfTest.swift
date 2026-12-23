@@ -686,6 +686,11 @@ enum EncodeLimitSelfTest {
         /// launchd lets a job run this long before it starts it again at once
         /// (ThrottleInterval of the video agent: 2 s).
         func settle() { usleep(3_000_000) }
+        /// Started a moment ago and serving: the next start has to wait.
+        func startedAnew() -> Bool {
+            settle()
+            return video.restart() && waitFor(15) { states()[0] != nil }
+        }
 
         try write(plist, cap: 2_359_296)
         let loaded = control.load() && video.load()
@@ -735,18 +740,18 @@ enum EncodeLimitSelfTest {
         for name in ["asks for launchd's new bitrate", "asks for it again"] { try ask(name, request(20), status: 2) }
         try ask("asks for what its video service has", request(25), status: 0)
 
-        // Changed again before the video agent has run for as long as launchd wants:
-        // this start has to wait. The settings are stored, not refused.
+        // Changed before the video agent has run for as long as launchd wants. The
+        // settings are stored, not refused, and served once launchd has started it.
         job = video.state
+        let fresh = startedAnew()
         let again = change(to: 21)
-        check(again.stored && again.served && states()[1] == second,
-              "its own pair changes it again at once: \(text(of: again)), \(restarts(since: job)) restart")
+        check(fresh && again.stored && again.served && states()[1] == second,
+              "its own pair changes it right after a restart: \(text(of: again)), \(restarts(since: job)) restarts in all")
 
         // Asked while such a start waits. The old video agent is gone and the new
         // one not there yet, so nothing is announced.
-        settle()
         job = video.state
-        let started = video.restart() && waitFor(15) { states()[0] != nil }
+        let started = startedAnew()
         let next = video.beginRestart()
         let nothing = waitFor(15) { states()[0] == nil }
         let waiting = video.state
