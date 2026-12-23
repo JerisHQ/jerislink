@@ -11,9 +11,55 @@ permissions:
   contents: read
 
 jobs:
+  # The machine's own display, no display added: which modes it has, and who
+  # hears that another process changed the mode.
+  own-display:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: System
+        run: sw_vers && uname -m && system_profiler SPDisplaysDataType
+      - name: Build
+        working-directory: personal/mac-host/CaptureProbe
+        run: |
+          clang -fobjc-arc -Wall stage.m -o "$RUNNER_TEMP/stage" -framework AppKit -framework CoreGraphics
+          swiftc -parse-as-library listen.swift -o "$RUNNER_TEMP/listen"
+      - name: Measure
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          cd "$RUNNER_TEMP"
+          # A mode it does not have: prints the ones it has, and ends.
+          (sleep 4; echo "mode 1 1"; sleep 4) | ./stage main > modes
+          sort -u modes
+          first=$(sed -nE 's/^ready .*pixels=([0-9]+)x([0-9]+)$/\1 \2/p' modes | head -1)
+          next=$(awk '/^has mode/ && $3 == $5 { sub("x", " ", $3); print $3 }' modes | grep -vx "$first" | sort -n | tail -1)
+          echo "now: $first, next: $next"
+          [ -n "$next" ] || exit 1
+          mkfifo say
+          ./stage main < say > stage-said & stage=$!
+          exec 3> say
+          for i in $(seq 50); do grep -q ready stage-said && break; sleep 0.2; done
+          for kind in plain load app; do ./listen $kind 24 > "listen-$kind" 2>&1 & done
+          sleep 8
+          echo "mode $next" >&3
+          sleep 8
+          echo "mode $first" >&3
+          sleep 12
+          kill $stage
+          cat stage-said
+          for f in listen-plain listen-load listen-app; do echo "--- $f"; cat $f; done
+
   # Where ScreenCaptureKit puts the picture on an older macOS: the host runs
   # from macOS 14 on, the measurements so far are from macOS 26 and 27.
   placement:
+    if: false # not in this commit's run
     runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
