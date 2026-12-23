@@ -217,19 +217,21 @@ enum PictureAreaSelfTest {
         sender.setSession(session)
         sender.whenNextFrameIsSent { notices.update { $0.append("c") } }
         let nothing = packets(6, 0) == 0 && waitFor { failed(3) }
-        expect(nothing && notices.value == ["a", "b"], "sender: a frame of which no packet left does not count")
         // On a still display no frame may follow the one that lost packets.
         // The gate is asked before the frame and then at most once a packet,
         // so the first packet has failed when the viewer is back.
-        let asks = Box(0)
+        let asks = Box(0), before = Box<[String]>([])
         sender.setStreamGate {
             asks.update { $0 += 1 }
+            // The sending thread is done with frame 6 here.
+            if asks.value == 1 { before.update { $0 = notices.value } }
             if asks.value == 3 { session.set(UDPPeerSession(generation: 1, peerIP: loopback, sessionKey: nil)) }
             return true
         }
-        let rest = packets(7, 1, bytes: 1_000_000)
-        expect((1..<848).contains(rest) && told(["a", "b", "c"]),
-               "sender: a frame that lost packets to a send error does, no other may come (\(rest) of 848 packets)")
+        let rest = packets(7, 1, bytes: 100_000)
+        expect(nothing && before.value == ["a", "b"], "sender: a frame of which no packet left does not count")
+        expect((1..<85).contains(rest) && told(["a", "b", "c"]),
+               "sender: a frame that lost packets to a send error does, no other may come (\(rest) of 85 packets)")
     }
 
     // MARK: from the capturing process to the one that sends input
@@ -603,6 +605,7 @@ enum PictureAreaSelfTest {
         defer { last.stop() }
         // It sends what it is told once an announcement gets to the service.
         let connected = waitFor {
+            guard accepted.value >= 0 else { return false }
             last.announce(nil, bindIP: loopback)
             var peer = pollfd(fd: accepted.value, events: Int16(POLLIN), revents: 0)
             return Darwin.poll(&peer, 1, 0) == 1 && peer.revents & Int16(POLLIN) != 0
