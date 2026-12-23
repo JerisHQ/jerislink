@@ -156,6 +156,8 @@ enum PictureAreaSelfTest {
         expect(published.value == [a], "a restart for a new display mode: the old area until the first new frame")
         picture.end(first)
         expect(published.value == [a], "the old capture stops late: nothing changes for the new one")
+        picture.firstFrameSent(first)
+        expect(published.value == [a], "the old capture's first frame is reported late: nothing changes either")
         picture.firstFrameSent(second)
         expect(published.value == [a, b], "the first new frame is sent: the new area")
         picture.end(second)
@@ -176,8 +178,12 @@ enum PictureAreaSelfTest {
         defer { Darwin.close(rx.fd) }
         guard let sender = try? UDPFrameSender(bindIP: loopback, clientIP: loopback, clientPort: rx.port, packetBytes: 1200,
                                                pacing: UDPPacing(mbps: 10, burstBytes: 2400)) else { return expect(false, "sender: starts") }
-        let gate = Box(false), notices = Box<[String]>([])
-        sender.setStreamGate { gate.value }
+        let gate = Box(false), asked = Box(false), notices = Box<[String]>([])
+        sender.setStreamGate {
+            let open = gate.value
+            asked.update { $0 = true }
+            return open
+        }
         /// Sends a frame of 1180 bytes a packet and counts the packets until
         /// none comes for 300 ms; a slow machine has 5 s for the `wanted`.
         func packets(_ id: UInt64, _ wanted: Int, bytes: Int = 3000, meanwhile: () -> Void = {}) -> Int {
@@ -190,7 +196,9 @@ enum PictureAreaSelfTest {
             }
         }
         sender.whenNextFrameIsSent { notices.update { $0.append("a") } }
-        expect(packets(1, 0) == 0 && notices.value.isEmpty, "sender: a frame the viewer may not have does not count as sent")
+        // The gate opens for the next frame, so this one has to have asked it.
+        let held = packets(1, 0) == 0 && waitFor { asked.value }
+        expect(held && notices.value.isEmpty, "sender: a frame the viewer may not have does not count as sent")
         gate.update { $0 = true }
         expect(packets(2, 3) == 3 && notices.value == ["a"], "sender: the next one that goes out does")
         expect(packets(3, 3) == 3 && notices.value == ["a"], "sender: only the first one")
@@ -385,8 +393,8 @@ enum PictureAreaSelfTest {
         return (try? server.start()) == nil ? nil : server
     }
 
-    private static func videoLink(_ path: URL) -> SessionLinkClient {
-        let client = SessionLinkClient(path: path.path, state: UDPSessionState(requireTags: false), retry: 0.05)
+    private static func videoLink(_ path: URL, serverCheck: @escaping @Sendable (Int32) -> Bool = { SessionLinkServer.isSameProgram($0) }) -> SessionLinkClient {
+        let client = SessionLinkClient(path: path.path, state: UDPSessionState(requireTags: false), retry: 0.05, serverCheck: serverCheck)
         client.start()
         return client
     }
@@ -564,11 +572,15 @@ enum PictureAreaSelfTest {
             return true
         }) else { return expect(false, "session link: a second one listens") }
         defer { slow.stop() }
-        let last = videoLink(busyPath)
+        let checked = Box(false)
+        let last = videoLink(busyPath) { _ in
+            checked.update { $0 = true }
+            return true
+        }
         defer { last.stop() }
-        let connected = waitFor { connections.value == 1 }
-        // The client looks at the server's signature before it sends.
-        usleep(1_000_000)
+        let connected = waitFor { connections.value == 1 && checked.value }
+        // Right after this check the client sends what it is told.
+        usleep(500_000)
         // On a thread of its own: one that waits for the reader fails this
         // check, and does not hold up the whole self-test.
         let wanted = c.area, took = Box<Double?>(nil), t0 = Date()
