@@ -460,10 +460,11 @@ final class SessionLinkServer: @unchecked Sendable {
         while true {
             let c = Darwin.accept(fd, nil, nil)
             if c < 0 {
-                if errno == EINTR || errno == ECONNABORTED { continue }
+                let reason = errno
+                // First: once stopped, the number of this descriptor can be another listener's.
                 lock.lock(); let open = listenFD == fd; lock.unlock()
                 if !open { return }
-                usleep(100_000)
+                if reason != EINTR, reason != ECONNABORTED { usleep(100_000) }
                 continue
             }
             _ = fcntl(c, F_SETFD, FD_CLOEXEC)

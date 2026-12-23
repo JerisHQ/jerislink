@@ -414,6 +414,7 @@ enum PictureAreaSelfTest {
             return s
         }
         guard let frame = SessionLinkWire.encodePicture(c.area, bindIP: loopback) else { return expect(false, "session link: a frame") }
+        var fds: [Int32] = []
 
         var video = videoLink(path)
         video.announce(c.area, bindIP: loopback)
@@ -453,9 +454,10 @@ enum PictureAreaSelfTest {
         video.announce(c.area, bindIP: loopback)
         let new = holds(c.area)
         video.stop()
-        let old = videoLink(path)
-        expect(new && holds(nil) && stays(nil), "session link: a video service that announces nothing after one that did: no area")
-        old.stop()
+        // The session frame it gets shows that it is connected.
+        let old = connect(), served = old.map { SendWire.receive($0, 7, fds: &fds) != nil } ?? false
+        expect(new && served && holds(nil) && stays(nil), "session link: a video service that announces nothing after one that did: no area")
+        if let old { Darwin.close(old) }
 
         // The newest announcement counts, and only its own end takes it away.
         if let first = connect(), let second = connect(), let other = SessionLinkWire.encodePicture(bordered[2].area, bindIP: loopback),
@@ -469,30 +471,36 @@ enum PictureAreaSelfTest {
             expect(ok && stays(bordered[2].area), "session link: the older connection does not take the newer one's area away")
             let refused = SendWire.send(second, Array("nonsense".utf8)) && holds(nil)
             // It ends after the session frame that every connection gets first.
-            var fds: [Int32] = [], end = false
-            for _ in 0..<64 where !end { end = SendWire.receive(second, 1, fds: &fds) == nil }
-            expect(refused && end, "session link: a malformed frame ends the connection and its area")
+            // (0 is the end; the time limit gives -1.)
+            var byte: UInt8 = 0, got = 1, bytes = 0
+            while got == 1, bytes < 64 { got = Darwin.recv(second, &byte, 1, 0); bytes += 1 }
+            expect(refused && got == 0, "session link: a malformed frame ends the connection and its area")
             Darwin.close(second)
         } else { expect(false, "session link: two connections") }
 
         // A control service that does not read, such as one from before
         // picture frames: the capture goes on at once.
-        let reads = Box(false), busy = PictureAreaInUse(), busyPath = dir.appendingPathComponent("e")
+        let reads = Box(false), connections = Box(0), busy = PictureAreaInUse(), busyPath = dir.appendingPathComponent("e")
         guard let slow = linkServer(busyPath, busy, peerCheck: { _ in
+            connections.update { $0 += 1 }
             while !reads.value { usleep(10_000) }
             return true
         }) else { return expect(false, "session link: a second one listens") }
         defer { slow.stop() }
         let last = videoLink(busyPath)
         defer { last.stop() }
+        let connected = waitFor { connections.value == 1 }
         usleep(200_000)
         let t0 = Date()
         for _ in 0..<500 { last.announce(nil, bindIP: loopback) }
         last.announce(c.area, bindIP: loopback)
         let took = Date().timeIntervalSince(t0)
         reads.update { $0 = true }
-        expect(took < 1 && waitFor(10) { busy.latest() == c.area },
-               String(format: "session link: 501 announcements that nobody reads take %.3f s, and the last one arrives in the end", took))
+        // More bytes than a socket holds: the last one comes over a new connection.
+        let arrived = connected && waitFor(10) { busy.latest() == c.area }
+        expect(took < 1 && arrived && connections.value > 1,
+               String(format: "session link: 501 announcements that nobody reads take %.3f s, and the last one arrives in the end (%d connections)",
+                      took, connections.value))
     }
 
     /// The control service that launchd starts, as a process of its own, takes
@@ -524,7 +532,9 @@ enum PictureAreaSelfTest {
                 return expect(false, "--service control: a viewer connects")
             }
             defer { client.close() }
-            guard let socket = EncodeLimitSelfTest.Agent.environment(plist, "control", on: loopback)["JERISLINK_SESSION_SOCKET"] else { return }
+            guard let socket = EncodeLimitSelfTest.Agent.environment(plist, "control", on: loopback)["JERISLINK_SESSION_SOCKET"] else {
+                return expect(false, "--service control: its session link has a path")
+            }
             let video = videoLink(URL(fileURLWithPath: socket))
             defer { video.stop() }
             func logged(_ text: String) -> Bool { waitFor(15) { service.log.contains("Picture area: \(text)") } }
