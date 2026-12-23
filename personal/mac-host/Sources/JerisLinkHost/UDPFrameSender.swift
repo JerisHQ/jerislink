@@ -353,7 +353,7 @@ final class UDPFrameSender: @unchecked Sendable {
         // `frameRecheckNanos` of it, so a block stops it mid-frame.
         var checkedAt = DispatchTime.now().uptimeNanoseconds
         let payloadCapacity = packetBytes - headerBytes
-        var frameHadError = false
+        var frameHadError = false, packetsOut = 0
         var frameWaits: UInt64 = 0
         var frameWaitNanos: UInt64 = 0
         for packetIndex in 0..<packetCount {
@@ -375,7 +375,7 @@ final class UDPFrameSender: @unchecked Sendable {
                 checkedAt = now
             }
 
-            if !sendCounted(packet) { frameHadError = true }
+            if sendCounted(packet) { packetsOut += 1 } else { frameHadError = true }
 
             // Old behaviour when pacing is off: 50us every 8 packets for large
             // frames. Also skipped for a flushed (overflow) frame.
@@ -392,7 +392,7 @@ final class UDPFrameSender: @unchecked Sendable {
         paceWaits &+= frameWaits
         paceWaitNanos &+= frameWaitNanos
         if !frameHadError { sentFrames &+= 1 }
-        let notify = !frameHadError && notice != nil && notice === frameNotice
+        let notify = packetsOut > 0 && notice != nil && notice === frameNotice
         if notify { frameNotice = nil }
         lock.unlock()
         if notify { notice?.run() }
@@ -405,9 +405,12 @@ final class UDPFrameSender: @unchecked Sendable {
     private var frameNotice: FrameNotice?
 
     /// Calls `run` once, on the sending thread, when a frame handed to `send`
-    /// from now on has gone out whole. A frame that is still queued from
-    /// before does not count, nor one the stream gate held back or that had a
-    /// send error: then the next one does. Replaces an earlier notice.
+    /// from now on has gone out. A frame that is still queued from before does
+    /// not count, nor one the stream gate held back or of which no packet
+    /// left: then the next one does. One that lost packets to a send error
+    /// counts, like one that loses them on the network: the viewer asks for
+    /// them again, and on a still display no other frame may come. Replaces an
+    /// earlier notice.
     func whenNextFrameIsSent(_ run: @escaping @Sendable () -> Void) {
         lock.lock(); frameNotice = FrameNotice(run); lock.unlock()
     }

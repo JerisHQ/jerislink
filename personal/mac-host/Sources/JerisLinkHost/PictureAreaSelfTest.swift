@@ -206,6 +206,23 @@ enum PictureAreaSelfTest {
         let old = packets(4, 85, bytes: 100_000) { sender.whenNextFrameIsSent { notices.update { $0.append("b") } } }
         expect(old == 85 && notices.value == ["a"], "sender: a frame from before does not count for the new capture (\(old) packets)")
         expect(packets(5, 3) == 3 && notices.value == ["a", "b"], "sender: the new capture's first frame does")
+
+        // Every packet fails while the session has no viewer.
+        let session = UDPSessionState(requireTags: false)
+        func failed(_ n: Int) -> Bool {
+            sender.statsLine().split(separator: " ").contains { $0.hasPrefix("session_drops=") && Int($0.dropFirst(14)) ?? 0 >= n }
+        }
+        sender.setSession(session)
+        sender.whenNextFrameIsSent { notices.update { $0.append("c") } }
+        let nothing = packets(6, 0) == 0 && waitFor { failed(3) }
+        expect(nothing && notices.value == ["a", "b"], "sender: a frame of which no packet left does not count")
+        // On a still display no frame may follow the one that lost packets.
+        let rest = packets(7, 1, bytes: 1_000_000) {
+            _ = waitFor { failed(4) }
+            session.set(UDPPeerSession(generation: 1, peerIP: loopback, sessionKey: nil))
+        }
+        expect((1..<848).contains(rest) && notices.value == ["a", "b", "c"],
+               "sender: a frame that lost packets to a send error does, no other may come (\(rest) of 848 packets)")
     }
 
     // MARK: from the capturing process to the one that sends input
