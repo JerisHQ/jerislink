@@ -71,7 +71,9 @@ permission again after every build. Open the app from Finder, allow Screen
 Recording, and make the trial: about 20 seconds, with every kind of scene, only
 shorter. Look at its numbers before the recording: about 2 minutes by hand (20
 window drags, 20 seconds of scrolling) and a little over 4 minutes that run by
-themselves (typing, filter switches).
+themselves (typing, filter switches). The screen needs at least 1440 × 900 points.
+On a smaller one the windows for scrolling and typing may not fit, and a recording
+stops where one of them covers a colour patch.
 
 ```
 node personal/tools/replay/analyze/run.mjs <recordings/yyyyMMdd-HHmmss>
@@ -101,12 +103,12 @@ printed. Where they differ, both have to be reported.
 | Typing: ink in the outer 2 px of a cell or line | counts | may be a neighbour's, does not count |
 | Typing: the two characters | compared as they are | softened by one pixel first |
 
-What was added since then can only take a pass away, and holds for both sets: more
-than 5 % of the way of the mouse without a picture is "cannot tell"; so is a drag
-from or to a place that no picture shows, by the first rules always, by the present
-ones when the scene would not pass if each of these drags had been a bounce; and a
-window that was taken out of the capture is gone only when the plain backdrop is in
-its place.
+What was added since then can only take a pass away, and holds for both sets. A
+pass becomes "cannot tell" when more than 5 % of the way of the mouse has no
+picture, and when a drag starts or ends at a place that no picture shows: by the
+first rules always, by the present ones when the scene would not pass if each of
+these drags had been a bounce. And a window that was taken out of the capture is
+gone only when the plain backdrop is in its place.
 
 ### Window drag
 
@@ -131,8 +133,11 @@ window), not from the window list.
   The rest ends with the next press or the next target.
 - **A drag that takes the square off the screen** does not count. The recorder says
   so, puts the window back in the middle and asks for the same drag again. The
-  analysis counts it as one from or to a place that no picture shows, so by the
-  first rules one of these is enough for "cannot tell", by the present ones two.
+  analysis counts it as one from or to a place that no picture shows. After one of
+  these the first rules no longer give a pass; after two the present ones do not
+  either, and the scene has to be recorded again. For the first rules the window
+  stopped where it was last seen, which looks like a bounce, so two can make them
+  say "fail" about a host that did nothing wrong.
 - **Pass:** error p95 ≤ 4 px, and at most 1 bounce per 20 drags. Fewer than 20
   drags, or more than 5 % of the way of the mouse without a picture of the square
   within 25 ms: cannot tell.
@@ -280,7 +285,7 @@ Before that it tries what the recorder must not do, in a folder it removes again
 - take no notice of Esc, of another app in front or of a lost keyboard (made-up key
   and notifications).
 
-It also checks where the test windows go on screens of six sizes, and which drags
+It also checks where the drag window goes on screens of six sizes, and which drags
 take the square off the screen. It does not run the scenes themselves: neither the
 capture, nor real windows, nor how macOS passes on a real pointer and real keys.
 That takes the permission; the trial shows it.
