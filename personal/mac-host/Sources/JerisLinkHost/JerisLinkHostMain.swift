@@ -698,7 +698,7 @@ struct JerisLinkHostMain {
                 let announced = pictureSignal?.announce(picture) == true
                 if picture.hasBorder {
                     let r = picture.rect
-                    print("Picture area: \(Int(r.width))x\(Int(r.height)) at \(picture.borderX),\(picture.borderY) in \(targetWidth)x\(targetHeight), pointer mapped to it: \(announced ? "yes" : "no")")
+                    print("Picture area: \(Int(r.width))x\(Int(r.height)) at \(picture.borderX),\(picture.borderY) in \(targetWidth)x\(targetHeight), announced to the control side: \(announced ? "yes" : "no")")
                 }
                 try await capture.start(display: target.display,
                                         targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
@@ -717,7 +717,9 @@ struct JerisLinkHostMain {
                     query: { try? await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID) },
                     isChange: { current in
                         current.displayID != target.displayID ||
-                            (autoResolution && !current.sameCapture(as: target))
+                            (autoResolution && !current.sameCapture(as: target)) ||
+                            // --width and --height stay, the picture's place in them may not.
+                            !picture.holds(displayWidth: current.pixelWidth, displayHeight: current.pixelHeight)
                     })
                 // Before the deadline, nil means the viewer went quiet.
                 let viewerIdle = changedTarget == nil && presence != nil && (deadline.map { Date() < $0 } ?? true)

@@ -58,6 +58,14 @@ enum PictureAreaSelfTest {
             expect(encoded == c.frame && (a.borderX, a.borderY) == c.border && a.rect == rect,
                    "\(c.name): border \(a.borderX),\(a.borderY)")
         }
+        // A fixed size while the display changes: from borders at the sides to
+        // none, to another size of the same shape, to borders above and below.
+        let fixed = PictureArea(displayWidth: 2560, displayHeight: 1600, width: 1920, height: 1080)
+        let whole = PictureArea(displayWidth: 2560, displayHeight: 1440, width: 1920, height: 1080)
+        expect(fixed.rect == CGRect(x: 96, y: 0, width: 1728, height: 1080) && fixed.holds(displayWidth: 2560, displayHeight: 1600)
+               && !fixed.holds(displayWidth: 2560, displayHeight: 1440) && !whole.hasBorder
+               && whole.holds(displayWidth: 3840, displayHeight: 2160) && !whole.holds(displayWidth: 5120, displayHeight: 2160),
+               "1920x1080 whatever the display: a new place only for a display of another shape")
     }
 
     /// Pixel `i` of `size` as the viewer sends it.
@@ -202,26 +210,33 @@ enum PictureAreaSelfTest {
     /// The input clients the product makes itself read the area announced for
     /// their address: the control service that launchd starts, and the listener
     /// of a host that captures in the same process. The announcement goes out
-    /// under the real name, which a host running on this Mac would follow, so
-    /// only with JERISLINK_SELFTEST_LAUNCHD=1.
+    /// under the real name and the service takes the send socket's real path,
+    /// both of which an installed host uses, so this runs only with
+    /// JERISLINK_SELFTEST_LAUNCHD=1, and never when launchd has such a host.
     private static func productChecks(_ expect: (Bool, String) -> Void) {
         guard ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_LAUNCHD"] == "1" else {
             print("SKIP picture area: the product's own input clients (JERISLINK_SELFTEST_LAUNCHD not 1)")
             return
         }
+        guard !EncodeLimitSelfTest.agentsInLaunchd() else {
+            return expect(false, "the product's own input clients: needs no JerisLink agents in launchd")
+        }
         let c = bordered[0], video = PictureAreaSignal(bindIP: loopback)
         let last = Point(nx: 65535, ny: viewer(c.frame.y - 1 - c.border.y, of: c.frame.y))
-        defer { unsetenv("JERISLINK_INPUT_HELPER_PORT") }
-        /// `start`: a host whose input client finds `helper`, and the port it listens on.
-        func check(_ name: String, _ start: (FakeInputHelper) throws -> (port: UInt16, stop: () -> Void)) {
-            guard let helper = FakeInputHelper.start() else { return expect(false, "\(name): fake input helper listens") }
+        // Positions go on as sent again for whoever listens on this address next.
+        defer { unsetenv("JERISLINK_INPUT_HELPER_PORT"); _ = video.announce(borderless[0].area) }
+        /// `start`: a host on `port`, whose input client finds the fake helper. Returns how to stop it.
+        func check(_ name: String, _ start: (_ port: UInt16) throws -> () -> Void) {
+            guard let helper = FakeInputHelper.start(), let port = ControlServiceSelfTest.freeLoopbackPort() else {
+                return expect(false, "\(name): fake input helper listens")
+            }
             defer { helper.stop() }
             setenv("JERISLINK_INPUT_HELPER_PORT", "\(helper.port)", 1)
             do {
-                let host = try start(helper)
-                defer { host.stop() }
+                let stop = try start(port)
+                defer { stop() }
                 var client: MRC1Client?
-                guard waitFor(15, { client = MRC1Client(port: host.port); return client != nil }), let client else {
+                guard waitFor(15, { client = MRC1Client(port: port); return client != nil }), let client else {
                     return expect(false, "\(name): a viewer connects")
                 }
                 defer { client.close() }
@@ -230,19 +245,19 @@ enum PictureAreaSelfTest {
             } catch { expect(false, "\(name): starts (\(error))") }
         }
         expect(video.announce(c.area), "announced for \(loopback)")
-        check("host in one process") { _ in
-            guard let port = ControlServiceSelfTest.freeLoopbackPort() else { throw CocoaError(.featureUnsupported) }
+        check("host in one process") { port in
             let listener = ControlServer.legacyListener(bindIP: loopback, allowedClientIP: loopback, port: port, inject: true)
             try listener.start()
-            return (port, { listener.stop() })
+            return { listener.stop() }
         }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jerislink-picture-area-\(getpid())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        check("--service control") { _ in
+        check("--service control") { port in
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let service = try EncodeLimitSelfTest.Agent(dir.appendingPathComponent("video-settings.plist"),
-                                                        ["--control-inject", "--relay-port", "0"], service: "control")
-            return (Options().controlPort, { service.stop() })
+                                                        ["--control-inject", "--control-port", "\(port)", "--relay-port", "0"],
+                                                        service: "control")
+            return { service.stop() }
         }
     }
 

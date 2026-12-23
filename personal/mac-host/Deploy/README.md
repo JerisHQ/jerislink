@@ -196,7 +196,7 @@ Whatever the result, check the Screen Recording, Accessibility and Login Items e
 
 - active main display native framebuffer resolution @ 60 fps (auto-detected), scaled down with its aspect ratio kept when larger than 3840×2160 pixels of area (`--max-encode-pixels` changes the cap for a host started by hand, `maxEncodePixels` in `video-settings.plist` lowers it for the agents, see below); `--width` / `--height` remain debug overrides
 - display mode changes restart capture/encoder at the new native size
-- the encoded size is a multiple of 16 both ways. Where that is not exactly the display's shape, the picture keeps its shape and gets a thin border: a 1920×1080 display is encoded as 1920×1088 with 4 rows above and below. The host maps the viewer's pointer to the picture inside the border; the video agent's log then has a line like `Picture area: 1920x1080 at 0,4 in 1920x1088, pointer mapped to it: yes` (`no`: the control agent could not be told, and the pointer is off by the border towards those edges)
+- the encoded size is a multiple of 16 both ways. Where that is not exactly the display's shape, the picture keeps its shape and gets a thin border: a 1920×1080 display is encoded as 1920×1088 with 4 rows above and below. The host maps the viewer's pointer to the picture inside the border; the video agent's log then has a line like `Picture area: 1920x1080 at 0,4 in 1920x1088, announced to the control side: yes`. With `no`, or with a control agent from before this, the pointer is off by the border towards those edges
 - H.264 or HEVC, 4:2:0 Full Range; H.264 / 25 Mbps is the default
 - client-selected codec/bitrate are persisted in `video-settings.plist` and read each time the video agent starts
 - keyframe interval 60 with on-demand IDR recovery

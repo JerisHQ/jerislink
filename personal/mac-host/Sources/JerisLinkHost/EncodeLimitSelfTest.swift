@@ -808,6 +808,12 @@ enum EncodeLimitSelfTest {
         return nil
     }
 
+    /// Whether launchd has one of the app's agents: an installed host, which
+    /// self-tests stay away from.
+    static func agentsInLaunchd() -> Bool {
+        JerisLinkAgents.labels.contains { launchctl("print", "gui/\(getuid())/\($0)").status == 0 }
+    }
+
     private static func launchctl(_ arguments: String...) -> (status: Int32, output: String) {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")

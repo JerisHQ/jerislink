@@ -44,6 +44,11 @@ struct PictureArea: Equatable, Sendable {
 
     var hasBorder: Bool { borderX > 0 || borderY > 0 }
 
+    /// Whether the picture of a display of this size goes to the same place.
+    func holds(displayWidth: Int, displayHeight: Int) -> Bool {
+        self == PictureArea(displayWidth: displayWidth, displayHeight: displayHeight, width: width, height: height)
+    }
+
     /// The picture, in pixels of the frame.
     var rect: CGRect {
         CGRect(x: borderX, y: borderY, width: width - 2 * borderX, height: height - 2 * borderY)
@@ -82,9 +87,11 @@ struct PictureArea: Equatable, Sendable {
 
 /// Carries the PictureArea from the process that captures to the one that
 /// sends input: a Darwin notify state, like InputSignal, so nothing changes on
-/// the wire. The name is per user, which notifyd enforces, and per address:
-/// the control and the video service of one host share it, and a second host on
-/// this Mac has another.
+/// the wire. The name is per user, which notifyd enforces, and per address, all
+/// that a control and a video service know of each other. Two hosts on one
+/// address (JerisLink Support's and one that listens on 127.0.0.1) share it:
+/// the capture that started last counts for both. That is right as long as they
+/// encode the display at the same size.
 final class PictureAreaSignal: @unchecked Sendable {
     static func name(bindIP: String, uid: uid_t = getuid()) -> String {
         "user.uid.\(uid).com.jerislink.host.picture-area.\(bindIP)"
