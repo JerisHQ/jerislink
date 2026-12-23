@@ -178,7 +178,8 @@ export function makeDrags(maker, { drags = 20, lag = 23_000, rest = 400_000, hos
 // A picture shows the window ('there'), the backdrop where it was ('gone'),
 // nothing at all ('black'), the window with one half of its mark covered
 // ('half') or all of it ('covered'), or the backdrop where the mark was and
-// the rest of the window ('hole').
+// the rest of the window ('hole'). [x, y, w, h]: the backdrop, with only this
+// part of the window left (points from the window's corner).
 // first: [ms, one of these], a picture that comes before the right one.
 // out: what the pictures show from then on instead of 'gone'.
 export function makeSwitches(maker, delays, { first, out = 'gone', window = true } = {}) {
@@ -194,7 +195,8 @@ export function makeSwitches(maker, delays, { first, out = 'gone', window = true
     fill(5 + (tick % 20) / 2, 5, 4, 4, [250, 250, 250]);
     for (const { colour, x, y } of patches) fill(x - 4, y - 4, 8, 8, colour);
     if (what === 'gone') return c;
-    fill(place.x, place.y, place.w, place.h, WHITE);
+    const [left, top, w, h] = Array.isArray(what) ? what : [0, 0, place.w, place.h];
+    fill(place.x + left, place.y + top, w, h, WHITE);
     const [x, y] = [place.x + MARK, place.y + MARK];
     if (what === 'there' || what === 'half') fill(x, y, mark, mark, [255, 0, 255]);
     if (what === 'half') fill(x, y, mark / 2, mark, WHITE);
@@ -234,8 +236,10 @@ function glyph(char) {
 // spill: every second character of the alphabet leaves some ink in the cell
 // after it and in the line below.
 // thin: every character is one line, one pixel wide and never between two pixels.
+// foot: something above every line reaches into its top pixels, near the right
+// edge of the field and far from the text, and never moves.
 export function makeTyping(maker, name, text, {
-  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', spill = false, thin = false, noise = 0, complete = true,
+  gap = 130_000, late = 12_000, edit = () => ({}), dirty, colour = () => [30, 30, 30], tail = '', spill = false, thin = false, foot = false, noise = 0, complete = true,
 } = {}) {
   const { scale, caret, caretWidth } = maker.meta;
   const scene = maker.scene(name);
@@ -262,6 +266,7 @@ export function makeTyping(maker, name, text, {
     lines.forEach((line, row) => line.forEach(({ char, ink }, col) => put(char, field[0] + col * advance, field[1] + row * height, ink)));
     const [x, y] = place();
     [...tail].forEach((char, i) => put(char, x + i * advance, y, [30, 30, 30]));
+    if (foot) lines.forEach((_, row) => c.fill((field[0] + field[2]) * scale - 12, (field[1] + row * height) * scale, 10, 1, [130, 130, 130]));
     c.fill(Math.floor(x * scale), y * scale, caretWidth * scale + 1, height * scale, caret);
     return c;
   };

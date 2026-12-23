@@ -182,6 +182,17 @@ test('filter: a picture that does not show the plain backdrop is no window gone'
   }
 });
 
+test('filter: a small rest of the window is no window gone, wherever it is', () => {
+  for (const x of [0, 42, 85]) {
+    for (const y of [0, 24, 49]) {
+      const m = maker();
+      makeSwitches(m, [80, 80], { first: [10, [x, y, 5, 5]] });
+      const r = run(m, 'filter', analyzeFilter);
+      assert.deepEqual([r.out.n, r.out.p50, r.unclear], [1, 80, 2], `${x},${y}`);
+    }
+  }
+});
+
 test('filter: a window that never makes room for the backdrop: cannot tell', () => {
   for (const out of ['black', 'half', 'covered', 'hole', 'there']) {
     const m = maker();

@@ -144,6 +144,17 @@ test('typing: ink from the character before and the line above does not count, e
   }
 });
 
+test('typing: ink in the top pixels of the rest of the line is text only by the first rules', () => {
+  const m = maker();
+  const typed = text.replaceAll('e', ')');
+  makeTyping(m, 'typing-code', typed, { foot: true });
+  const r = run(m, 'typing-code', analyzeTyping);
+  const before = 'closing bracket or quote before text';
+  assert.deepEqual([r.wrong, Math.round(r.hit * 500), r.notDrawn[before]], [0, rightGuesses(typed, 2), undefined]);
+  assert.ok(r.first.notDrawn[before] > 0, 'first rules: no closing bracket drawn');
+  assert.equal(r.first.hit, 0, 'first rules: the rest of the line should have moved, so no guess is right');
+});
+
 test('typing: text cut short, or shown after the next key: cannot tell', () => {
   const few = maker();
   makeTyping(few, 'typing-english', text.slice(0, 480));
