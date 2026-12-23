@@ -1,0 +1,116 @@
+diff --git a/personal/mac-host/Sources/JerisLinkHost/JerisLinkHostMain.swift b/personal/mac-host/Sources/JerisLinkHost/JerisLinkHostMain.swift
+index cddea8c..f8915e1 100644
+--- a/personal/mac-host/Sources/JerisLinkHost/JerisLinkHostMain.swift
++++ b/personal/mac-host/Sources/JerisLinkHost/JerisLinkHostMain.swift
+@@ -233,6 +233,10 @@ struct JerisLinkHostMain {
+         if rawArgs.count == 3, rawArgs[1] == DisplayModeResolver.probeModeFlag {
+             DisplayModeResolver.runModeProbe(rawArgs[2])
+         }
++        if rawArgs.count == 2, rawArgs[1] == "--area-tests" {
++            let failures = VideoDiagSelfTest.run() + PictureAreaSelfTest.run()
++            exit(failures == 0 ? 0 : 1)
++        }
+         if rawArgs.count == 2, rawArgs[1] == "--self-test" {
+             let peer = ControlPeerSelfTest.run()
+             let listen = ListenConfigSelfTest.run()
+diff --git a/personal/mac-host/Sources/JerisLinkHost/PictureArea.swift b/personal/mac-host/Sources/JerisLinkHost/PictureArea.swift
+index 1d1a7d8..b7154f9 100644
+--- a/personal/mac-host/Sources/JerisLinkHost/PictureArea.swift
++++ b/personal/mac-host/Sources/JerisLinkHost/PictureArea.swift
+@@ -86,11 +86,16 @@ struct PictureArea: Equatable, Sendable {
+ /// moves over TCP, has the one its video service announces over the session
+ /// link. So hosts on one address do not see each other's. nil: no capture is
+ /// known to be running, positions go on as they came.
++/// Temporary: which part of the fix to leave out in this run.
++let benchMutant = ProcessInfo.processInfo.environment["JL_MUTANT"] ?? ""
++
+ final class PictureAreaInUse: @unchecked Sendable {
++    private static let shared = PictureAreaInUse()
+     private let lock = NSLock()
+     private var area: PictureArea?
+ 
+     func set(_ new: PictureArea?) {
++        if benchMutant == "shared", self !== Self.shared { return Self.shared.set(new) }
+         lock.lock()
+         let changed = new != area
+         area = new
+@@ -102,6 +107,7 @@ final class PictureAreaInUse: @unchecked Sendable {
+ 
+     /// Input side, for every position.
+     func latest() -> PictureArea? {
++        if benchMutant == "shared", self !== Self.shared { return Self.shared.latest() }
+         lock.lock(); defer { lock.unlock() }
+         return area
+     }
+@@ -130,19 +136,20 @@ final class CapturedPicture: @unchecked Sendable {
+         lock.lock(); defer { lock.unlock() }
+         capture &+= 1
+         self.area = area
++        if benchMutant == "early" { publish(area) }
+         return capture
+     }
+ 
+     func firstFrameSent(_ capture: UInt64) {
+         lock.lock(); defer { lock.unlock() }
+-        guard capture == self.capture, let area else { return }
++        guard capture == self.capture || benchMutant == "number", let area else { return }
+         publish(area)
+     }
+ 
+     func end(_ capture: UInt64) {
+         lock.lock(); defer { lock.unlock() }
+-        guard capture == self.capture, area != nil else { return }
++        guard capture == self.capture || benchMutant == "number", area != nil else { return }
+         area = nil
+-        publish(nil)
++        if benchMutant != "keep" { publish(nil) }
+     }
+ }
+diff --git a/personal/mac-host/Sources/JerisLinkHost/SessionLink.swift b/personal/mac-host/Sources/JerisLinkHost/SessionLink.swift
+index bfb793b..5dd4673 100644
+--- a/personal/mac-host/Sources/JerisLinkHost/SessionLink.swift
++++ b/personal/mac-host/Sources/JerisLinkHost/SessionLink.swift
+@@ -513,7 +513,7 @@ final class SessionLinkServer: @unchecked Sendable {
+     private func drop(_ c: Int32) {
+         lock.lock()
+         let client = clients.removeValue(forKey: c)
+-        if let client, client === pictureFrom { pictureFrom = nil; pictureArea?.set(nil) }
++        if let client, client === pictureFrom { pictureFrom = nil; if benchMutant != "link" { pictureArea?.set(nil) } }
+         lock.unlock()
+         guard let client else { return }
+         Darwin.shutdown(c, SHUT_RDWR)
+diff --git a/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift b/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift
+index fb2e5cf..2d5e659 100644
+--- a/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift
++++ b/personal/mac-host/Sources/JerisLinkHost/UDPFrameSender.swift
+@@ -392,10 +392,11 @@ final class UDPFrameSender: @unchecked Sendable {
+         paceWaits &+= frameWaits
+         paceWaitNanos &+= frameWaitNanos
+         if !frameHadError { sentFrames &+= 1 }
+-        let notify = !frameHadError && notice != nil && notice === frameNotice
++        let out = benchMutant == "sender" ? frameNotice : notice
++        let notify = !frameHadError && out != nil && out === frameNotice
+         if notify { frameNotice = nil }
+         lock.unlock()
+-        if notify { notice?.run() }
++        if notify { out?.run() }
+     }
+ 
+     private final class FrameNotice: Sendable {
+diff --git a/personal/mac-host/Sources/JerisLinkHost/VideoDiag.swift b/personal/mac-host/Sources/JerisLinkHost/VideoDiag.swift
+index c71aef4..04d9931 100644
+--- a/personal/mac-host/Sources/JerisLinkHost/VideoDiag.swift
++++ b/personal/mac-host/Sources/JerisLinkHost/VideoDiag.swift
+@@ -169,9 +169,11 @@ final class CaptureGeometryLog {
+             if last.info == info, last.geometry == geometry { return nil }
+             changes += 1
+         }
++        let first = last == nil
+         last = (geometry, info)
+-        onChange?()
++        if benchMutant != "budget", benchMutant != "first" || !first { onChange?() }
+         guard lines < maxLines else { return nil }
++        if benchMutant == "budget" { onChange?() }
+         lines += 1
+         return "capture.buffer \(geometry.line(targetWidth: targetWidth, targetHeight: targetHeight)) \(info.text)"
+     }

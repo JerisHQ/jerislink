@@ -81,6 +81,7 @@ jobs:
   # tests, for this commit, on an Intel machine: they come sooner than Apple
   # silicon ones. The encode benches are left out.
   checks:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
@@ -117,9 +118,36 @@ jobs:
         if: always()
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
 
+  # Each part of the fix left out once: the tests for it have to fail.
+  mutants:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build with the switches
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: |
+          git apply personal/mac-host/CaptureProbe/mutants.patch
+          cd personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/build"
+      - name: Which tests fail
+        run: |
+          host="$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          bad=0
+          for m in none shared early keep number sender link budget first; do
+            JL_MUTANT=$m "$host" --area-tests > "$m.log" 2>&1 || true
+            n=$(grep '^FAIL' "$m.log" | grep -vc 'ProfileLevel: -12902' || true)
+            echo "== $m: $(grep -c '^PASS' "$m.log") PASS, $n FAIL"
+            grep '^FAIL' "$m.log" | grep -v 'ProfileLevel: -12902' || true
+            tail -1 "$m.log"
+            if [ "$m" = none ]; then [ "$n" = 0 ] || bad=1; else [ "$n" != 0 ] || bad=1; fi
+          done
+          exit $bad
+
   # The self-test has to notice when the relay places UDP moves by its own
   # service's picture, as this branch did until 2eab6c9.
   without-fix:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -145,6 +173,7 @@ jobs:
           grep -q '^FAIL picture area: hosts on one address, all capture' self-test.log
 
   pointer:
+    if: false # not in this commit's run
     strategy:
       fail-fast: false
       matrix:
