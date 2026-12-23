@@ -15,9 +15,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, xcode-27]
+        include:
+          - { os: macos-latest, parts: sizes }
+          - { os: macos-latest, parts: changes }
+          - { os: xcode-27, parts: sizes changes }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -37,41 +40,64 @@ jobs:
         run: |
           (cd old/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/old" > "$RUNNER_TEMP/old.log" 2>&1) & old=$!
           (cd fixed/personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/fixed" > "$RUNNER_TEMP/fixed.log" 2>&1) & fixed=$!
-          wait $old || { tail -40 "$RUNNER_TEMP/old.log"; exit 1; }
-          wait $fixed || { tail -40 "$RUNNER_TEMP/fixed.log"; exit 1; }
           cd fixed/personal/mac-host/CaptureProbe
           clang -fobjc-arc -Wall stage.m -o "$RUNNER_TEMP/stage" -framework AppKit -framework CoreGraphics
           clang -O2 -fobjc-arc -Wall decode.m -o "$RUNNER_TEMP/decode" -framework Foundation \
             -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+          wait $old || { tail -40 "$RUNNER_TEMP/old.log"; exit 1; }
+          wait $fixed || { tail -40 "$RUNNER_TEMP/fixed.log"; exit 1; }
           # The pointer goes into the corners: no Quick Note there.
           defaults write com.apple.dock wvous-br-corner -int 1 && killall Dock || true
+      - name: What the encoders take
+        run: |
+          for codec in h264 hevc; do
+            for size in "4096 1856" "4112 1856" "4432 1856"; do
+              "$RUNNER_TEMP/decode" encoder $codec $size || echo " (ended with $?)"
+            done
+          done
       - name: Point at the picture
-        timeout-minutes: 15
+        timeout-minutes: 20
+        env:
+          PARTS: ${{ matrix.parts }}
         run: |
           failed=0
-          point() { # build mode size
-            local app="$RUNNER_TEMP/$1/JerisLink.app" out="$RUNNER_TEMP/out/$1-$2-$3"
+          point() { # build mode size [more for the viewer]
+            local build="$1" mode="$2" size="$3" out="$RUNNER_TEMP/out/$*" app="$RUNNER_TEMP/$1/JerisLink.app"
+            shift 3
             local host="$app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost"
-            [ "$2" = one ] && host="$app/Contents/MacOS/JerisLinkHost"
-            echo "::group::$1 build, $2, $3"
+            [ "$mode" = one ] && host="$app/Contents/MacOS/JerisLinkHost"
+            echo "::group::$build build, $mode, $size $*"
             node fixed/personal/mac-host/CaptureProbe/viewer.js --host "$host" \
               --helper "$app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" \
-              --stage "$RUNNER_TEMP/stage" --decode "$RUNNER_TEMP/decode" --mode "$2" --size "$3" --expect "$1" --out "$out" || failed=1
+              --stage "$RUNNER_TEMP/stage" --decode "$RUNNER_TEMP/decode" --mode "$mode" --size "$size" \
+              --expect "$build" --out "$out" "$@" || failed=1
             echo "::endgroup::"
           }
-          for size in main 1920x1080 2880x1800@2x 5120x2160@2x 3840x2160@2x; do
-            point old services "$size"
-            point fixed services "$size"
-          done
-          point old one 1920x1080
-          point fixed one 1920x1080
+          both() { point old "$@"; point fixed "$@"; }
           # Without a border both builds put the pointer on the same places.
-          for size in main 3840x2160@2x; do
+          identical() {
             node -e '
-              const [a, b] = process.argv.slice(1).map(d => JSON.parse(require("fs").readFileSync(d + "/result.json")));
-              const at = r => JSON.stringify([r.places, r.events].map(l => l.map(p => [p.name, p.pointer, p.at])));
-              console.log(`${a.display.join("x")} without a border: ${a.places.length} places, pointer ${at(a) === at(b) ? "identical" : "DIFFERENT"} before and after`);
+              const [a, b] = process.argv.slice(1).map(d => JSON.parse(require("fs").readFileSync(d + "/result.json"))[0]);
+              const at = r => JSON.stringify([r.places.map(p => [p.name, p.pointer]), r.events.map(e => [e.place, e.name, e.at])]);
+              console.log(`${a.display.w}x${a.display.h} without a border: ${a.places.length} places, ${a.events.length} clicks and scrolls, ` +
+                `${at(a) === at(b) ? "identical" : "DIFFERENT"} before and after`);
               process.exit(at(a) === at(b) ? 0 : 1);
-            ' "$RUNNER_TEMP/out/old-services-$size" "$RUNNER_TEMP/out/fixed-services-$size" || failed=1
-          done
+            ' "$RUNNER_TEMP/out/old $*" "$RUNNER_TEMP/out/fixed $*" || failed=1
+          }
+          case "$PARTS" in *sizes*)
+            both services main
+            both services 1920x1080
+            both services 2880x1800@2x
+            both services 5120x2160@2x --codec hevc
+            both services 3840x2160@2x
+            identical services main
+            identical services 3840x2160@2x ;;
+          esac
+          case "$PARTS" in *changes*)
+            both one 1920x1080
+            # Another resolution during the session: the picture follows, or keeps its size.
+            both services 1920x1080 --then 2560x1440
+            both services 2560x1440 --then 1920x1080
+            both one 2560x1600 --then 2560x1440 --encode 1920x1080 ;;
+          esac
           exit $failed

@@ -8,18 +8,21 @@
 //     --host <JerisLinkHost> --helper <JerisLinkInputHelper>
 //     --stage <stage> --decode <decode>
 //     --size main | <w>x<h> | <w>x<h>@2x    the display to point at, in pixels
+//     [--then <w>x<h>]                      and its resolution later in the session
 //     --mode services | one                 two services, or capture and control in one process
-//     --expect fixed | old                  old: only report, but a border must show the error
-//     --out <folder>                        logs, the stream and result.json
+//     [--encode <w>x<h>]                    a fixed picture size (only --mode one)
+//     [--codec h264 | hevc]
+//     --expect fixed | old                  old: a border must show the error
+//     --out <folder>                        logs and result.json
 'use strict';
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const dgram = require('dgram');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
 
-const opt = {};
+const opt = { codec: 'h264' };
 for (let i = 2; i < process.argv.length; i += 2) opt[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
 const services = opt.mode !== 'one';
 const ports = services
@@ -35,6 +38,7 @@ let stopping = false, running = true;  // running: nothing may end by itself
 function finish(code) {
   if (stopping) return;
   stopping = true;
+  running = false;
   for (const c of children) c.kill('SIGTERM');
   setTimeout(() => { for (const c of children) c.kill('SIGKILL'); process.exit(code); }, 1500);
 }
@@ -49,7 +53,7 @@ function fail(why) {
 }
 process.on('unhandledRejection', e => fail(e.stack || String(e)));
 process.on('uncaughtException', e => fail(e.stack || String(e)));
-setTimeout(() => fail('not finished in 110 s'), 110000).unref();
+setTimeout(() => fail('not finished in 240 s'), 240000).unref();
 const began = Date.now();
 
 function start(name, file, args, env = {}, stdio) {
@@ -67,7 +71,7 @@ async function until(what, seconds, check) {
     const got = await check();
     if (got) return got;
     if (Date.now() > end) throw new Error(`no ${what} in ${seconds} s`);
-    await sleep(50);
+    await sleep(20);
   }
 }
 
@@ -92,10 +96,11 @@ function datagram(type, payload = []) {
 
 // MARK: the video
 
-const frames = [];  // complete, in order, from a keyframe on
+const pictures = [];  // what each frame shows, in order, from a keyframe on
 const parts = new Map();
-let lastID = 0, needKey = true, lost = 0, newestAt = 0;
-function videoPacket(b, askKeyframe) {
+let decoder, askKeyframe, lastID = 0, needKey = true, lost = 0, newestAt = 0;
+
+function videoPacket(b) {
   if (b.length < 20 || b.toString('latin1', 0, 4) !== 'MR02') return;
   const id = Number(b.readBigUInt64BE(6)), index = b.readUInt16BE(14), count = b.readUInt16BE(16), length = b.readUInt16BE(18);
   let f = parts.get(id);
@@ -112,38 +117,42 @@ function videoPacket(b, askKeyframe) {
   }
   needKey = false;
   lastID = id;
-  newestAt = Date.now();
-  frames.push({ point: 0, data: Buffer.concat(f.data) });
+  const data = Buffer.concat(f.data), head = Buffer.alloc(4);
+  head.writeUInt32BE(data.length);
+  decoder.stdin.write(Buffer.concat([head, data]));
 }
-function writeStream(file, list) {
-  fs.writeFileSync(file, Buffer.concat(list.flatMap(f => {
-    const head = Buffer.alloc(8);
-    head.writeUInt32BE(f.point, 0);
-    head.writeUInt32BE(f.data.length, 4);
-    return [head, f.data];
-  })));
+function startDecoder() {
+  decoder = start('decode', opt.decode, [opt.codec], {}, ['pipe', 'pipe', 'inherit']);
+  decoder.stdin.on('error', () => {});
+  let text = '';
+  decoder.stdout.on('data', d => {
+    text += d;
+    for (let end; (end = text.indexOf('\n')) >= 0; text = text.slice(end + 1)) {
+      const line = text.slice(0, end);
+      const m = /^shown (\d+)x(\d+) x=([-\d.]+),([-\d.]+) y=([-\d.]+),([-\d.]+)$/.exec(line);
+      if (!m) { fs.appendFileSync(path.join(opt.out, 'decode.log'), `${line}\n`); needKey = true; askKeyframe(); continue; }
+      const [w, h, left, right, top, bottom] = m.slice(1).map(Number);
+      pictures.push({ w, h, left, right, top, bottom });
+      newestAt = Date.now();
+    }
+  });
 }
-function decode(file) {
-  const r = spawnSync(opt.decode, [file], { encoding: 'utf8', maxBuffer: 1 << 26 });
-  const seen = new Map();
-  for (const m of r.stdout.matchAll(/^point=(\d+) frame=(\d+)x(\d+) x=([-\d.]+),([-\d.]+) y=([-\d.]+),([-\d.]+)$/gm)) {
-    const [point, w, h, left, right, top, bottom] = m.slice(1).map(Number);
-    seen.set(point, { w, h, left, right, top, bottom });
-  }
-  return { seen, text: r.stdout + r.stderr, status: r.status };
-}
+const same = (a, b) => ['w', 'h', 'left', 'right', 'top', 'bottom'].every(k => Math.abs(a[k] - b[k]) < 3);
 
 // MARK: one run
 
 async function main() {
   // The display and the window to point at.
-  const size = /^(\d+)x(\d+)(@2x)?$/.exec(opt.size);
-  const stage = start('stage', opt.stage, size ? [size[1], size[2], size[3] ? '1' : '0'] : ['main'], {}, ['pipe', 'pipe', 'inherit']);
-  let stageText = '';
+  const size = /^(\d+)x(\d+)(@2x)?$/.exec(opt.size), then = /^(\d+)x(\d+)$/.exec(opt.then || '');
+  const stage = start('stage', opt.stage, size ? [size[1], size[2], size[3] ? '1' : '0', ...(then ? then.slice(1) : [])] : ['main'],
+    {}, ['pipe', 'pipe', 'inherit']);
+  let stageText = '', display;
   stage.stdout.on('data', d => { stageText += d; fs.appendFileSync(path.join(opt.out, 'stage.log'), d); });
-  const ready = await until('display', 30, () => /^ready points=(\d+)x(\d+) pixels=(\d+)x(\d+)$/m.exec(stageText));
-  const [pointsW, pointsH, displayW, displayH] = ready.slice(1).map(Number);
-  const scale = displayW / pointsW;
+  const ready = async from => {
+    const m = await until('display', 30, () => /^ready points=(\d+)x(\d+) pixels=(\d+)x(\d+)$/m.exec(stageText.slice(from)));
+    display = { pointsW: Number(m[1]), pointsH: Number(m[2]), w: Number(m[3]), h: Number(m[4]) };
+  };
+  await ready(0);
   const where = async () => {
     const from = stageText.length;
     stage.stdin.write('where\n');
@@ -153,12 +162,15 @@ async function main() {
 
   // The programs, as launchd runs them (or JerisLink Support, in one process).
   const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'probe-'));
+  const settings = path.join(folder, 'video-settings.plist');
   start('helper', opt.helper, []);
   await until('input helper', 15, async () => { const s = await connect(38410); if (s) s.destroy(); return s; });
   await sleep(300);
   if (services) {
+    fs.writeFileSync(settings, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+      `<key>codec</key><string>${opt.codec}</string></dict></plist>\n`);
     const env = {
-      JERISLINK_VIDEO_SETTINGS: path.join(folder, 'video-settings.plist'),
+      JERISLINK_VIDEO_SETTINGS: settings,
       JERISLINK_LISTEN_PLIST: path.join(folder, 'listen.plist'),
       JERISLINK_NETWORK_CONF: path.join(folder, 'network.conf'),
       JERISLINK_AUTH_PENDING: path.join(folder, 'pending'),
@@ -168,12 +180,13 @@ async function main() {
     start('control', opt.host, ['--service', 'control', '--control-inject'], env);
     start('video', opt.host, ['--service', 'video'], env);
   } else {
-    start('host', opt.host, ['--duration', '86400', '--fps', '60', '--bitrate-mbps', '25', '--codec', 'h264', '--range', 'full',
+    const fixed = /^(\d+)x(\d+)$/.exec(opt.encode || '');
+    start('host', opt.host, ['--duration', '86400', '--fps', '60', '--bitrate-mbps', '25', '--codec', opt.codec, '--range', 'full',
       '--keyframe-interval', '600', '--capture-queue-depth', '2', '--capture-handoff', 'queue',
       '--bind-ip', lo, '--client-ip', lo, '--client-port', String(ports.video), '--packet-bytes', '1200',
       '--control-port', String(ports.control), '--relay-port', String(ports.relay), '--mouse-udp-port', String(ports.mouse),
-      '--control-client-ip', lo, '--control-inject', '--hide-cursor', '--output', '/dev/null'],
-      { JERISLINK_VIDEO_SETTINGS: path.join(folder, 'video-settings.plist') });
+      '--control-client-ip', lo, '--control-inject', '--hide-cursor', '--output', '/dev/null',
+      ...(fixed ? ['--width', fixed[1], '--height', fixed[2]] : [])], { JERISLINK_VIDEO_SETTINGS: settings });
   }
 
   // The viewer: the control connection, then the video.
@@ -181,8 +194,9 @@ async function main() {
   line.on('data', () => {});
   line.on('close', () => { if (running) fail('control connection closed'); });
   const mouse = dgram.createSocket('udp4'), video = dgram.createSocket({ type: 'udp4', recvBufferSize: 4 << 20 });
-  const askKeyframe = () => mouse.send(datagram(0x40), ports.mouse, lo);
-  video.on('message', b => videoPacket(b, askKeyframe));
+  askKeyframe = () => mouse.send(datagram(0x40), ports.mouse, lo);
+  startDecoder();
+  video.on('message', videoPacket);
   await new Promise(r => video.bind(ports.video, lo, r));
   const ping = () => {
     mouse.send(datagram(0x43, [0, 0, 0, 0, 0, 0, 0, 0]), ports.mouse, lo);
@@ -190,110 +204,119 @@ async function main() {
   };
   ping();
   const pinging = setInterval(ping, 1000);
-  await until('video frame', 30, () => frames.length > 0);
+  await until('picture', 30, () => pictures.length > 0);
   await sleep(1500);
 
-  // The size of the picture, from the picture.
-  const first = path.join(opt.out, 'first.bin');
-  writeStream(first, frames.map((f, i) => ({ ...f, point: i + 1 })));
-  const opened = decode(first);
-  const newest = opened.seen.get(frames.length);
-  if (!newest) throw new Error(`first frames not decoded:\n${opened.text}`);
-  const { w: W, h: H } = newest;
-
-  // Where the display's picture is in it: whole, in its shape, in the middle.
-  const fit = Math.min(W / displayW, H / displayH);
-  const cw = displayW * fit, ch = displayH * fit, bx = (W - cw) / 2, by = (H - ch) / 2;
-  const border = bx > 0.5 || by > 0.5;
-  const L = Math.ceil(bx), R = Math.floor(bx + cw) - 1, T = Math.ceil(by), B = Math.floor(by + ch) - 1;
-  const mx = Math.round(W / 2), my = Math.round(H / 2);
-  console.log(`display ${displayW}x${displayH} (${pointsW}x${pointsH} points), picture ${W}x${H}, ` +
-    `the display in it ${cw.toFixed(1)}x${ch.toFixed(1)} at ${bx.toFixed(1)},${by.toFixed(1)}`);
-
-  const places = [
-    ['top left corner', L, T], ['top right corner', R, T], ['bottom left corner', L, B], ['bottom right corner', R, B],
-    ['top edge', mx, T], ['bottom edge', mx, B], ['left edge', L, my], ['right edge', R, my],
-    ['centre', mx, my], ['a quarter in', Math.round(W / 4), Math.round(H / 4)],
-    ['three quarters', Math.round(W * 3 / 4), Math.round(H * 3 / 4)], ['off centre', Math.round(W * 0.9), Math.round(H * 0.6)],
-    ['frame corner 1', 0, 0], ['frame corner 2', W - 1, 0], ['frame corner 3', 0, H - 1], ['frame corner 4', W - 1, H - 1],
-  ].map(([name, x, y]) => ({ name, x, y, nx: Math.round(x / (W - 1) * 65535), ny: Math.round(y / (H - 1) * 65535) }));
-  const move = p => control(0x24, [...u16(p.nx), ...u16(p.ny)]);
-  // The picture of a pointer at rest: a new frame, and then none for a while.
-  const settle = async (p, send) => {
-    const before = frames.length;
-    const quiet = () => frames.length > before && !needKey && Date.now() - newestAt > 250;
+  // The picture of a pointer at rest after `send`: one that shows another
+  // place than before, and then no newer one for a while.
+  const settle = async send => {
+    const was = pictures.at(-1), sent = Date.now();
+    const there = () => !same(pictures.at(-1), was) && Date.now() - newestAt > 250;
     send();
-    for (let end = Date.now() + 1500; !quiet() && Date.now() < end;) await sleep(20);
-    if (!quiet()) askKeyframe();  // nothing changed on the display, or a frame got lost
-    for (let end = Date.now() + 1500; !quiet() && Date.now() < end;) await sleep(20);
-    p.pointer = await where();
-    p.frame = frames.length;
-    frames[p.frame - 1].point = p.frame;
-  };
-  const middle = () => settle({}, () => line.write(move(places[8])));
-  await middle();
-  for (const p of places) await settle(p, () => line.write(move(p)));
-
-  // The same place by UDP, through the video process and the relay.
-  const byUDP = { ...places[3], name: 'bottom right by UDP' };
-  await middle();
-  await settle(byUDP, () => mouse.send(datagram(0x24, [...u16(byUDP.nx), ...u16(byUDP.ny)]), ports.mouse, lo));
-  places.push(byUDP);
-
-  // Clicks and scrolls land where the viewer pointed: position and press in
-  // one write, as the real viewer sends them.
-  const events = [];
-  for (const p of [places[0], places[3], places[11]]) {
-    await middle();
-    const from = stageText.length;
-    line.write(Buffer.concat([move(p), control(0x25, [0, 1, 1])]));
-    await sleep(60);
-    line.write(Buffer.concat([move(p), control(0x25, [0, 0, 1])]));
-    await sleep(60);
-    line.write(Buffer.concat([move(p), control(0x22, [...u16(0), ...u16(-30 & 0xffff)])]));
-    await sleep(500);
-    for (const m of stageText.slice(from).matchAll(/^event (\S+) ([-\d.]+) ([-\d.]+)/gm)) {
-      events.push({ place: p.name, name: m[1], at: { x: Number(m[2]), y: Number(m[3]) }, pointer: p.pointer });
+    for (let asked = sent; !there() && Date.now() - sent < 10000;) {
+      if (Date.now() - asked > 1500) { askKeyframe(); asked = Date.now(); }
+      await sleep(10);
     }
+    return { pointer: await where(), shown: pictures.at(-1), came: there(), ms: newestAt - sent };
+  };
+
+  const round = async () => {
+    // Where the display's picture is in the one that arrives: whole, in its shape, in the middle.
+    const { w: W, h: H } = pictures.at(-1);
+    const fit = Math.min(W / display.w, H / display.h);
+    const cw = display.w * fit, ch = display.h * fit, bx = (W - cw) / 2, by = (H - ch) / 2;
+    const border = bx > 0.5 || by > 0.5;
+    const L = Math.ceil(bx), R = Math.floor(bx + cw) - 1, T = Math.ceil(by), B = Math.floor(by + ch) - 1;
+    const mx = Math.round(W / 2), my = Math.round(H / 2);
+    console.log(`display ${display.w}x${display.h} (${display.pointsW}x${display.pointsH} points), picture ${W}x${H}, ` +
+      `the display in it ${cw.toFixed(1)}x${ch.toFixed(1)} at ${bx.toFixed(1)},${by.toFixed(1)}`);
+
+    const places = [
+      ['top left corner', L, T], ['top right corner', R, T], ['bottom left corner', L, B], ['bottom right corner', R, B],
+      ['top edge', mx, T], ['bottom edge', mx, B], ['left edge', L, my], ['right edge', R, my],
+      ['centre', mx, my], ['a quarter in', Math.round(W / 4), Math.round(H / 4)],
+      ['three quarters', Math.round(W * 3 / 4), Math.round(H * 3 / 4)], ['off centre', Math.round(W * 0.9), Math.round(H * 0.6)],
+      ['frame corner 1', 0, 0], ['frame corner 2', W - 1, 0], ['frame corner 3', 0, H - 1], ['frame corner 4', W - 1, H - 1],
+    ].map(([name, x, y]) => ({ name, x, y, nx: Math.round(x / (W - 1) * 65535), ny: Math.round(y / (H - 1) * 65535) }));
+    const place = name => places.find(p => p.name === name);
+    const move = p => control(0x24, [...u16(p.nx), ...u16(p.ny)]);
+    const go = p => settle(() => line.write(move(p)));
+    await go(place('off centre'));
+    await go(place('centre'));
+    for (const p of places) Object.assign(p, await go(p));
+
+    // The same place by UDP, through the video process and the relay.
+    if (services) {
+      const p = { ...place('bottom right corner'), name: 'bottom right by UDP' };
+      await go(place('centre'));
+      Object.assign(p, await settle(() => mouse.send(datagram(0x24, [...u16(p.nx), ...u16(p.ny)]), ports.mouse, lo)));
+      places.push(p);
+    }
+
+    // Clicks and scrolls land where the viewer pointed: position and press in
+    // one write, as the real viewer sends them. The corner is only reported.
+    const clicks = [];
+    for (const p of [place('a quarter in'), place('bottom right corner'), place('off centre'), place('top left corner')]) {
+      await go(place('centre'));
+      const from = stageText.length;
+      line.write(Buffer.concat([move(p), control(0x25, [0, 1, 1])]));
+      await sleep(60);
+      line.write(Buffer.concat([move(p), control(0x25, [0, 0, 1])]));
+      await sleep(60);
+      line.write(Buffer.concat([move(p), control(0x22, [...u16(0), ...u16(-30 & 0xffff)])]));
+      await sleep(500);
+      for (const m of stageText.slice(from).matchAll(/^event (\S+) ([-\d.]+) ([-\d.]+)/gm)) {
+        const at = { x: Number(m[2]), y: Number(m[3]) };
+        clicks.push({ place: p.name, name: m[1], at, off: Math.max(Math.abs(at.x - p.pointer.x), Math.abs(at.y - p.pointer.y)) });
+      }
+    }
+    const events = clicks.filter(e => e.place !== 'top left corner');
+
+    let worst = 0;
+    console.log(`${'place'.padEnd(20)} ${'pointed at'.padStart(13)} ${'shown at'.padStart(19)} ${'off by'.padStart(15)}   pointer on the display`);
+    for (const p of places) {
+      const s = p.shown;
+      p.at = { x: p.pointer.x < display.pointsW / 2 ? s.left : s.right, y: p.pointer.y < display.pointsH / 2 ? s.top : s.bottom };
+      // Pointed into the border: the nearest place on the display.
+      p.off = { x: p.at.x - Math.min(Math.max(p.x, L), R), y: p.at.y - Math.min(Math.max(p.y, T), B) };
+      worst = Math.max(worst, Math.abs(p.off.x), Math.abs(p.off.y));
+      console.log(`${p.name.padEnd(20)} ${`${p.x},${p.y}`.padStart(13)} ${`${p.at.x.toFixed(2)},${p.at.y.toFixed(2)}`.padStart(19)} ` +
+        `${`${p.off.x.toFixed(2)},${p.off.y.toFixed(2)}`.padStart(15)}   ${p.pointer.x},${p.pointer.y}${p.came ? '' : '   NO NEW PICTURE'}`);
+    }
+    const byPlace = new Map();
+    for (const e of clicks) byPlace.set(e.place, [...(byPlace.get(e.place) || []), `${e.name} ${e.off.toFixed(3)}`]);
+    for (const [name, list] of byPlace) console.log(`clicks at ${name}, points from the pointer above: ${list.join(', ')}`);
+
+    // A pointer on the last point is one pixel short of the last pixel at 2x.
+    const limit = display.w > display.pointsW ? 1.3 : 0.6, wrong = opt.expect === 'old' && border;
+    const kinds = new Set(events.map(e => `${e.place} ${e.name}`)).size, off = Math.max(0, ...clicks.map(e => e.off));
+    const ok = places.every(p => p.came) && kinds === 9 && off < 0.01 && (wrong ? worst > 2.5 : worst <= limit);
+    console.log(`${ok ? 'ok' : 'NOT OK'}: ${opt.expect} build, ${opt.mode}, ${opt.codec}, ${display.w}x${display.h} in ${W}x${H}: at most ` +
+      `${worst.toFixed(2)} picture pixels off (${wrong ? 'more than 2.5 expected' : `limit ${limit}`}), ${kinds} of 9 clicks and scrolls, ` +
+      `slowest picture ${Math.max(...places.map(p => p.ms))} ms`);
+    return { ok, display, picture: [W, H], worst, places, events };
+  };
+
+  const rounds = [await round()];
+  if (then) {
+    const before = pictures.at(-1), from = stageText.length;
+    stage.stdin.write(`mode ${then[1]} ${then[2]}\n`);
+    await ready(from);
+    if (opt.encode) await sleep(8000);  // the picture keeps its size: time to follow the display
+    else await until('picture of the new size', 30, () => pictures.at(-1).w !== before.w || pictures.at(-1).h !== before.h);
+    await sleep(1500);
+    rounds.push(await round());
   }
 
   running = false;
   clearInterval(pinging);
-  for (const c of children) c.kill('SIGTERM');
-  const stream = path.join(opt.out, 'stream.bin');
-  writeStream(stream, frames);
-  const got = decode(stream);
-
-  let worst = 0, missing = 0;
-  console.log(`${'place'.padEnd(20)} ${'pointed at'.padStart(13)} ${'shown at'.padStart(19)} ${'off by'.padStart(15)}   pointer on the display`);
-  for (const p of places) {
-    const s = got.seen.get(p.frame);
-    if (!s) { missing++; console.log(`${p.name.padEnd(20)} no decoded frame`); continue; }
-    p.shown = { x: p.pointer.x < pointsW / 2 ? s.left : s.right, y: p.pointer.y < pointsH / 2 ? s.top : s.bottom };
-    // Pointed into the border: the nearest place on the display.
-    p.off = { x: p.shown.x - Math.min(Math.max(p.x, L), R), y: p.shown.y - Math.min(Math.max(p.y, T), B) };
-    worst = Math.max(worst, Math.abs(p.off.x), Math.abs(p.off.y));
-    console.log(`${p.name.padEnd(20)} ${`${p.x},${p.y}`.padStart(13)} ${`${p.shown.x.toFixed(2)},${p.shown.y.toFixed(2)}`.padStart(19)} ` +
-      `${`${p.off.x.toFixed(2)},${p.off.y.toFixed(2)}`.padStart(15)}   ${p.pointer.x},${p.pointer.y}`);
-  }
-  let eventsOff = 0;
-  for (const e of events) {
-    const d = Math.max(Math.abs(e.at.x - e.pointer.x), Math.abs(e.at.y - e.pointer.y));
-    eventsOff = Math.max(eventsOff, d);
-    console.log(`${e.name.padEnd(6)} at ${e.place}: window got it at ${e.at.x},${e.at.y}, ${d.toFixed(3)} points from the pointer above`);
-  }
-  // A pointer on the last point is one pixel short of the last pixel at 2x.
-  const limit = scale > 1 ? 1.3 : 0.6;
   const hostLog = ['video', 'host'].map(n => path.join(opt.out, `${n}.log`)).filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8')).join('');
-  for (const l of hostLog.split('\n').filter(l => /^Picture area:|Capture session \d+:|capture\.buffer /.test(l)).slice(0, 6)) console.log(`host: ${l.slice(0, 260)}`);
-  fs.writeFileSync(path.join(opt.out, 'result.json'), JSON.stringify({ display: [displayW, displayH], picture: [W, H], worst, places, events }, null, 1));
-  const kinds = new Set(events.map(e => `${e.place} ${e.name}`));
-  let ok = missing === 0;
-  if (opt.expect === 'old' && border) ok = ok && worst > 2.5;
-  else ok = ok && worst <= limit && kinds.size === 9 && eventsOff < 0.01;
-  console.log(`${ok ? 'ok' : 'NOT OK'}: ${opt.expect} build, ${opt.mode}, ${opt.size}: at most ${worst.toFixed(2)} picture pixels off ` +
-    `(limit ${opt.expect === 'old' && border ? 'none, more than 2.5 expected' : limit}), ${kinds.size} kinds of clicks and scrolls, ${frames.length} frames, ${lost} lost, ${((Date.now() - began) / 1000).toFixed(0)} s, ${got.text.trim().split('\n').pop()}`);
-  if (!ok) return fail('see above');
+  for (const l of hostLog.split('\n').filter(l => /^Picture area:|^Capture session \d+: |^capture\.buffer |^Display changed: |^encoder\.format /.test(l)).slice(0, 10)) {
+    console.log(`host: ${l.slice(0, 330)}`);
+  }
+  fs.writeFileSync(path.join(opt.out, 'result.json'), JSON.stringify(rounds, null, 1));
+  console.log(`${pictures.length} pictures, ${lost} frames lost, ${((Date.now() - began) / 1000).toFixed(0)} s`);
+  if (!rounds.every(r => r.ok)) return fail('see above');
   finish(0);
 }
 main();

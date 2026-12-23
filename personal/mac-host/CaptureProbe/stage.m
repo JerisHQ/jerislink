@@ -6,14 +6,17 @@
 // the middle of the display is the pointer, so a picture of the display shows
 // where the pointer is, to a fraction of a pixel.
 //
-//   stage main | stage <width> <height> <hidpi 0|1>     (pixels)
+//   stage main | stage <width> <height> <hidpi 0|1> [<width> <height>]
+//                                       (pixels; the second size: a mode to change to, not HiDPI)
 //   prints  ready points=<w>x<h> pixels=<w>x<h>
-//   stdin   where  ->  where <x> <y>                    (points from the top left)
-//   and for what the window gets:  event <name> <x> <y> [<dx> <dy>]
+//   stdin   where                ->  where <x> <y>      (points from the top left)
+//           mode <width> <height>  ->  ready ...
+//   and for every click and scroll it gets:  event <name> <x> <y> window=<0|1>
 //
 //   clang -fobjc-arc stage.m -o stage -framework AppKit -framework CoreGraphics
 
 #import <AppKit/AppKit.h>
+#import <stdatomic.h>
 
 // Private CoreGraphics classes for a display without hardware, as Chromium's
 // tests use them. Looked up by name, so nothing links against them.
@@ -46,6 +49,21 @@
 - (BOOL)applySettings:(id)settings;
 @end
 
+/// Clicks and scrolls as they arrive, before a window is found for them.
+static void Say(NSEvent *event) {
+  const char *name;
+  switch (event.type) {
+    case NSEventTypeLeftMouseDown: name = "down"; break;
+    case NSEventTypeLeftMouseUp: name = "up"; break;
+    case NSEventTypeRightMouseDown: name = "right-down"; break;
+    case NSEventTypeRightMouseUp: name = "right-up"; break;
+    case NSEventTypeScrollWheel: name = "scroll"; break;
+    default: return;
+  }
+  CGPoint at = event.CGEvent ? CGEventGetLocation(event.CGEvent) : CGPointMake(-1, -1);
+  printf("event %s %.4f %.4f window=%d\n", name, at.x, at.y, event.window != nil);
+}
+
 static void Pump(double seconds) {
   NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
   do {
@@ -54,12 +72,15 @@ static void Pump(double seconds) {
                                           untilDate:[NSDate dateWithTimeIntervalSinceNow:0.008]
                                              inMode:NSDefaultRunLoopMode
                                             dequeue:YES];
-      if (event) [NSApp sendEvent:event];
+      if (event) {
+        Say(event);
+        [NSApp sendEvent:event];
+      }
     }
   } while ([end timeIntervalSinceNow] > 0);
 }
 
-static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI) {
+static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI, int nextWidth, int nextHeight) {
   Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor"), displayClass = NSClassFromString(@"CGVirtualDisplay");
   Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings"), modeClass = NSClassFromString(@"CGVirtualDisplayMode");
   if (!descriptorClass || !displayClass || !settingsClass || !modeClass) return nil;
@@ -70,8 +91,8 @@ static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI) {
   d.bluePrimary = CGPointMake(0.1494, 0.0557);
   d.greenPrimary = CGPointMake(0.2559, 0.6983);
   d.redPrimary = CGPointMake(0.6797, 0.3203);
-  d.maxPixelsWide = (unsigned int)width;
-  d.maxPixelsHigh = (unsigned int)height;
+  d.maxPixelsWide = (unsigned int)MAX(width, nextWidth);
+  d.maxPixelsHigh = (unsigned int)MAX(height, nextHeight);
   int ppi = hiDPI ? 220 : 110;
   d.sizeInMillimeters = CGSizeMake(25.4 * width / ppi, 25.4 * height / ppi);
   d.vendorID = 505;
@@ -83,9 +104,14 @@ static CGVirtualDisplay *AddDisplay(int width, int height, BOOL hiDPI) {
   CGVirtualDisplaySettings *settings = [[settingsClass alloc] init];
   settings.hiDPI = hiDPI ? 1 : 0;
   settings.rotation = 0;
-  settings.modes = @[ [[modeClass alloc] initWithWidth:(unsigned int)(hiDPI ? width / 2 : width)
-                                                height:(unsigned int)(hiDPI ? height / 2 : height)
-                                           refreshRate:60] ];
+  NSMutableArray *modes = [NSMutableArray array];
+  [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)(hiDPI ? width / 2 : width)
+                                             height:(unsigned int)(hiDPI ? height / 2 : height)
+                                        refreshRate:60]];
+  if (nextWidth) {
+    [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)nextWidth height:(unsigned int)nextHeight refreshRate:60]];
+  }
+  settings.modes = modes;
   return [display applySettings:settings] ? display : nil;
 }
 
@@ -104,6 +130,52 @@ static BOOL MakeMain(CGDirectDisplayID wanted) {
     x += (int32_t)CGDisplayBounds(online[i]).size.width;
   }
   return CGCompleteDisplayConfiguration(change, kCGConfigureForSession) == kCGErrorSuccess;
+}
+
+/// Another resolution for the main display, as System Settings does it.
+static BOOL SetMode(size_t width, size_t height) {
+  CGDirectDisplayID main = CGMainDisplayID();
+  NSDictionary *all = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+  NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(main, (__bridge CFDictionaryRef)all));
+  for (id each in modes) {
+    CGDisplayModeRef mode = (__bridge CGDisplayModeRef)each;
+    if (CGDisplayModeGetPixelWidth(mode) == width && CGDisplayModeGetPixelHeight(mode) == height &&
+        CGDisplayModeGetWidth(mode) == width) {
+      return CGDisplaySetDisplayMode(main, mode, NULL) == kCGErrorSuccess;
+    }
+  }
+  for (id each in modes) {
+    CGDisplayModeRef mode = (__bridge CGDisplayModeRef)each;
+    printf("has mode %zux%zu points %zux%zu\n", CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode),
+           CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode));
+  }
+  return NO;
+}
+
+/// Puts the window over the whole main display and says how large that is.
+static BOOL Cover(NSWindow *window) {
+  CGDirectDisplayID main = CGMainDisplayID();
+  NSScreen *screen = nil;
+  for (int i = 0; i < 100 && screen == nil; i++) {
+    CGSize size = CGDisplayBounds(main).size;
+    for (NSScreen *s in NSScreen.screens) {
+      if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == main && CGSizeEqualToSize(s.frame.size, size)) screen = s;
+    }
+    if (screen == nil) Pump(0.1);
+  }
+  if (screen == nil) {
+    printf("failed: no screen for display %u\n", main);
+    return NO;
+  }
+  [window setFrame:screen.frame display:YES];
+  [window orderFrontRegardless];
+  window.contentView.needsDisplay = YES;
+  Pump(0.5);
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(main);
+  printf("ready points=%.0fx%.0f pixels=%zux%zu\n", screen.frame.size.width, screen.frame.size.height,
+         CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+  CGDisplayModeRelease(mode);
+  return YES;
 }
 
 static CGPoint Pointer(void) {
@@ -132,20 +204,11 @@ static CGPoint Pointer(void) {
   CGContextFillRect(c, CGRectMake(x < w / 2 ? x : x - band, 0, band, h));
   CGContextFillRect(c, CGRectMake(0, y < h / 2 ? y : y - band, w, band));
 }
-- (void)say:(const char *)name event:(NSEvent *)event {
-  CGPoint at = event.CGEvent ? CGEventGetLocation(event.CGEvent) : CGPointMake(-1, -1);
-  if (event.type == NSEventTypeScrollWheel) {
-    printf("event %s %.4f %.4f %g %g\n", name, at.x, at.y, event.scrollingDeltaX, event.scrollingDeltaY);
-  } else {
-    printf("event %s %.4f %.4f\n", name, at.x, at.y);
-  }
-}
-- (void)mouseDown:(NSEvent *)event { [self say:"down" event:event]; }
-- (void)mouseUp:(NSEvent *)event { [self say:"up" event:event]; }
-- (void)rightMouseDown:(NSEvent *)event { [self say:"right-down" event:event]; }
-- (void)rightMouseUp:(NSEvent *)event { [self say:"right-up" event:event]; }
-- (void)scrollWheel:(NSEvent *)event { [self say:"scroll" event:event]; }
+- (void)mouseDown:(NSEvent *)event {}
+- (void)rightMouseDown:(NSEvent *)event {}
 @end
+
+static _Atomic unsigned wanted;  // the mode asked for: width << 16 | height
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
@@ -156,8 +219,9 @@ int main(int argc, const char *argv[]) {
     Pump(0.3);
 
     CGVirtualDisplay *added = nil;
-    if (argc == 4) {
-      added = AddDisplay(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]) != 0);
+    if (argc >= 4) {
+      int nextWidth = argc == 6 ? atoi(argv[4]) : 0, nextHeight = argc == 6 ? atoi(argv[5]) : 0;
+      added = AddDisplay(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]) != 0, nextWidth, nextHeight);
       if (!added) {
         printf("failed: no display added\n");
         return 1;
@@ -169,24 +233,16 @@ int main(int argc, const char *argv[]) {
         printf("failed: main display is %u, not %u\n", CGMainDisplayID(), added.displayID);
         return 1;
       }
+      if (nextWidth && !SetMode((size_t)atoi(argv[1]), (size_t)atoi(argv[2]))) {
+        printf("failed: the first mode is not there\n");
+        return 1;
+      }
       Pump(1);
     }
 
-    CGDirectDisplayID main = CGMainDisplayID();
-    NSScreen *screen = nil;
-    for (int i = 0; i < 50 && screen == nil; i++) {
-      for (NSScreen *s in NSScreen.screens) {
-        if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == main) screen = s;
-      }
-      if (screen == nil) Pump(0.1);
-    }
-    if (screen == nil) {
-      printf("failed: no screen for display %u\n", main);
-      return 1;
-    }
-    CGRect bounds = CGDisplayBounds(main);
-    StageView *view = [[StageView alloc] initWithFrame:NSMakeRect(0, 0, bounds.size.width, bounds.size.height)];
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless
+    NSRect whole = NSMakeRect(0, 0, 640, 480);
+    StageView *view = [[StageView alloc] initWithFrame:whole];
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:whole styleMask:NSWindowStyleMaskBorderless
                                                      backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.level = CGShieldingWindowLevel();
@@ -194,24 +250,30 @@ int main(int argc, const char *argv[]) {
     window.opaque = YES;
     window.hasShadow = NO;
     window.contentView = view;
-    [window setFrame:screen.frame display:YES];
-    [window orderFrontRegardless];
-    Pump(0.5);
-
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(main);
-    printf("ready points=%.0fx%.0f pixels=%zux%zu\n", bounds.size.width, bounds.size.height,
-           CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
-    CGDisplayModeRelease(mode);
+    if (!Cover(window)) return 1;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       char line[64];
       while (fgets(line, sizeof line, stdin)) {
+        unsigned width, height;
+        if (sscanf(line, "mode %u %u", &width, &height) == 2) {
+          wanted = width << 16 | height;
+          continue;
+        }
         CGPoint at = Pointer();
         printf("where %.4f %.4f\n", at.x, at.y);
       }
       exit(0);
     });
     while (1) {
+      unsigned next = atomic_exchange(&wanted, 0);
+      if (next) {
+        if (!SetMode(next >> 16, next & 0xffff)) {
+          printf("failed: the mode is not there\n");
+          return 1;
+        }
+        if (!Cover(window)) return 1;
+      }
       CGPoint at = Pointer();
       if (!CGPointEqualToPoint(at, view.pointer)) {
         view.pointer = at;
