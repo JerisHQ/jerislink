@@ -11,10 +11,28 @@ permissions:
   contents: read
 
 jobs:
+  # Where ScreenCaptureKit puts the picture on an older macOS: the host runs
+  # from macOS 14 on, the measurements so far are from macOS 26 and 27.
+  placement:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: System
+        run: sw_vers && uname -m && xcrun --show-sdk-version && system_profiler SPDisplaysDataType
+      - name: Build
+        run: >
+          clang -fobjc-arc -Wall personal/mac-host/CaptureProbe/placement.m -o "$RUNNER_TEMP/placement"
+          -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+      - name: Measure
+        timeout-minutes: 8
+        run: '"$RUNNER_TEMP/placement"'
+
   # The build and the self-tests of the macos workflow and the core workflow's
   # tests, for the pull request's last commit, on an Intel machine: no Apple
   # silicon one is free. The encode benches are left out.
   checks:
+    if: false # not in this commit's run
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
