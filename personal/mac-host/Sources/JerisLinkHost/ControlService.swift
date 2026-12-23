@@ -199,7 +199,8 @@ enum ControlService {
                                        inject: o.controlInject,
                                        // Either input flag stamps input: the video service needs the
                                        // stamps for the probe fields and for early release.
-                                       helper: InputHelperClient(probe: (o.inputProbe || o.inputCapture) ? InputSignal.Poster() : nil),
+                                       helper: InputHelperClient(probe: (o.inputProbe || o.inputCapture) ? InputSignal.Poster() : nil,
+                                                                 pictureArea: PictureAreaSignal(bindIP: endpoint.bindIP)),
                                        gate: gate,
                                        broker: broker,
                                        admit: { watch.admitNew() },

@@ -17,8 +17,9 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// `display` comes from `DisplayModeResolver.captureTarget`, so the capture
     /// size and the captured display always come from the same lookup.
+    /// `picture`: where the display goes in the target size.
     func start(display: SCDisplay,
-               targetWidth: Int, targetHeight: Int, fps: Int32,
+               targetWidth: Int, targetHeight: Int, picture: PictureArea, fps: Int32,
                fullRange: Bool, showsCursor: Bool = true, queueDepth: Int = 3,
                inputCapture: Bool = false) async throws {
         let filter = SCContentFilter(
@@ -35,6 +36,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         // The encoded size is 16-aligned and may differ from the display's
         // aspect ratio by a few pixels: add a border, never stretch.
         config.preservesAspectRatio = true
+        Self.place(picture, in: config)
         config.pixelFormat = fullRange
             ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -60,6 +62,12 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         self.stream = stream
         try await stream.startCapture()
+    }
+
+    /// With a border, say where the picture goes: the pointer is mapped with
+    /// the same numbers. Without one the configuration stays as it was.
+    static func place(_ picture: PictureArea, in config: SCStreamConfiguration) {
+        if picture.hasBorder { config.destinationRect = picture.rect }
     }
 
     func stop() async {

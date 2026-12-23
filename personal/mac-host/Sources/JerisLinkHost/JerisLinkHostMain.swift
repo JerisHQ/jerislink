@@ -245,6 +245,7 @@ struct JerisLinkHostMain {
             let presence = await ViewerPresenceSelfTest.run()
             let video = VideoDiagSelfTest.run()
             let encodeLimit = EncodeLimitSelfTest.run()
+            let pictureArea = PictureAreaSelfTest.run()
             let files = FileProtocolSelfTest.run()
             let auth = AuthSelfTest.run()
             let udpAuth = UDPAuthSelfTest.run()
@@ -252,7 +253,7 @@ struct JerisLinkHostMain {
             let handoff = CaptureHandoffSelfTest.run()
             let inputProbe = InputProbeSelfTest.run()
             let bundle = JerisLinkBundle.selfTest()
-            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && encodeLimit == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
+            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && encodeLimit == 0 && pictureArea == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
         }
         // PR-C: the 連線設定 window on its own (also a button in the launcher).
         if rawArgs.count == 2, rawArgs[1] == "--connection-settings" {
@@ -570,6 +571,8 @@ struct JerisLinkHostMain {
             if let presence {
                 print("Viewer presence: capture runs while the viewer is heard; stops after \(Int(ViewerPresence.idleSeconds)) s without a datagram (\(Int(ViewerPresence.fallbackSeconds)) s before the session's first keep-alive)")
             }
+            // Tells the control side where the picture is in the frame.
+            let pictureSignal = o.bindIP.map { PictureAreaSignal(bindIP: $0) }
             var sessionIndex = 0
             while deadline.map({ Date() < $0 }) ?? true {
                 if let presence, !presence.isActive() {
@@ -689,8 +692,16 @@ struct JerisLinkHostMain {
                     keyframeGate.markForced()
                 }
                 let sessionStart = Date()
+                let picture = PictureArea(displayWidth: target.pixelWidth, displayHeight: target.pixelHeight,
+                                          width: Int(targetWidth), height: Int(targetHeight))
+                // Without a border too: it replaces what an earlier session announced.
+                let announced = pictureSignal?.announce(picture) == true
+                if picture.hasBorder {
+                    let r = picture.rect
+                    print("Picture area: \(Int(r.width))x\(Int(r.height)) at \(picture.borderX),\(picture.borderY) in \(targetWidth)x\(targetHeight), pointer mapped to it: \(announced ? "yes" : "no")")
+                }
                 try await capture.start(display: target.display,
-                                        targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), fps: o.fps,
+                                        targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
                                         fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
                                         queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
                 print("Capture started. Move windows around to create motion.")

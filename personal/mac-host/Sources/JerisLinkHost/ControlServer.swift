@@ -278,7 +278,7 @@ final class ControlServer: @unchecked Sendable {
             // boot-order dependency where the Host had to start after the app.
             // A caller running several servers passes one shared client: the
             // helper serves a single connection at a time.
-            let helper = inputHelper ?? InputHelperClient()
+            let helper = inputHelper ?? InputHelperClient(pictureArea: PictureAreaSignal(bindIP: bindIP))
             inputHelper = helper
             helperOK = helper.ping()
         }

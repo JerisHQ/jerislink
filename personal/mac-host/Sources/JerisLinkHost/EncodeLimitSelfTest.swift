@@ -896,7 +896,7 @@ enum EncodeLimitSelfTest {
     /// directory. A video service takes a viewer only from a control service on
     /// its session socket, and nobody listens there, so it captures nothing and
     /// needs no permission.
-    private final class Agent {
+    final class Agent {
         private let process = Process()
         private let logFile: URL
 

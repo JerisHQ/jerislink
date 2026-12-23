@@ -2549,7 +2549,7 @@ private final class HopBox: @unchecked Sendable {
 /// Stand-in for JerisLink Input Helper: MRI1 on a free loopback port, one
 /// connection at a time (accept, serve until EOF, accept the next), exactly
 /// like the real helper's run loop. Records what it receives; posts nothing.
-private final class FakeInputHelper: @unchecked Sendable {
+final class FakeInputHelper: @unchecked Sendable {
     struct Event: Equatable {
         let type: UInt8
         let payload: [UInt8]
