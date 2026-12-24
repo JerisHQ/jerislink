@@ -9,8 +9,13 @@
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
+#import <limits.h>
+#import <mach-o/dyld.h>
+#import <stdlib.h>
+#import <unistd.h>
 
-enum { kMost = 32 };
+enum { kMost = 32, kTries = 3 };
+static const char *const kTried = "CAPTURE_COST_DISPLAYS_TRIED";
 
 static NSString *Name(CGDirectDisplayID display) {
   CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(display);
@@ -75,6 +80,16 @@ static BOOL Same(NSArray<NSString *> *kept, BOOL tell) {
   for (NSString *line in kept) if (![now containsObject:line]) printf("before: %s\n", line.UTF8String);
   for (NSString *line in now) if (![kept containsObject:line]) printf("now:    %s\n", line.UTF8String);
   return NO;
+}
+
+/// Starts this program again. Returns only when that does not work.
+static void Again(const char *argv[], int tried) {
+  char path[PATH_MAX];
+  uint32_t size = sizeof path;
+  if (_NSGetExecutablePath(path, &size) != 0) return;
+  setenv(kTried, [NSString stringWithFormat:@"%d", tried].UTF8String, 1);
+  fflush(stdout);
+  execv(path, (char *const *)argv);
 }
 
 /// All of it in one change, until the login session ends.
@@ -142,10 +157,17 @@ int main(int argc, const char *argv[]) {
       fprintf(stderr, "not a list of displays: %s\n", argv[2]);
       return 2;
     }
-    if (restore && !Same(kept, NO)) {
+    const char *text = getenv(kTried);
+    int tried = text ? atoi(text) : 0;
+    if (restore && tried < kTries && !Same(kept, NO)) {
+      printf("putting them back, time %d\n", tried + 1);
       if (!Restore(kept)) printf("macOS did not take the change\n");
-      // It takes a moment until macOS tells the new places.
-      for (int i = 0; i < 20 && !Same(kept, NO); i++) [NSThread sleepForTimeInterval:0.25];
+      // Another program may move them once more. This one would not see that: after
+      // its own change it keeps telling the places it has set. A new one sees them.
+      [NSThread sleepForTimeInterval:2];
+      Again(argv, tried + 1);
+      printf("could not look again\n");
+      return 1;
     }
     if (!Same(kept, YES)) return 1;
     printf("the displays are as in the list\n");

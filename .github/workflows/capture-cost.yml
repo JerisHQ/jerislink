@@ -81,6 +81,26 @@ jobs:
           wait "$run" || echo "ended with $?"
           sleep 5
           out/displays check before.txt || out/displays restore before.txt
+      - name: Putting them back once the added one is set up
+        run: |
+          cd "$RUNNER_TEMP"
+          . ./run.sh settled.jsonl
+          # The run sets its display up until it prints this line, and never after it.
+          for _ in $(seq 30); do
+            if grep -q '"kind":"machine"' settled.jsonl; then break; fi
+            sleep 1
+          done
+          grep '"kind":"machine"' settled.jsonl
+          out/displays list
+          out/displays restore before.txt || echo "as expected: one more display than before"
+          sleep 3
+          out/displays list | tee restored.txt
+          while read -r line; do grep -Fx "$line" restored.txt; done < before.txt
+          [ "$(wc -l < restored.txt)" -gt "$(wc -l < before.txt)" ]
+          kill -TERM "$run" || true
+          wait "$run" || echo "ended with $?"
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
 
   # A missed line is a result, not a red job. Red means that the run broke off.
   measure:
