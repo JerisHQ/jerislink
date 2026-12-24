@@ -54,6 +54,12 @@ test('time: 5 of 100 may be late, 6 may not', () => {
   assert.equal(judge(run({ prepared: () => 50.01 })).prepared.verdict, 'fail');
 });
 
+test('a layer that came late counts as 2000 ms, whenever it came', () => {
+  const lines = run({ cold: (i) => (i < 6 ? 2000 : 50) });
+  const late = Array.from({ length: 6 }, (_, i) => ({ kind: 'late', way: 'cold', i, desktop: 40, window: 2001 }));
+  assert.deepEqual(judge([...lines, ...late]), judge(lines));
+});
+
 test('one way is enough, both have to miss for a fail', () => {
   const one = judge(run({ cold: () => 90 }));
   assert.deepEqual([one.ways.cold, one.ways.prepared, one.A], ['fail', 'pass', 'pass']);

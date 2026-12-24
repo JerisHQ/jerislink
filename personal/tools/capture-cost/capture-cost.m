@@ -10,6 +10,7 @@
 //
 // Every line printed that starts with { is one JSON object:
 //   machine, layers (A, time), rate (A, rate), update (B), done;
+//   late (when a layer came after the 2 s that counted; changes no value);
 //   refused (macOS does not allow capturing), failed (the run broke off)
 
 #import <AppKit/AppKit.h>
@@ -275,6 +276,8 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 @property(nonatomic) CGPoint look;                      // px; hold `changed`
 @property(copy, nonatomic) OnPixels onPixels;
 @property(strong, atomic) NSString *problem;
+@property(atomic) uint64_t began, started;              // when asked to start, and when macOS said it had
+@property(atomic) int others;                           // what macOS sent without a complete picture
 @end
 
 @implementation Layer
@@ -309,9 +312,22 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 }
 
 - (void)begin {
+  self.began = Now();
   [self.stream startCaptureWithCompletionHandler:^(NSError *error) {
     if (error) self.problem = [NSString stringWithFormat:@"startCapture: %@", error];
+    else self.started = Now();
   }];
+}
+
+/// What macOS has said and sent so far, for a layer that shows nothing.
+- (NSString *)soFar {
+  NSString *start = self.started ? [NSString stringWithFormat:@"started after %.0f ms", Ms(self.started - self.began)]
+                                 : [NSString stringWithFormat:@"not started after %.0f ms", Ms(Now() - self.began)];
+  [self.changed lock];
+  NSUInteger complete = self.pictures.length / sizeof(Shot);
+  [self.changed unlock];
+  return [NSString stringWithFormat:@"%@, %lu pictures and %d without one, %@", start, (unsigned long)complete, self.others,
+                                    self.problem ?: @"no error"];
 }
 
 - (void)end {
@@ -341,7 +357,10 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
   NSDictionary *info = ((__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false)).firstObject;
   CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
-  if ([info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete || image == NULL) return;
+  if ([info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete || image == NULL) {
+    self.others++;
+    return;
+  }
   static mach_timebase_info_data_t base;
   static dispatch_once_t once;
   dispatch_once(&once, ^{ mach_timebase_info(&base); });
@@ -427,6 +446,7 @@ static void List(CGWindowID number, void (^use)(SCDisplay *display, SCWindow *wi
 }
 
 static NSString *const kNoList = @"macOS did not list the windows within 10 s";
+static NSString *const kNotShown = @"the window's own capture does not show it";
 
 static SCContentFilter *Whole(SCDisplay *display) {
   return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
@@ -506,6 +526,11 @@ static SCContentFilter *Whole(SCDisplay *display) {
   if (layer.problem) Fail(layer.problem);
 }
 
+/// Ends the run when `layer` does not show within 3 s what it has to.
+- (void)need:(BOOL)mark in:(Layer *)layer shownFrom:(uint64_t)from orElse:(NSString *)why {
+  if (![layer waitForMark:mark shownFrom:from until:In(3)]) Fail([NSString stringWithFormat:@"%@ (%@)", why, [layer soFar]]);
+}
+
 - (void)layers {
   int count = quick ? 5 : 100;
   for (int i = 0; i < 2 * count; i++) @autoreleasepool {
@@ -513,7 +538,7 @@ static SCContentFilter *Whole(SCDisplay *display) {
     [picture lookAt:[self place]];
     uint64_t placed = Now();
     // The window is seen before it is taken away, so that "gone" means something.
-    if (![picture waitForMark:YES shownFrom:placed until:In(3)]) Fail(@"the window is not in the picture");
+    [self need:YES in:picture shownFrom:placed orElse:@"the window is not in the picture"];
     __block Layer *layer = nil;
     __block SCContentFilter *without = nil;
     dispatch_semaphore_t listed = dispatch_semaphore_create(0);
@@ -525,7 +550,7 @@ static SCContentFilter *Whole(SCDisplay *display) {
       });
       if (!Signalled(listed, In(10))) Fail(kNoList);
       [layer begin];
-      if (![layer waitForMark:YES shownFrom:0 until:In(3)]) Fail(@"the window's own capture does not show it");
+      [self need:YES in:layer shownFrom:0 orElse:kNotShown];
     }
     Pause(Random(0.15, 0.35));
     [picture forget];
@@ -553,9 +578,20 @@ static SCContentFilter *Whole(SCDisplay *display) {
     [self check:layer];
     Print(@{@"kind": @"layers", @"way": prepared ? @"prepared" : @"cold", @"i": @(i / 2),
             @"list": @(list ? SinceRequest(start, list) : 0), @"desktop": @(SinceRequest(start, desk)), @"window": @(SinceRequest(start, own))});
+    if (!desk || !own) [self late:layer since:start way:prepared ? @"prepared" : @"cold" i:i / 2];
     [layer end];
     [picture use:whole];
   }
+}
+
+/// After a request that counts as 2000 ms: gives both layers up to 10 s more,
+/// so that no capture is stopped before its first picture. The value of the
+/// request is written down by then, and this changes nothing about it.
+- (void)late:(Layer *)layer since:(uint64_t)start way:(NSString *)way i:(int)i {
+  uint64_t last = In(10);
+  uint64_t desk = [picture waitForMark:NO shownFrom:start until:last], own = [layer waitForMark:YES shownFrom:start until:last];
+  Print(@{@"kind": @"late", @"way": way, @"i": @(i), @"desktop": desk ? @(Ms(desk - start)) : NSNull.null,
+          @"window": own ? @(Ms(own - start)) : NSNull.null, @"desktop so far": [picture soFar], @"window so far": [layer soFar]});
 }
 
 - (void)rates {
@@ -579,10 +615,10 @@ static SCContentFilter *Whole(SCDisplay *display) {
       if (state != 'o') {
         layer = [self layerOf:listed];
         [layer begin];
-        if (![layer waitForMark:YES shownFrom:0 until:In(3)]) Fail(@"the window's own capture does not show it");
+        [self need:YES in:layer shownFrom:0 orElse:kNotShown];
       }
       [picture use:state == 's' ? without : whole];
-      if (![picture waitForMark:state != 's' shownFrom:changed until:In(3)]) Fail(@"the picture did not change");
+      [self need:state != 's' in:picture shownFrom:changed orElse:@"the picture did not change"];
       Pause(0.5);
       __block double before = 0, after = 0;
       OnMain(^{ before = refreshes; });
@@ -780,6 +816,7 @@ static void SelfTest(void) {
   });
   uint64_t found = [own waitForMark:YES shownFrom:start until:deadline];
   Expect(found != 0 && found == came && found - start >= 200 * NSEC_PER_MSEC, @"the first good picture");
+  Expect([own.soFar hasSuffix:@"2 pictures and 0 without one, no error"], own.soFar);
   // One that came after the deadline is there, but too late.
   [desk add:(Shot){.arrived = deadline + 1, .shown = deadline, .desktop = 1}];
   Expect([desk waitForMark:NO shownFrom:start until:deadline] == 0, @"a picture after the deadline");
