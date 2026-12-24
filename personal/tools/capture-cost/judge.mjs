@@ -299,7 +299,7 @@ export function markdown(r) {
   }
   if (m?.small) out.push('B types into the small window.', '');
   out.push(r.broken ? `Does not count: ${r.broken}` : r.eligible ? 'Eligible: Apple silicon, 3840x2160 HiDPI at 60 Hz. README.md names the runs that decide.'
-    : 'Only reported.', '');
+    : m && !isVirtual(m) ? 'A real Mac: README.md says which three starts are judged together.' : 'Only reported.', '');
   if (r.refused) out.push(`Capture refused: ${r.refused.why}. No other way was tried.`, '');
   if (r.cold) {
     out.push(row('A, time from the request, ms', 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.timeMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
