@@ -82,14 +82,17 @@ static BOOL Restore(NSArray<NSString *> *kept) {
   NSDictionary<NSString *, NSNumber *> *online = Online();
   CGDisplayConfigRef change = NULL;
   if (!online || CGBeginDisplayConfiguration(&change) != kCGErrorSuccess) return NO;
+  NSMutableDictionary<NSString *, NSNumber *> *added = [online mutableCopy];
+  int right = 0;
   for (NSString *line in kept) {
     NSArray<NSString *> *word = [line componentsSeparatedByString:@" "];
-    int x = 0, y = 0;
+    int x = 0, y = 0, width = 0;
+    [added removeObjectForKey:word[0]];
     if (!online[word[0]]) {
       printf("not there any more: %s\n", word[0].UTF8String);
       continue;
     }
-    if (sscanf(word[2].UTF8String, "at=%d,%d", &x, &y) != 2) {
+    if (sscanf(word[2].UTF8String, "at=%d,%d", &x, &y) != 2 || sscanf(word[3].UTF8String, "points=%dx", &width) != 1) {
       CGCancelDisplayConfiguration(change);
       return NO;
     }
@@ -110,6 +113,13 @@ static BOOL Restore(NSArray<NSString *> *kept) {
       if (!found) printf("no such mode any more: %s %s\n", word[0].UTF8String, wanted.UTF8String);
     }
     CGConfigureDisplayOrigin(change, display, x, y);
+    right = MAX(right, x + width);
+  }
+  // A display that is not in the list must not keep the place of the main one.
+  for (NSString *name in added) {
+    CGDirectDisplayID display = added[name].unsignedIntValue;
+    CGConfigureDisplayOrigin(change, display, right, 0);
+    right += (int)CGDisplayBounds(display).size.width;
   }
   return CGCompleteDisplayConfiguration(change, kCGConfigureForSession) == kCGErrorSuccess;
 }
