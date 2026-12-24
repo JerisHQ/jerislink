@@ -231,7 +231,7 @@ test('neither a small window nor a real Mac is eligible on the runner', () => {
   assert.equal(on({ small: true }).eligible, false);
   assert.equal(on({ model: 'Mac16,10' }).eligible, false);
   assert.match(markdown(on({ small: true })), /Only reported\./);
-  assert.match(markdown(on(real)), /small window[^]*A real Mac: README\.md says which three starts/);
+  assert.match(markdown(on(real)), /small window[^]*A real Mac: README\.md says how its three starts/);
   // GitHub's Intel runner does not say that it is a virtual machine.
   assert.match(markdown(on({ model: 'Macmini6,2', cpu: 'Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz' })), /Only reported\./);
   // A repeat looks the same as the run before it: no output says that it decides.
@@ -362,22 +362,21 @@ function noNumbers(r, why) {
 
 test('a record in order: three that count decide', () => {
   const r = recorded(three());
-  assert.deepEqual([r.why, r.three], [null, [1, 2, 3]]);
+  assert.deepEqual([r.why, r.counting], [null, [1, 2, 3]]);
   const printed = markdownRecord(r);
   assert.match(printed, /\| start \| counts \|\n\| --- \| --- \|\n\| 1 \| yes \|/);
   assert.match(printed, /\| B \| pass \| pass \| pass \| \*\*pass\*\* \|/);
 });
 
-test('the first three that count are used, and the others are listed with their numbers', () => {
+test('one that does not count leaves it open, and all are listed with their numbers', () => {
   const broke = start(text(noDone(onReal({ cold: () => 77 })).slice(0, 41)), { connected: 'no', why: 'stopped', stopped });
   const joined = start(text(onReal({ update: () => 3.21 })), { connected: 'yes', why: 'somebody was connected' });
-  const r = recorded([broke, start(), joined, start(), start(text(onReal({ update: () => 9 })))]);
-  assert.deepEqual([r.why, r.three], [null, [2, 4, 5]]);
+  const r = recorded([broke, start(text(onReal({ update: () => 9 }))), joined]);
+  assert.deepEqual([r.why, r.counting], [null, [2]]);
   const printed = markdownRecord(r);
   assert.match(printed, /\| 1 \| no: stopped by the owner, 2026-12-25 10:03: needed the Mac \|/);
   assert.match(printed, /\| 3 \| no: somebody was connected \|/);
-  assert.match(printed, /\|  \| start 2 \| start 4 \| start 5 \| together \|/);
-  assert.match(printed, /\| B \| pass \| pass \| fail \| \*\*cannot tell\*\* \|/);
+  assert.match(printed, /Only 1 of 3 runs count: A: \*\*cannot tell\*\*\. B: \*\*cannot tell\*\*/);
   // What they had measured is there, without a verdict.
   const others = printed.slice(printed.indexOf('### Start 1, does not count'));
   assert.match(others, /\| A, cold: both layers, ms \| 20 \| 77\.0 \| 77\.0 \| 77\.0 \|/);
@@ -386,19 +385,18 @@ test('the first three that count are used, and the others are listed with their 
   assert.doesNotMatch(others, /\b(pass|fail)\b/);
 });
 
-test('a fourth that counts replaces none of the three', () => {
-  const r = recorded([...three(), start(text(onReal({ update: () => 9 })))]);
-  assert.deepEqual([r.why, r.three], [null, [1, 2, 3]]);
-  assert.match(markdownRecord(r), /\| 4 \| not used: three counted before it \|/);
-  assert.match(markdownRecord(r), /\| B \| pass \| pass \| pass \| \*\*pass\*\* \|/);
+test('three that do not agree decide nothing', () => {
+  const r = recorded([start(), start(), start(text(onReal({ update: () => 9 })))]);
+  assert.deepEqual([r.why, r.counting], [null, [1, 2, 3]]);
+  assert.match(markdownRecord(r), /\| B \| pass \| pass \| fail \| \*\*cannot tell\*\* \|/);
 });
 
-test('no numbers before three count, or the record is closed, or five were started', () => {
+test('no numbers before three were started or the record is closed, and none for a fourth', () => {
   const broke = () => start(text(noDone(onReal())), { why: 'it broke off' });
-  noNumbers(recorded([start(), start()]), /^2 of 3 runs count, and the record is not closed/);
+  noNumbers(recorded([start(), start()]), /^2 of 3 starts, and the record is not closed/);
   noNumbers(recorded([]), /^0 of 3/);
-  noNumbers(recorded([start(), start(), broke(), broke()]), /^2 of 3/);
-  for (const r of [recorded([start(), start(), broke()], stopped), recorded([start(), start(), broke(), broke(), broke()])]) {
+  noNumbers(recorded([start(), broke()]), /^2 of 3/);
+  for (const r of [recorded([start(), start(), broke()], stopped), recorded([start(), start(), broke()])]) {
     assert.equal(r.why, null);
     assert.match(markdownRecord(r), /Only 2 of 3 runs count: A: \*\*cannot tell\*\*\. B: \*\*cannot tell\*\*/);
     assert.match(markdownRecord(r), /### Start 1, not used[^]*### Start 2, not used[^]*### Start 3, does not count/);
@@ -407,7 +405,7 @@ test('no numbers before three count, or the record is closed, or five were start
   assert.match(markdownRecord(recorded([start()], stopped)), /Closed by the owner, 2026-12-25 10:03: needed the Mac/);
   noNumbers(recorded([start()], { who: 'x', when: '', why: 'y' }), /^closed without who, when and why/);
   noNumbers(recorded(three(), null, (r) => r.unshift({ closed: stopped })), /after the record was closed/);
-  noNumbers(recorded([...three(), start(), start(), start()]), /^6 starts, at most 5/);
+  noNumbers(recorded([...three(), start()]), /^4 starts, at most 3/);
 });
 
 test('a record that does not fit has no numbers', () => {

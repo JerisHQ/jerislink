@@ -114,9 +114,14 @@ this from an output; it only says whether a run is eligible.
 | | decided by | |
 |---|---|---|
 | A | [run 51496318497](https://github.com/JerisHQ/jerislink/actions/runs/51496318497), the first complete one | fails |
-| B | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms |
+| B | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms; not repeatable: 2 of 5 |
 
 Every later run on GitHub is a repeat: it is listed and replaces neither.
+
+The verdict of B is what that one run shows, and does not say that B passes each
+time. Of the five valid measurements of B at 3840x2160 on GitHub's Apple silicon
+up to commit 7cec090, two are within 5 ms: p95 4.783 (the one that decides),
+4.106, 5.815, 6.160 and 5.472 ms.
 
 ## The rules on a real Mac
 
@@ -127,7 +132,7 @@ here is told next to the one from GitHub's runner and does not replace it.
 
 ### What is run
 
-- Three complete runs of the whole program with the option `small`, one after
+- Three runs, and no more, of the whole program with the option `small`, one after
   the other, on one Mac with Apple silicon that is not a virtual machine. All
   three with the same built program, on the display of 3840x2160 pixels at
   60 Hz, HiDPI, that the program adds.
@@ -148,12 +153,10 @@ here is told next to the one from GitHub's runner and does not replace it.
 
 - A run counts when it is complete by the rules above, is one of those
   described here, and nobody was connected during it.
-- The first three that count are used. No other run replaces one of them,
-  whatever they show.
+- There are three starts and no fourth; the `quick` runs are not among them.
 - **A run that breaks off**, is stopped, or fails a check does not count. It is
-  listed with the reason and made again. There are at most five starts; the
-  `quick` run is not one of them. Fewer than three that count after five starts:
-  every verdict is "cannot tell".
+  listed with the reason and not made again: fewer than three count, and every
+  verdict is "cannot tell".
 - **Not at 60 Hz**, or not 3840x2160 HiDPI: the run does not count, and no other
   is started before the reason is known.
 - **The one picture alone does not reach 54 pictures a second**: the run counts,
@@ -164,7 +167,7 @@ here is told next to the one from GitHub's runner and does not replace it.
 - Whether a run counts is found out and written down before its numbers are
   looked at. From the start on its output stays closed: its hash is written down
   first, then whether it counts, and nobody reads it in between. The numbers of
-  all starts are shown together, after three count or the series is closed.
+  all starts are shown together, after the third or when the series is closed.
 - When they are shown, what was measured in the starts that do not count is
   listed too, also when they were stopped, and without a verdict.
 - `judge.mjs --counts` checks only the file: complete, on such a Mac, at such a
@@ -202,8 +205,8 @@ One JSON object a line for every start, in order, written when the run is over:
 | `stopped` | who, when and why, if somebody stopped it |
 | `why` | `null` when the run counts, else the reason |
 
-A last line `{"closed": {"who", "when", "why"}}` ends the series before three
-count. `judge.mjs --real` checks the record first: numbers, hashes, one build,
+A last line `{"closed": {"who", "when", "why"}}` ends the series before the third
+start. `judge.mjs --real` checks the record first: numbers, hashes, one build,
 one Mac, and that each run counts or does not count for a reason that it finds
 too. If anything does not fit, it says what, and shows no numbers.
 
@@ -235,17 +238,20 @@ with or without `quick`:
 ```sh
 open -n -W --stdout /tmp/1.jsonl "/tmp/capture-cost/Capture Cost.app" --args 3840 2160 1 small
 node personal/tools/capture-cost/judge.mjs --counts /tmp/1.jsonl                          # only whether the file is complete
-node personal/tools/capture-cost/judge.mjs --real /tmp/record.jsonl                       # all starts, and what three decide
+node personal/tools/capture-cost/judge.mjs --real /tmp/record.jsonl                       # all starts, and what they decide
 ```
 
 `displays` tells whether all displays are as before the run, and can put them
-back: which one is the main one, where they are, and their modes. It changes
-only displays that are still there, until the login session ends:
+back: which one is the main one, where they are, and their modes, until the login
+session ends. It puts all of them back or changes nothing: when one is gone, or
+its mode, it says so. A display that is not in the list stays, unless it is in
+the place of the main one:
 
 ```sh
 /tmp/capture-cost/displays list > /tmp/before.txt
 /tmp/capture-cost/displays check /tmp/before.txt     # exits 1 and says what is different
 /tmp/capture-cost/displays restore /tmp/before.txt
+/tmp/capture-cost/displays other                     # a list with another mode, to try restore with
 ```
 
 Every build is another app to macOS unless `SIGN_IDENTITY` names a signing

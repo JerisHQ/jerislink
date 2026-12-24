@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 export const LINES = {
   timeMs: 50, dropPercent: 5, aloneFps: 54, updateMs: 5,
   requests: 100, rounds: 12, updates: 400, reportedPixels: 260_000,
-  hz: 60, madeUp: 500, realRuns: 3, realStarts: 5,
+  hz: 60, madeUp: 500, realRuns: 3,
 };
 
 const PASS = 'pass', FAIL = 'fail', UNKNOWN = 'cannot tell';
@@ -198,7 +198,7 @@ export function checkRecord(record, outputOf) {
   const wrong = (why) => ({ why, closed, starts });
   if (record.length - entries.length > 1 || (closed && !('closed' in record.at(-1)))) return wrong('something is written after the record was closed');
   if (record.length > entries.length && !filled(closed, 'who', 'when', 'why')) return wrong('closed without who, when and why');
-  if (entries.length > LINES.realStarts) return wrong(`${entries.length} starts, at most ${LINES.realStarts} are allowed`);
+  if (entries.length > LINES.realRuns) return wrong(`${entries.length} starts, at most ${LINES.realRuns} are allowed`);
   for (const [i, start] of entries.entries()) {
     const at = `start ${i + 1}: `;
     if (start.run !== i + 1) return wrong(`${at}the record says number ${start.run}`);
@@ -214,13 +214,10 @@ export function checkRecord(record, outputOf) {
     if (start.why !== null && !found) return wrong(`${at}written down as not counting (${start.why}), but nothing is wrong with it`);
     starts.push({ run: start.run, why: found, lines });
   }
-  const counting = starts.filter((s) => s.why === null).length;
-  if (counting < LINES.realRuns && !closed && entries.length < LINES.realStarts) {
-    return wrong(`${counting} of ${LINES.realRuns} runs count, and the record is not closed`);
-  }
-  const three = starts.filter((s) => s.why === null).slice(0, LINES.realRuns);
-  const why = three.length === LINES.realRuns ? notTogether(three.map((s) => s.lines)) : null;
-  return { why, closed, starts, three: three.map((s) => s.run) };
+  if (starts.length < LINES.realRuns && !closed) return wrong(`${starts.length} of ${LINES.realRuns} starts, and the record is not closed`);
+  const counting = starts.filter((s) => s.why === null);
+  const why = counting.length === LINES.realRuns ? notTogether(counting.map((s) => s.lines)) : null;
+  return { why, closed, starts, counting: counting.map((s) => s.run) };
 }
 
 /// Why three runs that count cannot be put next to each other, or null.
@@ -299,7 +296,7 @@ export function markdown(r) {
   }
   if (m?.small) out.push('B types into the small window.', '');
   out.push(r.broken ? `Does not count: ${r.broken}` : r.eligible ? 'Eligible: Apple silicon, 3840x2160 HiDPI at 60 Hz. README.md names the runs that decide.'
-    : m && !isVirtual(m) && otherDisplay(m) === null ? 'A real Mac: README.md says which three starts are judged together.' : 'Only reported.', '');
+    : m && !isVirtual(m) && otherDisplay(m) === null ? 'A real Mac: README.md says how its three starts are judged together.' : 'Only reported.', '');
   if (r.refused) out.push(`Capture refused: ${r.refused.why}. No other way was tried.`, '');
   if (r.cold) {
     out.push(row('A, time from the request, ms', 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.timeMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
@@ -356,13 +353,13 @@ function soFar(lines) {
 export function markdownRecord(r) {
   if (r.why) return `The record is not in order, so no numbers: ${r.why}`;
   const out = [row('start', 'counts'), row('---', '---')];
-  for (const s of r.starts) out.push(row(s.run, s.why ? `no: ${s.why}` : r.three.includes(s.run) ? 'yes' : 'not used: three counted before it'));
+  for (const s of r.starts) out.push(row(s.run, s.why ? `no: ${s.why}` : 'yes'));
   out.push('');
   if (r.closed) out.push(`Closed by ${r.closed.who}, ${r.closed.when}: ${r.closed.why}`, '');
-  if (r.three.length === LINES.realRuns) out.push(markdownReal(judgeReal(r.starts.filter((s) => r.three.includes(s.run)).map((s) => s.lines)), r.three), '');
-  else out.push(`Only ${r.three.length} of ${LINES.realRuns} runs count: A: **${UNKNOWN}**. B: **${UNKNOWN}**.`, '');
+  if (r.counting.length === LINES.realRuns) out.push(markdownReal(judgeReal(r.starts.filter((s) => r.counting.includes(s.run)).map((s) => s.lines)), r.counting), '');
+  else out.push(`Only ${r.counting.length} of ${LINES.realRuns} runs count: A: **${UNKNOWN}**. B: **${UNKNOWN}**.`, '');
   for (const s of r.starts) {
-    if (r.three.length === LINES.realRuns && r.three.includes(s.run)) continue;
+    if (r.counting.length === LINES.realRuns && r.counting.includes(s.run)) continue;
     out.push(`### Start ${s.run}, ${s.why ? 'does not count' : 'not used'}`, '', soFar(s.lines), '');
   }
   return out.join('\n');
