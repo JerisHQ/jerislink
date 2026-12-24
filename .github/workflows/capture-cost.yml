@@ -70,6 +70,29 @@ jobs:
           if grep '"kind":"done"' stopped.jsonl; then exit 1; fi
           sleep 5
           out/displays check before.txt || out/displays restore before.txt
+      # No run is going on here, so nothing but "restore" moves anything. This runner has one
+      # display: a mode that is put back is shown here, a place is not. A place is shown only
+      # in the two steps below, while the added display is there.
+      - name: Putting back another mode after the run has ended
+        run: |
+          cd "$RUNNER_TEMP"
+          if pgrep -x capture-cost; then exit 1; fi
+          out/displays other > other.txt
+          out/displays restore other.txt
+          if out/displays check before.txt; then exit 1; fi
+          # Lists that cannot be put back whole. Not one part of them may be taken.
+          out/displays list > between.txt
+          sed 's/^[^ ]*/00000000-0000-0000-0000-000000000000/; s/ main / other /' before.txt | cat before.txt - > gone.txt
+          sed 's/points=[^ ]*/points=1x1/' before.txt > no-mode.txt
+          for list in gone.txt no-mode.txt; do
+            status=0; out/displays restore "$list" > said.txt || status=$?
+            cat said.txt
+            [ "$status" = 1 ]
+            grep -qFx "nothing was changed" said.txt
+            out/displays list | diff between.txt -
+          done
+          out/displays restore before.txt
+          out/displays check before.txt
       - name: Putting the displays back while the added one is still there
         run: |
           cd "$RUNNER_TEMP"
@@ -91,36 +114,21 @@ jobs:
             sleep 1
           done
           grep '"kind":"machine"' settled.jsonl
+          # Now it takes pictures of the main display, and gives up when they do not come. So it
+          # is halted: its display stays, and it moves nothing.
+          kill -STOP "$run"
+          if grep '"kind":"failed"' settled.jsonl; then exit 1; fi
           out/displays list
           out/displays restore before.txt || echo "as expected: one more display than before"
           sleep 3
           out/displays list | tee restored.txt
           while read -r line; do grep -Fx "$line" restored.txt; done < before.txt
           [ "$(wc -l < restored.txt)" -gt "$(wc -l < before.txt)" ]
-          kill -TERM "$run" || true
+          kill -TERM "$run"
+          kill -CONT "$run"
           wait "$run" || echo "ended with $?"
           sleep 5
           out/displays check before.txt || out/displays restore before.txt
-      # No run is going on here, so nothing but "restore" moves anything. This runner has one
-      # display: a mode that is put back is shown here, a place is not. A place is shown only
-      # in the two steps above, while the added display is there.
-      - name: Putting back another mode after the run has ended
-        run: |
-          cd "$RUNNER_TEMP"
-          if pgrep -x capture-cost; then exit 1; fi
-          out/displays other > other.txt
-          out/displays restore other.txt
-          if out/displays check before.txt; then exit 1; fi
-          # Lists that cannot be put back whole. Not one part of them may be taken.
-          out/displays list > between.txt
-          sed 's/^[^ ]*/00000000-0000-0000-0000-000000000000/; s/ main / other /' before.txt | cat before.txt - > gone.txt
-          sed 's/points=[^ ]*/points=1x1/' before.txt > no-mode.txt
-          for list in gone.txt no-mode.txt; do
-            if out/displays restore "$list"; then exit 1; fi
-            out/displays list | diff between.txt -
-          done
-          out/displays restore before.txt
-          out/displays check before.txt
 
   # A missed line is a result, not a red job. Red means that the run broke off.
   measure:

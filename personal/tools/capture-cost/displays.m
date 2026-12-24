@@ -234,7 +234,7 @@ int main(int argc, const char *argv[]) {
     if (restore && tried < kTries && !Same(kept, NO)) {
       printf("putting them back, time %d\n", tried + 1);
       if (!Restore(kept)) {
-        printf("nothing was changed\n");
+        puts(tried ? "nothing more was changed" : "nothing was changed");
         return 1;
       }
       // Another program may move them once more. This one would not see that: after
