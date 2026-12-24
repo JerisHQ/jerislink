@@ -114,7 +114,7 @@ newer:
 
 ```sh
 personal/tools/capture-cost/build.sh /tmp/capture-cost
-/tmp/capture-cost/trim-test
+/tmp/capture-cost/trim-test && /tmp/capture-cost/shots-test && /tmp/capture-cost/capture-cost self-test
 /tmp/capture-cost/capture-cost 3840 2160 1 | tee /tmp/run.jsonl   # quick as 4th argument: a few samples
 node personal/tools/capture-cost/judge.mjs /tmp/run.jsonl
 ```
@@ -128,6 +128,7 @@ pictures.
 | File | |
 |---|---|
 | `capture-cost.m` | the display, the windows, the captures; prints one JSON object a line |
+| `shots.h`, `shots.c` | when a layer was there, and the 2 s for the whole request |
 | `trim.h`, `trim.c` | grow, read, trim, pack |
 | `judge.mjs` | the lines above, applied to that output; prints Markdown |
-| `test/` | tests of the trimming (C) and of the verdicts (Node) |
+| `test/` | tests of the trimming and the arrival times (C) and of the verdicts (Node) |

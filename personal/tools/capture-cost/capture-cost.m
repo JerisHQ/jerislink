@@ -2,9 +2,11 @@
 // What is measured and why: README.md. judge.mjs reads what this prints.
 //
 //   capture-cost <width> <height> <hidpi 0|1> [quick]
+//   capture-cost self-test | self-test-lock
 //
 // A display of that many pixels is added and made the main one. `quick` takes
-// a few samples of everything, to see that the program works.
+// a few samples of everything, to see that the program works. The self-tests
+// capture nothing; the second one has to fail.
 //
 // Every line printed that starts with { is one JSON object:
 //   machine, layers (A, time), rate (A, rate), update (B), done;
@@ -18,6 +20,7 @@
 #import <mach/mach_time.h>
 #import <sys/sysctl.h>
 
+#import "shots.h"
 #import "trim.h"
 
 // MARK: output
@@ -54,6 +57,19 @@ static double Random(double from, double to) {
 static void Pause(double seconds) { [NSThread sleepForTimeInterval:seconds]; }
 
 static void OnMain(void (^work)(void)) { dispatch_sync(dispatch_get_main_queue(), work); }
+
+static uint64_t In(double seconds) { return Now() + (uint64_t)(seconds * 1e9); }
+
+/// Whether it was signalled by `deadline`.
+static BOOL Signalled(dispatch_semaphore_t semaphore, uint64_t deadline) {
+  uint64_t now = Now();
+  return dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, deadline > now ? (int64_t)(deadline - now) : 0)) == 0;
+}
+
+/// Pixels that cannot be locked cannot be read: the run does not count.
+static void MustLock(CVReturn result) {
+  if (result != kCVReturnSuccess) Fail([NSString stringWithFormat:@"a picture could not be locked: %d", result]);
+}
 
 // MARK: the display
 
@@ -250,11 +266,6 @@ static NSWindow *Show(NSView *view, NSWindowStyleMask style, NSInteger level) {
 
 // MARK: one capture
 
-typedef struct {
-  uint64_t arrived, shown;  // ns
-  BOOL mark, desktop;       // what is at the place looked at
-} Shot;
-
 typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 
 @interface Layer : NSObject <SCStreamOutput, SCStreamDelegate>
@@ -268,10 +279,15 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 
 @implementation Layer
 
+- (instancetype)init {
+  self = [super init];
+  self.changed = [[NSCondition alloc] init];
+  self.pictures = [NSMutableData data];
+  return self;
+}
+
 + (instancetype)layerWithFilter:(SCContentFilter *)filter width:(size_t)width height:(size_t)height bgra:(BOOL)bgra {
   Layer *layer = [[Layer alloc] init];
-  layer.changed = [[NSCondition alloc] init];
-  layer.pictures = [NSMutableData data];
   // As the host sets up its capture.
   SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
   config.width = width;
@@ -339,6 +355,10 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
     [self.changed unlock];
     [Layer see:image at:look into:&shot];
   }
+  [self add:shot];
+}
+
+- (void)add:(Shot)shot {
   [self.changed lock];
   [self.pictures appendBytes:&shot length:sizeof shot];
   [self.changed broadcast];
@@ -350,7 +370,7 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 + (void)see:(CVPixelBufferRef)image at:(CGPoint)place into:(Shot *)shot {
   size_t x = (size_t)place.x / 2, y = (size_t)place.y / 2;
   if (CVPixelBufferGetPlaneCount(image) != 2 || x >= CVPixelBufferGetWidthOfPlane(image, 1) || y >= CVPixelBufferGetHeightOfPlane(image, 1)) return;
-  CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+  MustLock(CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
   const uint8_t *chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1);
   const uint8_t *c = chroma + y * CVPixelBufferGetBytesPerRowOfPlane(image, 1) + x * 2;
   shot->mark = c[0] > 165 && c[1] > 165;
@@ -358,18 +378,16 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 }
 
-/// When the first good picture shown at or after `from` arrived; 0 after `seconds`.
-- (uint64_t)waitForMark:(BOOL)mark shownFrom:(uint64_t)from atMost:(double)seconds {
-  NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+/// When the first good picture shown at or after `from` arrived; 0 when none
+/// had by `deadline`. A deadline that is over is no wait, only a look.
+- (uint64_t)waitForMark:(BOOL)mark shownFrom:(uint64_t)from until:(uint64_t)deadline {
   uint64_t found = 0;
-  NSUInteger next = 0;
   [self.changed lock];
-  while (!found) {
-    const Shot *all = self.pictures.bytes;
-    for (; next < self.pictures.length / sizeof(Shot) && !found; next++) {
-      if (all[next].shown >= from && (mark ? all[next].mark : all[next].desktop)) found = all[next].arrived;
-    }
-    if (!found && ![self.changed waitUntilDate:end]) break;
+  for (;;) {
+    found = FirstGood(self.pictures.bytes, self.pictures.length / sizeof(Shot), mark, from, deadline);
+    uint64_t now = Now();
+    if (found || now >= deadline) break;
+    [self.changed waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:(double)(deadline - now) / 1e9]];
   }
   [self.changed unlock];
   return found;
@@ -407,6 +425,8 @@ static void List(CGWindowID number, void (^use)(SCDisplay *display, SCWindow *wi
     use(display, window);
   }];
 }
+
+static NSString *const kNoList = @"macOS did not list the windows within 10 s";
 
 static SCContentFilter *Whole(SCDisplay *display) {
   return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
@@ -493,7 +513,7 @@ static SCContentFilter *Whole(SCDisplay *display) {
     [picture lookAt:[self place]];
     uint64_t placed = Now();
     // The window is seen before it is taken away, so that "gone" means something.
-    if (![picture waitForMark:YES shownFrom:placed atMost:3]) Fail(@"the window is not in the picture");
+    if (![picture waitForMark:YES shownFrom:placed until:In(3)]) Fail(@"the window is not in the picture");
     __block Layer *layer = nil;
     __block SCContentFilter *without = nil;
     dispatch_semaphore_t listed = dispatch_semaphore_create(0);
@@ -503,33 +523,36 @@ static SCContentFilter *Whole(SCDisplay *display) {
         layer = [self layerOf:own];
         dispatch_semaphore_signal(listed);
       });
-      dispatch_semaphore_wait(listed, DISPATCH_TIME_FOREVER);
+      if (!Signalled(listed, In(10))) Fail(kNoList);
       [layer begin];
-      if (![layer waitForMark:YES shownFrom:0 atMost:3]) Fail(@"the window's own capture does not show it");
+      if (![layer waitForMark:YES shownFrom:0 until:In(3)]) Fail(@"the window's own capture does not show it");
     }
     Pause(Random(0.15, 0.35));
     [picture forget];
 
     __block uint64_t list = 0;
-    uint64_t start = Now();
+    uint64_t start = Now(), deadline = start + LIMIT_NS;
     if (prepared) {
       [picture use:without];
     } else {
       List(number, ^(SCDisplay *display, SCWindow *own) {
-        list = Now() - start;
+        list = Now();
         [self->picture use:[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[own]]];
         layer = [self layerOf:own];
         [layer begin];
         dispatch_semaphore_signal(listed);
       });
-      dispatch_semaphore_wait(listed, DISPATCH_TIME_FOREVER);
+      // The deadline holds for the list too: what a list after it starts can
+      // only arrive after it. The wait goes on for a while, so that nothing of
+      // this request is left for the next one.
+      if (!Signalled(listed, deadline + 10 * NSEC_PER_SEC)) Fail(kNoList);
     }
-    uint64_t desk = [picture waitForMark:NO shownFrom:start atMost:2];
-    uint64_t own = [layer waitForMark:YES shownFrom:start atMost:2];
+    uint64_t desk = [picture waitForMark:NO shownFrom:start until:deadline];
+    uint64_t own = [layer waitForMark:YES shownFrom:start until:deadline];
     [self check:picture];
     [self check:layer];
     Print(@{@"kind": @"layers", @"way": prepared ? @"prepared" : @"cold", @"i": @(i / 2),
-            @"list": @(Ms(list)), @"desktop": @(desk ? Ms(desk - start) : 2000), @"window": @(own ? Ms(own - start) : 2000)});
+            @"list": @(list ? SinceRequest(start, list) : 0), @"desktop": @(SinceRequest(start, desk)), @"window": @(SinceRequest(start, own))});
     [layer end];
     [picture use:whole];
   }
@@ -547,7 +570,7 @@ static SCContentFilter *Whole(SCDisplay *display) {
     listed = own;
     dispatch_semaphore_signal(done);
   });
-  dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+  if (!Signalled(done, In(10))) Fail(kNoList);
   for (int round = 0; round < rounds; round++) {
     for (int k = 0; k < 3; k++) @autoreleasepool {
       char state = orders[round % 6][k];
@@ -556,10 +579,10 @@ static SCContentFilter *Whole(SCDisplay *display) {
       if (state != 'o') {
         layer = [self layerOf:listed];
         [layer begin];
-        if (![layer waitForMark:YES shownFrom:0 atMost:3]) Fail(@"the window's own capture does not show it");
+        if (![layer waitForMark:YES shownFrom:0 until:In(3)]) Fail(@"the window's own capture does not show it");
       }
       [picture use:state == 's' ? without : whole];
-      if (![picture waitForMark:state != 's' shownFrom:changed atMost:3]) Fail(@"the picture did not change");
+      if (![picture waitForMark:state != 's' shownFrom:changed until:In(3)]) Fail(@"the picture did not change");
       Pause(0.5);
       __block double before = 0, after = 0;
       OnMain(^{ before = refreshes; });
@@ -581,10 +604,60 @@ static SCContentFilter *Whole(SCDisplay *display) {
   [picture use:whole];
 }
 
-static void PrintUpdate(NSString *source, Update u, int64_t missed) {
-  Print(@{@"kind": @"update", @"source": source, @"areas": @(u.areas), @"boxes": @(u.boxes), @"reported": @(u.reported),
+/// `total` is the time by one clock, from the start of the first step to the end
+/// of the last one; the steps are parts of it. `within` holds all reported areas.
+static void PrintUpdate(NSString *source, int i, Update u, uint64_t total, Box within, int64_t missed) {
+  Print(@{@"kind": @"update", @"source": source, @"i": @(i), @"total": @(Ms(total)),
+          @"within": @[@(within.x), @(within.y), @(within.w), @(within.h)], @"areas": @(u.areas), @"boxes": @(u.boxes), @"reported": @(u.reported),
           @"grown": @(u.grown), @"changed": @(u.changed), @"bytes": @(u.bytes), @"grow": @(Ms(u.growNs)), @"read": @(Ms(u.readNs)),
           @"trim": @(Ms(u.trimNs)), @"pack": @(Ms(u.packNs)), @"missed": @(missed)});
+}
+
+/// One captured picture through the four steps. The clock runs from the areas
+/// as macOS hands them over until the picture is let go again: finding the
+/// pixels, locking and unlocking them are part of reading, because that is
+/// where macOS would wait or copy.
+static Update ReadUpdate(Trimmer *trimmer, CVPixelBufferRef image, NSArray *dirty, uint64_t *total, Box *within) {
+  Box areas[kMaxBoxes], out[kMaxBoxes];
+  int count = 0;
+  uint64_t start = Now();
+  for (id each in dirty) {
+    CGRect r = CGRectZero;
+    if ([each isKindOfClass:NSValue.class]) r = [each rectValue];
+    else CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)each, &r);
+    r = CGRectIntegral(r);
+    if (count == kMaxBoxes) Fail(@"more areas than expected");
+    areas[count++] = (Box){(int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height};
+  }
+  uint64_t lock = Now();
+  MustLock(CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+  const uint8_t *base = CVPixelBufferGetBaseAddress(image);
+  size_t rowBytes = CVPixelBufferGetBytesPerRow(image);
+  uint64_t locked = Now();
+  Update u = TrimUpdate(trimmer, base, rowBytes, areas, count, out, NULL, NULL);
+  uint64_t unlock = Now();
+  CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+  uint64_t end = Now();
+
+  u.growNs += lock - start;
+  u.readNs += (locked - lock) + (end - unlock);
+  *total = end - start;
+  CGRect all = CGRectNull;
+  for (int i = 0; i < count; i++) all = CGRectUnion(all, CGRectMake(areas[i].x, areas[i].y, areas[i].w, areas[i].h));
+  *within = count ? (Box){(int)all.origin.x, (int)all.origin.y, (int)all.size.width, (int)all.size.height} : (Box){0, 0, 0, 0};
+  return u;
+}
+
+/// Pixels that differ from the kept picture, and then this one is kept. Not
+/// part of an update, so it locks the picture for itself, after the clock.
+static int64_t CheckAndKeep(Trimmer *trimmer, CVPixelBufferRef image) {
+  MustLock(CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
+  const uint8_t *base = CVPixelBufferGetBaseAddress(image);
+  size_t rowBytes = CVPixelBufferGetBytesPerRow(image);
+  int64_t missed = CountMissed(trimmer, base, rowBytes);
+  TrimmerKeep(trimmer, base, rowBytes);
+  CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+  return missed;
 }
 
 - (void)updates {
@@ -599,33 +672,16 @@ static void PrintUpdate(NSString *source, Update u, int64_t missed) {
   Trimmer *trimmer = calloc(1, sizeof *trimmer);
   if (!TrimmerInit(trimmer, (int)width, (int)height)) Fail(@"no memory");
   Layer *pixels = [Layer layerWithFilter:whole width:width height:height bgra:YES];
-  __block BOOL first = YES;
+  __block int seen = 0;
   pixels.onPixels = ^(CVPixelBufferRef image, NSArray *dirty) {
-    Box areas[kMaxBoxes], out[kMaxBoxes];
-    int count = 0;
-    for (id each in dirty) {
-      CGRect r = CGRectZero;
-      if ([each isKindOfClass:NSValue.class]) r = [each rectValue];
-      else CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)each, &r);
-      r = CGRectIntegral(r);
-      if (count == kMaxBoxes) Fail(@"more areas than expected");
-      areas[count++] = (Box){(int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height};
+    if (seen++ == 0) {  // the picture that the next one is compared with
+      CheckAndKeep(trimmer, image);
+      return;
     }
-    // Locking is part of reading: it is where macOS would wait or copy.
-    uint64_t start = Now();
-    CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-    uint64_t locked = Now() - start;
-    const uint8_t *base = CVPixelBufferGetBaseAddress(image);
-    size_t rowBytes = CVPixelBufferGetBytesPerRow(image);
-    if (first) {
-      first = NO;
-    } else {
-      Update u = TrimUpdate(trimmer, base, rowBytes, areas, count, out, NULL, NULL);
-      u.readNs += locked;
-      PrintUpdate(@"captured", u, CountMissed(trimmer, base, rowBytes));
-    }
-    TrimmerKeep(trimmer, base, rowBytes);
-    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    uint64_t total;
+    Box within;
+    Update u = ReadUpdate(trimmer, image, dirty, &total, &within);
+    PrintUpdate(@"captured", seen - 2, u, total, within, CheckAndKeep(trimmer, image));
   };
   [pixels begin];
   Pause(2);
@@ -654,8 +710,10 @@ static void PrintUpdate(NSString *source, Update u, int64_t missed) {
       uint8_t *at = base + (size_t)(area.y + 5 + row * 41 + y) * rowBytes + (size_t)(area.x + 20 + column * 25) * 4;
       for (int x = 0; x < 24 * 4; x++) if (x % 4 != 3) at[x] = (uint8_t)(((x / 4 * 7) ^ (y * 5) ^ i) % 11 * 25);
     }
+    uint64_t start = Now();
     Update u = TrimUpdate(&trimmer, base, rowBytes, &area, 1, out, NULL, NULL);
-    PrintUpdate(@"made up", u, CountMissed(&trimmer, base, rowBytes));
+    uint64_t total = Now() - start;
+    PrintUpdate(@"made up", i, u, total, area, CountMissed(&trimmer, base, rowBytes));
     Pause(0.01);
   }
   TrimmerFree(&trimmer);
@@ -678,7 +736,7 @@ static void PrintUpdate(NSString *source, Update u, int64_t missed) {
       self->whole = Whole(display);
       dispatch_semaphore_signal(listed);
     });
-    dispatch_semaphore_wait(listed, DISPATCH_TIME_FOREVER);
+    if (!Signalled(listed, In(10))) Fail(kNoList);
     picture = [Layer layerWithFilter:whole width:width height:height bgra:NO];
     [picture begin];
     Pause(2);
@@ -692,8 +750,84 @@ static void PrintUpdate(NSString *source, Update u, int64_t missed) {
 
 @end
 
+// MARK: self-tests, without a screen
+
+static void Expect(BOOL ok, NSString *what) {
+  if (!ok) Fail([@"self-test: " stringByAppendingString:what]);
+}
+
+/// What shots-test cannot see: how long the waits take, and the reading of a
+/// picture of macOS's own kind.
+static void SelfTest(void) {
+  // Two layers that never come and a list that never comes: 2 s together, not each.
+  Layer *desk = [[Layer alloc] init], *own = [[Layer alloc] init];
+  uint64_t start = Now(), deadline = start + LIMIT_NS;
+  Expect(!Signalled(dispatch_semaphore_create(0), deadline), @"a signal out of nowhere");
+  uint64_t none = [desk waitForMark:NO shownFrom:start until:deadline] + [own waitForMark:YES shownFrom:start until:deadline];
+  double took = Ms(Now() - start);
+  Expect(none == 0, @"a picture out of nowhere");
+  Expect(took >= 2000 && took < 3500, [NSString stringWithFormat:@"one deadline for all, but it took %.0f ms", took]);
+
+  // One that comes while the program waits ends the wait; the bad one before it does not.
+  start = Now();
+  deadline = start + LIMIT_NS;
+  __block uint64_t came = 0;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    [own add:(Shot){.arrived = Now(), .shown = Now(), .desktop = 1}];
+    Pause(0.1);
+    came = Now();
+    [own add:(Shot){.arrived = came, .shown = came, .mark = 1}];
+  });
+  uint64_t found = [own waitForMark:YES shownFrom:start until:deadline];
+  Expect(found != 0 && found == came && found - start >= 200 * NSEC_PER_MSEC, @"the first good picture");
+  // One that came after the deadline is there, but too late.
+  [desk add:(Shot){.arrived = deadline + 1, .shown = deadline, .desktop = 1}];
+  Expect([desk waitForMark:NO shownFrom:start until:deadline] == 0, @"a picture after the deadline");
+
+  // Reading: one pixel, in the area and outside it.
+  const int width = 640, height = 360;
+  CVPixelBufferRef image = NULL;
+  NSDictionary *look = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+  Expect(CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)look, &image) == kCVReturnSuccess, @"no picture");
+  Trimmer trimmer = {0};
+  Expect(TrimmerInit(&trimmer, width, height), @"no memory");
+  NSArray *dirty = @[CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectMake(100, 50, 200, 100)))];
+  void (^change)(int, int) = ^(int x, int y) {
+    MustLock(CVPixelBufferLockBaseAddress(image, 0));
+    uint8_t *base = CVPixelBufferGetBaseAddress(image);
+    base[(size_t)y * CVPixelBufferGetBytesPerRow(image) + (size_t)x * 4] ^= 1;
+    CVPixelBufferUnlockBaseAddress(image, 0);
+  };
+  CheckAndKeep(&trimmer, image);
+  Expect(CheckAndKeep(&trimmer, image) == 0, @"a kept picture differs from itself");
+  uint64_t total = 0;
+  Box within;
+  change(120, 70);
+  uint64_t before = Now();
+  Update u = ReadUpdate(&trimmer, image, dirty, &total, &within);
+  uint64_t around = Now() - before;
+  Expect(u.changed == 1 && u.boxes == 1 && u.reported == 20000, @"one pixel in the area");
+  Expect(within.x == 100 && within.y == 50 && within.w == 200 && within.h == 100, @"where the area is");
+  Expect(total <= around && u.growNs + u.readNs + u.trimNs + u.packNs <= total && total > 0, @"the steps are parts of the whole time");
+  Expect(CheckAndKeep(&trimmer, image) == 0, @"nothing is missed in the area");
+  change(400, 300);
+  u = ReadUpdate(&trimmer, image, dirty, &total, &within);
+  Expect(u.changed == 0 && CheckAndKeep(&trimmer, image) == 1, @"a change outside the area is counted as missed");
+  TrimmerFree(&trimmer);
+  CVPixelBufferRelease(image);
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    if (argc == 2 && strcmp(argv[1], "self-test") == 0) {
+      SelfTest();
+      printf("self-test: all holds\n");
+      return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "self-test-lock") == 0) {
+      MustLock(kCVReturnInvalidArgument);
+      return 0;  // not reached
+    }
     if (argc < 4) {
       fprintf(stderr, "usage: capture-cost <width> <height> <hidpi 0|1> [quick]\n");
       return 2;

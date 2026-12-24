@@ -21,10 +21,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Verdicts on made-up runs (Node)
         run: node --test personal/tools/capture-cost/test/judge.test.mjs
-      - name: Trimming (C)
+      - name: Trimming and arrival times (C)
         run: |
           personal/tools/capture-cost/build.sh "$RUNNER_TEMP/out"
           "$RUNNER_TEMP/out/trim-test"
+          "$RUNNER_TEMP/out/shots-test"
 
   # A missed line is a result, not a red job. Red means that the run broke off.
   measure:
@@ -44,6 +45,13 @@ jobs:
         run: |
           "$TOOL/build.sh" "$RUNNER_TEMP/out"
           "$RUNNER_TEMP/out/trim-test"
+          "$RUNNER_TEMP/out/shots-test"
+      - name: Test the waits and the reading
+        run: |
+          "$RUNNER_TEMP/out/capture-cost" self-test
+          # A picture that cannot be locked ends the run.
+          if "$RUNNER_TEMP/out/capture-cost" self-test-lock > "$RUNNER_TEMP/lock.txt"; then exit 1; fi
+          grep '"kind":"failed","why":"a picture could not be locked' "$RUNNER_TEMP/lock.txt"
       - name: Measure
         run: |
           set -o pipefail
