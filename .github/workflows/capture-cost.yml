@@ -44,13 +44,13 @@ jobs:
           run=$!
           for _ in $(seq 60); do
             out/displays check before.txt > during.txt || true
-            if grep -q '^now: .* main ' during.txt; then break; fi
+            # macOS adds it first and makes it the main one after that.
+            added=$(awk 'NR == FNR { old[$1]; next } $1 == "now:" && $3 == "main" && !($2 in old) { print $2 }' before.txt during.txt)
+            if [ -n "$added" ]; then break; fi
             sleep 1
           done
           cat during.txt
-          added=$(awk '$1 == "now:" && $3 == "main" { print $2 }' during.txt)
           [ -n "$added" ]
-          if grep "^$added " before.txt; then exit 1; fi
           END
           cat > "$RUNNER_TEMP/refused.sh" <<'END'
           # "restore" with this list has to tell why it cannot, and to change nothing.
