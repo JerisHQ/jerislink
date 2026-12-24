@@ -1,12 +1,13 @@
 // Shows windows of its own, captures them and writes down how long that took.
 // What is measured and why: README.md. judge.mjs reads what this prints.
 //
-//   capture-cost <width> <height> <hidpi 0|1> [quick]
+//   capture-cost <width> <height> <hidpi 0|1> [quick] [small]
 //   capture-cost self-test | self-test-lock
 //
 // A display of that many pixels is added and made the main one. `quick` takes
-// a few samples of everything, to see that the program works. The self-tests
-// capture nothing; the second one has to fail.
+// a few samples of everything, to see that the program works. `small` types
+// into a window of just 1600x300 pixels. The self-tests capture nothing; the
+// second one has to fail.
 //
 // Every line printed that starts with { is one JSON object:
 //   machine, layers (A, time), rate (A, rate), update (B), done;
@@ -457,7 +458,7 @@ static SCContentFilter *Whole(SCDisplay *display) {
 @interface Bench : NSObject {
   size_t width, height;
   double scale;
-  BOOL quick;
+  BOOL quick, small;
   Desktop *desktop;
   Dragged *dragged;
   Page *page;
@@ -471,11 +472,12 @@ static SCContentFilter *Whole(SCDisplay *display) {
 
 @implementation Bench
 
-- (instancetype)initWithWidth:(size_t)w height:(size_t)h quick:(BOOL)q {
+- (instancetype)initWithWidth:(size_t)w height:(size_t)h quick:(BOOL)q small:(BOOL)s {
   self = [super init];
   width = w;
   height = h;
   quick = q;
+  small = s;
   NSRect screen = NSScreen.screens.firstObject.frame;
   scale = (double)w / screen.size.width;
   desktop = [[Desktop alloc] initWithFrame:screen];
@@ -486,9 +488,11 @@ static SCContentFilter *Whole(SCDisplay *display) {
   dragged.lane = NSMakeRect(640, 20, 30, 380);
   under = Show(desktop, NSWindowStyleMaskBorderless, CGShieldingWindowLevel());
   window = Show(dragged, NSWindowStyleMaskTitled, CGShieldingWindowLevel() + 1);
-  page = [[Page alloc] initWithFrame:NSMakeRect(0, 0, 1700 / scale, 700 / scale)];
+  // macOS reports the whole window for a character, so `small` has nothing
+  // around the area that is drawn again, not even a title bar.
+  page = [[Page alloc] initWithFrame:NSMakeRect(0, 0, (small ? 1600 : 1700) / scale, (small ? 300 : 700) / scale)];
   page.redraw = NSMakeSize(1600 / scale, 300 / scale);
-  paper = Show(page, NSWindowStyleMaskTitled, CGShieldingWindowLevel() + 1);
+  paper = Show(page, small ? NSWindowStyleMaskBorderless : NSWindowStyleMaskTitled, CGShieldingWindowLevel() + 1);
   [under setFrame:screen display:YES];
   [under orderFrontRegardless];
   [window orderFrontRegardless];
@@ -865,8 +869,14 @@ int main(int argc, const char *argv[]) {
       MustLock(kCVReturnInvalidArgument);
       return 0;  // not reached
     }
-    if (argc < 4) {
-      fprintf(stderr, "usage: capture-cost <width> <height> <hidpi 0|1> [quick]\n");
+    BOOL quick = NO, small = NO, known = argc >= 4;
+    for (int i = 4; i < argc; i++) {
+      if (strcmp(argv[i], "quick") == 0) quick = YES;
+      else if (strcmp(argv[i], "small") == 0) small = YES;
+      else known = NO;
+    }
+    if (!known) {
+      fprintf(stderr, "usage: capture-cost <width> <height> <hidpi 0|1> [quick] [small]\n");
       return 2;
     }
     unsigned width = (unsigned)atoi(argv[1]), height = (unsigned)atoi(argv[2]);
@@ -891,12 +901,12 @@ int main(int argc, const char *argv[]) {
             @"cores": @(NSProcessInfo.processInfo.activeProcessorCount), @"memory": @(NSProcessInfo.processInfo.physicalMemory >> 20),
             @"macOS": [NSString stringWithFormat:@"%ld.%ld.%ld", system.majorVersion, system.minorVersion, system.patchVersion],
             @"build": Sysctl("kern.osversion"), @"pixels": @[@(pixels[0]), @(pixels[1])], @"points": @[@(points.width), @(points.height)],
-            @"hz": @(CGDisplayModeGetRefreshRate(mode)), @"quick": @(argc > 4)});
+            @"hz": @(CGDisplayModeGetRefreshRate(mode)), @"quick": @(quick), @"small": @(small)});
     CGDisplayModeRelease(mode);
     if (CGMainDisplayID() != display.displayID || pixels[0] != width || pixels[1] != height ||
         points.width != (hiDPI ? width / 2 : width)) Fail(@"the main display is not the one asked for");
 
-    Bench *bench = [[Bench alloc] initWithWidth:width height:height quick:argc > 4];
+    Bench *bench = [[Bench alloc] initWithWidth:width height:height quick:quick small:small];
     NSThread *thread = [[NSThread alloc] initWithTarget:bench selector:@selector(run) object:nil];
     thread.qualityOfService = NSQualityOfServiceUserInteractive;
     [thread start];

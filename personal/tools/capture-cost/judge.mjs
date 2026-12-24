@@ -1,6 +1,10 @@
 // Reads what capture-cost printed and holds it against the lines in README.md.
 //
 //   node judge.mjs <output.jsonl>      prints Markdown; exits 1 when the run does not count
+//
+// On a real Mac, by the rules for it:
+//   node judge.mjs --counts <output.jsonl>      only whether the run counts, no numbers; exits 1 when not
+//   node judge.mjs --real <1.jsonl> <2.jsonl> <3.jsonl>      the three runs and what they decide together
 
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -8,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 export const LINES = {
   timeMs: 50, dropPercent: 5, aloneFps: 54, updateMs: 5,
   requests: 100, rounds: 12, updates: 400, reportedPixels: 260_000,
-  hz: 60, madeUp: 500,
+  hz: 60, madeUp: 500, realRuns: 3,
 };
 
 const PASS = 'pass', FAIL = 'fail', UNKNOWN = 'cannot tell';
@@ -139,14 +143,52 @@ function broken(lines, refused) {
   return null;
 }
 
+const isVirtual = (machine) => machine.model.startsWith('VirtualMac');
+
+/// What is not as the rules want it on the Mac or its display, or null.
+function otherDisplay(machine) {
+  if (!machine.cpu.startsWith('Apple')) return `not Apple silicon: ${machine.cpu}`;
+  if (machine.hz !== LINES.hz) return `not at ${LINES.hz} Hz: ${machine.hz}`;
+  const size = `${machine.pixels.join('x')} pixels, ${machine.points.join('x')} points`;
+  return size === '3840x2160 pixels, 1920x1080 points' ? null : `not 3840x2160 HiDPI: ${size}`;
+}
+
+/// Why a run does not count as one of the three on a real Mac, or null. That
+/// nobody was connected is not in the output and has to be looked up elsewhere.
+export function notReal(lines) {
+  const refused = lines.find((l) => l.kind === 'refused') ?? null;
+  const why = broken(lines, refused);
+  if (why) return why;
+  if (refused) return `capture refused: ${refused.why}`;
+  const machine = lines.find((l) => l.kind === 'machine');
+  if (isVirtual(machine)) return `a virtual machine: ${machine.model}`;
+  if (!machine.small) return 'not run with "small"';
+  return otherDisplay(machine);
+}
+
+/// Three runs on a real Mac: a verdict is what all three say, else "cannot tell".
+export function judgeReal(runs) {
+  const reasons = runs.map(notReal);
+  const machines = runs.map((lines) => JSON.stringify(lines.find((l) => l.kind === 'machine')));
+  let why = null;
+  if (runs.length !== LINES.realRuns) why = `${runs.length} runs, not ${LINES.realRuns}`;
+  else if (reasons.some((r) => r)) why = reasons.map((r, i) => r && `run ${i + 1}: ${r}`).filter(Boolean).join('; ');
+  else if (new Set(machines).size > 1) why = 'the runs are not from the same Mac, system and display';
+  else if (new Set(runs.map((lines) => JSON.stringify(lines))).size < runs.length) why = 'one run is there twice';
+  const results = runs.map(judge);
+  if (why) return { why, results, A: UNKNOWN, B: UNKNOWN };
+  const same = (verdicts) => (new Set(verdicts).size === 1 ? verdicts[0] : UNKNOWN);
+  const ways = Object.fromEntries(['cold', 'prepared'].map((way) => [way, same(results.map((r) => r.ways[way]))]));
+  return { why, results, ways, A: any(Object.values(ways)), B: same(results.map((r) => r.B)) };
+}
+
 export function judge(lines) {
   const machine = lines.find((l) => l.kind === 'machine') ?? null;
   const refused = lines.find((l) => l.kind === 'refused') ?? null;
   const why = broken(lines, refused);
   const result = {
     machine, refused, broken: why,
-    decides: why === null && machine.cpu.startsWith('Apple') && machine.hz === LINES.hz &&
-      String(machine.pixels) === '3840,2160' && String(machine.points) === '1920,1080',
+    decides: why === null && !machine.small && isVirtual(machine) && otherDisplay(machine) === null,
     madeUp: updates(lines, 'made up'),
   };
   // The numbers of a quick run are shown. No other run that does not count has any.
@@ -192,7 +234,9 @@ export function markdown(r) {
     out.push(`**${m.pixels.join('x')} pixels (${m.points.join('x')} points, ${m.hz} Hz)** on ${m.model}, ${m.cpu}, ` +
       `${m.cores} cores, ${f(m.memory / 1024, 0)} GB, macOS ${m.macOS} (${m.build})`, '');
   }
-  out.push(r.broken ? `Does not count: ${r.broken}` : r.decides ? 'This run is one that decides.' : 'Only reported.', '');
+  const alone = m?.small ? `Only reported${isVirtual(m) ? '' : ', unless it is one of the three on a real Mac'}.` : 'Only reported.';
+  if (m?.small) out.push('B types into the small window.', '');
+  out.push(r.broken ? `Does not count: ${r.broken}` : r.decides ? 'This run is one that decides.' : alone, '');
   if (r.refused) out.push(`Capture refused: ${r.refused.why}. No other way was tried.`, '');
   if (r.cold) {
     out.push(row('A, time from the request, ms', 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.timeMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
@@ -226,9 +270,48 @@ export function markdown(r) {
   return out.join('\n');
 }
 
+export function markdownReal(r) {
+  const out = r.results.flatMap((run, i) => [`### Run ${i + 1}`, '', markdown(run), '']);
+  out.push('### The three together', '');
+  if (r.why) return [...out, `No verdict: ${r.why}`].join('\n');
+  const line = (name, own, together) => row(name, ...own, `**${together}**`);
+  out.push(row('', ...r.results.map((_, i) => `run ${i + 1}`), 'together'), row('---', ...r.results.map(() => '---'), '---'));
+  for (const way of ['cold', 'prepared']) out.push(line(`A ${way}`, r.results.map((run) => run.ways[way]), r.ways[way]));
+  out.push(row('A', ...r.results.map(() => ''), `**${r.A}**`), line('B', r.results.map((run) => run.B), r.B));
+  return out.join('\n');
+}
+
+/// What a file holds. A last line that broke off with the program is left out:
+/// without the line "done" the run does not count anyway.
+export function read(text) {
+  const lines = text.split('\n').filter((l) => l.startsWith('{'));
+  return lines.flatMap((l, i) => {
+    try {
+      return [JSON.parse(l)];
+    } catch (error) {
+      if (i === lines.length - 1) return [];
+      throw error;
+    }
+  });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const lines = fs.readFileSync(process.argv[2], 'utf8').split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
-  const result = judge(lines);
-  console.log(markdown(result));
-  if (result.broken && !result.machine?.quick) process.exitCode = 1;
+  const args = process.argv.slice(2), way = args[0]?.startsWith('--') ? args.shift() : '';
+  const runs = args.map((file) => read(fs.readFileSync(file, 'utf8')));
+  if (way === '--counts' && runs.length === 1) {
+    const why = notReal(runs[0]);
+    console.log(why ? `does not count: ${why}` : 'counts, if nobody was connected');
+    if (why) process.exitCode = 1;
+  } else if (way === '--real' && runs.length > 0) {
+    const result = judgeReal(runs);
+    console.log(markdownReal(result));
+    if (result.why) process.exitCode = 1;
+  } else if (way === '' && runs.length === 1) {
+    const result = judge(runs[0]);
+    console.log(markdown(result));
+    if (result.broken && !result.machine?.quick) process.exitCode = 1;
+  } else {
+    console.error('usage: judge.mjs <output.jsonl> | --counts <output.jsonl> | --real <1.jsonl> <2.jsonl> <3.jsonl>');
+    process.exitCode = 2;
+  }
 }

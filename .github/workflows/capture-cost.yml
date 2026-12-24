@@ -61,3 +61,13 @@ jobs:
         run: |
           set -o pipefail
           node "$TOOL/judge.mjs" "$RUNNER_TEMP/output.jsonl" | tee "$GITHUB_STEP_SUMMARY"
+      # Measures nothing. After the run, so that it cannot disturb it; and not
+      # red, because that means that the run broke off.
+      - name: Open it as an app, as on a real Mac
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          open -n -W --stdout "$RUNNER_TEMP/app.txt" "$RUNNER_TEMP/out/Capture Cost.app" --args self-test
+          cat "$RUNNER_TEMP/app.txt"
+          grep 'self-test: all holds' "$RUNNER_TEMP/app.txt"

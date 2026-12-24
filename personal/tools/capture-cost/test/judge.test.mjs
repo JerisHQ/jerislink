@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { interval, judge, markdown, percentile } from '../judge.mjs';
+import { interval, judge, judgeReal, markdown, markdownReal, notReal, percentile, read } from '../judge.mjs';
 
 const machine = {
   kind: 'machine', model: 'VirtualMac2,1', cpu: 'Apple M1 (Virtual)', cores: 3, memory: 7168, macOS: '26.0.0', build: 'X',
@@ -205,4 +205,101 @@ test('only the large picture on Apple silicon decides', () => {
   assert.equal(on({ pixels: [1920, 1080] }), false);
   assert.equal(on({ points: [3840, 2160] }), false);
   for (const hz of [0, 30, 59, 120]) assert.equal(on({ hz }), false);
+});
+
+test('neither a small window nor a real Mac decides for the runner', () => {
+  const on = (change) => judge([{ ...machine, ...change }, ...run().slice(1)]);
+  assert.equal(on({ small: false }).decides, true);
+  assert.equal(on({ small: true }).decides, false);
+  assert.equal(on({ model: 'Mac16,10' }).decides, false);
+  assert.match(markdown(on({ small: true })), /Only reported\./);
+  assert.match(markdown(on(real)), /small window[^]*Only reported, unless it is one of the three/);
+});
+
+const real = { model: 'Mac16,10', cpu: 'Apple M4', cores: 10, small: true };
+/// One run on a real Mac; `change` is about the machine. No two are the same.
+let made = 0;
+function onReal(options, change = {}) {
+  const lines = run(options);
+  lines[0] = { ...machine, ...real, ...change };
+  lines.find((l) => l.kind === 'layers').list = 1 + made++ / 1000;
+  return lines;
+}
+const together = (...options) => judgeReal(options.map((o) => onReal(o)));
+
+test('which runs count on a real Mac', () => {
+  assert.equal(notReal(onReal()), null);
+  for (const [change, why] of [
+    [{ hz: 59 }, /^not at 60 Hz: 59/], [{ hz: 120 }, /^not at 60 Hz/], [{ hz: 0 }, /^not at 60 Hz/],
+    [{ pixels: [1920, 1080] }, /^not 3840x2160 HiDPI/], [{ points: [3840, 2160] }, /^not 3840x2160 HiDPI/],
+    [{ small: false }, /small/], [{ small: undefined }, /small/], [{ model: 'VirtualMac2,1' }, /^a virtual machine/],
+    [{ cpu: 'Intel(R) Core(TM) i7' }, /^not Apple silicon/], [{ quick: true }, /^quick/],
+  ]) assert.match(notReal(onReal({}, change)), why);
+  assert.match(notReal(onReal().filter((l) => l.kind !== 'done')), /^it broke off/);
+  assert.match(notReal([...onReal(), { kind: 'failed', why: 'stopped' }]), /^stopped/);
+  assert.match(notReal(onReal().filter((l) => !(l.way === 'cold' && l.i === 7))), /^cold request 7 is missing/);
+  assert.match(notReal([]), /nothing about the machine/);
+  const refused = onReal().filter((l) => !['layers', 'rate'].includes(l.kind) && l.source !== 'captured');
+  assert.match(notReal([...refused, { kind: 'refused', why: 'no' }]), /^capture refused: no/);
+  // Too slow alone is a run like any other.
+  assert.equal(notReal(onReal({ one: () => 53 })), null);
+});
+
+test('three runs: what all of them say', () => {
+  const good = {}, late = { cold: () => 90, prepared: () => 90 }, slow = { update: () => 6 };
+  const verdicts = (r) => [r.why, r.A, r.B];
+  assert.deepEqual(verdicts(together(good, good, good)), [null, 'pass', 'pass']);
+  assert.deepEqual(verdicts(together(late, late, late)), [null, 'fail', 'pass']);
+  assert.deepEqual(verdicts(together(slow, slow, slow)), [null, 'pass', 'fail']);
+  // Two against one, either way round and in every place, is no answer.
+  for (const three of [[good, good, late], [good, late, good], [late, good, good], [late, late, good]]) {
+    assert.deepEqual(verdicts(together(...three)), [null, 'cannot tell', 'pass']);
+  }
+  for (const three of [[good, good, slow], [slow, good, good], [slow, slow, good]]) {
+    assert.deepEqual(verdicts(together(...three)), [null, 'pass', 'cannot tell']);
+  }
+});
+
+test('three runs: A needs the same way in all of them', () => {
+  const cold = { ready: () => 50 }, prepared = { cold: () => 90 };
+  assert.deepEqual(together(cold, cold, cold).ways, { cold: 'pass', prepared: 'fail' });
+  assert.equal(together(cold, cold, cold).A, 'pass');
+  assert.deepEqual([together(prepared, prepared, prepared).A, together({}, prepared, prepared).A], ['pass', 'pass']);
+  // Each run passes by itself, but not twice the same way.
+  const mixed = together(cold, prepared, cold);
+  assert.deepEqual([mixed.results.map((r) => r.A), mixed.ways, mixed.A],
+    [['pass', 'pass', 'pass'], { cold: 'cannot tell', prepared: 'cannot tell' }, 'cannot tell']);
+});
+
+test('three runs: one picture that is too slow leaves the rate open, not the time', () => {
+  const slow = { one: () => 53, two: () => 53, ready: () => 53 }, late = { cold: () => 90, prepared: () => 90 };
+  assert.equal(together({}, {}, slow).A, 'cannot tell');
+  assert.equal(together(late, late, { ...late, ...slow }).A, 'fail');
+});
+
+test('three runs: too few or odd ones have no verdict', () => {
+  const none = (r, why) => {
+    assert.match(r.why, why);
+    assert.deepEqual([r.A, r.B, r.ways], ['cannot tell', 'cannot tell', undefined]);
+    assert.match(markdownReal(r), /### The three together\n\nNo verdict: /);
+  };
+  none(together({}, {}), /^2 runs, not 3/);
+  none(together({}, {}, {}, {}), /^4 runs, not 3/);
+  none(judgeReal([onReal(), onReal({}, { hz: 59 }), onReal()]), /^run 2: not at 60 Hz: 59$/);
+  none(judgeReal([onReal(), onReal(), onReal({}, { build: 'Y' })]), /not from the same Mac/);
+  const twice = onReal();
+  none(judgeReal([twice, onReal(), twice]), /one run is there twice/);
+});
+
+test('three runs, as they are printed', () => {
+  const text = markdownReal(together({}, { cold: () => 90 }, { update: () => 6 }));
+  assert.match(text, /### Run 3/);
+  assert.match(text, /\| A cold \| pass \| fail \| pass \| \*\*cannot tell\*\* \|\n\| A prepared \| pass \| pass \| pass \| \*\*pass\*\* \|\n\| A \|  \|  \|  \| \*\*pass\*\* \|\n\| B \| pass \| pass \| fail \| \*\*cannot tell\*\* \|/);
+});
+
+test('a file that ends in the middle of a line', () => {
+  const text = onReal().map((l) => JSON.stringify(l)).join('\n');
+  assert.equal(notReal(read(text)), null);
+  assert.match(notReal(read(text.slice(0, -3))), /^it broke off/);
+  assert.throws(() => read('{"kind":\n{"kind":"done"}'));
 });

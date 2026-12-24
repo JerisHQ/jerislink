@@ -180,7 +180,22 @@ It covers the whole main display for about seven minutes, on a display that it
 adds and makes the main one, and captures it. Nothing it captures is written to
 disk: the output is times, counts and sizes. It never asks for the permission
 to record the screen. Without it, it says so and runs only the made-up
-pictures.
+pictures. When the program ends, however it ends, macOS takes the added display
+away again.
+
+On a real Mac, by the [rules for it](#the-rules-on-a-real-mac), it is opened as
+the app that `build.sh` makes. So the permission is given to this app alone, in
+System Settings, and it runs like any other app in front. `small` can stand
+with or without `quick`:
+
+```sh
+open -n -W --stdout /tmp/1.jsonl "/tmp/capture-cost/Capture Cost.app" --args 3840 2160 1 small
+node personal/tools/capture-cost/judge.mjs --counts /tmp/1.jsonl                          # only whether it counts
+node personal/tools/capture-cost/judge.mjs --real /tmp/1.jsonl /tmp/2.jsonl /tmp/3.jsonl  # what the three decide
+```
+
+Every build is another app to macOS unless `SIGN_IDENTITY` names a signing
+identity: the permission then has to be given again.
 
 | File | |
 |---|---|
@@ -188,4 +203,5 @@ pictures.
 | `shots.h`, `shots.c` | when a layer was there, and the 2 s for the whole request |
 | `trim.h`, `trim.c` | grow, read, trim, pack |
 | `judge.mjs` | the lines above, applied to that output; prints Markdown |
+| `build.sh`, `Info.plist` | the program, its tests and the app |
 | `test/` | tests of the trimming and the arrival times (C) and of the verdicts (Node) |
