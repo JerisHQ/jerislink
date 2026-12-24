@@ -1,0 +1,56 @@
+name: capture-cost
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'personal/tools/capture-cost/**'
+      - '.github/workflows/capture-cost.yml'
+  pull_request:
+    paths:
+      - 'personal/tools/capture-cost/**'
+      - '.github/workflows/capture-cost.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Verdicts on made-up runs (Node)
+        run: node --test personal/tools/capture-cost/test/judge.test.mjs
+      - name: Trimming (C)
+        run: |
+          personal/tools/capture-cost/build.sh "$RUNNER_TEMP/out"
+          "$RUNNER_TEMP/out/trim-test"
+
+  # A missed line is a result, not a red job. Red means that the run broke off.
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+        display: ['3840 2160 1', '1920 1080 0'] # pixels, HiDPI
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TOOL: personal/tools/capture-cost
+      DISPLAY_SIZE: ${{ matrix.display }}
+      MODE: quick
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build
+        run: |
+          "$TOOL/build.sh" "$RUNNER_TEMP/out"
+          "$RUNNER_TEMP/out/trim-test"
+      - name: Measure
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/out/capture-cost" $DISPLAY_SIZE $MODE | tee "$RUNNER_TEMP/output.jsonl"
+      - name: Verdict
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          node "$TOOL/judge.mjs" "$RUNNER_TEMP/output.jsonl" | tee "$GITHUB_STEP_SUMMARY"
