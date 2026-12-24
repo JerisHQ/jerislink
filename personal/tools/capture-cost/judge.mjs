@@ -3,16 +3,19 @@
 //   node judge.mjs <output.jsonl>      prints Markdown; exits 1 when the run does not count
 //
 // On a real Mac, by the rules for it:
-//   node judge.mjs --counts <output.jsonl>      only whether the run counts, no numbers; exits 1 when not
-//   node judge.mjs --real <1.jsonl> <2.jsonl> <3.jsonl>      the three runs and what they decide together
+//   node judge.mjs --counts <output.jsonl>      only whether the file is a complete run, no numbers; exits 1 when not
+//   node judge.mjs --real <record.jsonl>      checks the record of all starts, then prints the numbers and what the
+//                                             first three that count decide; no numbers when the record is not in order
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const LINES = {
   timeMs: 50, dropPercent: 5, aloneFps: 54, updateMs: 5,
   requests: 100, rounds: 12, updates: 400, reportedPixels: 260_000,
-  hz: 60, madeUp: 500, realRuns: 3,
+  hz: 60, madeUp: 500, realRuns: 3, realStarts: 5,
 };
 
 const PASS = 'pass', FAIL = 'fail', UNKNOWN = 'cannot tell';
@@ -131,8 +134,15 @@ function broken(lines, refused) {
     }
     checks.push(['round', own('rate').map((l) => `${l.round} ${l.state}`),
       upTo(LINES.rounds).flatMap((round) => ['one', 'prepared', 'two'].map((state) => `${round} ${state}`))]);
-    // How many pictures macOS delivers is not fixed; none may be missing in between.
-    checks.push(['captured picture', updates('captured').map((l) => l.i), upTo(updates('captured').length)]);
+    // How many pictures macOS delivers is not fixed. The capture counts them by
+    // itself and says so after its end, so one that is missing at the end is seen.
+    const ended = own('ended');
+    if (ended.length !== 1) return `the end of the capture is there ${ended.length} times, not once`;
+    const { pictures } = ended[0];
+    if (!Number.isInteger(pictures) || pictures < 1) return 'the end of the capture does not say how many pictures there were';
+    if (lines.findLastIndex((l) => l.source === 'captured') > lines.indexOf(ended[0])) return 'a picture came after the end of the capture';
+    // The first one is only compared with.
+    checks.push(['captured picture', updates('captured').map((l) => l.i), upTo(pictures - 1)]);
   }
   for (const [name, found, wanted] of checks) {
     const wrong = numbering(found, wanted);
@@ -153,8 +163,9 @@ function otherDisplay(machine) {
   return size === '3840x2160 pixels, 1920x1080 points' ? null : `not 3840x2160 HiDPI: ${size}`;
 }
 
-/// Why a run does not count as one of the three on a real Mac, or null. That
-/// nobody was connected is not in the output and has to be looked up elsewhere.
+/// Why the output of a run on a real Mac is not one that can count, or null.
+/// Who was connected, which build it was and whether somebody stopped it are
+/// not in the output: that is what the record of the starts is for.
 export function notReal(lines) {
   const refused = lines.find((l) => l.kind === 'refused') ?? null;
   const why = broken(lines, refused);
@@ -166,15 +177,66 @@ export function notReal(lines) {
   return otherDisplay(machine);
 }
 
+const filled = (o, ...keys) => o && keys.every((key) => typeof o[key] === 'string' && o[key].trim() !== '');
+const isHash = (x) => /^[0-9a-f]{64}$/.test(x);
+
+/// Why a start does not count, by the record and by its output, or null.
+function notCounting(start, lines) {
+  if (start.stopped) return `stopped by ${start.stopped.who}, ${start.stopped.when}: ${start.stopped.why}`;
+  if (start.connected === 'yes') return 'somebody was connected';
+  if (start.connected !== 'no') return 'nobody knows whether somebody was connected';
+  return notReal(lines);
+}
+
+/// The record of the starts on a real Mac, checked before any number is shown:
+/// `why` tells what is not in order, or null. `outputOf(start)` is the text of
+/// its output, or null. README.md says what a record holds.
+export function checkRecord(record, outputOf) {
+  const closed = record.find((l) => 'closed' in l)?.closed ?? null;
+  const entries = record.filter((l) => !('closed' in l));
+  const starts = [];
+  const wrong = (why) => ({ why, closed, starts });
+  if (record.length - entries.length > 1 || (closed && !('closed' in record.at(-1)))) return wrong('something is written after the record was closed');
+  if (record.length > entries.length && !filled(closed, 'who', 'when', 'why')) return wrong('closed without who, when and why');
+  if (entries.length > LINES.realStarts) return wrong(`${entries.length} starts, at most ${LINES.realStarts} are allowed`);
+  for (const [i, start] of entries.entries()) {
+    const at = `start ${i + 1}: `;
+    if (start.run !== i + 1) return wrong(`${at}the record says number ${start.run}`);
+    if (!isHash(start.app)) return wrong(`${at}it does not say which build it was`);
+    if (start.app !== entries[0].app) return wrong(`${at}not the same build as start 1`);
+    if (!['no', 'yes', 'unknown'].includes(start.connected)) return wrong(`${at}it does not say whether somebody was connected`);
+    if (start.stopped && !filled(start.stopped, 'who', 'when', 'why')) return wrong(`${at}stopped without who, when and why`);
+    const text = outputOf(start);
+    if (text === null) return wrong(`${at}its output is not there`);
+    if (createHash('sha256').update(text).digest('hex') !== start.sha256) return wrong(`${at}its output is not the one that was written down`);
+    const lines = read(text), found = notCounting(start, lines);
+    if (start.why === null && found) return wrong(`${at}written down as counting, but: ${found}`);
+    if (start.why !== null && !found) return wrong(`${at}written down as not counting (${start.why}), but nothing is wrong with it`);
+    starts.push({ run: start.run, why: found, lines });
+  }
+  const counting = starts.filter((s) => s.why === null).length;
+  if (counting < LINES.realRuns && !closed && entries.length < LINES.realStarts) {
+    return wrong(`${counting} of ${LINES.realRuns} runs count, and the record is not closed`);
+  }
+  const three = starts.filter((s) => s.why === null).slice(0, LINES.realRuns);
+  const why = three.length === LINES.realRuns ? notTogether(three.map((s) => s.lines)) : null;
+  return { why, closed, starts, three: three.map((s) => s.run) };
+}
+
+/// Why three runs that count cannot be put next to each other, or null.
+function notTogether(runs) {
+  const machines = runs.map((lines) => JSON.stringify(lines.find((l) => l.kind === 'machine')));
+  if (new Set(machines).size > 1) return 'the runs are not from the same Mac, system and display';
+  return new Set(runs.map((lines) => JSON.stringify(lines))).size < runs.length ? 'one run is there twice' : null;
+}
+
 /// Three runs on a real Mac: a verdict is what all three say, else "cannot tell".
 export function judgeReal(runs) {
   const reasons = runs.map(notReal);
-  const machines = runs.map((lines) => JSON.stringify(lines.find((l) => l.kind === 'machine')));
   let why = null;
   if (runs.length !== LINES.realRuns) why = `${runs.length} runs, not ${LINES.realRuns}`;
   else if (reasons.some((r) => r)) why = reasons.map((r, i) => r && `run ${i + 1}: ${r}`).filter(Boolean).join('; ');
-  else if (new Set(machines).size > 1) why = 'the runs are not from the same Mac, system and display';
-  else if (new Set(runs.map((lines) => JSON.stringify(lines))).size < runs.length) why = 'one run is there twice';
+  else why = notTogether(runs);
   const results = runs.map(judge);
   if (why) return { why, results, A: UNKNOWN, B: UNKNOWN };
   const same = (verdicts) => (new Set(verdicts).size === 1 ? verdicts[0] : UNKNOWN);
@@ -188,7 +250,8 @@ export function judge(lines) {
   const why = broken(lines, refused);
   const result = {
     machine, refused, broken: why,
-    decides: why === null && !machine.small && isVirtual(machine) && otherDisplay(machine) === null,
+    // Which run decides is written down in README.md, not found out here.
+    eligible: why === null && !machine.small && isVirtual(machine) && otherDisplay(machine) === null,
     madeUp: updates(lines, 'made up'),
   };
   // The numbers of a quick run are shown. No other run that does not count has any.
@@ -234,9 +297,9 @@ export function markdown(r) {
     out.push(`**${m.pixels.join('x')} pixels (${m.points.join('x')} points, ${m.hz} Hz)** on ${m.model}, ${m.cpu}, ` +
       `${m.cores} cores, ${f(m.memory / 1024, 0)} GB, macOS ${m.macOS} (${m.build})`, '');
   }
-  const alone = m?.small ? `Only reported${isVirtual(m) ? '' : ', unless it is one of the three on a real Mac'}.` : 'Only reported.';
   if (m?.small) out.push('B types into the small window.', '');
-  out.push(r.broken ? `Does not count: ${r.broken}` : r.decides ? 'This run is one that decides.' : alone, '');
+  out.push(r.broken ? `Does not count: ${r.broken}` : r.eligible ? 'Eligible: Apple silicon, 3840x2160 HiDPI at 60 Hz. README.md names the runs that decide.'
+    : 'Only reported.', '');
   if (r.refused) out.push(`Capture refused: ${r.refused.why}. No other way was tried.`, '');
   if (r.cold) {
     out.push(row('A, time from the request, ms', 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.timeMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
@@ -270,12 +333,47 @@ export function markdown(r) {
   return out.join('\n');
 }
 
-export function markdownReal(r) {
-  const out = r.results.flatMap((run, i) => [`### Run ${i + 1}`, '', markdown(run), '']);
+/// What a start that does not count had measured until its end: numbers, no verdict.
+function soFar(lines) {
+  const out = [row('until its end', 'n', 'p50', 'p95', 'max'), row('---', '--:', '--:', '--:', '--:')];
+  const times = (name, values, digits) => {
+    const s = spread(values.filter(isTime));
+    out.push(row(name, s.n, ...(s.n ? [s.p50, s.p95, s.max].map((x) => f(x, digits)) : ['–', '–', '–'])));
+  };
+  for (const way of ['cold', 'prepared']) {
+    times(`A, ${way}: both layers, ms`, lines.filter((l) => l.kind === 'layers' && l.way === way).map((l) => Math.max(l.desktop, l.window)), 1);
+  }
+  for (const [state, fps] of [['one', (l) => l.picture], ['prepared', (l) => l.picture], ['two', (l) => Math.min(l.picture, l.window)]]) {
+    times(`A, ${state}: pictures a second`, lines.filter((l) => l.kind === 'rate' && l.state === state).map(fps), 1);
+  }
+  for (const source of ['captured', 'made up']) {
+    const own = lines.filter((l) => l.kind === 'update' && l.source === source && (l.changed > 0 || l.missed > 0));
+    times(`B, ${source}: all four steps, ms`, own.map((l) => l.total), 3);
+  }
+  return out.join('\n');
+}
+
+export function markdownRecord(r) {
+  if (r.why) return `The record is not in order, so no numbers: ${r.why}`;
+  const out = [row('start', 'counts'), row('---', '---')];
+  for (const s of r.starts) out.push(row(s.run, s.why ? `no: ${s.why}` : r.three.includes(s.run) ? 'yes' : 'not used: three counted before it'));
+  out.push('');
+  if (r.closed) out.push(`Closed by ${r.closed.who}, ${r.closed.when}: ${r.closed.why}`, '');
+  if (r.three.length === LINES.realRuns) out.push(markdownReal(judgeReal(r.starts.filter((s) => r.three.includes(s.run)).map((s) => s.lines)), r.three), '');
+  else out.push(`Only ${r.three.length} of ${LINES.realRuns} runs count: A: **${UNKNOWN}**. B: **${UNKNOWN}**.`, '');
+  for (const s of r.starts) {
+    if (r.three.length === LINES.realRuns && r.three.includes(s.run)) continue;
+    out.push(`### Start ${s.run}, ${s.why ? 'does not count' : 'not used'}`, '', soFar(s.lines), '');
+  }
+  return out.join('\n');
+}
+
+export function markdownReal(r, numbers = r.results.map((_, i) => i + 1)) {
+  const out = r.results.flatMap((run, i) => [`### Start ${numbers[i]}`, '', markdown(run), '']);
   out.push('### The three together', '');
   if (r.why) return [...out, `No verdict: ${r.why}`].join('\n');
   const line = (name, own, together) => row(name, ...own, `**${together}**`);
-  out.push(row('', ...r.results.map((_, i) => `run ${i + 1}`), 'together'), row('---', ...r.results.map(() => '---'), '---'));
+  out.push(row('', ...numbers.map((n) => `start ${n}`), 'together'), row('---', ...r.results.map(() => '---'), '---'));
   for (const way of ['cold', 'prepared']) out.push(line(`A ${way}`, r.results.map((run) => run.ways[way]), r.ways[way]));
   out.push(row('A', ...r.results.map(() => ''), `**${r.A}**`), line('B', r.results.map((run) => run.B), r.B));
   return out.join('\n');
@@ -284,7 +382,7 @@ export function markdownReal(r) {
 /// What a file holds. A last line that broke off with the program is left out:
 /// without the line "done" the run does not count anyway.
 export function read(text) {
-  const lines = text.split('\n').filter((l) => l.startsWith('{'));
+  const lines = String(text).split('\n').filter((l) => l.startsWith('{'));
   return lines.flatMap((l, i) => {
     try {
       return [JSON.parse(l)];
@@ -297,21 +395,24 @@ export function read(text) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2), way = args[0]?.startsWith('--') ? args.shift() : '';
-  const runs = args.map((file) => read(fs.readFileSync(file, 'utf8')));
-  if (way === '--counts' && runs.length === 1) {
-    const why = notReal(runs[0]);
-    console.log(why ? `does not count: ${why}` : 'counts, if nobody was connected');
+  if (way === '--counts' && args.length === 1) {
+    const why = notReal(read(fs.readFileSync(args[0], 'utf8')));
+    console.log(why ? `does not count: ${why}` : 'the file is a complete run; who was connected and which build it was is not in it');
     if (why) process.exitCode = 1;
-  } else if (way === '--real' && runs.length > 0) {
-    const result = judgeReal(runs);
-    console.log(markdownReal(result));
+  } else if (way === '--real' && args.length === 1) {
+    const record = fs.readFileSync(args[0], 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    const result = checkRecord(record, (start) => {
+      const file = typeof start.output === 'string' ? path.resolve(path.dirname(args[0]), start.output) : null;
+      return file && fs.existsSync(file) ? fs.readFileSync(file) : null;
+    });
+    console.log(markdownRecord(result));
     if (result.why) process.exitCode = 1;
-  } else if (way === '' && runs.length === 1) {
-    const result = judge(runs[0]);
+  } else if (way === '' && args.length === 1) {
+    const result = judge(read(fs.readFileSync(args[0], 'utf8')));
     console.log(markdown(result));
     if (result.broken && !result.machine?.quick) process.exitCode = 1;
   } else {
-    console.error('usage: judge.mjs <output.jsonl> | --counts <output.jsonl> | --real <1.jsonl> <2.jsonl> <3.jsonl>');
+    console.error('usage: judge.mjs <output.jsonl> | --counts <output.jsonl> | --real <record.jsonl>');
     process.exitCode = 2;
   }
 }

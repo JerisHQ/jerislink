@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { interval, judge, judgeReal, markdown, markdownReal, notReal, percentile, read } from '../judge.mjs';
+import { checkRecord, interval, judge, judgeReal, markdown, markdownReal, markdownRecord, notReal, percentile, read } from '../judge.mjs';
 
 const machine = {
   kind: 'machine', model: 'VirtualMac2,1', cpu: 'Apple M1 (Virtual)', cores: 3, memory: 7168, macOS: '26.0.0', build: 'X',
@@ -24,8 +25,9 @@ function run({ cold = () => 40, prepared = () => 30, one = () => 60, two = () =>
     kind: 'update', source, i, total: ms, within: [0, 0, 1600, 300], areas: 1, boxes: 1, reported, grown: reported + 9,
     changed: 400, bytes: 300, grow: 0, read: ms / 4, trim: ms / 4, pack: ms / 4, missed: 0,
   });
-  for (let i = 0; i < updates; i++) lines.push(one1('captured', i, update(i)));
   for (let i = 0; i < 500; i++) lines.push(one1('made up', i, 1));
+  for (let i = 0; i < updates; i++) lines.push(one1('captured', i, update(i)));
+  lines.push({ kind: 'ended', pictures: updates + 1 });
   lines.push({ kind: 'done' });
   return lines;
 }
@@ -45,7 +47,7 @@ test("Student's t over 12 rounds", () => {
 
 test('everything holds', () => {
   const r = judge(run());
-  assert.deepEqual([r.broken, r.decides, r.A, r.B], [null, true, 'pass', 'pass']);
+  assert.deepEqual([r.broken, r.eligible, r.A, r.B], [null, true, 'pass', 'pass']);
 });
 
 test('time: 5 of 100 may be late, 6 may not', () => {
@@ -100,12 +102,12 @@ test('missed pixels are counted in every picture', () => {
   for (const p of pictures.slice(0, 100)) p.changed = 0; // nothing changed at all
   Object.assign(pictures[3], { missed: 7 }); // changed, but nowhere in the reported areas
   Object.assign(pictures[8], { missed: 5 });
-  Object.assign(pictures[200], { missed: 2 }); // changed in them and elsewhere
+  Object.assign(pictures[200], { missed: 1 }); // changed in them and elsewhere
   const r = judge(lines), u = r.captured;
   assert.equal(r.broken, null);
-  assert.deepEqual([u.pictures, u.total.n, u.missed, u.missedIn], [520, 422, 14, 3]);
+  assert.deepEqual([u.pictures, u.total.n, u.missed, u.missedIn], [520, 422, 13, 3]);
   assert.deepEqual(u.outside, { pictures: [3, 8], missed: 12 });
-  assert.match(markdown(r), /captured pictures: 520; something changed in 422\. Pixels missed in all 520 together: 14 \(in 3 pictures\)/);
+  assert.match(markdown(r), /captured pictures: 520; something changed in 422\. Pixels missed in all 520 together: 13 \(in 3 pictures\)/);
   assert.match(markdown(r), /only outside the reported areas: 2 of them, 12 pixels missed \(number 3, 8\)/);
   assert.doesNotMatch(markdown(judge(run())), /only outside/);
 });
@@ -144,7 +146,7 @@ test('a run that breaks off has no verdict', () => {
 
 function noVerdict(r, why = /./) {
   assert.match(r.broken, why);
-  assert.equal(r.decides, false);
+  assert.equal(r.eligible, false);
   assert.deepEqual([r.A, r.B], ['cannot tell', 'cannot tell']);
   assert.match(markdown(r), /Does not count/);
   assert.doesNotMatch(markdown(r), /\b(pass|fail)\b/);
@@ -165,8 +167,24 @@ test('every sample once: another one twice does not make up for it', () => {
   noVerdict(twice((l) => l.kind === 'rate' && l.round === 3 && l.state === 'two', { round: 4 }), /^round 4 two is there twice/);
   noVerdict(twice((l) => l.source === 'made up' && l.i === 20, { i: 21 }), /^made-up picture 21 is there twice/);
   noVerdict(twice((l) => l.source === 'captured' && l.i === 20, { i: 21 }), /^captured picture 21 is there twice/);
-  noVerdict(judge(run().filter((l) => !(l.source === 'captured' && l.i === 20))), /^captured picture 499 does not belong there/);
+  noVerdict(judge(run().filter((l) => !(l.source === 'captured' && l.i === 20))), /^captured picture 20 is missing/);
   noVerdict(judge([...run(), { ...run().find((l) => l.way === 'cold') }]), /^cold request 0 is there twice/);
+});
+
+test('the last picture is missing, although the run says that it is done', () => {
+  const without = (...some) => run().filter((l) => !(l.source === 'captured' && some.includes(l.i)));
+  assert.equal(judge(without()).broken, null);
+  noVerdict(judge(without(499)), /^captured picture 499 is missing/);
+  noVerdict(judge(without(498, 499)), /^captured picture 498 is missing/);
+  assert.match(notReal([{ ...machine, ...real }, ...without(499).slice(1)]), /^captured picture 499 is missing/);
+  const ended = (change) => judge(run().flatMap((l) => (l.kind === 'ended' ? change(l) : [l])));
+  noVerdict(ended(() => []), /^the end of the capture is there 0 times/);
+  noVerdict(ended((l) => [l, l]), /^the end of the capture is there 2 times/);
+  noVerdict(ended((l) => [{ ...l, pictures: 500 }]), /^captured picture 499 does not belong there/);
+  for (const pictures of [undefined, null, '501', 500.5, 0]) noVerdict(ended((l) => [{ ...l, pictures }]), /does not say how many/);
+  const late = run(), end = late.findIndex((l) => l.kind === 'ended');
+  [late[end - 1], late[end]] = [late[end], late[end - 1]];
+  noVerdict(judge(late), /^a picture came after the end/);
 });
 
 test('a sample without a time does not count', () => {
@@ -198,8 +216,8 @@ test('refused, but the made-up pictures are not all there', () => {
   noVerdict(judge([{ ...machine, quick: true }, ...lines.slice(1), { kind: 'refused', why: 'no' }]), /^quick/);
 });
 
-test('only the large picture on Apple silicon decides', () => {
-  const on = (change) => judge([{ ...machine, ...change }, ...run().slice(1)]).decides;
+test('only the large picture on Apple silicon is eligible', () => {
+  const on = (change) => judge([{ ...machine, ...change }, ...run().slice(1)]).eligible;
   assert.equal(on({}), true);
   assert.equal(on({ cpu: 'Intel(R) Xeon(R)' }), false);
   assert.equal(on({ pixels: [1920, 1080] }), false);
@@ -207,13 +225,16 @@ test('only the large picture on Apple silicon decides', () => {
   for (const hz of [0, 30, 59, 120]) assert.equal(on({ hz }), false);
 });
 
-test('neither a small window nor a real Mac decides for the runner', () => {
+test('neither a small window nor a real Mac is eligible on the runner', () => {
   const on = (change) => judge([{ ...machine, ...change }, ...run().slice(1)]);
-  assert.equal(on({ small: false }).decides, true);
-  assert.equal(on({ small: true }).decides, false);
-  assert.equal(on({ model: 'Mac16,10' }).decides, false);
+  assert.equal(on({ small: false }).eligible, true);
+  assert.equal(on({ small: true }).eligible, false);
+  assert.equal(on({ model: 'Mac16,10' }).eligible, false);
   assert.match(markdown(on({ small: true })), /Only reported\./);
-  assert.match(markdown(on(real)), /small window[^]*Only reported, unless it is one of the three/);
+  assert.match(markdown(on(real)), /small window[^]*Only reported\./);
+  // A repeat looks the same as the run before it: no output says that it decides.
+  assert.match(markdown(on({})), /Eligible: /);
+  for (const change of [{}, { small: true }, real]) assert.doesNotMatch(markdown(on(change)), /one that decides|one of the three/);
 });
 
 const real = { model: 'Mac16,10', cpu: 'Apple M4', cores: 10, small: true };
@@ -293,7 +314,7 @@ test('three runs: too few or odd ones have no verdict', () => {
 
 test('three runs, as they are printed', () => {
   const text = markdownReal(together({}, { cold: () => 90 }, { update: () => 6 }));
-  assert.match(text, /### Run 3/);
+  assert.match(text, /### Start 3/);
   assert.match(text, /\| A cold \| pass \| fail \| pass \| \*\*cannot tell\*\* \|\n\| A prepared \| pass \| pass \| pass \| \*\*pass\*\* \|\n\| A \|  \|  \|  \| \*\*pass\*\* \|\n\| B \| pass \| pass \| fail \| \*\*cannot tell\*\* \|/);
 });
 
@@ -302,4 +323,108 @@ test('a file that ends in the middle of a line', () => {
   assert.equal(notReal(read(text)), null);
   assert.match(notReal(read(text.slice(0, -3))), /^it broke off/);
   assert.throws(() => read('{"kind":\n{"kind":"done"}'));
+});
+
+test('the lines of the rate: 5 % and 54 pictures a second', () => {
+  const two = (fps, alone = 60) => judge(run({ one: () => alone, two: () => fps, ready: () => alone })).two.verdict;
+  assert.deepEqual([two(57.06), two(56.94)], ['pass', 'fail']);
+  assert.deepEqual([two(54, 54), two(53.9, 53.9)], ['pass', 'cannot tell']);
+});
+
+test('one way that misses and one without an answer are no answer', () => {
+  const r = judge(run({ cold: () => 90, ready: (i) => (i % 2 ? 60 : 54) }));
+  assert.deepEqual([r.ways.cold, r.ways.prepared, r.A], ['fail', 'cannot tell', 'cannot tell']);
+});
+
+// MARK: the record of the starts on a real Mac
+
+const app = 'a'.repeat(64), hash = (text) => createHash('sha256').update(text).digest('hex');
+const text = (lines) => lines.map((l) => JSON.stringify(l)).join('\n');
+const stopped = { who: 'the owner', when: '2026-12-25 10:03', why: 'needed the Mac' };
+const noDone = (lines) => lines.filter((l) => l.kind !== 'done');
+/// One start: its output, and what the record says about it.
+const start = (output = text(onReal()), change = {}) => ({ output, connected: 'no', why: null, app, ...change });
+/// The record of these starts; `spoil` changes it.
+function recorded(starts, closed, spoil = () => {}) {
+  const record = starts.map(({ output, ...entry }, i) => ({ run: i + 1, output: `${i + 1}/out.jsonl`, sha256: hash(output), ...entry }));
+  if (closed) record.push({ closed });
+  spoil(record);
+  return checkRecord(record, (entry) => starts[entry.run - 1]?.output ?? null);
+}
+const three = () => [start(), start(), start()];
+function noNumbers(r, why) {
+  assert.match(r.why, why);
+  assert.match(markdownRecord(r), /^The record is not in order, so no numbers: /);
+  assert.equal(markdownRecord(r).split('\n').length, 1);
+}
+
+test('a record in order: three that count decide', () => {
+  const r = recorded(three());
+  assert.deepEqual([r.why, r.three], [null, [1, 2, 3]]);
+  const printed = markdownRecord(r);
+  assert.match(printed, /\| start \| counts \|\n\| --- \| --- \|\n\| 1 \| yes \|/);
+  assert.match(printed, /\| B \| pass \| pass \| pass \| \*\*pass\*\* \|/);
+});
+
+test('the first three that count are used, and the others are listed with their numbers', () => {
+  const broke = start(text(noDone(onReal({ cold: () => 77 })).slice(0, 41)), { connected: 'no', why: 'stopped', stopped });
+  const joined = start(text(onReal({ update: () => 3.21 })), { connected: 'yes', why: 'somebody was connected' });
+  const r = recorded([broke, start(), joined, start(), start(text(onReal({ update: () => 9 })))]);
+  assert.deepEqual([r.why, r.three], [null, [2, 4, 5]]);
+  const printed = markdownRecord(r);
+  assert.match(printed, /\| 1 \| no: stopped by the owner, 2026-12-25 10:03: needed the Mac \|/);
+  assert.match(printed, /\| 3 \| no: somebody was connected \|/);
+  assert.match(printed, /\|  \| start 2 \| start 4 \| start 5 \| together \|/);
+  assert.match(printed, /\| B \| pass \| pass \| fail \| \*\*cannot tell\*\* \|/);
+  // What they had measured is there, without a verdict.
+  const others = printed.slice(printed.indexOf('### Start 1, does not count'));
+  assert.match(others, /\| A, cold: both layers, ms \| 20 \| 77\.0 \| 77\.0 \| 77\.0 \|/);
+  assert.match(others, /\| B, captured: all four steps, ms \| 0 \| – \| – \| – \|/);
+  assert.match(others, /### Start 3, does not count[^]*\| B, captured: all four steps, ms \| 500 \| 3\.210 \| 3\.210 \| 3\.210 \|/);
+  assert.doesNotMatch(others, /\b(pass|fail)\b/);
+});
+
+test('a fourth that counts replaces none of the three', () => {
+  const r = recorded([...three(), start(text(onReal({ update: () => 9 })))]);
+  assert.deepEqual([r.why, r.three], [null, [1, 2, 3]]);
+  assert.match(markdownRecord(r), /\| 4 \| not used: three counted before it \|/);
+  assert.match(markdownRecord(r), /\| B \| pass \| pass \| pass \| \*\*pass\*\* \|/);
+});
+
+test('no numbers before three count, or the record is closed, or five were started', () => {
+  const broke = () => start(text(noDone(onReal())), { why: 'it broke off' });
+  noNumbers(recorded([start(), start()]), /^2 of 3 runs count, and the record is not closed/);
+  noNumbers(recorded([]), /^0 of 3/);
+  noNumbers(recorded([start(), start(), broke(), broke()]), /^2 of 3/);
+  for (const r of [recorded([start(), start(), broke()], stopped), recorded([start(), start(), broke(), broke(), broke()])]) {
+    assert.equal(r.why, null);
+    assert.match(markdownRecord(r), /Only 2 of 3 runs count: A: \*\*cannot tell\*\*\. B: \*\*cannot tell\*\*/);
+    assert.match(markdownRecord(r), /### Start 1, not used[^]*### Start 2, not used[^]*### Start 3, does not count/);
+    assert.doesNotMatch(markdownRecord(r), /\b(pass|fail)\b/);
+  }
+  assert.match(markdownRecord(recorded([start()], stopped)), /Closed by the owner, 2026-12-25 10:03: needed the Mac/);
+  noNumbers(recorded([start()], { who: 'x', when: '', why: 'y' }), /^closed without who, when and why/);
+  noNumbers(recorded(three(), null, (r) => r.unshift({ closed: stopped })), /after the record was closed/);
+  noNumbers(recorded([...three(), start(), start(), start()]), /^6 starts, at most 5/);
+});
+
+test('a record that does not fit has no numbers', () => {
+  const spoiled = (i, change) => recorded(three(), null, (record) => Object.assign(record[i], change));
+  noNumbers(spoiled(1, { run: 3 }), /^start 2: the record says number 3/);
+  noNumbers(spoiled(2, { app: 'b'.repeat(64) }), /^start 3: not the same build as start 1/);
+  for (const other of [undefined, null, '', 'abc']) noNumbers(spoiled(0, { app: other }), /^start 1: it does not say which build/);
+  noNumbers(spoiled(1, { sha256: 'c'.repeat(64) }), /^start 2: its output is not the one/);
+  noNumbers(spoiled(1, { sha256: undefined }), /^start 2: its output is not the one/);
+  for (const connected of [undefined, null, 'none', false]) noNumbers(spoiled(1, { connected }), /^start 2: it does not say whether somebody/);
+  for (const connected of ['yes', 'unknown']) noNumbers(spoiled(1, { connected }), /^start 2: written down as counting, but: /);
+  noNumbers(spoiled(1, { stopped }), /^start 2: written down as counting, but: stopped by the owner/);
+  for (const key of ['who', 'when', 'why']) noNumbers(spoiled(1, { why: 'x', stopped: { ...stopped, [key]: ' ' } }), /^start 2: stopped without who, when and why/);
+  // A run that is in order cannot be left out, whatever is written next to it.
+  noNumbers(spoiled(1, { why: 'too slow' }), /^start 2: written down as not counting \(too slow\), but nothing is wrong/);
+  noNumbers(spoiled(1, { why: undefined }), /^start 2: written down as not counting/);
+  noNumbers(recorded([start(), start(text(noDone(onReal()))), start()]), /^start 2: written down as counting, but: it broke off/);
+  noNumbers(checkRecord([{ run: 1, app, connected: 'no', why: null, sha256: app }], () => null), /^start 1: its output is not there/);
+  noNumbers(recorded([start(), start(), start(text(onReal({}, { build: 'Y' })))]), /not from the same Mac/);
+  const twice = start();
+  noNumbers(recorded([twice, start(), twice]), /^one run is there twice/);
 });

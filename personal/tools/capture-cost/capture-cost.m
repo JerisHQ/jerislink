@@ -11,6 +11,7 @@
 //
 // Every line printed that starts with { is one JSON object:
 //   machine, layers (A, time), rate (A, rate), update (B), done;
+//   ended (B: how many pictures the capture had delivered when it was over);
 //   late (when a layer came after the 2 s that counted; changes no value);
 //   refused (macOS does not allow capturing), failed (the run broke off)
 
@@ -66,6 +67,13 @@ static uint64_t In(double seconds) { return Now() + (uint64_t)(seconds * 1e9); }
 static BOOL Signalled(dispatch_semaphore_t semaphore, uint64_t deadline) {
   uint64_t now = Now();
   return dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, deadline > now ? (int64_t)(deadline - now) : 0)) == 0;
+}
+
+/// Whether everything handed to `queue` so far was worked off by `deadline`.
+static BOOL Drained(dispatch_queue_t queue, uint64_t deadline) {
+  dispatch_semaphore_t reached = dispatch_semaphore_create(0);
+  dispatch_async(queue, ^{ dispatch_semaphore_signal(reached); });
+  return Signalled(reached, deadline);
 }
 
 /// Pixels that cannot be locked cannot be read: the run does not count.
@@ -272,6 +280,7 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 
 @interface Layer : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(strong, nonatomic) SCStream *stream;
+@property(strong, nonatomic) dispatch_queue_t queue;  // the pictures arrive on it, one after the other
 @property(strong, nonatomic) NSCondition *changed;
 @property(strong, nonatomic) NSMutableData *pictures;  // Shot; hold `changed`
 @property(nonatomic) CGPoint look;                      // px; hold `changed`
@@ -304,9 +313,9 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   config.capturesAudio = NO;
   config.ignoreShadowsSingleWindow = YES;
   layer.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:layer];
-  dispatch_queue_t queue = dispatch_queue_create("capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+  layer.queue = dispatch_queue_create("capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
   NSError *error = nil;
-  if (![layer.stream addStreamOutput:layer type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
+  if (![layer.stream addStreamOutput:layer type:SCStreamOutputTypeScreen sampleHandlerQueue:layer.queue error:&error]) {
     Fail([NSString stringWithFormat:@"addStreamOutput: %@", error]);
   }
   return layer;
@@ -320,14 +329,19 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   }];
 }
 
+/// How many complete pictures were delivered and worked off.
+- (NSUInteger)count {
+  [self.changed lock];
+  NSUInteger count = self.pictures.length / sizeof(Shot);
+  [self.changed unlock];
+  return count;
+}
+
 /// What macOS has said and sent so far, for a layer that shows nothing.
 - (NSString *)soFar {
   NSString *start = self.started ? [NSString stringWithFormat:@"started after %.0f ms", Ms(self.started - self.began)]
                                  : [NSString stringWithFormat:@"not started after %.0f ms", Ms(Now() - self.began)];
-  [self.changed lock];
-  NSUInteger complete = self.pictures.length / sizeof(Shot);
-  [self.changed unlock];
-  return [NSString stringWithFormat:@"%@, %lu pictures and %d without one, %@", start, (unsigned long)complete, self.others,
+  return [NSString stringWithFormat:@"%@, %lu pictures and %d without one, %@", start, (unsigned long)self.count, self.others,
                                     self.problem ?: @"no error"];
 }
 
@@ -335,6 +349,20 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   dispatch_semaphore_t done = dispatch_semaphore_create(0);
   [self.stream stopCaptureWithCompletionHandler:^(NSError *error) { dispatch_semaphore_signal(done); }];
   dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+}
+
+/// Ends the capture and waits until its last picture is worked off. What went
+/// wrong, or nil: only then is it known that no picture is missing at the end.
+- (NSString *)endAndDrain {
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  __block NSString *wrong = nil;
+  [self.stream stopCaptureWithCompletionHandler:^(NSError *error) {
+    if (error) wrong = [NSString stringWithFormat:@"stopCapture: %@", error];
+    dispatch_semaphore_signal(done);
+  }];
+  if (!Signalled(done, In(10))) return @"the capture did not stop within 10 s";
+  if (wrong) return wrong;
+  return Drained(self.queue, In(10)) ? nil : @"the last pictures were not worked off within 10 s";
 }
 
 - (void)use:(SCContentFilter *)filter {
@@ -732,7 +760,10 @@ static int64_t CheckAndKeep(Trimmer *trimmer, CVPixelBufferRef image) {
   }
   Pause(0.5);
   [self check:pixels];
-  [pixels end];
+  NSString *wrong = [pixels endAndDrain];
+  if (wrong) Fail([@"the end of the small updates: " stringByAppendingString:wrong]);
+  // The first picture is only compared with, so one more than there are updates.
+  Print(@{@"kind": @"ended", @"pictures": @(pixels.count)});
 }
 
 /// The same without macOS: a block of 24x40 pixels that moves on like text.
@@ -824,6 +855,14 @@ static void SelfTest(void) {
   // One that came after the deadline is there, but too late.
   [desk add:(Shot){.arrived = deadline + 1, .shown = deadline, .desktop = 1}];
   Expect([desk waitForMark:NO shownFrom:start until:deadline] == 0, @"a picture after the deadline");
+
+  // A capture is over when its last picture is worked off, not before.
+  dispatch_queue_t slow = dispatch_queue_create("slow", DISPATCH_QUEUE_SERIAL);
+  __block int worked = 0;
+  for (int i = 0; i < 3; i++) dispatch_async(slow, ^{ Pause(0.1); worked++; });
+  Expect(Drained(slow, In(10)) && worked == 3, @"the last pictures are waited for");
+  dispatch_async(slow, ^{ Pause(0.5); });
+  Expect(!Drained(slow, In(0.1)), @"a picture that is still worked on is told");
 
   // Reading: one pixel, in the area and outside it.
   const int width = 640, height = 360;
