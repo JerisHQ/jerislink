@@ -106,6 +106,63 @@ reported.
 The time macOS needs to deliver the picture, and sending and drawing the
 update, are not in these numbers.
 
+## The rules on a real Mac
+
+Written before the first measurement on a real Mac and not changed after it.
+The rules above stay as they are: the lines (50 ms, 5 %, 54 pictures a second,
+5 ms), the numbers of samples and what counts as a complete run. A verdict from
+here is told next to the one from GitHub's runner and does not replace it.
+
+### What is run
+
+- Three complete runs of the whole program with the option `small`, one after
+  the other, on one Mac with Apple silicon that is not a virtual machine. All
+  three with the same built program, on the display of 3840x2160 pixels at
+  60 Hz, HiDPI, that the program adds.
+- `small` changes only the window that B types into: it is 1600x300 pixels and
+  has no title bar. The runs on GitHub showed that macOS reports the whole
+  window for a character, 1.3 million pixels of the larger one, and not the
+  260 000 to 480 000 that B is about. A is the same with and without `small`.
+- Nobody is connected to the Mac's screen through the host, from before the
+  start of a run until after its end. The host stays as it is.
+- A `quick` run comes first, to see that the permission and the display work.
+  Its numbers count for nothing.
+
+### Which runs count
+
+- A run counts when it is complete by the rules above, is one of those
+  described here, and nobody was connected during it.
+- The first three that count are used. No other run replaces one of them,
+  whatever they show.
+- **A run that breaks off**, is stopped, or fails a check does not count. It is
+  listed with the reason and made again. There are at most five starts; the
+  `quick` run is not one of them. Fewer than three that count after five starts:
+  every verdict is "cannot tell".
+- **Not at 60 Hz**, or not 3840x2160 HiDPI: the run does not count, and no other
+  is started before the reason is known.
+- **The one picture alone does not reach 54 pictures a second**: the run counts,
+  is not made again, and its rate is "cannot tell", as above. Its time can still
+  miss the line.
+- Whether a run counts is found out and written down before its numbers are
+  looked at: `judge.mjs --counts` tells only that.
+
+### What decides
+
+Every run gets its verdicts by itself, by the rules above. No numbers of
+different runs are put together, and no run counts more than another. Then:
+
+| | passes | fails | otherwise |
+|---|---|---|---|
+| A way of A (cold, prepared) | it passes in all three runs | it fails in all three | cannot tell |
+| **A** | one way passes, the same one in all three runs | both ways fail | cannot tell |
+| **B** | p95 ≤ 5 ms in all three runs | it misses the line in all three | cannot tell |
+
+So runs that do not agree are "cannot tell", also two against one. The numbers
+of all three are reported, with what was different.
+
+A pass means that it is worth asking to build it into the host. It says nothing
+about other Macs, and encoding, sending and drawing are not in it.
+
 ## Running it
 
 The [workflow](../../../.github/workflows/capture-cost.yml) builds and runs it
