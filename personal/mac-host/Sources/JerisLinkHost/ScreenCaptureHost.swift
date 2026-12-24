@@ -10,15 +10,19 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var receivedFrames: UInt64 = 0
     private var geometryLog: CaptureGeometryLog?
+    private let onError: @Sendable () -> Void
 
-    init(encoder: any FrameEncoder) {
+    /// `onError`: ScreenCaptureKit ended the stream by itself.
+    init(encoder: any FrameEncoder, onError: @escaping @Sendable () -> Void) {
         self.encoder = encoder
+        self.onError = onError
     }
 
     /// `display` comes from `DisplayModeResolver.captureTarget`, so the capture
     /// size and the captured display always come from the same lookup.
+    /// `picture`: where the display goes in the target size.
     func start(display: SCDisplay,
-               targetWidth: Int, targetHeight: Int, fps: Int32,
+               targetWidth: Int, targetHeight: Int, picture: PictureArea, fps: Int32,
                fullRange: Bool, showsCursor: Bool = true, queueDepth: Int = 3,
                inputCapture: Bool = false) async throws {
         let filter = SCContentFilter(
@@ -35,6 +39,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         // The encoded size is 16-aligned and may differ from the display's
         // aspect ratio by a few pixels: add a border, never stretch.
         config.preservesAspectRatio = true
+        Self.place(picture, in: config)
         config.pixelFormat = fullRange
             ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -49,7 +54,14 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
             config.queueDepth = min(8, queueDepth + 1)
         }
 
-        geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight)
+        // A new display mode shows in the frames: another scale, and another
+        // place when the shape changes. CoreGraphics may not report it to this
+        // process, so the frames wake the look-up as well. The first frame
+        // does too: the mode can change between the look-up this capture was
+        // set up with and that frame, and later frames then show no change.
+        geometryLog = CaptureGeometryLog(targetWidth: targetWidth, targetHeight: targetHeight) {
+            DisplayChangeMonitor.shared.signal()
+        }
         print("Display source: id=\(display.displayID) logical=\(display.width)x\(display.height)")
         print("Capture output: \(targetWidth)x\(targetHeight) @ \(fps) fps, \(fullRange ? "420f" : "420v"), cursor=\(showsCursor ? "on" : "off"), queueDepth=\(queueDepth)")
         if inputCapture {
@@ -60,6 +72,12 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         self.stream = stream
         try await stream.startCapture()
+    }
+
+    /// With a border, say where the picture goes: the pointer is mapped with
+    /// the same numbers. Without one the configuration stays as it was.
+    static func place(_ picture: PictureArea, in config: SCStreamConfiguration) {
+        if picture.hasBorder { config.destinationRect = picture.rect }
     }
 
     func stop() async {
@@ -96,11 +114,11 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         receivedFrames &+= 1
         if let geometryLog {
             let rect = (attachments[.contentRect] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
-            let info = CaptureGeometryLog.frameInfoText(
+            let info = CaptureFrameInfo(
                 contentRect: rect,
                 contentScale: (attachments[.contentScale] as? NSNumber)?.doubleValue,
                 scaleFactor: (attachments[.scaleFactor] as? NSNumber)?.doubleValue)
-            if let line = geometryLog.note(PixelBufferGeometry(imageBuffer), frameInfo: info) {
+            if let line = geometryLog.note(PixelBufferGeometry(imageBuffer), info: info) {
                 print(line)
                 fflush(stdout)
             }
@@ -115,5 +133,6 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         fputs("ScreenCaptureKit stopped: \(error.localizedDescription)\n", stderr)
+        onError()
     }
 }

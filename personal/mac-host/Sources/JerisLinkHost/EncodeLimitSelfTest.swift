@@ -808,6 +808,12 @@ enum EncodeLimitSelfTest {
         return nil
     }
 
+    /// Whether launchd has one of the app's agents: an installed host, which
+    /// self-tests stay away from.
+    static func agentsInLaunchd() -> Bool {
+        JerisLinkAgents.labels.contains { launchctl("print", "gui/\(getuid())/\($0)").status == 0 }
+    }
+
     private static func launchctl(_ arguments: String...) -> (status: Int32, output: String) {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -896,7 +902,7 @@ enum EncodeLimitSelfTest {
     /// directory. A video service takes a viewer only from a control service on
     /// its session socket, and nobody listens there, so it captures nothing and
     /// needs no permission.
-    private final class Agent {
+    final class Agent {
         private let process = Process()
         private let logFile: URL
 

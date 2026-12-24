@@ -245,6 +245,7 @@ struct JerisLinkHostMain {
             let presence = await ViewerPresenceSelfTest.run()
             let video = VideoDiagSelfTest.run()
             let encodeLimit = EncodeLimitSelfTest.run()
+            let pictureArea = PictureAreaSelfTest.run()
             let files = FileProtocolSelfTest.run()
             let auth = AuthSelfTest.run()
             let udpAuth = UDPAuthSelfTest.run()
@@ -252,7 +253,7 @@ struct JerisLinkHostMain {
             let handoff = CaptureHandoffSelfTest.run()
             let inputProbe = InputProbeSelfTest.run()
             let bundle = JerisLinkBundle.selfTest()
-            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && encodeLimit == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
+            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && presence == 0 && video == 0 && encodeLimit == 0 && pictureArea == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
         }
         // PR-C: the 連線設定 window on its own (also a button in the launcher).
         if rawArgs.count == 2, rawArgs[1] == "--connection-settings" {
@@ -428,6 +429,10 @@ struct JerisLinkHostMain {
             var presence: ViewerPresence?
             // PR-C: the session link state, when on (audio follows it, r3).
             var sessionState: UDPSessionState?
+            var sessionLink: SessionLinkClient?
+            // Where the picture of this process's capture is, for the moves it
+            // gets over UDP and for its own control listener.
+            let pictureArea = PictureAreaInUse()
             if let bindIP = o.bindIP, let clientIP = o.clientIP {
                 sender = try UDPFrameSender(bindIP: bindIP, clientIP: clientIP,
                                             clientPort: o.clientPort, packetBytes: o.packetBytes,
@@ -459,7 +464,9 @@ struct JerisLinkHostMain {
                     udpSession = state
                     sessionState = state
                     sender?.setSession(state)
-                    SessionLinkClient(state: state).start()
+                    let link = SessionLinkClient(state: state)
+                    link.start()
+                    sessionLink = link
                 }
                 // r9: nor does video, audio or a NACK resend go to a blocked
                 // viewer (or while the journal does not read): asked per frame.
@@ -482,6 +489,7 @@ struct JerisLinkHostMain {
                         // (transition) input still asks LegacyAuthWatch.
                         server = MouseMoveUDPServer(bindIP: bindIP, allowedClientIP: nil,
                                                     port: mouseUDPPort, presence: viewer,
+                                                    pictureArea: pictureArea,
                                                     inputAllowed: {
                                                         guard let s = udpSession.session else { return false }
                                                         return (s.tagged || legacy.check()) && journalHold.reason(for: s.peerIP) == nil
@@ -492,10 +500,14 @@ struct JerisLinkHostMain {
                             legacy.onClose { reason in server.revokeInput(reason: reason) }
                         }
                     } else {
+                        // With the control listener in another process
+                        // (--no-control-server) clicks go on as they came, so
+                        // moves do too.
                         let udpViewer = o.controlClientIP ?? clientIP
                         server = MouseMoveUDPServer(bindIP: bindIP,
                                                     allowedClientIP: udpViewer,
                                                     port: mouseUDPPort, presence: viewer,
+                                                    pictureArea: o.controlServerEnabled ? pictureArea : nil,
                                                     inputAllowed: PendingJournalHold.udpInputAllowed(legacy: legacy, hold: journalHold,
                                                                                                      viewerIP: udpViewer),
                                                     outputAllowed: { journalHold.reason(for: udpViewer) == nil })
@@ -510,6 +522,7 @@ struct JerisLinkHostMain {
                 } else if o.controlServerEnabled {
                     let legacyControl = ControlServer.legacyListener(bindIP: bindIP, allowedClientIP: o.controlClientIP,
                                                                      port: o.controlPort, inject: o.controlInject,
+                                                                     pictureArea: pictureArea,
                                                                      admit: { legacy.check() })
                     legacy.onClose { reason in
                         print("config.refused reason=legacy_listener_without_auth entry=video-control cause=\(reason); listener stopped")
@@ -565,15 +578,29 @@ struct JerisLinkHostMain {
             // is for benches.
             let deadline: Date? = o.durationSeconds.isFinite ? Date().addingTimeInterval(o.durationSeconds) : nil
             let displayEvents = DisplayChangeMonitor.shared.register()
-            print("Display changes: \(displayEvents ? "CoreGraphics reconfiguration callback" : "callback not registered; capture will not follow display changes")")
+            print("Display changes: \(displayEvents ? "CoreGraphics reconfiguration callback" : "callback not registered; only the captured frames show them")")
             let keyframeGate = KeyframeRequestGate(minimumInterval: 0.15)
             if let presence {
                 print("Viewer presence: capture runs while the viewer is heard; stops after \(Int(ViewerPresence.idleSeconds)) s without a datagram (\(Int(ViewerPresence.fallbackSeconds)) s before the session's first keep-alive)")
             }
+            // Tells the input side where the picture is in the frame: this
+            // process, and the control service over the session link.
+            let capturedPicture: CapturedPicture
+            if let sessionLink, let bindIP = o.bindIP {
+                capturedPicture = CapturedPicture { area in
+                    pictureArea.set(area)
+                    sessionLink.announce(area, bindIP: bindIP)
+                }
+            } else {
+                capturedPicture = CapturedPicture { pictureArea.set($0) }
+            }
+            /// The capture last started; its area can still be in use.
+            var captureNumber: UInt64?
             var sessionIndex = 0
             while deadline.map({ Date() < $0 }) ?? true {
                 if let presence, !presence.isActive() {
                     // No viewer: no capture, no encode, nothing sent.
+                    if let captureNumber { capturedPicture.end(captureNumber) }
                     print("video.viewer_wait capture=off")
                     fflush(stdout)
                     guard await presence.wait(active: true, deadline: deadline) else { break }
@@ -632,7 +659,14 @@ struct JerisLinkHostMain {
                 } else {
                     captureEncoder = encoder
                 }
-                let capture = ScreenCaptureHost(encoder: captureEncoder)
+                let picture = PictureArea(displayWidth: target.pixelWidth, displayHeight: target.pixelHeight,
+                                          width: Int(targetWidth), height: Int(targetHeight))
+                // After a display change the area of the capture before stays
+                // in use until this one's first frame is sent.
+                let number = capturedPicture.begin(picture)
+                captureNumber = number
+                sender?.whenNextFrameIsSent { capturedPicture.firstFrameSent(number) }
+                let capture = ScreenCaptureHost(encoder: captureEncoder, onError: { capturedPicture.end(number) })
                 mouseUDP?.setKeyframeRequestHandler {
                     // The viewer asks again every ~100 ms while it waits, and each
                     // forced IDR is ~250 UDP packets at 4K, so forward at most one
@@ -689,16 +723,22 @@ struct JerisLinkHostMain {
                     keyframeGate.markForced()
                 }
                 let sessionStart = Date()
-                try await capture.start(display: target.display,
-                                        targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), fps: o.fps,
-                                        fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
-                                        queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
+                do {
+                    try await capture.start(display: target.display,
+                                            targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
+                                            fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
+                                            queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
+                } catch {
+                    capturedPicture.end(number)
+                    throw error
+                }
                 print("Capture started. Move windows around to create motion.")
 
                 // Follow display changes (a display added or removed, the main
                 // display changing, a resolution or HiDPI change). Sleeps until
-                // CoreGraphics reports a reconfiguration, with no timer, then
-                // looks up ScreenCaptureKit a few times while it settles.
+                // CoreGraphics reports a reconfiguration or the frames show one
+                // (ScreenCaptureHost), with no timer, then looks up
+                // ScreenCaptureKit a few times while it settles.
                 // The viewer going quiet wakes it too (a watcher signals on every idle
                 // transition, not only the first).
                 let changedTarget: CaptureTarget? = await DisplayFollower.waitForChangeOrViewerIdle(
@@ -706,7 +746,9 @@ struct JerisLinkHostMain {
                     query: { try? await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID) },
                     isChange: { current in
                         current.displayID != target.displayID ||
-                            (autoResolution && !current.sameCapture(as: target))
+                            (autoResolution && !current.sameCapture(as: target)) ||
+                            // --width and --height stay, the picture's place in them may not.
+                            !picture.holds(displayWidth: current.pixelWidth, displayHeight: current.pixelHeight)
                     })
                 // Before the deadline, nil means the viewer went quiet.
                 let viewerIdle = changedTarget == nil && presence != nil && (deadline.map { Date() < $0 } ?? true)
@@ -716,9 +758,10 @@ struct JerisLinkHostMain {
                 print("Capture session \(sessionIndex) complete: \(encoder.statsLine()) seconds=\(String(format: "%.1f", Date().timeIntervalSince(sessionStart))) \(keyframeGate.statsLine()) display_reconfigurations=\(DisplayChangeMonitor.shared.reconfigurationCount)")
 
                 if let changedTarget {
-                    print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture at native framebuffer size")
+                    print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture\(autoResolution ? " at native framebuffer size" : "")")
                     continue
                 }
+                capturedPicture.end(number)
                 if viewerIdle {
                     print("video.viewer_idle silence_s=\(String(format: "%.1f", silence)) capture=stopped encode=stopped udp=stopped")
                     fflush(stdout)

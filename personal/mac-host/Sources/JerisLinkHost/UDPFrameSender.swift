@@ -299,12 +299,13 @@ final class UDPFrameSender: @unchecked Sendable {
             cache.insert(frameID: frameID, data: data, keyFrame: keyFrame, packetCount: packetCount,
                          now: DispatchTime.now().uptimeNanoseconds)
         }
+        let notice = frameNotice
         lock.unlock()
 
         let enqueuedNanos = DispatchTime.now().uptimeNanoseconds
         guard pacing.enabled else {
             sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
-                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: false)
+                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: false, notice: notice)
             return
         }
 
@@ -318,7 +319,7 @@ final class UDPFrameSender: @unchecked Sendable {
 
         sendQueue.async { [self] in
             sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
-                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush)
+                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
             lock.lock(); queuedFrames -= 1; lock.unlock()
         }
     }
@@ -345,14 +346,14 @@ final class UDPFrameSender: @unchecked Sendable {
     }
 
     private func sendFrame(frameID: UInt64, data: Data, keyFrame: Bool, packetCount: Int,
-                           enqueuedNanos: UInt64, paced: Bool) {
+                           enqueuedNanos: UInt64, paced: Bool, notice: FrameNotice?) {
         // r9: a frame queued before a block does not leave after it.
         guard streamOpen() else { return }
         // r10: a paced frame can take many ms; it asks again every
         // `frameRecheckNanos` of it, so a block stops it mid-frame.
         var checkedAt = DispatchTime.now().uptimeNanoseconds
         let payloadCapacity = packetBytes - headerBytes
-        var frameHadError = false
+        var frameHadError = false, packetsOut = 0
         var frameWaits: UInt64 = 0
         var frameWaitNanos: UInt64 = 0
         for packetIndex in 0..<packetCount {
@@ -374,7 +375,7 @@ final class UDPFrameSender: @unchecked Sendable {
                 checkedAt = now
             }
 
-            if !sendCounted(packet) { frameHadError = true }
+            if sendCounted(packet) { packetsOut += 1 } else { frameHadError = true }
 
             // Old behaviour when pacing is off: 50us every 8 packets for large
             // frames. Also skipped for a flushed (overflow) frame.
@@ -391,7 +392,27 @@ final class UDPFrameSender: @unchecked Sendable {
         paceWaits &+= frameWaits
         paceWaitNanos &+= frameWaitNanos
         if !frameHadError { sentFrames &+= 1 }
+        let notify = packetsOut > 0 && notice != nil && notice === frameNotice
+        if notify { frameNotice = nil }
         lock.unlock()
+        if notify { notice?.run() }
+    }
+
+    private final class FrameNotice: Sendable {
+        let run: @Sendable () -> Void
+        init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+    }
+    private var frameNotice: FrameNotice?
+
+    /// Calls `run` once, on the sending thread, when a frame handed to `send`
+    /// from now on has gone out. A frame that is still queued from before does
+    /// not count, nor one the stream gate held back or of which no packet
+    /// left: then the next one does. One that lost packets to a send error
+    /// counts, like one that loses them on the network: the viewer asks for
+    /// them again, and on a still display no other frame may come. Replaces an
+    /// earlier notice.
+    func whenNextFrameIsSent(_ run: @escaping @Sendable () -> Void) {
+        lock.lock(); frameNotice = FrameNotice(run); lock.unlock()
     }
 
     /// Resend the packets a viewer NACKed (MRM1 0x41). Called on the mouse UDP

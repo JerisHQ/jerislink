@@ -47,10 +47,14 @@ final class InputHelperClient: @unchecked Sendable {
     /// `--input-probe on` or `--input-capture on`: times every send and
     /// stamps input times for the video service (InputSignal). Nil by default.
     private let probe: InputSignal.Poster?
+    /// Where the picture is in the frame that viewers point at.
+    private let pictureArea: PictureAreaInUse?
 
     /// `port` nil: JERISLINK_INPUT_HELPER_PORT, else 38410.
-    init(port: UInt16? = nil, probe: InputSignal.Poster? = nil) {
+    /// `pictureArea` nil: positions go to the helper as they come.
+    init(port: UInt16? = nil, probe: InputSignal.Poster? = nil, pictureArea: PictureAreaInUse? = nil) {
         self.probe = probe
+        self.pictureArea = pictureArea
         if let port {
             self.port = port
         } else if let raw = ProcessInfo.processInfo.environment["JERISLINK_INPUT_HELPER_PORT"],
@@ -280,8 +284,12 @@ final class InputHelperClient: @unchecked Sendable {
         return deliver(bytes)
     }
 
-    func sendMouseMoveNormalized(nx: UInt16, ny: UInt16) -> Bool {
-        let bytes = packet(type: 0x24, payload: uint16Bytes(nx) + uint16Bytes(ny))
+    /// `nx`, `ny`: over the whole encoded frame, as the viewer sent them, or
+    /// `converted`: over the display already (a move from the relay).
+    func sendMouseMoveNormalized(nx: UInt16, ny: UInt16, converted: Bool = false) -> Bool {
+        let sent = NormalizedPoint(nx: nx, ny: ny)
+        let at = converted ? sent : onDisplay(sent)
+        let bytes = packet(type: 0x24, payload: uint16Bytes(at.nx) + uint16Bytes(at.ny))
         return deliver(bytes)
     }
 
@@ -299,10 +307,18 @@ final class InputHelperClient: @unchecked Sendable {
         let ny: UInt16
     }
 
+    /// The helper spreads positions over the display, the viewer over the
+    /// frame: they differ when the picture has a border (PictureArea). Every
+    /// position from a viewer's own connection goes through here once, right
+    /// before it is sent. A move over UDP does so in the host that got it.
+    private func onDisplay(_ at: NormalizedPoint) -> NormalizedPoint {
+        pictureArea?.latest()?.onDisplay(at) ?? at
+    }
+
     /// `packet(type:payload:)`, behind a POINTER_AT when `at` is set, in
     /// one buffer (one deliver(), one send()).
     private func positioned(_ at: NormalizedPoint?, type: UInt8, payload: [UInt8]) -> [UInt8] {
-        guard let at else { return packet(type: type, payload: payload) }
+        guard let at = at.map(onDisplay) else { return packet(type: type, payload: payload) }
         var bytes = packet(type: Self.pointerAtType, payload: uint16Bytes(at.nx) + uint16Bytes(at.ny))
         bytes += packet(type: type, payload: payload)
         return bytes

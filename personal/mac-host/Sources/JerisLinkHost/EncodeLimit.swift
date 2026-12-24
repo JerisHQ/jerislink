@@ -16,9 +16,8 @@ struct EncodeLimit: Equatable {
 
     /// The largest size within `lowerCap` that is a multiple of 16 both ways
     /// and has exactly the display's aspect ratio. Any other size gets a border
-    /// (ScreenCaptureKit keeps the aspect ratio), and the input helper maps the
-    /// pointer over the whole picture, border included, so the pointer would be
-    /// off at the edges: 14 display pixels for 1920x1072 on 3840x2160.
+    /// (PictureArea), which this cap does not add: 1920x1072 on 3840x2160 would
+    /// have one of 7 columns left and right.
     ///
     /// nil = the size stays what it is without a lower cap: none set, the cap
     /// lowers nothing, or the aspect ratio has no such size (3456x2234). A cap
