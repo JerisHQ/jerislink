@@ -48,7 +48,21 @@ jobs:
             sleep 1
           done
           cat during.txt
-          grep -q '^now: .* main ' during.txt
+          added=$(awk '$1 == "now:" && $3 == "main" { print $2 }' during.txt)
+          [ -n "$added" ]
+          if grep "^$added " before.txt; then exit 1; fi
+          END
+          cat > "$RUNNER_TEMP/refused.sh" <<'END'
+          # "restore" with this list has to tell why it cannot, and to change nothing.
+          refused() {
+            out/displays list > between.txt
+            status=0; out/displays restore "$1" > said.txt || status=$?
+            cat said.txt
+            [ "$status" = 1 ]
+            grep -q "^$2" said.txt
+            grep -qFx "nothing was changed" said.txt
+            out/displays list | diff between.txt -
+          }
           END
       - name: A run that ends by itself
         run: |
@@ -81,23 +95,20 @@ jobs:
           out/displays restore other.txt
           if out/displays check before.txt; then exit 1; fi
           # Lists that cannot be put back whole. Not one part of them may be taken.
-          out/displays list > between.txt
+          . ./refused.sh
           sed 's/^[^ ]*/00000000-0000-0000-0000-000000000000/; s/ main / other /' before.txt | cat before.txt - > gone.txt
           sed 's/points=[^ ]*/points=1x1/' before.txt > no-mode.txt
-          for list in gone.txt no-mode.txt; do
-            status=0; out/displays restore "$list" > said.txt || status=$?
-            cat said.txt
-            [ "$status" = 1 ]
-            grep -qFx "nothing was changed" said.txt
-            out/displays list | diff between.txt -
-          done
+          sed 's/mirrors=.*/mirrors=00000000-0000-0000-0000-000000000000/' before.txt > mirrored.txt
+          refused gone.txt "not there any more: "
+          refused no-mode.txt "no such mode any more: "
+          refused mirrored.txt "mirroring is not as in the list: "
           out/displays restore before.txt
           out/displays check before.txt
       - name: Putting the displays back while the added one is still there
         run: |
           cd "$RUNNER_TEMP"
           . ./run.sh moved.jsonl
-          out/displays restore before.txt || echo "as expected: one more display than before"
+          out/displays restore before.txt "$added" || echo "as expected: one more display than before"
           out/displays list | tee restored.txt
           while read -r line; do grep -Fx "$line" restored.txt; done < before.txt
           kill -TERM "$run" || true
@@ -119,7 +130,10 @@ jobs:
           kill -STOP "$run"
           if grep '"kind":"failed"' settled.jsonl; then exit 1; fi
           out/displays list
-          out/displays restore before.txt || echo "as expected: one more display than before"
+          # As on a real Mac, where the display that may be moved is never named.
+          . ./refused.sh
+          refused before.txt "not in the list: $added\$"
+          out/displays restore before.txt "$added" || echo "as expected: one more display than before"
           sleep 3
           out/displays list | tee restored.txt
           while read -r line; do grep -Fx "$line" restored.txt; done < before.txt

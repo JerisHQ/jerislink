@@ -243,15 +243,15 @@ node personal/tools/capture-cost/judge.mjs --real /tmp/record.jsonl             
 
 `displays` tells whether all displays are as before the run, and can put them
 back: which one is the main one, where they are, and their modes, until the login
-session ends. It puts all of them back or changes nothing: when one is gone, or
-its mode, it says so. A display that is not in the list stays, unless it is in
-the place of the main one:
+session ends. It puts all of them back or changes nothing, and says why: when one
+is gone, or its mode, when a display is there that is not in the list, or when
+one mirrors another than before. It does not undo mirroring:
 
 ```sh
 /tmp/capture-cost/displays list > /tmp/before.txt
 /tmp/capture-cost/displays check /tmp/before.txt     # exits 1 and says what is different
 /tmp/capture-cost/displays restore /tmp/before.txt
-/tmp/capture-cost/displays other                     # a list with another mode, to try restore with
+/tmp/capture-cost/displays other                     # a list with another mode, to try restore with; 3: it has none
 ```
 
 Every build is another app to macOS unless `SIGN_IDENTITY` names a signing
