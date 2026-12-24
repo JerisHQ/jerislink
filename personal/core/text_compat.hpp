@@ -39,19 +39,22 @@ inline void wipe(std::string& s) {
 }
 
 // NFC, then UTF-8. Empty or invalid input (an unpaired surrogate, a code
-// point past U+10FFFF) gives an empty result.
+// point past U+10FFFF) gives an empty result. The NFC copy made here is
+// wiped (Windows) or released (Apple) on every path out, std::bad_alloc from
+// the result's allocation included.
 inline std::string nfcUtf8(const std::wstring& text) {
     if (text.empty()) return {};
 #ifdef _WIN32
     std::wstring nfc;
+    const crypto::OnExit wipeNfc([&] { wipe(nfc); });
     int need = NormalizeString(NormalizationC, text.c_str(), int(text.size()), nullptr, 0);
     for (int attempt = 0; attempt < 4 && need > 0; ++attempt) {
         nfc.assign(size_t(need), L'\0');
         int got = NormalizeString(NormalizationC, text.c_str(), int(text.size()), &nfc[0], need);
         if (got > 0) { nfc.resize(size_t(got)); break; }
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) { wipe(nfc); return {}; }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
         need = -got;
-        wipe(nfc);  // a partial NFC copy may already hold password text
+        wipe(nfc);  // a partial NFC copy may already hold password text; the next assign may free its buffer
     }
     if (nfc.empty()) return {};
     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, nfc.c_str(), int(nfc.size()), nullptr, 0, nullptr, nullptr);
@@ -60,7 +63,6 @@ inline std::string nfcUtf8(const std::wstring& text) {
         out.assign(size_t(bytes), '\0');
         WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, nfc.c_str(), int(nfc.size()), &out[0], bytes, nullptr, nullptr);
     }
-    wipe(nfc);
     return out;
 #else
     static_assert(sizeof(wchar_t) == 4, "Apple wchar_t is UTF-32");
@@ -80,6 +82,7 @@ inline std::string nfcUtf8(const std::wstring& text) {
     CFMutableStringRef m = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, in);
     CFRelease(in);
     if (!m) return {};
+    const crypto::OnExit releaseM([&] { CFRelease(m); });
     CFStringNormalize(m, kCFStringNormalizationFormC);
     const CFIndex len = CFStringGetLength(m);
     CFIndex bytes = 0;
@@ -92,7 +95,6 @@ inline std::string nfcUtf8(const std::wstring& text) {
                                               reinterpret_cast<UInt8*>(&out[0]), bytes, &got);
         if (used != len || got != bytes) wipe(out);
     }
-    CFRelease(m);
     return out;
 #endif
 }

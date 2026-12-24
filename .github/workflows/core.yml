@@ -2,7 +2,9 @@ name: core
 
 # The shared C++ core (personal/core): one CMake project built and tested on
 # Windows and macOS, then the bytes both computed from the auth vectors
-# compared. The Windows viewer and the Mac viewer use the same sources.
+# compared. The Windows viewer and the Mac viewer use the same sources; the
+# Mac viewer reaches them through the plain C facade CJerisLinkCore, whose
+# Swift package (personal/core/Package.swift) is built and tested on macOS.
 on:
   push:
     branches: [main]
@@ -29,7 +31,7 @@ jobs:
         run: cmake -S personal/core -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --config Release
-      - name: Shared tests (connection password vectors, NFC, AUTH, UDP tags, control, clipboard and file sessions against loopback fake hosts)
+      - name: Shared tests (connection password vectors, NFC, AUTH, UDP tags, control, clipboard and file sessions against loopback fake hosts, video receive, input mapping, overlay state, the C facade)
         run: ctest --test-dir build -C Release -V
       - name: Keep the auth transcript
         if: always()
@@ -58,3 +60,19 @@ jobs:
           sha256sum "$w" "$m"
           diff -u "$w" "$m"
           echo "identical: $(wc -l < "$w") values"
+
+  swift:
+    name: Swift package (CJerisLinkCore facade, shared vectors through the Swift import)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Swift and Xcode in use
+        run: |
+          swift --version
+          xcodebuild -version
+      - name: Build
+        working-directory: personal/core
+        run: swift build
+      - name: Test
+        working-directory: personal/core
+        run: swift test

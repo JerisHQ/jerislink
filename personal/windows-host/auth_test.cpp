@@ -6,7 +6,7 @@
 // channels, policy changes, blocks), the UDP checks, and the whole AUTH
 // exchange over loopback sockets against a scripted viewer, with the Mac
 // host's log lines. On Windows also: CNG against the vectors, and the real
-// viewer client (windows-client/conn_auth.hpp) against this host.
+// viewer client (core/conn_auth.hpp) against this host.
 //
 // Usage: JerisLinkHostAuthTest <path to personal/protocol/auth_vectors.json>
 
@@ -2665,7 +2665,7 @@ static void testPolicyHolder() {
 }
 
 #ifdef _WIN32
-// The real viewer client (windows-client/conn_auth.hpp) against this host.
+// The real viewer client (core/conn_auth.hpp) against this host.
 static void testViewerClientInterop(const Vector& v) {
     HostRig h(v);
     h.env.hmac = jlh::auth::win::hmac;

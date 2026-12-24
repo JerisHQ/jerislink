@@ -14,7 +14,7 @@
 //    drift, pulled in 10 ms device periods.
 #include "audio_jitter.hpp"
 #include "audio_volume.hpp"
-#include "av_sync.hpp"
+#include "../core/av_sync.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -34,7 +34,7 @@
 //   JerisLinkHostViewerProbe viewer|old|old-ignored <host.log>
 // Connects to 127.0.0.1:38400 (ListenMode loopback). Exit 0 when each
 // action went out; anything else says which did not.
-#include "../windows-client/control_channel.hpp"  // its Winsock headers before any windows.h
+#include "../core/control_channel.hpp"  // its Winsock headers before any windows.h
 
 #include <windows.h>
 

@@ -54,6 +54,22 @@ inline void secureZero(void* p, size_t n) {
 #endif
 }
 
+// Runs `f` when the scope it is declared in ends: on a normal return and when
+// an exception (std::bad_alloc from a later copy) unwinds past it. Used to
+// wipe a copy of a secret on every path out: declare it right after the copy,
+// before anything that can throw.
+template <class F>
+class OnExit {
+public:
+    explicit OnExit(F f) noexcept : f_(std::move(f)) {}
+    ~OnExit() { f_(); }
+    OnExit(const OnExit&) = delete;
+    OnExit& operator=(const OnExit&) = delete;
+
+private:
+    F f_;
+};
+
 // PBKDF2-HMAC-SHA256 over `password` (already NFC UTF-8). False: the
 // platform call failed; `out` must not be used.
 inline bool pbkdf2Sha256(const uint8_t* password, size_t passwordLen, const uint8_t* salt, size_t saltLen, uint32_t iterations,

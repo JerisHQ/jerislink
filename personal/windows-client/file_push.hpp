@@ -19,7 +19,7 @@
 // file_push_win.cpp.
 
 #include "file_pull.hpp"
-#include "file_proto.hpp"
+#include "../core/file_proto.hpp"
 
 #include <algorithm>
 #include <cstdint>

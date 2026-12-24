@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/net_compat.hpp"
+#include "net_compat.hpp"
 #include "conn_auth.hpp"
 #include "host_info.hpp"
 #include <algorithm>

@@ -57,7 +57,7 @@ endif()
 
 set(JERISLINK_LIBS ws2_32 ole32 mfplat mf mfuuid wmcodecdspuuid user32 gdi32 iphlpapi dwmapi d3d11 dxgi advapi32 avrt bcrypt crypt32 normaliz shell32 oleaut32 shlwapi uuid)
 
-add_executable(Jerislink WIN32 viewer.cpp clipboard_channel.cpp clipboard_win.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
+add_executable(Jerislink WIN32 viewer.cpp ../core/clipboard_channel.cpp clipboard_win.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
 target_compile_definitions(Jerislink PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(Jerislink PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(Jerislink PRIVATE ${JERISLINK_LIBS} opus comctl32)
@@ -67,7 +67,7 @@ endif()
 
 # CI-only: the real settings / volume dialogs rendered to BMP for review.
 # Not installed or packaged.
-add_executable(JerislinkUiSnapshot WIN32 EXCLUDE_FROM_ALL viewer.cpp clipboard_channel.cpp clipboard_win.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
+add_executable(JerislinkUiSnapshot WIN32 EXCLUDE_FROM_ALL viewer.cpp ../core/clipboard_channel.cpp clipboard_win.cpp file_session.cpp file_pull.cpp file_push_win.cpp send_to_win.cpp hardware_video_pipeline.cpp video_decoder_factory.cpp jerislink.rc)
 target_compile_definitions(JerislinkUiSnapshot PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX JERISLINK_UI_SNAPSHOT)
 target_include_directories(JerislinkUiSnapshot PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(JerislinkUiSnapshot PRIVATE ${JERISLINK_LIBS} opus comctl32)
@@ -106,7 +106,7 @@ endif()
 add_executable(JerislinkOptionsTest viewer_options_test.cpp)
 
 # Console unit test for the MR02 receive / NACK logic (video_receiver.hpp).
-add_executable(JerislinkReceiverTest video_receiver_test.cpp)
+add_executable(JerislinkReceiverTest ../core/video_receiver_test.cpp)
 
 # Console test for the receive-loop wait set and timer period (loop_wait.hpp).
 add_executable(JerislinkLoopWaitTest loop_wait_test.cpp)
@@ -116,44 +116,44 @@ add_executable(JerislinkLogTest viewer_log_test.cpp)
 target_compile_definitions(JerislinkLogTest PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 # Console test: every mouse button down sent to the host gets one up (mouse_buttons.hpp).
-add_executable(JerislinkMouseButtonsTest mouse_buttons_test.cpp)
+add_executable(JerislinkMouseButtonsTest ../core/mouse_buttons_test.cpp)
 
 # Console unit test for the MRA1 audio jitter buffer (audio_jitter.hpp).
 add_executable(JerislinkAudioTest audio_jitter_test.cpp)
 target_link_libraries(JerislinkAudioTest PRIVATE opus)
 
 # Console unit test for the A/V sync controller (av_sync.hpp).
-add_executable(JerislinkAvSyncTest av_sync_test.cpp)
+add_executable(JerislinkAvSyncTest ../core/av_sync_test.cpp)
 
 # Console unit test for the in-session overlay maths (ui_overlay.hpp).
-add_executable(JerislinkOverlayTest ui_overlay_test.cpp)
+add_executable(JerislinkOverlayTest ../core/ui_overlay_test.cpp)
 
 # Console unit test for the H.264 slice / NAL summary and its log budget (h264_nal_summary.hpp).
-add_executable(JerislinkNalSummaryTest h264_nal_summary_test.cpp)
+add_executable(JerislinkNalSummaryTest ../core/h264_nal_summary_test.cpp)
 
 # Console unit test for the CPU (GDI) presenter frame: layout and NV12 -> BGRA (cpu_frame.hpp).
 add_executable(JerislinkCpuFrameTest cpu_frame_test.cpp)
 
 # Console unit test for how the CPU (GDI) presenter scales the picture (picture_fit.hpp).
-add_executable(JerislinkPictureFitTest picture_fit_test.cpp)
+add_executable(JerislinkPictureFitTest ../core/picture_fit_test.cpp)
 
 # Console unit test for the CPU presenter's area-average scaler (picture_scale.hpp): weights, accuracy, SSE2 = scalar, 1-pixel strokes.
 add_executable(JerislinkPictureScaleTest picture_scale_test.cpp)
 
 # Console unit test for which presented frame DXGI frame statistics confirm, for FRAME_SHOWN (present_confirm.hpp).
-add_executable(JerislinkPresentConfirmTest present_confirm_test.cpp)
+add_executable(JerislinkPresentConfirmTest ../core/present_confirm_test.cpp)
 
 # Console golden test for the Windows -> Mac key mapping (keymap.hpp).
-add_executable(JerislinkKeymapTest keymap_test.cpp)
+add_executable(JerislinkKeymapTest ../core/keymap_test.cpp)
 
 # Console tests for the file transfer wire and received-path rules (file_proto.hpp, file_path_safety.hpp).
-add_executable(JerislinkFileProtoTest file_proto_test.cpp)
+add_executable(JerislinkFileProtoTest ../core/file_proto_test.cpp)
 add_executable(JerislinkFilePathTest file_path_safety_test.cpp)
 target_compile_definitions(JerislinkFilePathTest PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(JerislinkFilePathTest PRIVATE normaliz)
 
 # Console test for the Windows -> Mac paste hold, pacer, chip and disconnect confirm (file_upload.hpp).
-add_executable(JerislinkFileUploadTest file_upload_test.cpp)
+add_executable(JerislinkFileUploadTest ../core/file_upload_test.cpp)
 
 # Console test for the F4 Files panel: texts, buttons, layout, keys (file_panel.hpp).
 add_executable(JerislinkFilePanelTest file_panel_test.cpp)
@@ -191,18 +191,18 @@ add_dependencies(JerislinkSendToShellTest JerisLinkSendTo)
 
 # Console test for the connection password: shared vectors, DPAPI copy and the
 # AUTH exchange against a loopback fake host (conn_auth.hpp).
-add_executable(JerislinkConnAuthTest conn_auth_test.cpp)
+add_executable(JerislinkConnAuthTest ../core/conn_auth_test.cpp)
 target_compile_definitions(JerislinkConnAuthTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(JerislinkConnAuthTest PRIVATE ws2_32 bcrypt crypt32 normaliz)
 
 # Console test for the launch screen password answers (auth_ui.hpp).
-add_executable(JerislinkAuthUiTest auth_ui_test.cpp)
+add_executable(JerislinkAuthUiTest ../core/auth_ui_test.cpp)
 target_compile_definitions(JerislinkAuthUiTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(JerislinkAuthUiTest PRIVATE ws2_32 bcrypt crypt32 normaliz)
 
 # Console test: control channel reconnect and AUTH off the UI thread, events
 # queued in order, Locked from a background reconnect (control_channel.hpp).
-add_executable(JerislinkControlReconnectTest control_reconnect_test.cpp)
+add_executable(JerislinkControlReconnectTest ../core/control_reconnect_test.cpp)
 target_compile_definitions(JerislinkControlReconnectTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(JerislinkControlReconnectTest PRIVATE ws2_32 bcrypt crypt32 normaliz)
 

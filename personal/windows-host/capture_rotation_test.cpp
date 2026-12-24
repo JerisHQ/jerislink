@@ -60,7 +60,7 @@
 #include "color_convert.hpp"   // bgraToNv12: what the host encodes
 #include "host_protocol.hpp"   // DesktopRect, normToDesktop
 #include "../windows-client/cpu_frame.hpp"    // the viewer's CPU picture
-#include "../windows-client/picture_fit.hpp"  // where the viewer draws it and points on it
+#include "../core/picture_fit.hpp"  // where the viewer draws it and points on it
 
 #include <cctype>
 #include <chrono>

@@ -39,7 +39,7 @@
 #include "../windows-host/color_convert.hpp"
 #include "../windows-host/encoder_mf.hpp"
 #include "../windows-host/host_protocol.hpp"
-#include "picture_fit.hpp"
+#include "../core/picture_fit.hpp"
 #include "loopback_harness.hpp"
 
 #include <algorithm>

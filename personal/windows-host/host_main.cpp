@@ -39,7 +39,7 @@
 // packets (resent byte for byte with MR02 flag 0x04, within 20% of the
 // bitrate per 100 ms; a NACK the cache or budget cannot serve becomes a
 // keyframe), and its MRM1 0x42 receiver reports drive the shared ABR
-// controller (../windows-client/abr.hpp): the encoder rate changes live,
+// controller (../core/abr.hpp): the encoder rate changes live,
 // with no IDR, and the retransmit budget and pace rate follow it. The
 // encoder gets the bitrate less 170 kbit/s for audio (the Mac's Opus
 // reservation). --nack off and --abr off turn each off; --test-drop-pct and

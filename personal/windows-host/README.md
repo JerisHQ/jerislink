@@ -190,7 +190,7 @@ each other's change.
 ## Password (same rules as the macOS host v0.4.0)
 
 - Every TCP connection authenticates first: MRC1 0x05 CHALLENGE, 0x03
-  RESPONSE, 0x04 RESULT, the MACs of `../windows-client/conn_auth.hpp` and
+  RESPONSE, 0x04 RESULT, the MACs of `../core/conn_auth.hpp` and
   `../protocol/auth_vectors.json`. 5 s for the whole RESPONSE. No new wire
   in H3.
 - Wrong passwords, per address: each 5th locks it for 5, 10, then 15
@@ -248,7 +248,7 @@ each other's change.
   `input_owner_voided` in `stats`).
 - UDP: only the session viewer's address is heard, and every datagram
   both ways carries the 8-byte tag under the session key
-  (`../windows-client/udp_tag.hpp`). MRM1 is checked in the macOS host's
+  (`../core/udp_tag.hpp`). MRM1 is checked in the macOS host's
   order: session, address, tag (`udp.bad_tag`, rate limited), format, then
   a 64-packet anti-replay window that starts fresh with each session. A
   ping from a blacklisted or locked-down address gets no pong.
@@ -401,7 +401,7 @@ clock the host stamps MRA1 sound with, and lines the sound up with it.
   drop the packet as malformed (`video_receiver_test` checks this): that
   is why it is opt-in. The macOS host ignores the bit and sends no time;
   the viewer then measures nothing and changes nothing.
-- Viewer (`windows-client/av_sync.hpp`): per frame, when its decode
+- Viewer (`core/av_sync.hpp`): per frame, when its decode
   returned minus its capture time; per sound packet, when its first sample
   is heard minus its capture time (both on the viewer's steady clock, so
   the offset between the two machines' clocks cancels). Every 2 s the skew
@@ -703,7 +703,7 @@ field, and nothing changes in the viewer.
 - ABR (MRM1 0x42, one every 250 ms): the report's loss before and after
   repairs and its delay slope, with the host's own repair-budget misses
   and send cadence, go into the viewer's own controller
-  (`../windows-client/abr.hpp`, the Swift one's C++ copy): heavy loss or
+  (`../core/abr.hpp`, the Swift one's C++ copy): heavy loss or
   two budget misses in a row halve the bitrate, loss, raw loss or a rising
   delay take 20% off, never below 6 Mbit/s (or the ceiling, if lower);
   3 s with none of that brings back 5% of the ceiling, once a second at
@@ -1174,7 +1174,7 @@ c++ -std=c++20 -o host_file_test host_file_test.cpp && ./host_file_test
 ```
 
 `JerisLinkHostTest` checks the wire formats against the viewer's own
-parsers (`../windows-client/video_receiver.hpp`, `h264_nal_summary.hpp`,
+parsers (`../core/video_receiver.hpp`, `h264_nal_summary.hpp`,
 `host_info.hpp`, H4: `audio_jitter.hpp`) and key codes (`keymap.hpp`),
 input decoding, pointer mapping, the colour values, (H4) the sound: MRA1
 v2 against the viewer's parser, a tone in uneven blocks through the Opus
@@ -1231,7 +1231,7 @@ the step (`.github/scripts/windows-host-dda-ci.psm1`, tested by
 `../protocol/auth_vectors.json`, CNG against the portable HMAC, the
 lockout, blacklist, whitelist and takeover rules, the UDP tags and replay
 window, the settings texts, and the viewer's own client code
-(`../windows-client/conn_auth.hpp`) against this host over loopback. On
+(`../core/conn_auth.hpp`) against this host over loopback. On
 Windows it also runs the registry store under
 `HKCU\Software\JerisTest\<unique>` (never HKLM) and deletes it. It also
 builds and runs on Linux (the portable parts):

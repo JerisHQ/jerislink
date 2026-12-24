@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/net_compat.hpp"
+#include "net_compat.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>

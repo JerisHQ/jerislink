@@ -1,7 +1,7 @@
 #include "hardware_video_pipeline.hpp"
-#include "host_info.hpp"
-#include "present_confirm.hpp"
-#include "present_scheduler.hpp"
+#include "../core/host_info.hpp"
+#include "../core/present_confirm.hpp"
+#include "../core/present_scheduler.hpp"
 
 #include <d3d10_1.h>
 #include <d3d11.h>

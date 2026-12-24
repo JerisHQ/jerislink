@@ -1,6 +1,6 @@
 #include "clipboard_channel.hpp"
 #include "conn_auth.hpp"
-#include "../core/session_socket.hpp"
+#include "session_socket.hpp"
 
 #include <algorithm>
 #include <chrono>

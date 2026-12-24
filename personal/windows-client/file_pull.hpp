@@ -17,7 +17,7 @@
 // FileClipboard, the COM object and its thread, is in file_pull.cpp.
 
 #include "file_path_safety.hpp"
-#include "file_proto.hpp"
+#include "../core/file_proto.hpp"
 
 #include <algorithm>
 #include <chrono>

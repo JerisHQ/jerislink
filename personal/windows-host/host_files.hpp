@@ -8,13 +8,13 @@
 // Win32 half (handle-relative opens that never follow a link, CF_HDROP,
 // BCrypt SHA-256, the Send to pipe).
 //
-// The wire is the viewer's own (../windows-client/file_proto.hpp, MRC1
+// The wire is the viewer's own (../core/file_proto.hpp, MRC1
 // 0x50-0x5D, design r2 section 4): nothing new goes on it. Every name a
 // peer sends is checked by the disk side with jl::file::path::validate
 // (shared with the viewer) before anything is created. Logs carry no names
 // (D15): ids, counts and reasons only.
 
-#include "../windows-client/file_proto.hpp"
+#include "../core/file_proto.hpp"
 
 #include <algorithm>
 #include <chrono>

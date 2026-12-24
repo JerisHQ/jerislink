@@ -79,6 +79,7 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the kno
 
 | Folder | What it is |
 |---|---|
+| `personal/core/` | Shared viewer core: connection password, control channel, video receive, input mapping, clipboard and file wire formats (portable C++, CMake, tested on Windows and macOS), and the plain C facade `CJerisLinkCore` with its Swift package for the Mac viewer |
 | `personal/mac-host/` | macOS host: ScreenCaptureKit capture, VideoToolbox H.264/HEVC encode, input helper (Swift) |
 | `personal/windows-host/` | Windows host (experimental, dev builds only): DXGI DDA / GDI capture, Media Foundation software H.264 with NACK/ABR, WASAPI Opus audio, input, clipboard and file transfer (C++, CMake). See [Windows host usage guide](personal/windows-host/USAGE.md). |
 | `personal/windows-client/` | Windows viewer: Media Foundation decode, D3D11 presentation, keyboard/mouse/clipboard channels (C++, CMake, Inno Setup installer) |

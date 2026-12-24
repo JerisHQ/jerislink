@@ -1,7 +1,7 @@
 #include "file_session.hpp"
-#include "conn_auth.hpp"
+#include "../core/conn_auth.hpp"
 
-#include "file_proto.hpp"
+#include "../core/file_proto.hpp"
 #include "../core/crypto_compat.hpp"
 #include "../core/session_socket.hpp"
 
