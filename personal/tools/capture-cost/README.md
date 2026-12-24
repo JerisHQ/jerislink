@@ -106,6 +106,18 @@ reported.
 The time macOS needs to deliver the picture, and sending and drawing the
 update, are not in these numbers.
 
+## Which runs decide
+
+Written down beforehand, for A and for B by itself. `judge.mjs` cannot know
+this from an output; it only says whether a run is eligible.
+
+| | decided by | |
+|---|---|---|
+| A | [run 51496318497](https://github.com/JerisHQ/jerislink/actions/runs/51496318497), the first complete one | fails |
+| B | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms |
+
+Every later run on GitHub is a repeat: it is listed and replaces neither.
+
 ## The rules on a real Mac
 
 Written before the first measurement on a real Mac and not changed after it.
@@ -123,10 +135,14 @@ here is told next to the one from GitHub's runner and does not replace it.
   has no title bar. The runs on GitHub showed that macOS reports the whole
   window for a character, 1.3 million pixels of the larger one, and not the
   260 000 to 480 000 that B is about. A is the same with and without `small`.
-- Nobody is connected to the Mac's screen through the host, from before the
-  start of a run until after its end. The host stays as it is.
-- A `quick` run comes first, to see that the permission and the display work.
-  Its numbers count for nothing.
+- Nobody is connected to the Mac's screen, through the host or in any other way,
+  from before the start of a run until after its end. This holds for the `quick`
+  runs too. The host stays as it is.
+- `quick` runs come first, to see that the permission and the display work, and
+  that everything is as before after a run that ended and after one that was
+  stopped by hand. Their numbers count for nothing.
+- What else runs on the Mac is written down before the first start, with the
+  load that it may cause. Every start waits for the same condition.
 
 ### Which runs count
 
@@ -143,8 +159,18 @@ here is told next to the one from GitHub's runner and does not replace it.
 - **The one picture alone does not reach 54 pictures a second**: the run counts,
   is not made again, and its rate is "cannot tell", as above. Its time can still
   miss the line.
+- **Stopped by hand:** who stopped it, when and why is written down before the
+  next start. A run is not stopped because of its numbers: nobody sees them.
 - Whether a run counts is found out and written down before its numbers are
-  looked at: `judge.mjs --counts` tells only that.
+  looked at. From the start on its output stays closed: its hash is written down
+  first, then whether it counts, and nobody reads it in between. The numbers of
+  all starts are shown together, after three count or the series is closed.
+- When they are shown, what was measured in the starts that do not count is
+  listed too, also when they were stopped, and without a verdict.
+- `judge.mjs --counts` checks only the file: complete, on such a Mac, at such a
+  display. Who was connected and which build it was are not in the file. They
+  come from [the record of the starts](#the-record), and without them no run
+  counts.
 
 ### What decides
 
@@ -162,6 +188,24 @@ of all three are reported, with what was different.
 
 A pass means that it is worth asking to build it into the host. It says nothing
 about other Macs, and encoding, sending and drawing are not in it.
+
+### The record
+
+One JSON object a line for every start, in order, written when the run is over:
+
+| | |
+|---|---|
+| `run` | 1, 2, 3, … without a gap |
+| `app` | SHA-256 of the program in the app, taken before the start |
+| `output`, `sha256` | the file with the output, next to the record, and its SHA-256 |
+| `connected` | `no`, `yes`, or `unknown` when it could not be watched all the time |
+| `stopped` | who, when and why, if somebody stopped it |
+| `why` | `null` when the run counts, else the reason |
+
+A last line `{"closed": {"who", "when", "why"}}` ends the series before three
+count. `judge.mjs --real` checks the record first: numbers, hashes, one build,
+one Mac, and that each run counts or does not count for a reason that it finds
+too. If anything does not fit, it says what, and shows no numbers.
 
 ## Running it
 
@@ -190,8 +234,18 @@ with or without `quick`:
 
 ```sh
 open -n -W --stdout /tmp/1.jsonl "/tmp/capture-cost/Capture Cost.app" --args 3840 2160 1 small
-node personal/tools/capture-cost/judge.mjs --counts /tmp/1.jsonl                          # only whether it counts
-node personal/tools/capture-cost/judge.mjs --real /tmp/1.jsonl /tmp/2.jsonl /tmp/3.jsonl  # what the three decide
+node personal/tools/capture-cost/judge.mjs --counts /tmp/1.jsonl                          # only whether the file is complete
+node personal/tools/capture-cost/judge.mjs --real /tmp/record.jsonl                       # all starts, and what three decide
+```
+
+`displays` tells whether all displays are as before the run, and can put them
+back: which one is the main one, where they are, and their modes. It changes
+only displays that are still there, until the login session ends:
+
+```sh
+/tmp/capture-cost/displays list > /tmp/before.txt
+/tmp/capture-cost/displays check /tmp/before.txt     # exits 1 and says what is different
+/tmp/capture-cost/displays restore /tmp/before.txt
 ```
 
 Every build is another app to macOS unless `SIGN_IDENTITY` names a signing
@@ -200,6 +254,7 @@ identity: the permission then has to be given again.
 | File | |
 |---|---|
 | `capture-cost.m` | the display, the windows, the captures; prints one JSON object a line |
+| `displays.m` | the displays before and after a run, and putting them back |
 | `shots.h`, `shots.c` | when a layer was there, and the 2 s for the whole request |
 | `trim.h`, `trim.c` | grow, read, trim, pack |
 | `judge.mjs` | the lines above, applied to that output; prints Markdown |
