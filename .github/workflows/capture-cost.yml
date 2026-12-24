@@ -34,11 +34,10 @@ jobs:
         os: [macos-latest, macos-26-intel]
         display: ['3840 2160 1', '1920 1080 0'] # pixels, HiDPI
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       TOOL: personal/tools/capture-cost
       DISPLAY_SIZE: ${{ matrix.display }}
-      MODE: quick
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Build
@@ -48,7 +47,7 @@ jobs:
       - name: Measure
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/out/capture-cost" $DISPLAY_SIZE $MODE | tee "$RUNNER_TEMP/output.jsonl"
+          "$RUNNER_TEMP/out/capture-cost" $DISPLAY_SIZE | tee "$RUNNER_TEMP/output.jsonl"
       - name: Verdict
         if: ${{ !cancelled() }}
         run: |
