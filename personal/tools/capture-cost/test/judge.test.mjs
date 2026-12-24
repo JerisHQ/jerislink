@@ -232,6 +232,8 @@ test('neither a small window nor a real Mac is eligible on the runner', () => {
   assert.equal(on({ model: 'Mac16,10' }).eligible, false);
   assert.match(markdown(on({ small: true })), /Only reported\./);
   assert.match(markdown(on(real)), /small window[^]*A real Mac: README\.md says which three starts/);
+  // GitHub's Intel runner does not say that it is a virtual machine.
+  assert.match(markdown(on({ model: 'Macmini6,2', cpu: 'Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz' })), /Only reported\./);
   // A repeat looks the same as the run before it: no output says that it decides.
   assert.match(markdown(on({})), /Eligible: /);
   for (const change of [{}, { small: true }, real]) assert.doesNotMatch(markdown(on(change)), /one that decides|one of the three/);
