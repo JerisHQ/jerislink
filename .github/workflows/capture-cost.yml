@@ -27,6 +27,61 @@ jobs:
           "$RUNNER_TEMP/out/trim-test"
           "$RUNNER_TEMP/out/shots-test"
 
+  # What has to hold before anything is measured on a real Mac: the displays are
+  # as before, at once or put back, after a run that ended and after one that was
+  # stopped. Short runs with the small window; their numbers count for nothing.
+  displays:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build
+        run: |
+          personal/tools/capture-cost/build.sh "$RUNNER_TEMP/out"
+          cat > "$RUNNER_TEMP/run.sh" <<'END'
+          # Starts a short run and waits until the display it adds is the main one.
+          out/capture-cost 3840 2160 1 quick small > "$1" &
+          run=$!
+          for _ in $(seq 60); do
+            out/displays check before.txt > during.txt || true
+            if grep -q '^now: .* main ' during.txt; then break; fi
+            sleep 1
+          done
+          cat during.txt
+          grep -q '^now: .* main ' during.txt
+          END
+      - name: A run that ends by itself
+        run: |
+          cd "$RUNNER_TEMP"
+          out/displays list | tee before.txt
+          out/displays check before.txt
+          . ./run.sh ended.jsonl
+          wait "$run" || { grep '"kind":"failed"' ended.jsonl; exit 1; }
+          grep '"kind":"done"' ended.jsonl
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+      - name: A run that is stopped
+        run: |
+          cd "$RUNNER_TEMP"
+          . ./run.sh stopped.jsonl
+          sleep 5
+          kill -TERM "$run"
+          wait "$run" || echo "ended with $?"
+          if grep '"kind":"done"' stopped.jsonl; then exit 1; fi
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+      - name: Putting the displays back while the added one is still there
+        run: |
+          cd "$RUNNER_TEMP"
+          . ./run.sh moved.jsonl
+          out/displays restore before.txt || echo "as expected: one more display than before"
+          out/displays list | tee restored.txt
+          while read -r line; do grep -Fx "$line" restored.txt; done < before.txt
+          kill -TERM "$run" || true
+          wait "$run" || echo "ended with $?"
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+
   # A missed line is a result, not a red job. Red means that the run broke off.
   measure:
     strategy:

@@ -12,6 +12,7 @@ cc -O2 -Wall -Wextra -Werror test/shots-test.c shots.c -o "$1/shots-test"
 clang -O2 -Wall -fobjc-arc -mmacosx-version-min=14.0 capture-cost.m shots.c trim.c -lz -o "$1/capture-cost" \
   -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
   -framework CoreGraphics -framework QuartzCore
+clang -O2 -Wall -fobjc-arc -mmacosx-version-min=14.0 displays.m -o "$1/displays" -framework Foundation -framework ApplicationServices
 app="$1/Capture Cost.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
