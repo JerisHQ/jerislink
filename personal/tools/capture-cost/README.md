@@ -105,3 +105,29 @@ reported.
 
 The time macOS needs to deliver the picture, and sending and drawing the
 update, are not in these numbers.
+
+## Running it
+
+The [workflow](../../../.github/workflows/capture-cost.yml) builds and runs it
+on GitHub's runners for every change in this folder. By hand, on macOS 14 or
+newer:
+
+```sh
+personal/tools/capture-cost/build.sh /tmp/capture-cost
+/tmp/capture-cost/trim-test
+/tmp/capture-cost/capture-cost 3840 2160 1 | tee /tmp/run.jsonl   # quick as 4th argument: a few samples
+node personal/tools/capture-cost/judge.mjs /tmp/run.jsonl
+```
+
+It covers the whole main display for about seven minutes, on a display that it
+adds and makes the main one, and captures it. Nothing it captures is written to
+disk: the output is times, counts and sizes. It never asks for the permission
+to record the screen. Without it, it says so and runs only the made-up
+pictures.
+
+| File | |
+|---|---|
+| `capture-cost.m` | the display, the windows, the captures; prints one JSON object a line |
+| `trim.h`, `trim.c` | grow, read, trim, pack |
+| `judge.mjs` | the lines above, applied to that output; prints Markdown |
+| `test/` | tests of the trimming (C) and of the verdicts (Node) |

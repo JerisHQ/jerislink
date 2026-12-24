@@ -7,7 +7,8 @@
 // a few samples of everything, to see that the program works.
 //
 // Every line printed that starts with { is one JSON object:
-//   machine, note, layers (A, time), rate (A, rate), update (B), done
+//   machine, layers (A, time), rate (A, rate), update (B), done;
+//   refused (macOS does not allow capturing), failed (the run broke off)
 
 #import <AppKit/AppKit.h>
 #import <CoreMedia/CoreMedia.h>
@@ -29,8 +30,6 @@ static void Print(NSDictionary *line) {
     fflush(stdout);
   }
 }
-
-static void Note(NSString *text) { Print(@{@"kind": @"note", @"text": text}); }
 
 __attribute__((noreturn)) static void Fail(NSString *why) {
   Print(@{@"kind": @"failed", @"why": why});
@@ -254,14 +253,14 @@ static NSWindow *Show(NSView *view, NSWindowStyleMask style, NSInteger level) {
 typedef struct {
   uint64_t arrived, shown;  // ns
   BOOL mark, desktop;       // what is at the place looked at
-} Picture;
+} Shot;
 
 typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 
 @interface Layer : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(strong, nonatomic) SCStream *stream;
 @property(strong, nonatomic) NSCondition *changed;
-@property(strong, nonatomic) NSMutableData *pictures;  // Picture; hold `changed`
+@property(strong, nonatomic) NSMutableData *pictures;  // Shot; hold `changed`
 @property(nonatomic) CGPoint look;                      // px; hold `changed`
 @property(copy, nonatomic) OnPixels onPixels;
 @property(strong, atomic) NSString *problem;
@@ -330,32 +329,32 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   static mach_timebase_info_data_t base;
   static dispatch_once_t once;
   dispatch_once(&once, ^{ mach_timebase_info(&base); });
-  Picture picture = {.arrived = arrived,
-                     .shown = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue] * base.numer / base.denom};
+  Shot shot = {.arrived = arrived,
+               .shown = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue] * base.numer / base.denom};
   if (self.onPixels) {
     self.onPixels(image, info[SCStreamFrameInfoDirtyRects]);
   } else {
     [self.changed lock];
     CGPoint look = self.look;
     [self.changed unlock];
-    [Layer see:image at:look into:&picture];
+    [Layer see:image at:look into:&shot];
   }
   [self.changed lock];
-  [self.pictures appendBytes:&picture length:sizeof picture];
+  [self.pictures appendBytes:&shot length:sizeof shot];
   [self.changed broadcast];
   [self.changed unlock];
 }
 
 /// Magenta has much of both colour differences, the desktop's blue much of one
 /// and little of the other; white, grey and black have neither.
-+ (void)see:(CVPixelBufferRef)image at:(CGPoint)place into:(Picture *)picture {
++ (void)see:(CVPixelBufferRef)image at:(CGPoint)place into:(Shot *)shot {
   size_t x = (size_t)place.x / 2, y = (size_t)place.y / 2;
   if (CVPixelBufferGetPlaneCount(image) != 2 || x >= CVPixelBufferGetWidthOfPlane(image, 1) || y >= CVPixelBufferGetHeightOfPlane(image, 1)) return;
   CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
   const uint8_t *chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1);
   const uint8_t *c = chroma + y * CVPixelBufferGetBytesPerRowOfPlane(image, 1) + x * 2;
-  picture->mark = c[0] > 165 && c[1] > 165;
-  picture->desktop = c[0] > 155 && c[1] < 115;
+  shot->mark = c[0] > 165 && c[1] > 165;
+  shot->desktop = c[0] > 155 && c[1] < 115;
   CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 }
 
@@ -366,8 +365,8 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
   NSUInteger next = 0;
   [self.changed lock];
   while (!found) {
-    const Picture *all = self.pictures.bytes;
-    for (; next < self.pictures.length / sizeof(Picture) && !found; next++) {
+    const Shot *all = self.pictures.bytes;
+    for (; next < self.pictures.length / sizeof(Shot) && !found; next++) {
       if (all[next].shown >= from && (mark ? all[next].mark : all[next].desktop)) found = all[next].arrived;
     }
     if (!found && ![self.changed waitUntilDate:end]) break;
@@ -378,9 +377,9 @@ typedef void (^OnPixels)(CVPixelBufferRef image, NSArray *dirty);
 
 - (int)countFrom:(uint64_t)from to:(uint64_t)to {
   [self.changed lock];
-  const Picture *all = self.pictures.bytes;
+  const Shot *all = self.pictures.bytes;
   int count = 0;
-  for (NSUInteger i = 0; i < self.pictures.length / sizeof(Picture); i++) count += all[i].arrived >= from && all[i].arrived < to;
+  for (NSUInteger i = 0; i < self.pictures.length / sizeof(Shot); i++) count += all[i].arrived >= from && all[i].arrived < to;
   [self.changed unlock];
   return count;
 }

@@ -61,6 +61,8 @@ test('one way is enough, both have to miss for a fail', () => {
 
 test('rate: the slower layer counts, and 5 % inside the interval is no answer', () => {
   assert.ok(Math.abs(judge(run({ two: () => 57.6 })).two.drop.mean - 4) < 1e-9);
+  assert.equal(judge(run({ two: () => 57.6 })).two.verdict, 'pass');
+  assert.equal(judge(run({ two: () => 56.4 })).two.verdict, 'fail');
   assert.equal(judge(run({ two: (r) => (r % 2 ? 50 : 60) })).two.verdict, 'cannot tell');
   assert.equal(judge(run({ two: (r) => (r % 2 ? 50 : 60) })).A, 'cannot tell');
   assert.equal(judge(run({ one: () => 53, two: () => 53, ready: () => 53 })).two.verdict, 'cannot tell');
