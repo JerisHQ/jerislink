@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 export const LINES = {
   timeMs: 50, dropPercent: 5, aloneFps: 54, updateMs: 5,
   requests: 100, rounds: 12, updates: 400, reportedPixels: 260_000,
+  hz: 60, madeUp: 500,
 };
 
 const PASS = 'pass', FAIL = 'fail', UNKNOWN = 'cannot tell';
@@ -65,20 +66,49 @@ function rate(lines, state) {
   };
 }
 
+/// A picture in which something changed, seen by the program or only by the
+/// comparison after it, is a sample. Missed pixels are counted in all pictures.
 function updates(lines, source) {
-  const own = lines.filter((l) => l.kind === 'update' && l.source === source && l.changed > 0);
-  if (own.length === 0) return { total: { n: 0 }, verdict: UNKNOWN };
-  const total = spread(own.map((l) => l.grow + l.read + l.trim + l.pack));
+  const pictures = lines.filter((l) => l.kind === 'update' && l.source === source);
+  const own = pictures.filter((l) => l.changed > 0 || l.missed > 0);
+  const missing = pictures.filter((l) => l.missed > 0), outside = missing.filter((l) => l.changed === 0);
+  const sum = (some) => some.reduce((n, l) => n + l.missed, 0);
+  const result = {
+    pictures: pictures.length, missed: sum(missing), missedIn: missing.length,
+    outside: { pictures: outside.map((l) => l.i), missed: sum(outside) },
+  };
+  if (own.length === 0) return { ...result, total: { n: 0 }, verdict: UNKNOWN };
+  const total = spread(own.map((l) => l.total));
   const reported = percentile(own.map((l) => l.reported), 50);
   const unsure = own.length < LINES.updates || reported < LINES.reportedPixels;
   return {
-    total, reported,
+    ...result, total, reported,
     steps: Object.fromEntries(['grow', 'read', 'trim', 'pack'].map((s) => [s, spread(own.map((l) => l[s]))])),
     changed: percentile(own.map((l) => l.changed), 50), bytes: spread(own.map((l) => l.bytes)),
-    missed: own.reduce((sum, l) => sum + l.missed, 0), missedIn: own.filter((l) => l.missed > 0).length,
+    within: common(own.map((l) => l.within.join(', '))),
     verdict: unsure ? UNKNOWN : total.p95 <= LINES.updateMs ? PASS : FAIL,
   };
 }
+
+/// The value seen most often, and how often.
+function common(values) {
+  const seen = new Map();
+  for (const v of values) seen.set(v, (seen.get(v) ?? 0) + 1);
+  const [value, n] = [...seen].sort((a, b) => b[1] - a[1])[0];
+  return { value, n };
+}
+
+/// What is wrong with the numbers of the samples, or null: `wanted` has to be
+/// there, each once, and nothing else.
+function numbering(found, wanted) {
+  const left = new Set(wanted);
+  for (const key of found) {
+    if (!left.delete(key)) return wanted.includes(key) ? `${key} is there twice` : `${key} does not belong there`;
+  }
+  return left.size ? `${[...left][0]} is missing` : null;
+}
+const upTo = (n) => Array.from({ length: n }, (_, i) => i);
+const isTime = (x) => Number.isFinite(x) && x >= 0;
 
 /// Why the run does not count, or null.
 function broken(lines, refused) {
@@ -88,13 +118,24 @@ function broken(lines, refused) {
   if (!machine) return 'it says nothing about the machine';
   if (!lines.some((l) => l.kind === 'done')) return 'it broke off';
   if (machine.quick) return 'quick: too few samples on purpose';
-  const count = (test) => lines.filter(test).length;
-  if (count((l) => l.source === 'made up') !== 500) return 'made-up pictures are missing';
-  if (refused) return null;
-  for (const way of ['cold', 'prepared']) {
-    if (count((l) => l.kind === 'layers' && l.way === way) !== LINES.requests) return `${way}: requests are missing`;
+  const own = (kind, test = () => true) => lines.filter((l) => l.kind === kind && test(l));
+  const updates = (source) => own('update', (l) => l.source === source);
+  const checks = [['made-up picture', updates('made up').map((l) => l.i), upTo(LINES.madeUp)]];
+  if (!refused) {
+    for (const way of ['cold', 'prepared']) {
+      checks.push([`${way} request`, own('layers', (l) => l.way === way).map((l) => l.i), upTo(LINES.requests)]);
+    }
+    checks.push(['round', own('rate').map((l) => `${l.round} ${l.state}`),
+      upTo(LINES.rounds).flatMap((round) => ['one', 'prepared', 'two'].map((state) => `${round} ${state}`))]);
+    // How many pictures macOS delivers is not fixed; none may be missing in between.
+    checks.push(['captured picture', updates('captured').map((l) => l.i), upTo(updates('captured').length)]);
   }
-  if (count((l) => l.kind === 'rate') !== 3 * LINES.rounds) return 'rate samples are missing';
+  for (const [name, found, wanted] of checks) {
+    const wrong = numbering(found, wanted);
+    if (wrong) return `${name} ${wrong}`;
+  }
+  if (own('layers').some((l) => !isTime(l.desktop) || !isTime(l.window))) return 'a request has no time';
+  if (own('update').some((l) => !isTime(l.total))) return 'a picture has no time';
   return null;
 }
 
@@ -104,17 +145,28 @@ export function judge(lines) {
   const why = broken(lines, refused);
   const result = {
     machine, refused, broken: why,
-    decides: machine !== null && machine.cpu.startsWith('Apple') && String(machine.pixels) === '3840,2160' && String(machine.points) === '1920,1080',
+    decides: why === null && machine.cpu.startsWith('Apple') && machine.hz === LINES.hz &&
+      String(machine.pixels) === '3840,2160' && String(machine.points) === '1920,1080',
     madeUp: updates(lines, 'made up'),
   };
-  if (refused) return { ...result, A: UNKNOWN, B: result.madeUp.verdict };
-  if (why && !machine?.quick) return { ...result, A: UNKNOWN, B: UNKNOWN };
-  if (why && !lines.some((l) => l.kind === 'done')) return { ...result, A: UNKNOWN, B: UNKNOWN };
+  // The numbers of a quick run are shown. No other run that does not count has any.
+  if (why && !(machine?.quick && lines.some((l) => l.kind === 'done'))) return without(result);
+  if (refused) return why ? without(result) : { ...result, A: UNKNOWN, B: result.madeUp.verdict };
   const cold = time(lines, 'cold'), prepared = time(lines, 'prepared');
   const two = rate(lines, 'two'), ready = rate(lines, 'prepared');
   const captured = updates(lines, 'captured');
   const ways = { cold: all([cold.verdict, two.verdict]), prepared: all([prepared.verdict, two.verdict, ready.verdict]) };
-  return { ...result, cold, prepared, two, ready, captured, ways, A: any(Object.values(ways)), B: captured.verdict };
+  const full = { ...result, cold, prepared, two, ready, captured, ways, A: any(Object.values(ways)), B: captured.verdict };
+  return why ? without(full) : full;
+}
+
+/// A run that does not count passes and fails nothing.
+function without(result) {
+  const none = (x) => x && { ...x, verdict: UNKNOWN };
+  return {
+    ...result, cold: none(result.cold), prepared: none(result.prepared), two: none(result.two), ready: none(result.ready),
+    captured: none(result.captured), madeUp: none(result.madeUp), ways: undefined, A: UNKNOWN, B: UNKNOWN,
+  };
 }
 
 // MARK: Markdown
@@ -122,8 +174,20 @@ export function judge(lines) {
 const f = (x, digits = 1) => (x === undefined || Number.isNaN(x) ? '–' : x.toFixed(digits));
 const row = (...cells) => `| ${cells.join(' | ')} |`;
 
+/// Counted in all pictures, also in those without a change inside the areas.
+function missed(name, u) {
+  const out = [`B, ${name}: ${u.pictures}; something changed in ${u.total.n}. Pixels missed in all ${u.pictures} together: ${u.missed} (in ${u.missedIn} pictures).`];
+  const at = u.outside.pictures;
+  if (at.length) {
+    out.push('', `Changed only outside the reported areas: ${at.length} of them, ${u.outside.missed} pixels missed (number ` +
+      `${at.slice(0, 20).join(', ')}${at.length > 20 ? ', …' : ''}).`);
+  }
+  return [...out, ''];
+}
+
 export function markdown(r) {
   const out = [], m = r.machine;
+  const verdict = (x) => (r.broken ? '–' : x.verdict);
   if (m) {
     out.push(`**${m.pixels.join('x')} pixels (${m.points.join('x')} points, ${m.hz} Hz)** on ${m.model}, ${m.cpu}, ` +
       `${m.cores} cores, ${f(m.memory / 1024, 0)} GB, macOS ${m.macOS} (${m.build})`, '');
@@ -133,7 +197,7 @@ export function markdown(r) {
   if (r.cold) {
     out.push(row('A, time from the request, ms', 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.timeMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
     for (const [name, t] of [['cold', r.cold], ['prepared', r.prepared]]) {
-      out.push(row(`**${name}: both layers**`, t.both.n, f(t.both.p50), `**${f(t.both.p95)}**`, f(t.both.max), t.verdict));
+      out.push(row(`**${name}: both layers**`, t.both.n, f(t.both.p50), `**${f(t.both.p95)}**`, f(t.both.max), verdict(t)));
       if (name === 'cold') out.push(row('of that: the list of windows', t.list.n, f(t.list.p50), f(t.list.p95), f(t.list.max), ''));
       out.push(row(`${name}: desktop without the window`, t.desktop.n, f(t.desktop.p50), f(t.desktop.p95), f(t.desktop.max), ''));
       out.push(row(`${name}: the window alone`, t.window.n, f(t.window.p50), f(t.window.p95), f(t.window.max), ''));
@@ -141,17 +205,19 @@ export function markdown(r) {
     }
     out.push('', row('A, pictures a second', 'rounds', 'one picture', 'this', 'mean drop, %', '95 % interval', `drop ≤ ${LINES.dropPercent} %`), row('---', '--:', '--:', '--:', '--:', '---', '---'));
     for (const [name, s] of [['two layers, the slower one', r.two], ["one picture, the window's capture running", r.ready]]) {
-      out.push(row(name, s.rounds, f(s.alone), f(s.fps), `**${f(s.drop.mean, 2)}**`, `${f(s.drop.low, 2)} to ${f(s.drop.high, 2)}`, s.verdict));
+      out.push(row(name, s.rounds, f(s.alone), f(s.fps), `**${f(s.drop.mean, 2)}**`, `${f(s.drop.low, 2)} to ${f(s.drop.high, 2)}`, verdict(s)));
     }
     out.push('');
   }
   for (const [name, u] of [['captured pictures', r.captured], ['made-up pictures', r.madeUp]]) {
-    if (!u || u.total.n === 0) continue;
+    if (!u || u.pictures === 0) continue;
+    out.push(...missed(name, u));
+    if (u.total.n === 0) continue;
     out.push(row(`B, ${name}, ms`, 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.updateMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
     for (const [step, s] of Object.entries(u.steps)) out.push(row(step, s.n, f(s.p50, 3), f(s.p95, 3), f(s.max, 3), ''));
-    out.push(row('**all four**', u.total.n, f(u.total.p50, 3), `**${f(u.total.p95, 3)}**`, f(u.total.max, 3), u.verdict), '');
+    out.push(row('**all four, by one clock**', u.total.n, f(u.total.p50, 3), `**${f(u.total.p95, 3)}**`, f(u.total.max, 3), verdict(u)), '');
     out.push(`Median: ${u.reported} pixels reported, ${u.changed} in the trimmed box. Bytes: p50 ${u.bytes.p50}, p95 ${u.bytes.p95}. ` +
-      `Pixels missed: ${u.missed}, in ${u.missedIn} pictures.`, '');
+      `Reported areas within x, y, w, h = ${u.within.value} in ${u.within.n} of ${u.total.n}.`, '');
   }
   if (!r.broken) {
     if (r.ways) out.push(`A cold: **${r.ways.cold}**. A prepared: **${r.ways.prepared}**.`);
