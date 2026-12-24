@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -19,9 +20,17 @@ public:
     // waitable object with max frame latency 2; "waitable1" uses latency 1
     // (the G2 behaviour); "nowait" skips the object. All use 3 buffers and
     // keep a busy frame pending instead of dropping it.
+    // allowTearing (prototype, --fullscreen-proto tearing): create the swap
+    // chain with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING and present with
+    // DXGI_PRESENT_ALLOW_TEARING, when DXGI says the system supports it.
+    // tearingWindow (review of #120 r1, item 3): while it reads false (the
+    // window is no longer the borderless window over its monitor) presents
+    // leave out DXGI_PRESENT_ALLOW_TEARING. nullptr: no window gate.
     HardwareVideoPipeline(HWND hwnd, UINT32 width, UINT32 height, UINT32 fps,
                           JerisVideoCodec codec, Logger logger,
-                          const std::string& presentMode = "waitable");
+                          const std::string& presentMode = "waitable",
+                          bool allowTearing = false,
+                          const std::atomic<bool>* tearingWindow = nullptr);
     ~HardwareVideoPipeline();
 
     HardwareVideoPipeline(const HardwareVideoPipeline&) = delete;
@@ -74,6 +83,8 @@ public:
     // Review of #106 r13 (item 2): set as Present returns, so also when a
     // check right after it threw (jl::FlipPresentMark).
     bool flipPresented() const;
+    // The swap chain was made with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.
+    bool tearingSwapChain() const;
     // For the log: "waited_ms=.. presents=.. confirmed=..".
     std::string confirmStallNote() const;
     // Times presenting stopped because the window was hidden.
