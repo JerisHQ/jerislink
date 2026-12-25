@@ -47,9 +47,9 @@
 // M0 (Mac viewer): the same test on Windows and macOS; sockets through
 // jl::net (core/net_compat.hpp).
 //
-// A loopback fake host with a password. Its challenge comes 600 ms late once
-// the viewer knows the Mac wants a password (no probe then); the first
-// connection answers after 150 ms, before the transition probe would go.
+// A loopback fake host with a password. The viewer already knows the Mac wants
+// one (makeClient), so it sends no transition probe and waits up to 2 s for
+// the challenge: 150 ms on most first connections, 600 ms on slow reconnects.
 #include "control_channel.hpp"
 #include "read_only_session.hpp"
 #include "video_datagram.hpp"
@@ -185,9 +185,16 @@ struct UiClock {
     }
 };
 
+// The viewer already knows that the host wants a password, as after an
+// earlier login. An unknown host is probed when its challenge has not come
+// within 300 ms; the fake host here does not answer a probe as a Mac does, it
+// closes, and the attempt ends (RaceUnanswered). So a first challenge that
+// came late failed the test (seen in prc r14 retry cap on a macOS runner).
+// conn_auth_test covers unknown hosts and the probe.
 std::shared_ptr<Client> makeClient(std::atomic<int>& terminals, std::atomic<int>& lastOutcome,
-                                   const std::string& hostKey = "",
+                                   const std::string& hostKey = "127.0.0.1:test",
                                    LoginIntent intent = LoginIntent::UserConnect) {
+    rememberMode(hostKey, HostMode::Password);
     Client::Options o;
     o.hostKey = hostKey;
     // r15: as the viewer's Connect does; its first control AUTH is manual.
@@ -2685,7 +2692,7 @@ void prcR15LostOkTest() {
         Listener l;
         std::atomic<int> terminals{0};
         std::atomic<int> lastOutcome{-1};
-        auto client = makeClient(terminals, lastOutcome, "", LoginIntent::Auto);
+        auto client = makeClient(terminals, lastOutcome, "127.0.0.1:test", LoginIntent::Auto);
         setCurrent(client);
         ControlChannel control("127.0.0.1", "127.0.0.1", l.port);
         control.setIoTimeoutMs(100);
@@ -2798,8 +2805,7 @@ void prcR14RetryCapTests() {
     const int triedAfter = refusedConns;
     hostDone = true;
     host.join();
-    // What each part saw goes in the line, so a failure says which (#115
-    // CI: this pair failed once on a macOS runner, on main too).
+    // What each part saw goes in the line, so a failure says which.
     expect(auth1 && stopped && triedBefore > 0 && stoppedAt >= capMs && stoppedAt < capMs + 3000,
            "prc r14 retry cap (e2e): retried while down (" + std::to_string(triedBefore) + " connections), stopped after the budget (" +
                std::to_string(int(stoppedAt)) + " ms; auth " + std::to_string(auth1) + ", stopped " + std::to_string(stopped) +
