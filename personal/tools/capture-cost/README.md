@@ -17,7 +17,10 @@ is in no release. It shows and captures windows it draws itself.
 ## The rules
 
 Written before the first measurement and not changed after it. Anything looked
-at beyond them is reported apart and changes no verdict.
+at beyond them is reported apart and changes no verdict. One change came later,
+in how B reads and what it counts, and not in a line:
+[what is new in B](#what-is-new-in-b). It was written before the first
+measurement with it.
 
 ### Where
 
@@ -82,7 +85,8 @@ pixels cannot come from the host's `420v`; the capture of A keeps running.
 For every picture, one after the other on the thread that receives it:
 
 1. **grow**: the areas macOS reports, 3 pixels larger on each side, inside the
-   picture, those that overlap made one;
+   picture, and of each only what no earlier one has: nothing is read twice, and
+   nothing that is in no area;
 2. **read**: copy these areas from the picture into memory;
 3. **trim**: compare them with the previous picture, find the smallest box in
    each that holds every change, and keep that box for the next comparison;
@@ -96,7 +100,8 @@ For every picture, one after the other on the thread that receives it:
 | Cannot tell | also when the areas macOS reports have a median below 260 000 pixels: the test would be too easy |
 
 After the clock stops, the whole picture is compared with the kept one. Pixels
-that were missed are counted and reported.
+that were missed are counted, in every picture. One missed pixel is a fail,
+however fast it was.
 
 If macOS does not let the program capture, it says so and tries no other way:
 A is "cannot tell" and B uses made-up pictures of the same size, with the same
@@ -106,6 +111,41 @@ reported.
 The time macOS needs to deliver the picture, and sending and drawing the
 update, are not in these numbers.
 
+#### With a window behind
+
+On a real Mac something else is often drawn at the same time, and macOS reports
+it although no pixel of it changes. So at 3840x2160 the program types 500 more
+characters, with a second window behind the text that is drawn again with every
+character and always looks the same. The window with the text is 1600x300 pixels,
+without a title bar, at 1120, 900; the one behind is 986x1724 at 1912, 148, the
+size and the place of what macOS reported behind the text on a real Mac with M4.
+
+This part has a verdict of its own, "B with a window behind", by the same rules:
+at least 400 samples, p95 ≤ 5 ms, no missed pixel. It is "cannot tell" when the
+areas macOS reports have a median below 1 800 000 pixels, because then macOS did
+not report the window behind. Neither verdict of B replaces the other, and
+there is none for both together.
+
+#### What is new in B
+
+Up to commit 1f47f64 areas that overlap became the smallest box that holds them,
+and all of that box was read. With the two windows above that is 3 086 320
+pixels, for areas that have 1 958 512 and a text that has 480 000.
+
+- **Areas are never joined now.** A box more costs a comparison and nothing else
+  until something changes in it. Joining two reads all that is between them. So
+  there is no case to look for in which joining is worth it. The one limit is
+  room: when a picture would need more than 256 boxes, it is read the old way.
+- **The old way runs on the same pictures**, after the new one and after its
+  clock. It then finds pixels that have been read just before, which can only
+  make it look faster. Its numbers are next to the new ones and decide nothing.
+- **What is told apart now:** the pixels in the areas that macOS reports, where
+  an overlap counts twice, and the pixels that were read. Before, only the first
+  number was printed, and it was not what had been read.
+- A missed pixel was only reported before. None has been seen so far.
+
+The lines, the numbers of samples and all of A are as before.
+
 ## Which runs decide
 
 Written down beforehand, for A and for B by itself. `judge.mjs` cannot know
@@ -114,14 +154,16 @@ this from an output; it only says whether a run is eligible.
 | | decided by | |
 |---|---|---|
 | A | [run 51496318497](https://github.com/JerisHQ/jerislink/actions/runs/51496318497), the first complete one | fails |
-| B | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms; not repeatable: 2 of 5 |
+| B, areas joined | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms; not repeatable: 3 of 7 |
+| B, each area by itself; both parts | the first complete one at 3840x2160 on Apple silicon of the commit that brings this row, or, if none of that commit is complete, of the next one with one | written before it was started |
 
-Every later run on GitHub is a repeat: it is listed and replaces neither.
+Every later run on GitHub is a repeat: it is listed and replaces none of them. So
+is what a later run says about A: A is measured as before.
 
-The verdict of B is what that one run shows, and does not say that B passes each
-time. Of the five valid measurements of B at 3840x2160 on GitHub's Apple silicon
-up to commit 7cec090, two are within 5 ms: p95 4.783 (the one that decides),
-4.106, 5.815, 6.160 and 5.472 ms.
+The verdict of B with the areas joined is what that one run shows, and does not
+say that B passes each time. Of the seven valid measurements at 3840x2160 on
+GitHub's Apple silicon up to commit 1f47f64, three are within 5 ms: p95 4.783
+(the one that decides), 4.106, 5.815, 6.160, 5.472, 4.847 and 11.301 ms.
 
 ## The rules on a real Mac
 
@@ -129,6 +171,15 @@ Written before the first measurement on a real Mac and not changed after it.
 The rules above stay as they are: the lines (50 ms, 5 %, 54 pictures a second,
 5 ms), the numbers of samples and what counts as a complete run. A verdict from
 here is told next to the one from GitHub's runner and does not replace it.
+
+**These rules were for one series, with commit 1f47f64, and it is over.** On a
+Mac with M4 all three runs counted. A fails: p95 77.0, 75.9 and 75.5 ms prepared,
+105.9, 103.6 and 106.0 ms cold; the rate held. B, with the areas joined, fails:
+p95 11.2, 11.6 and 11.5 ms, with 3 086 320 pixels read for most pictures. What
+the program does since then changes neither verdict. A series with a later commit
+is another one: nothing of it has been started, and what decides about the part
+[with a window behind](#with-a-window-behind) in three runs has to be written
+here before it is.
 
 ### What is run
 
@@ -223,7 +274,10 @@ personal/tools/capture-cost/build.sh /tmp/capture-cost
 node personal/tools/capture-cost/judge.mjs /tmp/run.jsonl
 ```
 
-It covers the whole main display for about seven minutes, on a display that it
+An output belongs to the `judge.mjs` of the commit that made it: the one of
+another commit may call it incomplete.
+
+It covers the whole main display for about eight minutes, on a display that it
 adds and makes the main one, and captures it. Nothing it captures is written to
 disk: the output is times, counts and sizes. It never asks for the permission
 to record the screen. Without it, it says so and runs only the made-up

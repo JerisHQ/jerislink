@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 export const LINES = {
   timeMs: 50, dropPercent: 5, aloneFps: 54, updateMs: 5,
-  requests: 100, rounds: 12, updates: 400, reportedPixels: 260_000,
+  requests: 100, rounds: 12, updates: 400, reportedPixels: 260_000, reportedBehind: 1_800_000,
   hz: 60, madeUp: 500, realRuns: 3,
 };
 
@@ -73,9 +73,19 @@ function rate(lines, state) {
   };
 }
 
+/// The times and sizes of these pictures, by one way to grow the areas.
+function sizes(own) {
+  const of = (key) => spread(own.map((l) => l[key]));
+  return {
+    total: of('total'), steps: Object.fromEntries(['grow', 'read', 'trim', 'pack'].map((s) => [s, of(s)])),
+    areas: of('areas'), grown: of('grown'), changed: of('changed'), bytes: of('bytes'),
+  };
+}
+
 /// A picture in which something changed, seen by the program or only by the
-/// comparison after it, is a sample. Missed pixels are counted in all pictures.
-function updates(lines, source) {
+/// comparison after it, is a sample. Missed pixels are counted in all pictures;
+/// one is enough for a fail. `joined` is told and judges nothing.
+function updates(lines, source, least = LINES.reportedPixels) {
   const pictures = lines.filter((l) => l.kind === 'update' && l.source === source);
   const own = pictures.filter((l) => l.changed > 0 || l.missed > 0);
   const missing = pictures.filter((l) => l.missed > 0), outside = missing.filter((l) => l.changed === 0);
@@ -85,15 +95,13 @@ function updates(lines, source) {
     outside: { pictures: outside.map((l) => l.i), missed: sum(outside) },
   };
   if (own.length === 0) return { ...result, total: { n: 0 }, verdict: UNKNOWN };
-  const total = spread(own.map((l) => l.total));
-  const reported = percentile(own.map((l) => l.reported), 50);
-  const unsure = own.length < LINES.updates || reported < LINES.reportedPixels;
+  const now = sizes(own), reported = spread(own.map((l) => l.reported));
+  const unsure = own.length < LINES.updates || reported.p50 < least;
   return {
-    ...result, total, reported,
-    steps: Object.fromEntries(['grow', 'read', 'trim', 'pack'].map((s) => [s, spread(own.map((l) => l[s]))])),
-    changed: percentile(own.map((l) => l.changed), 50), bytes: spread(own.map((l) => l.bytes)),
+    ...result, ...now, reported, least, given: spread(own.map((l) => l.given)),
+    joined: own.every((l) => l.joined) ? { ...sizes(own.map((l) => l.joined)), missed: sum(pictures.map((l) => l.joined)) } : null,
     within: common(own.map((l) => l.within.join(', '))),
-    verdict: unsure ? UNKNOWN : total.p95 <= LINES.updateMs ? PASS : FAIL,
+    verdict: result.missed > 0 ? FAIL : unsure ? UNKNOWN : now.total.p95 <= LINES.updateMs ? PASS : FAIL,
   };
 }
 
@@ -117,6 +125,11 @@ function numbering(found, wanted) {
 const upTo = (n) => Array.from({ length: n }, (_, i) => i);
 const isTime = (x) => Number.isFinite(x) && x >= 0;
 
+/// What is typed into and captured, and how it is called: with a window behind
+/// it only where there is room for one.
+const sources = (machine) => [['captured', 'captured picture'],
+  ...(machine.pixels[0] >= 3840 ? [['behind', 'picture with a window behind']] : [])];
+
 /// Why the run does not count, or null.
 function broken(lines, refused) {
   const failed = lines.find((l) => l.kind === 'failed');
@@ -136,13 +149,15 @@ function broken(lines, refused) {
       upTo(LINES.rounds).flatMap((round) => ['one', 'prepared', 'two'].map((state) => `${round} ${state}`))]);
     // How many pictures macOS delivers is not fixed. The capture counts them by
     // itself and says so after its end, so one that is missing at the end is seen.
-    const ended = own('ended');
-    if (ended.length !== 1) return `the end of the capture is there ${ended.length} times, not once`;
-    const { pictures } = ended[0];
-    if (!Number.isInteger(pictures) || pictures < 1) return 'the end of the capture does not say how many pictures there were';
-    if (lines.findLastIndex((l) => l.source === 'captured') > lines.indexOf(ended[0])) return 'a picture came after the end of the capture';
-    // The first one is only compared with.
-    checks.push(['captured picture', updates('captured').map((l) => l.i), upTo(pictures - 1)]);
+    for (const [source, name] of sources(machine)) {
+      const ended = own('ended', (l) => l.source === source);
+      if (ended.length !== 1) return `the end of the capture is there ${ended.length} times, not once (${source})`;
+      const { pictures } = ended[0];
+      if (!Number.isInteger(pictures) || pictures < 1) return `the end of the capture does not say how many pictures there were (${source})`;
+      if (lines.findLastIndex((l) => l.kind === 'update' && l.source === source) > lines.indexOf(ended[0])) return `a picture came after the end of the capture (${source})`;
+      // The first one is only compared with.
+      checks.push([name, updates(source).map((l) => l.i), upTo(pictures - 1)]);
+    }
   }
   for (const [name, found, wanted] of checks) {
     const wrong = numbering(found, wanted);
@@ -150,6 +165,7 @@ function broken(lines, refused) {
   }
   if (own('layers').some((l) => !isTime(l.desktop) || !isTime(l.window))) return 'a request has no time';
   if (own('update').some((l) => !isTime(l.total))) return 'a picture has no time';
+  if (own('update').some((l) => l.source !== 'made up' && !isTime(l.joined?.total))) return 'a picture has no time with the areas joined';
   return null;
 }
 
@@ -257,8 +273,9 @@ export function judge(lines) {
   const cold = time(lines, 'cold'), prepared = time(lines, 'prepared');
   const two = rate(lines, 'two'), ready = rate(lines, 'prepared');
   const captured = updates(lines, 'captured');
+  const behind = sources(machine).length > 1 ? updates(lines, 'behind', LINES.reportedBehind) : null;
   const ways = { cold: all([cold.verdict, two.verdict]), prepared: all([prepared.verdict, two.verdict, ready.verdict]) };
-  const full = { ...result, cold, prepared, two, ready, captured, ways, A: any(Object.values(ways)), B: captured.verdict };
+  const full = { ...result, cold, prepared, two, ready, captured, behind, ways, A: any(Object.values(ways)), B: captured.verdict };
   return why ? without(full) : full;
 }
 
@@ -267,7 +284,7 @@ function without(result) {
   const none = (x) => x && { ...x, verdict: UNKNOWN };
   return {
     ...result, cold: none(result.cold), prepared: none(result.prepared), two: none(result.two), ready: none(result.ready),
-    captured: none(result.captured), madeUp: none(result.madeUp), ways: undefined, A: UNKNOWN, B: UNKNOWN,
+    captured: none(result.captured), behind: none(result.behind), madeUp: none(result.madeUp), ways: undefined, A: UNKNOWN, B: UNKNOWN,
   };
 }
 
@@ -285,6 +302,29 @@ function missed(name, u) {
       `${at.slice(0, 20).join(', ')}${at.length > 20 ? ', …' : ''}).`);
   }
   return [...out, ''];
+}
+
+/// Times and sizes, and next to them the same pictures with the areas joined.
+function small(name, u, verdict) {
+  const old = u.joined, cells = (s, digits, bold = (x) => x) => (s ? [f(s.p50, digits), bold(f(s.p95, digits)), f(s.max, digits)] : ['', '', '']);
+  const line = (label, now, then, digits, last = '') => row(label, ...cells(now, digits), last, ...cells(then, digits));
+  const out = [
+    `${u.total.n} samples. Left: every area read by itself, which is what is judged. Right: ${old ? 'the same pictures with the areas joined, read after it and not judged' : 'not measured'}.`, '',
+    row(`B, ${name}`, 'p50', 'p95', 'max', `p95 ≤ ${LINES.updateMs} ms`, 'joined: p50', 'p95', 'max'),
+    row('---', '--:', '--:', '--:', '---', '--:', '--:', '--:'),
+    ...Object.keys(u.steps).map((step) => line(`${step}, ms`, u.steps[step], old?.steps[step], 3)),
+    row('**all four, by one clock, ms**', ...cells(u.total, 3, (x) => `**${x}**`), verdict, ...cells(old?.total, 3)),
+    line('areas macOS reported', u.given, null, 0),
+    line('pixels in them, shared ones counted twice', u.reported, null, 0),
+    line('areas read', u.areas, old?.areas, 0),
+    line('**pixels read**', u.grown, old?.grown, 0),
+    line('pixels in the trimmed boxes', u.changed, old?.changed, 0),
+    line('bytes', u.bytes, old?.bytes, 0), '',
+  ];
+  if (u.reported.p50 < u.least) out.push(`Too easy: macOS reported ${u.reported.p50} pixels (median), and ${u.least} are asked for.`, '');
+  if (old) out.push(`Pixels missed with the areas joined: ${old.missed}.`, '');
+  out.push(`Reported areas within x, y, w, h = ${u.within.value} in ${u.within.n} of ${u.total.n}.`, '');
+  return out;
 }
 
 export function markdown(r) {
@@ -313,19 +353,14 @@ export function markdown(r) {
     }
     out.push('');
   }
-  for (const [name, u] of [['captured pictures', r.captured], ['made-up pictures', r.madeUp]]) {
+  for (const [name, u] of [['captured pictures', r.captured], ['pictures with a window behind', r.behind], ['made-up pictures', r.madeUp]]) {
     if (!u || u.pictures === 0) continue;
     out.push(...missed(name, u));
-    if (u.total.n === 0) continue;
-    out.push(row(`B, ${name}, ms`, 'n', 'p50', 'p95', 'max', `p95 ≤ ${LINES.updateMs}`), row('---', '--:', '--:', '--:', '--:', '---'));
-    for (const [step, s] of Object.entries(u.steps)) out.push(row(step, s.n, f(s.p50, 3), f(s.p95, 3), f(s.max, 3), ''));
-    out.push(row('**all four, by one clock**', u.total.n, f(u.total.p50, 3), `**${f(u.total.p95, 3)}**`, f(u.total.max, 3), verdict(u)), '');
-    out.push(`Median: ${u.reported} pixels reported, ${u.changed} in the trimmed box. Bytes: p50 ${u.bytes.p50}, p95 ${u.bytes.p95}. ` +
-      `Reported areas within x, y, w, h = ${u.within.value} in ${u.within.n} of ${u.total.n}.`, '');
+    if (u.total.n > 0) out.push(...small(name, u, verdict(u)));
   }
   if (!r.broken) {
     if (r.ways) out.push(`A cold: **${r.ways.cold}**. A prepared: **${r.ways.prepared}**.`);
-    out.push(`A: **${r.A}**. B${r.refused ? ' (made-up pictures)' : ''}: **${r.B}**.`);
+    out.push(`A: **${r.A}**. B${r.refused ? ' (made-up pictures)' : ''}: **${r.B}**.${r.behind ? ` B with a window behind: **${r.behind.verdict}**.` : ''}`);
   }
   return out.join('\n');
 }
@@ -343,7 +378,7 @@ function soFar(lines) {
   for (const [state, fps] of [['one', (l) => l.picture], ['prepared', (l) => l.picture], ['two', (l) => Math.min(l.picture, l.window)]]) {
     times(`A, ${state}: pictures a second`, lines.filter((l) => l.kind === 'rate' && l.state === state).map(fps), 1);
   }
-  for (const source of ['captured', 'made up']) {
+  for (const source of ['captured', 'behind', 'made up']) {
     const own = lines.filter((l) => l.kind === 'update' && l.source === source && (l.changed > 0 || l.missed > 0));
     times(`B, ${source}: all four steps, ms`, own.map((l) => l.total), 3);
   }

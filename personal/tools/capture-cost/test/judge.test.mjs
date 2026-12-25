@@ -9,7 +9,8 @@ const machine = {
 };
 
 /// A run in which everything holds; `change` spoils it.
-function run({ cold = () => 40, prepared = () => 30, one = () => 60, two = () => 59, ready = () => 60, update = () => 2, updates = 500, reported = 480_000 } = {}) {
+function run({ cold = () => 40, prepared = () => 30, one = () => 60, two = () => 59, ready = () => 60, update = () => 2, updates = 500, reported = 480_000,
+  behind = () => 3, reportedBehind = 2_179_864 } = {}) {
   const lines = [machine];
   for (let i = 0; i < 100; i++) {
     lines.push({ kind: 'layers', way: 'cold', i, list: 5, desktop: 20, window: cold(i) });
@@ -21,13 +22,19 @@ function run({ cold = () => 40, prepared = () => 30, one = () => 60, two = () =>
     lines.push({ kind: 'rate', round, state: 'two', picture: 60, window: two(round), refreshes: 60 });
   }
   // The clock around all four steps shows more than the steps together.
-  const one1 = (source, i, ms) => ({
-    kind: 'update', source, i, total: ms, within: [0, 0, 1600, 300], areas: 1, boxes: 1, reported, grown: reported + 9,
-    changed: 400, bytes: 300, grow: 0, read: ms / 4, trim: ms / 4, pack: ms / 4, missed: 0,
+  const numbers = (ms, areas, grown) => ({
+    total: ms, areas, boxes: 1, grown, changed: 400, bytes: 300, grow: 0, read: ms / 4, trim: ms / 4, pack: ms / 4, missed: 0,
   });
-  for (let i = 0; i < 500; i++) lines.push(one1('made up', i, 1));
-  for (let i = 0; i < updates; i++) lines.push(one1('captured', i, update(i)));
-  lines.push({ kind: 'ended', pictures: updates + 1 });
+  const line = (source, i, ms) => ({ kind: 'update', source, i, given: 1, reported, within: [0, 0, 1600, 300], ...numbers(ms, 1, reported + 9) });
+  for (let i = 0; i < 500; i++) lines.push(line('made up', i, 1));
+  for (let i = 0; i < updates; i++) lines.push({ ...line('captured', i, update(i)), joined: numbers(update(i) + 1, 1, reported + 9) });
+  lines.push({ kind: 'ended', source: 'captured', pictures: updates + 1 });
+  for (let i = 0; i < 450; i++) {
+    lines.push({
+      ...line('behind', i, behind(i)), ...numbers(behind(i), 4, 1_958_512), given: 2, reported: reportedBehind, joined: numbers(11, 1, 3_086_320),
+    });
+  }
+  lines.push({ kind: 'ended', source: 'behind', pictures: 451 });
   lines.push({ kind: 'done' });
   return lines;
 }
@@ -94,7 +101,7 @@ test('updates: line, number and size', () => {
   assert.equal(judge(still).B, 'cannot tell');
 });
 
-const captured = (lines) => lines.filter((l) => l.source === 'captured');
+const captured = (lines) => lines.filter((l) => l.kind === 'update' && l.source === 'captured');
 
 test('missed pixels are counted in every picture', () => {
   const lines = run({ updates: 520 });
@@ -118,6 +125,59 @@ test('a picture that changed only outside the areas is a sample like any other',
   assert.deepEqual([judge(lines).captured.total.n, judge(lines).B], [400, 'fail']);
 });
 
+test('one missed pixel is a fail, however fast it was', () => {
+  for (const source of ['captured', 'behind']) {
+    const lines = run();
+    lines.find((l) => l.kind === 'update' && l.source === source && l.i === 7).missed = 1;
+    const r = judge(lines);
+    assert.deepEqual([r.broken, r.B, r.behind.verdict], [null, source === 'captured' ? 'fail' : 'pass', source === 'behind' ? 'fail' : 'pass']);
+  }
+  // With the areas joined it is told, and judges nothing.
+  const lines = run();
+  captured(lines)[7].joined.missed = 1;
+  assert.deepEqual([judge(lines).B, judge(lines).captured.joined.missed], ['pass', 1]);
+  assert.match(markdown(judge(lines)), /Pixels missed with the areas joined: 1\./);
+});
+
+test('a window behind: judged by itself, by the same line', () => {
+  const verdicts = (options) => { const r = judge(run(options)); return [r.broken, r.B, r.behind.verdict]; };
+  assert.deepEqual(verdicts({}), [null, 'pass', 'pass']);
+  assert.deepEqual(verdicts({ behind: () => 5 }), [null, 'pass', 'pass']);
+  assert.deepEqual(verdicts({ behind: () => 5.01 }), [null, 'pass', 'fail']);
+  assert.deepEqual(verdicts({ update: () => 6 }), [null, 'fail', 'pass']);
+  // macOS did not say that the window behind was drawn: it is not the case that was asked for.
+  assert.deepEqual(verdicts({ reportedBehind: 1_799_999 }), [null, 'pass', 'cannot tell']);
+  assert.match(markdown(judge(run({ reportedBehind: 480_000 }))), /Too easy: macOS reported 480000 pixels \(median\), and 1800000 are asked for/);
+  assert.match(markdown(judge(run({ behind: () => 6 }))), /A: \*\*pass\*\*\. B: \*\*pass\*\*\. B with a window behind: \*\*fail\*\*\.$/);
+});
+
+test('the smaller display has no window behind', () => {
+  const small = [{ ...machine, pixels: [1920, 1080], points: [1920, 1080] }, ...run().slice(1).filter((l) => l.source !== 'behind')];
+  const r = judge(small);
+  assert.deepEqual([r.broken, r.B, r.behind], [null, 'pass', null]);
+  assert.doesNotMatch(markdown(r), /window behind/);
+  noVerdict(judge([machine, ...small.slice(1)]), /\(behind\)$/);
+});
+
+test('both ways next to each other, and only one is judged', () => {
+  const printed = markdown(judge(run()));
+  const at = printed.indexOf('B, pictures with a window behind'), part = printed.slice(at, printed.indexOf('B, made-up pictures'));
+  assert.match(part, /\| \*\*all four, by one clock, ms\*\* \| 3\.000 \| \*\*3\.000\*\* \| 3\.000 \| pass \| 11\.000 \| 11\.000 \| 11\.000 \|/);
+  assert.match(part, /\| areas macOS reported \| 2 \| 2 \| 2 \|  \|  \|  \|  \|/);
+  assert.match(part, /\| pixels in them, shared ones counted twice \| 2179864 \| 2179864 \| 2179864 \|  \|  \|  \|  \|/);
+  assert.match(part, /\| areas read \| 4 \| 4 \| 4 \|  \| 1 \| 1 \| 1 \|/);
+  assert.match(part, /\| \*\*pixels read\*\* \| 1958512 \| 1958512 \| 1958512 \|  \| 3086320 \| 3086320 \| 3086320 \|/);
+  for (const step of ['grow', 'read', 'trim', 'pack']) assert.match(part, new RegExp(`\\| ${step}, ms \\| \\d`));
+  // Slow with the areas joined changes nothing, but it has to be there.
+  const slow = run();
+  for (const l of captured(slow)) l.joined.total = 99;
+  assert.equal(judge(slow).B, 'pass');
+  delete captured(slow)[3].joined;
+  noVerdict(judge(slow), /^a picture has no time with the areas joined/);
+  // Nothing of the kind is known of the made-up pictures.
+  assert.match(printed.slice(printed.indexOf('B, made-up pictures')), /Right: not measured\./);
+});
+
 test('missed pixels are told even when no picture changed inside the areas', () => {
   const lines = run();
   for (const p of captured(lines)) p.changed = 0;
@@ -126,7 +186,7 @@ test('missed pixels are told even when no picture changed inside the areas', () 
 });
 
 test('no permission: A cannot tell, B on made-up pictures', () => {
-  const lines = run().filter((l) => !['layers', 'rate'].includes(l.kind) && l.source !== 'captured');
+  const lines = run().filter((l) => !['layers', 'rate', 'ended'].includes(l.kind) && !['captured', 'behind'].includes(l.source));
   lines.push({ kind: 'refused', why: 'no' });
   const r = judge(lines);
   assert.deepEqual([r.broken, r.A, r.B], [null, 'cannot tell', 'pass']);
@@ -172,7 +232,7 @@ test('every sample once: another one twice does not make up for it', () => {
 });
 
 test('the last picture is missing, although the run says that it is done', () => {
-  const without = (...some) => run().filter((l) => !(l.source === 'captured' && some.includes(l.i)));
+  const without = (...some) => run().filter((l) => !(l.kind === 'update' && l.source === 'captured' && some.includes(l.i)));
   assert.equal(judge(without()).broken, null);
   noVerdict(judge(without(499)), /^captured picture 499 is missing/);
   noVerdict(judge(without(498, 499)), /^captured picture 498 is missing/);
@@ -180,7 +240,9 @@ test('the last picture is missing, although the run says that it is done', () =>
   const ended = (change) => judge(run().flatMap((l) => (l.kind === 'ended' ? change(l) : [l])));
   noVerdict(ended(() => []), /^the end of the capture is there 0 times/);
   noVerdict(ended((l) => [l, l]), /^the end of the capture is there 2 times/);
-  noVerdict(ended((l) => [{ ...l, pictures: 500 }]), /^captured picture 499 does not belong there/);
+  noVerdict(ended((l) => [{ ...l, pictures: l.pictures - 1 }]), /^captured picture 499 does not belong there/);
+  noVerdict(ended((l) => (l.source === 'behind' ? [] : [l])), /^the end of the capture is there 0 times, not once \(behind\)/);
+  noVerdict(ended((l) => (l.source === 'behind' ? [{ ...l, pictures: 452 }] : [l])), /^picture with a window behind 450 is missing/);
   for (const pictures of [undefined, null, '501', 500.5, 0]) noVerdict(ended((l) => [{ ...l, pictures }]), /does not say how many/);
   const late = run(), end = late.findIndex((l) => l.kind === 'ended');
   [late[end - 1], late[end]] = [late[end], late[end - 1]];
@@ -191,7 +253,7 @@ test('a sample without a time does not count', () => {
   for (const source of ['captured', 'made up']) {
     for (const total of [undefined, null, NaN, -1]) {
       const lines = run();
-      lines.find((l) => l.source === source && l.i === 5).total = total;
+      lines.find((l) => l.kind === 'update' && l.source === source && l.i === 5).total = total;
       noVerdict(judge(lines), /a picture has no time/);
     }
   }
@@ -262,7 +324,7 @@ test('which runs count on a real Mac', () => {
   assert.match(notReal([...onReal(), { kind: 'failed', why: 'stopped' }]), /^stopped/);
   assert.match(notReal(onReal().filter((l) => !(l.way === 'cold' && l.i === 7))), /^cold request 7 is missing/);
   assert.match(notReal([]), /nothing about the machine/);
-  const refused = onReal().filter((l) => !['layers', 'rate'].includes(l.kind) && l.source !== 'captured');
+  const refused = onReal().filter((l) => !['layers', 'rate', 'ended'].includes(l.kind) && !['captured', 'behind'].includes(l.source));
   assert.match(notReal([...refused, { kind: 'refused', why: 'no' }]), /^capture refused: no/);
   // Too slow alone is a run like any other.
   assert.equal(notReal(onReal({ one: () => 53 })), null);

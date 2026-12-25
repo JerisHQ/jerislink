@@ -23,10 +23,11 @@ static int64_t Area(const Box *boxes, int count) {
   return sum;
 }
 
-int TrimmerInit(Trimmer *t, int width, int height) {
+int TrimmerInit(Trimmer *t, int width, int height, Grow grow) {
   size_t pixels = (size_t)width * (size_t)height;
   t->width = width;
   t->height = height;
+  t->grow = grow;
   t->packedSize = compressBound((uLong)(pixels * 3));
   t->last = calloc(pixels, 4);
   t->copy = calloc(pixels, 4);
@@ -62,13 +63,56 @@ static Box Union(Box a, Box b) {
   return (Box){x, y, Max(a.x + a.w, b.x + b.w) - x, Max(a.y + a.h, b.y + b.h) - y};
 }
 
-int GrowBoxes(const Box *in, int count, int by, int width, int height, Box *out) {
+/// One area larger by `by` on each side, inside the picture. 0: nothing is left of it.
+static int GrowBox(Box in, int by, int width, int height, Box *out) {
+  int x0 = Max(0, in.x - by), y0 = Max(0, in.y - by);
+  int x1 = Min(width, in.x + in.w + by), y1 = Min(height, in.y + in.h + by);
+  *out = (Box){x0, y0, x1 - x0, y1 - y0};
+  return in.w > 0 && in.h > 0 && x1 > x0 && y1 > y0;
+}
+
+/// `box` without what `hole` has of it, when they overlap: up to four boxes.
+static int Cut(Box box, Box hole, Box *out) {
+  int right = box.x + box.w, bottom = box.y + box.h, n = 0;
+  int x0 = Max(box.x, hole.x), x1 = Min(right, hole.x + hole.w);
+  int y0 = Max(box.y, hole.y), y1 = Min(bottom, hole.y + hole.h);
+  if (y0 > box.y) out[n++] = (Box){box.x, box.y, box.w, y0 - box.y};
+  if (x0 > box.x) out[n++] = (Box){box.x, y0, x0 - box.x, y1 - y0};
+  if (x1 < right) out[n++] = (Box){x1, y0, right - x1, y1 - y0};
+  if (y1 < bottom) out[n++] = (Box){box.x, y1, box.w, bottom - y1};
+  return n;
+}
+
+int GrowApart(const Box *in, int count, int by, int width, int height, Box *out) {
   int n = 0;
   for (int i = 0; i < count; i++) {
-    int x0 = Max(0, in[i].x - by), y0 = Max(0, in[i].y - by);
-    int x1 = Min(width, in[i].x + in[i].w + by), y1 = Min(height, in[i].y + in[i].h + by);
-    if (in[i].w <= 0 || in[i].h <= 0 || x1 <= x0 || y1 <= y0) continue;
-    Box box = {x0, y0, x1 - x0, y1 - y0};
+    Box box, rest[4];
+    if (!GrowBox(in[i], by, width, height, &box)) continue;
+    if (n == kMaxBoxes) return GrowJoined(in, count, by, width, height, out);
+    // out[first] and after it: what is left of this area.
+    int first = n;
+    out[n++] = box;
+    for (int k = 0; k < first; k++) {
+      for (int p = first; p < n;) {
+        if (!Overlap(out[p], out[k])) {
+          p++;
+          continue;
+        }
+        int pieces = Cut(out[p], out[k], rest);
+        out[p] = out[--n];
+        if (n + pieces > kMaxBoxes) return GrowJoined(in, count, by, width, height, out);
+        for (int r = 0; r < pieces; r++) out[n++] = rest[r];
+      }
+    }
+  }
+  return n;
+}
+
+int GrowJoined(const Box *in, int count, int by, int width, int height, Box *out) {
+  int n = 0;
+  for (int i = 0; i < count; i++) {
+    Box box;
+    if (!GrowBox(in[i], by, width, height, &box)) continue;
     // A larger box can overlap boxes that the smaller one did not.
     for (int k = 0; k < n;) {
       if (Overlap(box, out[k])) {
@@ -117,7 +161,7 @@ Update TrimUpdate(Trimmer *t, const uint8_t *pixels, size_t rowBytes, const Box 
   Box grown[kMaxBoxes];
 
   uint64_t start = Now();
-  u.areas = GrowBoxes(areas, count, kGrow, t->width, t->height, grown);
+  u.areas = t->grow(areas, count, kGrow, t->width, t->height, grown);
   uint64_t read = Now();
   for (int i = 0; i < u.areas; i++) {
     Box a = grown[i];
@@ -164,6 +208,7 @@ Update TrimUpdate(Trimmer *t, const uint8_t *pixels, size_t rowBytes, const Box 
   u.readNs = trim - read;
   u.trimNs = pack - trim;
   u.packNs = end - pack - sending;
+  u.given = count;
   u.reported = Area(areas, count);
   u.grown = Area(grown, u.areas);
   u.changed = Area(out, u.boxes);
