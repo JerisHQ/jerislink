@@ -1,0 +1,190 @@
+name: capture-cost
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'personal/tools/capture-cost/**'
+      - '.github/workflows/capture-cost.yml'
+  pull_request:
+    paths:
+      - 'personal/tools/capture-cost/**'
+      - '.github/workflows/capture-cost.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Verdicts on made-up runs (Node)
+        run: node --test personal/tools/capture-cost/test/judge.test.mjs
+      - name: Trimming and arrival times (C)
+        run: |
+          personal/tools/capture-cost/build.sh "$RUNNER_TEMP/out"
+          "$RUNNER_TEMP/out/trim-test"
+          "$RUNNER_TEMP/out/shots-test"
+
+  # What has to hold before anything is measured on a real Mac: the displays are
+  # as before, at once or put back, after a run that ended and after one that was
+  # stopped. Short runs with the small window; their numbers count for nothing.
+  displays:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build
+        run: |
+          personal/tools/capture-cost/build.sh "$RUNNER_TEMP/out"
+          cat > "$RUNNER_TEMP/run.sh" <<'END'
+          # Starts a short run and waits until the display it adds is the main one.
+          out/capture-cost 3840 2160 1 quick small > "$1" &
+          run=$!
+          for _ in $(seq 60); do
+            out/displays check before.txt > during.txt || true
+            # macOS adds it first and makes it the main one after that.
+            added=$(awk 'NR == FNR { old[$1]; next } $1 == "now:" && $3 == "main" && !($2 in old) { print $2 }' before.txt during.txt)
+            if [ -n "$added" ]; then break; fi
+            sleep 1
+          done
+          cat during.txt
+          [ -n "$added" ]
+          END
+          cat > "$RUNNER_TEMP/refused.sh" <<'END'
+          # "restore" with this list has to tell why it cannot, and to change nothing.
+          refused() {
+            out/displays list > between.txt
+            status=0; out/displays restore "$1" > said.txt || status=$?
+            cat said.txt
+            [ "$status" = 1 ]
+            grep -q "^$2" said.txt
+            grep -qFx "nothing was changed" said.txt
+            out/displays list | diff between.txt -
+          }
+          END
+      - name: A run that ends by itself
+        run: |
+          cd "$RUNNER_TEMP"
+          out/displays list | tee before.txt
+          out/displays check before.txt
+          . ./run.sh ended.jsonl
+          wait "$run" || { grep '"kind":"failed"' ended.jsonl; exit 1; }
+          grep '"kind":"done"' ended.jsonl
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+      - name: A run that is stopped
+        run: |
+          cd "$RUNNER_TEMP"
+          . ./run.sh stopped.jsonl
+          sleep 5
+          kill -TERM "$run"
+          wait "$run" || echo "ended with $?"
+          if grep '"kind":"done"' stopped.jsonl; then exit 1; fi
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+      # No run is going on here, so nothing but "restore" moves anything. This runner has one
+      # display: a mode that is put back is shown here, a place is not. A place is shown only
+      # in the two steps below, while the added display is there.
+      - name: Putting back another mode after the run has ended
+        run: |
+          cd "$RUNNER_TEMP"
+          if pgrep -x capture-cost; then exit 1; fi
+          out/displays other > other.txt
+          out/displays restore other.txt
+          if out/displays check before.txt; then exit 1; fi
+          # Lists that cannot be put back whole. Not one part of them may be taken.
+          . ./refused.sh
+          sed 's/^[^ ]*/00000000-0000-0000-0000-000000000000/; s/ main / other /' before.txt | cat before.txt - > gone.txt
+          sed 's/points=[^ ]*/points=1x1/' before.txt > no-mode.txt
+          sed 's/mirrors=.*/mirrors=00000000-0000-0000-0000-000000000000/' before.txt > mirrored.txt
+          refused gone.txt "not there any more: "
+          refused no-mode.txt "no such mode any more: "
+          refused mirrored.txt "mirroring is not as in the list: "
+          out/displays restore before.txt
+          out/displays check before.txt
+      - name: Putting the displays back while the added one is still there
+        run: |
+          cd "$RUNNER_TEMP"
+          . ./run.sh moved.jsonl
+          out/displays restore before.txt "$added" || echo "as expected: one more display than before"
+          out/displays list | tee restored.txt
+          while read -r line; do grep -Fx "$line" restored.txt; done < before.txt
+          kill -TERM "$run" || true
+          wait "$run" || echo "ended with $?"
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+      - name: Putting them back once the added one is set up
+        run: |
+          cd "$RUNNER_TEMP"
+          . ./run.sh settled.jsonl
+          # The run sets its display up until it prints this line, and never after it.
+          for _ in $(seq 30); do
+            if grep -q '"kind":"machine"' settled.jsonl; then break; fi
+            sleep 1
+          done
+          grep '"kind":"machine"' settled.jsonl
+          # Now it takes pictures of the main display, and gives up when they do not come. So it
+          # is halted: its display stays, and it moves nothing.
+          kill -STOP "$run"
+          if grep '"kind":"failed"' settled.jsonl; then exit 1; fi
+          out/displays list
+          # As on a real Mac, where the display that may be moved is never named.
+          . ./refused.sh
+          refused before.txt "not in the list: $added\$"
+          out/displays restore before.txt "$added" || echo "as expected: one more display than before"
+          sleep 3
+          out/displays list | tee restored.txt
+          while read -r line; do grep -Fx "$line" restored.txt; done < before.txt
+          [ "$(wc -l < restored.txt)" -gt "$(wc -l < before.txt)" ]
+          kill -TERM "$run"
+          kill -CONT "$run"
+          wait "$run" || echo "ended with $?"
+          sleep 5
+          out/displays check before.txt || out/displays restore before.txt
+
+  # A missed line is a result, not a red job. Red means that the run broke off.
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+        display: ['3840 2160 1', '1920 1080 0'] # pixels, HiDPI
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TOOL: personal/tools/capture-cost
+      DISPLAY_SIZE: ${{ matrix.display }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build
+        run: |
+          "$TOOL/build.sh" "$RUNNER_TEMP/out"
+          "$RUNNER_TEMP/out/trim-test"
+          "$RUNNER_TEMP/out/shots-test"
+      - name: Test the waits and the reading
+        run: |
+          "$RUNNER_TEMP/out/capture-cost" self-test
+          # A picture that cannot be locked ends the run.
+          if "$RUNNER_TEMP/out/capture-cost" self-test-lock > "$RUNNER_TEMP/lock.txt"; then exit 1; fi
+          grep '"kind":"failed","why":"a picture could not be locked' "$RUNNER_TEMP/lock.txt"
+      - name: Measure
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/out/capture-cost" $DISPLAY_SIZE | tee "$RUNNER_TEMP/output.jsonl"
+      - name: Verdict
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          node "$TOOL/judge.mjs" "$RUNNER_TEMP/output.jsonl" | tee "$GITHUB_STEP_SUMMARY"
+      # Measures nothing. After the run, so that it cannot disturb it; and not
+      # red, because that means that the run broke off.
+      - name: Open it as an app, as on a real Mac
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          open -n -W --stdout "$RUNNER_TEMP/app.txt" "$RUNNER_TEMP/out/Capture Cost.app" --args self-test
+          cat "$RUNNER_TEMP/app.txt"
+          grep 'self-test: all holds' "$RUNNER_TEMP/app.txt"
