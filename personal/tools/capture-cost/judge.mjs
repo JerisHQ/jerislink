@@ -83,23 +83,26 @@ function sizes(own) {
 }
 
 /// A picture in which something changed, seen by the program or only by the
-/// comparison after it, is a sample. Missed pixels are counted in all pictures;
-/// one is enough for a fail. `joined` is told and judges nothing.
+/// comparison after it, is a sample. Where the areas joined are compared, only
+/// the way that read a picture first has it as if it were alone, so each way has
+/// the pictures in which it was first. Missed pixels are counted in all
+/// pictures; one is enough for a fail. `joined` is told and judges nothing.
 function updates(lines, source, least = LINES.reportedPixels) {
   const pictures = lines.filter((l) => l.kind === 'update' && l.source === source);
-  const own = pictures.filter((l) => l.changed > 0 || l.missed > 0);
+  const changed = pictures.filter((l) => l.changed > 0 || l.missed > 0);
+  const own = changed.filter((l) => l.first !== 'joined'), others = changed.flatMap((l) => (l.first === 'joined' && l.joined) || []);
   const missing = pictures.filter((l) => l.missed > 0), outside = missing.filter((l) => l.changed === 0);
   const sum = (some) => some.reduce((n, l) => n + l.missed, 0);
   const result = {
-    pictures: pictures.length, missed: sum(missing), missedIn: missing.length,
+    pictures: pictures.length, changedIn: changed.length, missed: sum(missing), missedIn: missing.length,
     outside: { pictures: outside.map((l) => l.i), missed: sum(outside) },
   };
-  if (own.length === 0) return { ...result, total: { n: 0 }, verdict: UNKNOWN };
+  if (own.length === 0) return { ...result, total: { n: 0 }, verdict: result.missed > 0 ? FAIL : UNKNOWN };
   const now = sizes(own), reported = spread(own.map((l) => l.reported));
   const unsure = own.length < LINES.updates || reported.p50 < least;
   return {
     ...result, ...now, reported, least, given: spread(own.map((l) => l.given)),
-    joined: own.every((l) => l.joined) ? { ...sizes(own.map((l) => l.joined)), missed: sum(pictures.map((l) => l.joined)) } : null,
+    joined: others.length ? { ...sizes(others), missed: sum(pictures.flatMap((l) => l.joined ?? [])) } : null,
     within: common(own.map((l) => l.within.join(', '))),
     verdict: result.missed > 0 ? FAIL : unsure ? UNKNOWN : now.total.p95 <= LINES.updateMs ? PASS : FAIL,
   };
@@ -126,9 +129,10 @@ const upTo = (n) => Array.from({ length: n }, (_, i) => i);
 const isTime = (x) => Number.isFinite(x) && x >= 0;
 
 /// What is typed into and captured, and how it is called: with a window behind
-/// it only where there is room for one.
-const sources = (machine) => [['captured', 'captured picture'],
-  ...(machine.pixels[0] >= 3840 ? [['behind', 'picture with a window behind']] : [])];
+/// it only where there is room for one. Both ways are compared only there.
+const hasBehind = (machine) => machine.pixels[0] >= 3840;
+const sources = (machine) => [['captured', 'captured picture'], ...(hasBehind(machine) ? [['behind', 'picture with a window behind']] : [])];
+const COMPARED = ['behind', 'made up behind'];
 
 /// Why the run does not count, or null.
 function broken(lines, refused) {
@@ -141,6 +145,7 @@ function broken(lines, refused) {
   const own = (kind, test = () => true) => lines.filter((l) => l.kind === kind && test(l));
   const updates = (source) => own('update', (l) => l.source === source);
   const checks = [['made-up picture', updates('made up').map((l) => l.i), upTo(LINES.madeUp)]];
+  if (hasBehind(machine)) checks.push(['made-up picture with a window behind', updates('made up behind').map((l) => l.i), upTo(LINES.madeUp)]);
   if (!refused) {
     for (const way of ['cold', 'prepared']) {
       checks.push([`${way} request`, own('layers', (l) => l.way === way).map((l) => l.i), upTo(LINES.requests)]);
@@ -165,7 +170,9 @@ function broken(lines, refused) {
   }
   if (own('layers').some((l) => !isTime(l.desktop) || !isTime(l.window))) return 'a request has no time';
   if (own('update').some((l) => !isTime(l.total))) return 'a picture has no time';
-  if (own('update').some((l) => l.source !== 'made up' && !isTime(l.joined?.total))) return 'a picture has no time with the areas joined';
+  const compared = own('update', (l) => COMPARED.includes(l.source));
+  if (compared.some((l) => !isTime(l.joined?.total))) return 'a picture has no time with the areas joined';
+  if (compared.some((l) => !['apart', 'joined'].includes(l.first))) return 'a picture does not say which way read it first';
   return null;
 }
 
@@ -266,6 +273,8 @@ export function judge(lines) {
     // Which run decides is written down in README.md, not found out here.
     eligible: why === null && !machine.small && isVirtual(machine) && otherDisplay(machine) === null,
     madeUp: updates(lines, 'made up'),
+    // To compare the two ways where macOS does not report the window behind. It has no verdict.
+    madeUpBehind: machine && hasBehind(machine) ? { ...updates(lines, 'made up behind', LINES.reportedBehind), verdict: undefined } : null,
   };
   // The numbers of a quick run are shown. No other run that does not count has any.
   if (why && !(machine?.quick && lines.some((l) => l.kind === 'done'))) return without(result);
@@ -273,7 +282,7 @@ export function judge(lines) {
   const cold = time(lines, 'cold'), prepared = time(lines, 'prepared');
   const two = rate(lines, 'two'), ready = rate(lines, 'prepared');
   const captured = updates(lines, 'captured');
-  const behind = sources(machine).length > 1 ? updates(lines, 'behind', LINES.reportedBehind) : null;
+  const behind = hasBehind(machine) ? updates(lines, 'behind', LINES.reportedBehind) : null;
   const ways = { cold: all([cold.verdict, two.verdict]), prepared: all([prepared.verdict, two.verdict, ready.verdict]) };
   const full = { ...result, cold, prepared, two, ready, captured, behind, ways, A: any(Object.values(ways)), B: captured.verdict };
   return why ? without(full) : full;
@@ -284,7 +293,8 @@ function without(result) {
   const none = (x) => x && { ...x, verdict: UNKNOWN };
   return {
     ...result, cold: none(result.cold), prepared: none(result.prepared), two: none(result.two), ready: none(result.ready),
-    captured: none(result.captured), behind: none(result.behind), madeUp: none(result.madeUp), ways: undefined, A: UNKNOWN, B: UNKNOWN,
+    captured: none(result.captured), behind: none(result.behind), madeUp: none(result.madeUp), madeUpBehind: result.madeUpBehind,
+    ways: undefined, A: UNKNOWN, B: UNKNOWN,
   };
 }
 
@@ -295,7 +305,7 @@ const row = (...cells) => `| ${cells.join(' | ')} |`;
 
 /// Counted in all pictures, also in those without a change inside the areas.
 function missed(name, u) {
-  const out = [`B, ${name}: ${u.pictures}; something changed in ${u.total.n}. Pixels missed in all ${u.pictures} together: ${u.missed} (in ${u.missedIn} pictures).`];
+  const out = [`B, ${name}: ${u.pictures}; something changed in ${u.changedIn}. Pixels missed in all ${u.pictures} together: ${u.missed} (in ${u.missedIn} pictures).`];
   const at = u.outside.pictures;
   if (at.length) {
     out.push('', `Changed only outside the reported areas: ${at.length} of them, ${u.outside.missed} pixels missed (number ` +
@@ -304,12 +314,14 @@ function missed(name, u) {
   return [...out, ''];
 }
 
-/// Times and sizes, and next to them the same pictures with the areas joined.
+/// Times and sizes, and next to them those of the areas joined, if compared.
 function small(name, u, verdict) {
   const old = u.joined, cells = (s, digits, bold = (x) => x) => (s ? [f(s.p50, digits), bold(f(s.p95, digits)), f(s.max, digits)] : ['', '', '']);
   const line = (label, now, then, digits, last = '') => row(label, ...cells(now, digits), last, ...cells(then, digits));
   const out = [
-    `${u.total.n} samples. Left: every area read by itself, which is what is judged. Right: ${old ? 'the same pictures with the areas joined, read after it and not judged' : 'not measured'}.`, '',
+    old ? `The two ways took turns at reading a picture first. Left: every area by itself, the ${u.total.n} samples in which it was first. ` +
+      `Right: the areas joined, the ${old.total.n} in which that was. Only the left side is judged.`
+      : `${u.total.n} samples, every area read by itself.`, '',
     row(`B, ${name}`, 'p50', 'p95', 'max', `p95 ≤ ${LINES.updateMs} ms`, 'joined: p50', 'p95', 'max'),
     row('---', '--:', '--:', '--:', '---', '--:', '--:', '--:'),
     ...Object.keys(u.steps).map((step) => line(`${step}, ms`, u.steps[step], old?.steps[step], 3)),
@@ -329,7 +341,7 @@ function small(name, u, verdict) {
 
 export function markdown(r) {
   const out = [], m = r.machine;
-  const verdict = (x) => (r.broken ? '–' : x.verdict);
+  const verdict = (x) => (r.broken ? '–' : x.verdict ?? 'not judged');
   if (m) {
     out.push(`**${m.pixels.join('x')} pixels (${m.points.join('x')} points, ${m.hz} Hz)** on ${m.model}, ${m.cpu}, ` +
       `${m.cores} cores, ${f(m.memory / 1024, 0)} GB, macOS ${m.macOS} (${m.build})`, '');
@@ -353,7 +365,8 @@ export function markdown(r) {
     }
     out.push('');
   }
-  for (const [name, u] of [['captured pictures', r.captured], ['pictures with a window behind', r.behind], ['made-up pictures', r.madeUp]]) {
+  for (const [name, u] of [['captured pictures', r.captured], ['pictures with a window behind', r.behind], ['made-up pictures', r.madeUp],
+    ['made-up pictures with a window behind', r.madeUpBehind]]) {
     if (!u || u.pictures === 0) continue;
     out.push(...missed(name, u));
     if (u.total.n > 0) out.push(...small(name, u, verdict(u)));
@@ -378,7 +391,7 @@ function soFar(lines) {
   for (const [state, fps] of [['one', (l) => l.picture], ['prepared', (l) => l.picture], ['two', (l) => Math.min(l.picture, l.window)]]) {
     times(`A, ${state}: pictures a second`, lines.filter((l) => l.kind === 'rate' && l.state === state).map(fps), 1);
   }
-  for (const source of ['captured', 'behind', 'made up']) {
+  for (const source of ['captured', 'behind', 'made up', 'made up behind']) {
     const own = lines.filter((l) => l.kind === 'update' && l.source === source && (l.changed > 0 || l.missed > 0));
     times(`B, ${source}: all four steps, ms`, own.map((l) => l.total), 3);
   }

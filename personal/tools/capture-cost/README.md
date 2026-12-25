@@ -18,8 +18,9 @@ is in no release. It shows and captures windows it draws itself.
 
 Written before the first measurement and not changed after it. Anything looked
 at beyond them is reported apart and changes no verdict. One change came later,
-in how B reads and what it counts, and not in a line:
-[what is new in B](#what-is-new-in-b). It was written before the first
+in how B reads and what it counts, and after its first run a correction of the
+part with a window behind. Neither changed a line:
+[what is new in B](#what-is-new-in-b). Each was written before the first
 measurement with it.
 
 ### Where
@@ -114,17 +115,29 @@ update, are not in these numbers.
 #### With a window behind
 
 On a real Mac something else is often drawn at the same time, and macOS reports
-it although no pixel of it changes. So at 3840x2160 the program types 500 more
-characters, with a second window behind the text that is drawn again with every
-character and always looks the same. The window with the text is 1600x300 pixels,
-without a title bar, at 1120, 900; the one behind is 986x1724 at 1912, 148, the
-size and the place of what macOS reported behind the text on a real Mac with M4.
+it although no pixel of it changes. So at 3840x2160 the program types 1000 more
+characters, with a second window behind the text that macOS has to draw again in
+every screen refresh and that always looks the same. The window with the text is
+1600x300 pixels, without a title bar, at 1120, 900; the one behind is 986x1724 at
+1912, 148, the size and the place of what macOS reported behind the text on a
+real Mac with M4.
+
+Here two ways to grow the areas go through every picture: the one above and the
+old one, [with the areas joined](#what-is-new-in-b). Whichever reads a picture
+first pays for bringing its pixels in, and the other one finds them there. So
+they take turns: they change places after every picture in which something
+changed, and each is told by the pictures in which it was first. Only the way
+above is judged. Its missed pixels count in all pictures.
 
 This part has a verdict of its own, "B with a window behind", by the same rules:
 at least 400 samples, p95 ≤ 5 ms, no missed pixel. It is "cannot tell" when the
 areas macOS reports have a median below 1 800 000 pixels, because then macOS did
 not report the window behind. Neither verdict of B replaces the other, and
 there is none for both together.
+
+The same two areas are also run on 500 made-up pictures, both ways, so that they
+can be compared even when macOS does not report the window behind. That has no
+verdict: these pictures lie in ordinary memory, not where macOS puts its own.
 
 #### What is new in B
 
@@ -136,15 +149,30 @@ pixels, for areas that have 1 958 512 and a text that has 480 000.
   until something changes in it. Joining two reads all that is between them. So
   there is no case to look for in which joining is worth it. The one limit is
   room: when a picture would need more than 256 boxes, it is read the old way.
-- **The old way runs on the same pictures**, after the new one and after its
-  clock. It then finds pixels that have been read just before, which can only
-  make it look faster. Its numbers are next to the new ones and decide nothing.
+- **The old way runs on the same pictures** in the part with a window behind.
+  Its numbers are next to the new ones and decide nothing.
 - **What is told apart now:** the pixels in the areas that macOS reports, where
   an overlap counts twice, and the pixels that were read. Before, only the first
   number was printed, and it was not what had been read.
 - A missed pixel was only reported before. None has been seen so far.
 
-The lines, the numbers of samples and all of A are as before.
+[Run 51732440777](https://github.com/JerisHQ/jerislink/actions/runs/51732440777)
+of commit e176157 was the first with this. It showed two mistakes in the test:
+
+- The window behind drew itself again with every character, and macOS did not
+  report it in any of 4790 pictures. The part was too easy: "cannot tell". Now two
+  layers with the same picture are in that window, and the upper one comes and
+  goes in every refresh.
+- The old way always came second, and that made it look about twice as fast: p95
+  2.5 against 4.9 ms, for the same 1 313 620 pixels in the part without a window
+  behind. Its numbers in that run are no comparison. Now the two take turns, and
+  without a window behind, where both read the same, only the new way runs.
+
+The numbers of that run were known when this was written. So its verdict on B
+stays, and only the part with a window behind is
+[decided by another run](#which-runs-decide).
+
+The lines, the least numbers of samples and all of A are as before.
 
 ## Which runs decide
 
@@ -155,7 +183,8 @@ this from an output; it only says whether a run is eligible.
 |---|---|---|
 | A | [run 51496318497](https://github.com/JerisHQ/jerislink/actions/runs/51496318497), the first complete one | fails |
 | B, areas joined | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms; not repeatable: 3 of 7 |
-| B, each area by itself; both parts | the first complete one at 3840x2160 on Apple silicon of the commit that brings this row, or, if none of that commit is complete, of the next one with one | written before it was started |
+| B, each area by itself | [run 51732440777](https://github.com/JerisHQ/jerislink/actions/runs/51732440777), the first complete one of commit e176157, named before it was started | passes, p95 4.936 ms |
+| B with a window behind | the same run: cannot tell, macOS did not report that window. So the first complete one at 3840x2160 on Apple silicon of the commit that brings this row, or, if none of that commit is complete, of the next one with one | written before it was started. If macOS does not report the window then either, it stays "cannot tell", and nothing else is tried |
 
 Every later run on GitHub is a repeat: it is listed and replaces none of them. So
 is what a later run says about A: A is measured as before.
@@ -277,7 +306,7 @@ node personal/tools/capture-cost/judge.mjs /tmp/run.jsonl
 An output belongs to the `judge.mjs` of the commit that made it: the one of
 another commit may call it incomplete.
 
-It covers the whole main display for about eight minutes, on a display that it
+It covers the whole main display for about ten minutes, on a display that it
 adds and makes the main one, and captures it. Nothing it captures is written to
 disk: the output is times, counts and sizes. It never asks for the permission
 to record the screen. Without it, it says so and runs only the made-up

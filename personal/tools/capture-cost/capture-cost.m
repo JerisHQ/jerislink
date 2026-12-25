@@ -264,17 +264,50 @@ static const NSRect kMarkAt = {{40, 40}, {60, 60}};  // the magenta square, in t
 }
 @end
 
-/// What lies behind the text. It is drawn again and again, and always the same.
+/// What lies behind the text. In every screen refresh macOS has to draw all of
+/// it again, and it always looks the same: two layers with the same picture, of
+/// which the upper one comes and goes.
 @interface Still : NSView
+@property(strong, nonatomic) CALayer *upper;
+@property(strong, nonatomic) CADisplayLink *link;
+- (void)begin;
 @end
 @implementation Still
-- (BOOL)isFlipped { return YES; }
-- (BOOL)isOpaque { return YES; }
-- (void)drawRect:(NSRect)dirty {
-  [[NSColor colorWithSRGBRed:0.9 green:0.9 blue:0.8 alpha:1] setFill];
-  NSRectFill(self.bounds);
-  [NSColor.grayColor setFill];
-  for (double y = 20; y < self.bounds.size.height; y += 20) NSRectFill(NSMakeRect(10, y, self.bounds.size.width - 20, 1));
+- (instancetype)initWithFrame:(NSRect)frame scale:(double)scale {
+  self = [super initWithFrame:frame];
+  self.layer = [CALayer layer];
+  self.wantsLayer = YES;
+  size_t wide = (size_t)(frame.size.width * scale), high = (size_t)(frame.size.height * scale);
+  CGColorSpaceRef colours = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef paint = CGBitmapContextCreate(NULL, wide, high, 8, 0, colours, (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+  if (!paint) Fail(@"no memory");
+  for (int i = 0; i < 2; i++) {
+    CGContextSetRGBFillColor(paint, 0.9, 0.9, 0.8, 1);
+    CGContextFillRect(paint, CGRectMake(0, 0, wide, high));
+    CGContextSetRGBFillColor(paint, 0.5, 0.5, 0.5, 1);
+    for (size_t y = 40; y < high; y += 40) CGContextFillRect(paint, CGRectMake(20, y, wide - 40, 2));
+    CGImageRef image = CGBitmapContextCreateImage(paint);
+    CALayer *layer = [CALayer layer];
+    layer.frame = self.bounds;
+    layer.opaque = YES;
+    layer.contents = (__bridge id)image;
+    CGImageRelease(image);
+    [self.layer addSublayer:layer];
+    self.upper = layer;
+  }
+  CGContextRelease(paint);
+  CGColorSpaceRelease(colours);
+  return self;
+}
+- (void)begin {
+  self.link = [self displayLinkWithTarget:self selector:@selector(step:)];
+  [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (void)step:(CADisplayLink *)link {
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];  // at once, not faded
+  self.upper.hidden = !self.upper.hidden;
+  [CATransaction commit];
 }
 @end
 
@@ -505,7 +538,6 @@ static SCContentFilter *Whole(SCDisplay *display) {
   Desktop *desktop;
   Dragged *dragged;
   Page *page;
-  Still *still;         // only while something is drawn behind the text
   NSWindow *under, *window, *paper, *behind;
   NSSize content, size; // of the window without and with its title bar, points
   CGWindowID number;    // the window's
@@ -690,28 +722,76 @@ static SCContentFilter *Whole(SCDisplay *display) {
 
 /// What one way to grow the areas made of a picture. `total` is the time by one
 /// clock, from the start of the first step to the end of the last one; the
-/// steps are parts of it.
-static NSDictionary *Numbers(Update u, uint64_t total, int64_t missed) {
-  return @{@"total": @(Ms(total)), @"areas": @(u.areas), @"boxes": @(u.boxes), @"grown": @(u.grown), @"changed": @(u.changed),
+/// steps are parts of it. `within` holds all reported areas.
+typedef struct {
+  Update u;
+  uint64_t total;
+  Box within;
+} Timed;
+
+static NSDictionary *Numbers(Timed t, int64_t missed) {
+  Update u = t.u;
+  return @{@"total": @(Ms(t.total)), @"areas": @(u.areas), @"boxes": @(u.boxes), @"grown": @(u.grown), @"changed": @(u.changed),
            @"bytes": @(u.bytes), @"grow": @(Ms(u.growNs)), @"read": @(Ms(u.readNs)), @"trim": @(Ms(u.trimNs)), @"pack": @(Ms(u.packNs)),
            @"missed": @(missed)};
 }
 
-/// `within` holds all reported areas. `joined`: the numbers of the same picture
-/// with the areas joined, or nil.
-static void PrintUpdate(NSString *source, int i, Update u, uint64_t total, Box within, int64_t missed, NSDictionary *joined) {
-  NSMutableDictionary *line = [Numbers(u, total, missed) mutableCopy];
-  [line addEntriesFromDictionary:@{@"kind": @"update", @"source": source, @"i": @(i), @"given": @(u.given), @"reported": @(u.reported),
-                                   @"within": @[@(within.x), @(within.y), @(within.w), @(within.h)]}];
-  line[@"joined"] = joined;
+/// The ways that a series of pictures goes through: each area by itself, and
+/// the areas joined, if they are to be compared. Whoever reads a picture first
+/// pays for bringing its pixels in, so the two take turns at being first: they
+/// change places after every picture in which something changed.
+typedef struct {
+  Trimmer apart, joined;
+  BOOL compare, joinedFirst;
+  int count;
+} Ways;
+
+static Ways *NewWays(size_t width, size_t height, BOOL compare) {
+  Ways *ways = calloc(1, sizeof *ways);
+  if (!ways || !TrimmerInit(&ways->apart, (int)width, (int)height, GrowApart) ||
+      (compare && !TrimmerInit(&ways->joined, (int)width, (int)height, GrowJoined))) Fail(@"no memory");
+  ways->compare = compare;
+  return ways;
+}
+
+static void FreeWays(Ways *ways) {
+  TrimmerFree(&ways->apart);
+  if (ways->compare) TrimmerFree(&ways->joined);
+  free(ways);
+}
+
+/// One picture through these ways: `go` takes the four steps, and `missed`
+/// counts what they missed, after both clocks.
+static void Measure(Ways *ways, NSString *source, Timed (^go)(Trimmer *), int64_t (^missed)(Trimmer *)) {
+  Timed old = {0};
+  BOOL joinedFirst = ways->compare && ways->joinedFirst;
+  if (joinedFirst) old = go(&ways->joined);
+  Timed now = go(&ways->apart);
+  if (ways->compare && !joinedFirst) old = go(&ways->joined);
+  int64_t without = missed(&ways->apart);
+  NSMutableDictionary *line = [Numbers(now, without) mutableCopy];
+  Box within = now.within;
+  [line addEntriesFromDictionary:@{@"kind": @"update", @"source": source, @"i": @(ways->count++), @"given": @(now.u.given),
+                                   @"reported": @(now.u.reported), @"within": @[@(within.x), @(within.y), @(within.w), @(within.h)]}];
+  if (ways->compare) {
+    line[@"joined"] = Numbers(old, missed(&ways->joined));
+    line[@"first"] = joinedFirst ? @"joined" : @"apart";
+  }
   Print(line);
+  if (now.u.changed || without) ways->joinedFirst = !ways->joinedFirst;
+}
+
+static Box Around(const Box *areas, int count) {
+  CGRect all = CGRectNull;
+  for (int i = 0; i < count; i++) all = CGRectUnion(all, CGRectMake(areas[i].x, areas[i].y, areas[i].w, areas[i].h));
+  return count ? (Box){(int)all.origin.x, (int)all.origin.y, (int)all.size.width, (int)all.size.height} : (Box){0, 0, 0, 0};
 }
 
 /// One captured picture through the four steps. The clock runs from the areas
 /// as macOS hands them over until the picture is let go again: finding the
 /// pixels, locking and unlocking them are part of reading, because that is
 /// where macOS would wait or copy.
-static Update ReadUpdate(Trimmer *trimmer, CVPixelBufferRef image, NSArray *dirty, uint64_t *total, Box *within) {
+static Timed ReadUpdate(Trimmer *trimmer, CVPixelBufferRef image, NSArray *dirty) {
   Box areas[kMaxBoxes], out[kMaxBoxes];
   int count = 0;
   uint64_t start = Now();
@@ -735,11 +815,7 @@ static Update ReadUpdate(Trimmer *trimmer, CVPixelBufferRef image, NSArray *dirt
 
   u.growNs += lock - start;
   u.readNs += (locked - lock) + (end - unlock);
-  *total = end - start;
-  CGRect all = CGRectNull;
-  for (int i = 0; i < count; i++) all = CGRectUnion(all, CGRectMake(areas[i].x, areas[i].y, areas[i].w, areas[i].h));
-  *within = count ? (Box){(int)all.origin.x, (int)all.origin.y, (int)all.size.width, (int)all.size.height} : (Box){0, 0, 0, 0};
-  return u;
+  return (Timed){u, end - start, Around(areas, count)};
 }
 
 /// Pixels that differ from the kept picture; if there are any, this one is kept
@@ -755,6 +831,9 @@ static int64_t CheckAndKeep(Trimmer *trimmer, CVPixelBufferRef image) {
   return missed;
 }
 
+/// The window with the text and the one behind it, in pixels of the display.
+static const Box kText = {1120, 900, 1600, 300}, kBehind = {1912, 148, 986, 1724};
+
 - (void)updates {
   OnMain(^{
     [self->desktop move:NO];
@@ -763,20 +842,22 @@ static int64_t CheckAndKeep(Trimmer *trimmer, CVPixelBufferRef image) {
     [self->paper center];
     [self->paper orderFrontRegardless];
   });
-  [self type:@"captured"];
+  [self type:@"captured" characters:quick ? 20 : 500 compare:NO];
   // The smaller display has no room for the rest.
   if (width < 3840) return;
   OnMain(^{
     [self->paper orderOut:nil];
-    self->still = [[Still alloc] initWithFrame:NSMakeRect(0, 0, 986 / self->scale, 1724 / self->scale)];
-    self->behind = Show(self->still, NSWindowStyleMaskBorderless, CGShieldingWindowLevel() + 1);
-    self->page = [[Page alloc] initWithFrame:NSMakeRect(0, 0, 1600 / self->scale, 300 / self->scale)];
+    Still *still = [[Still alloc] initWithFrame:NSMakeRect(0, 0, kBehind.w / self->scale, kBehind.h / self->scale) scale:self->scale];
+    self->behind = Show(still, NSWindowStyleMaskBorderless, CGShieldingWindowLevel() + 1);
+    self->page = [[Page alloc] initWithFrame:NSMakeRect(0, 0, kText.w / self->scale, kText.h / self->scale)];
     self->page.redraw = self->page.frame.size;
     self->paper = Show(self->page, NSWindowStyleMaskBorderless, CGShieldingWindowLevel() + 1);
-    [self put:self->behind x:1912 y:148];
-    [self put:self->paper x:1120 y:900];
+    [self put:self->behind x:kBehind.x y:kBehind.y];
+    [self put:self->paper x:kText.x y:kText.y];
+    [still begin];
   });
-  [self type:@"behind"];
+  // Twice as many: each way is first in half of the pictures.
+  [self type:@"behind" characters:quick ? 40 : 1000 compare:YES];
 }
 
 /// The window's top left corner at this pixel of the display, in front of all others.
@@ -785,37 +866,25 @@ static int64_t CheckAndKeep(Trimmer *trimmer, CVPixelBufferRef image) {
   [each orderFrontRegardless];
 }
 
-/// Every picture goes through both ways to grow the areas. The one that is
-/// judged comes first and finds the picture as if it were alone. The other one
-/// comes after it, when the pixels have been read once: that can only help it.
-- (void)type:(NSString *)source {
+- (void)type:(NSString *)source characters:(int)characters compare:(BOOL)compare {
   Pause(1);
-  Trimmer *apart = calloc(1, sizeof *apart), *joined = calloc(1, sizeof *joined);
-  if (!apart || !joined || !TrimmerInit(apart, (int)width, (int)height, GrowApart) ||
-      !TrimmerInit(joined, (int)width, (int)height, GrowJoined)) Fail(@"no memory");
+  Ways *ways = NewWays(width, height, compare);
   Layer *pixels = [Layer layerWithFilter:whole width:width height:height bgra:YES];
-  __block int seen = 0;
+  __block BOOL first = YES;
   pixels.onPixels = ^(CVPixelBufferRef image, NSArray *dirty) {
-    if (seen++ == 0) {  // the picture that the next one is compared with
-      CheckAndKeep(apart, image);
-      CheckAndKeep(joined, image);
+    if (first) {  // the picture that the next one is compared with
+      first = NO;
+      CheckAndKeep(&ways->apart, image);
+      if (compare) CheckAndKeep(&ways->joined, image);
       return;
     }
-    uint64_t total, after;
-    Box within;
-    Update u = ReadUpdate(apart, image, dirty, &total, &within);
-    Update old = ReadUpdate(joined, image, dirty, &after, &within);
-    int64_t missed = CheckAndKeep(apart, image);
-    PrintUpdate(source, seen - 2, u, total, within, missed, Numbers(old, after, CheckAndKeep(joined, image)));
+    Measure(ways, source, ^(Trimmer *each) { return ReadUpdate(each, image, dirty); }, ^(Trimmer *each) { return CheckAndKeep(each, image); });
   };
   [pixels begin];
   Pause(2);
   [self check:pixels];
-  for (int i = 0; i < (quick ? 20 : 500); i++) {
-    OnMain(^{
-      [self->page type];
-      [self->still setNeedsDisplay:YES];
-    });
+  for (int i = 0; i < characters; i++) {
+    OnMain(^{ [self->page type]; });
     Pause(Random(0.06, 0.1));
   }
   Pause(0.5);
@@ -824,39 +893,42 @@ static int64_t CheckAndKeep(Trimmer *trimmer, CVPixelBufferRef image) {
   if (wrong) Fail([@"the end of the small updates: " stringByAppendingString:wrong]);
   // The first picture is only compared with, so one more than there are updates.
   Print(@{@"kind": @"ended", @"source": source, @"pictures": @(pixels.count)});
-  TrimmerFree(apart);
-  TrimmerFree(joined);
-  free(apart);
-  free(joined);
+  FreeWays(ways);
 }
 
-/// The same without macOS: a block of 24x40 pixels that moves on like text.
-- (void)madeUp {
-  Trimmer trimmer = {0};
+/// The same without macOS: a block of 24x40 pixels that moves on like text, in
+/// the first of these areas. With more than one, the ways are compared.
+- (void)madeUp:(NSString *)source areas:(const Box *)areas count:(int)count {
+  Box text = areas[0];
   size_t rowBytes = width * 4 + 256;
   uint8_t *base = malloc(rowBytes * height);
-  if (!base || !TrimmerInit(&trimmer, (int)width, (int)height, GrowApart)) Fail(@"no memory");
+  if (!base) Fail(@"no memory");
+  Ways *ways = NewWays(width, height, count > 1);
   for (size_t i = 0; i < rowBytes * height; i++) base[i] = (uint8_t)(i % 4 == 3 ? 255 : 230 + i / 97 % 20);
-  TrimmerKeep(&trimmer, base, rowBytes);
+  TrimmerKeep(&ways->apart, base, rowBytes);
+  if (ways->compare) TrimmerKeep(&ways->joined, base, rowBytes);
   for (int i = 0; i < (quick ? 20 : 500); i++) @autoreleasepool {
     int column = i % 60, row = i / 60 % 7;
-    Box out[kMaxBoxes], area = {200, 300, 1600, 300};
     for (int y = 0; y < 40; y++) {
-      uint8_t *at = base + (size_t)(area.y + 5 + row * 41 + y) * rowBytes + (size_t)(area.x + 20 + column * 25) * 4;
+      uint8_t *at = base + (size_t)(text.y + 5 + row * 41 + y) * rowBytes + (size_t)(text.x + 20 + column * 25) * 4;
       for (int x = 0; x < 24 * 4; x++) if (x % 4 != 3) at[x] = (uint8_t)(((x / 4 * 7) ^ (y * 5) ^ i) % 11 * 25);
     }
-    uint64_t start = Now();
-    Update u = TrimUpdate(&trimmer, base, rowBytes, &area, 1, out, NULL, NULL);
-    uint64_t total = Now() - start;
-    PrintUpdate(@"made up", i, u, total, area, CountMissed(&trimmer, base, rowBytes), nil);
+    Measure(ways, source, ^(Trimmer *each) {
+      Box out[kMaxBoxes];
+      uint64_t start = Now();
+      Update u = TrimUpdate(each, base, rowBytes, areas, count, out, NULL, NULL);
+      return (Timed){u, Now() - start, Around(areas, count)};
+    }, ^(Trimmer *each) { return CountMissed(each, base, rowBytes); });
     Pause(0.01);
   }
-  TrimmerFree(&trimmer);
+  FreeWays(ways);
   free(base);
 }
 
 - (void)run {
-  [self madeUp];
+  const Box alone = {200, 300, 1600, 300}, two[] = {kText, kBehind};
+  [self madeUp:@"made up" areas:&alone count:1];
+  if (width >= 3840) [self madeUp:@"made up behind" areas:two count:2];
   @autoreleasepool { [self capture]; }
   Print(@{@"kind": @"done"});
   exit(0);
@@ -944,24 +1016,23 @@ static void SelfTest(void) {
   };
   CheckAndKeep(&trimmer, image);
   Expect(CheckAndKeep(&trimmer, image) == 0, @"a kept picture differs from itself");
-  uint64_t total = 0;
-  Box within;
   change(120, 70);
   uint64_t before = Now();
-  Update u = ReadUpdate(&trimmer, image, dirty, &total, &within);
+  Timed t = ReadUpdate(&trimmer, image, dirty);
   uint64_t around = Now() - before;
+  Update u = t.u;
   Expect(u.changed == 1 && u.boxes == 1 && u.reported == 20000, @"one pixel in the area");
-  Expect(within.x == 100 && within.y == 50 && within.w == 200 && within.h == 100, @"where the area is");
-  Expect(total <= around && u.growNs + u.readNs + u.trimNs + u.packNs <= total && total > 0, @"the steps are parts of the whole time");
+  Expect(t.within.x == 100 && t.within.y == 50 && t.within.w == 200 && t.within.h == 100, @"where the area is");
+  Expect(t.total <= around && u.growNs + u.readNs + u.trimNs + u.packNs <= t.total && t.total > 0, @"the steps are parts of the whole time");
   Expect(CheckAndKeep(&trimmer, image) == 0, @"nothing is missed in the area");
   change(400, 300);
-  u = ReadUpdate(&trimmer, image, dirty, &total, &within);
+  u = ReadUpdate(&trimmer, image, dirty).u;
   Expect(u.changed == 0 && CheckAndKeep(&trimmer, image) == 1, @"a change outside the area is counted as missed");
   // Two areas that overlap: 206 x 106 and 106 x 206, and 56 x 56 of it in both.
   dirty = @[dirty[0], CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectMake(250, 100, 100, 200)))];
   change(120, 70);
   change(340, 290);
-  u = ReadUpdate(&trimmer, image, dirty, &total, &within);
+  u = ReadUpdate(&trimmer, image, dirty).u;
   Expect(u.given == 2 && u.reported == 40000 && u.grown == 2 * 206 * 106 - 56 * 56, @"what two areas share is read once");
   Expect(u.changed == 2 && u.boxes == 2 && CheckAndKeep(&trimmer, image) == 0, @"nothing is missed in two areas");
   TrimmerFree(&trimmer);
