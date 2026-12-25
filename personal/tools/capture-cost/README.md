@@ -124,10 +124,10 @@ real Mac with M4.
 
 Here two ways to grow the areas go through every picture: the one above and the
 old one, [with the areas joined](#what-is-new-in-b). Whichever reads a picture
-first pays for bringing its pixels in, and the other one finds them there. So
-they take turns: they change places after every picture in which something
-changed, and each is told by the pictures in which it was first. Only the way
-above is judged. Its missed pixels count in all pictures.
+first is slower, probably because it has to bring the pixels in and the other
+one finds them there. So they take turns: they change places after every picture
+in which something changed, and each is told by the pictures in which it was
+first. Only the way above is judged. Its missed pixels count in all pictures.
 
 This part has a verdict of its own, "B with a window behind", by the same rules:
 at least 400 samples, p95 ≤ 5 ms, no missed pixel. It is "cannot tell" when the
@@ -199,16 +199,20 @@ this from an output; it only says whether a run is eligible.
 |---|---|---|
 | A | [run 51496318497](https://github.com/JerisHQ/jerislink/actions/runs/51496318497), the first complete one | fails |
 | B, areas joined | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms; not repeatable: 3 of 7 |
-| B, each area by itself | [run 51732440777](https://github.com/JerisHQ/jerislink/actions/runs/51732440777), the first complete one of commit e176157, named before it was started | passes, p95 4.936 ms |
+| B, each area by itself | [run 51732440777](https://github.com/JerisHQ/jerislink/actions/runs/51732440777), the first complete one of commit e176157, named before it was started | passes, p95 4.936 ms; not repeatable: 2 of 3 up to commit 7d9b47e, 4.889 and 6.613 ms in the repeats |
 | B with a window behind | [run 51735744355](https://github.com/JerisHQ/jerislink/actions/runs/51735744355), the first complete one of commit 95381eb, named before it was started. In the run above macOS did not report that window: cannot tell | fails, p95 7.175 ms |
 
 Every later run on GitHub is a repeat: it is listed and replaces none of them. So
 is what a later run says about A: A is measured as before.
 
-The verdict of B with the areas joined is what that one run shows, and does not
-say that B passes each time. Of the seven valid measurements at 3840x2160 on
-GitHub's Apple silicon up to commit 1f47f64, three are within 5 ms: p95 4.783
-(the one that decides), 4.106, 5.815, 6.160, 5.472, 4.847 and 11.301 ms.
+Each of the two verdicts "passes" is what that one run shows, and does not say
+that B passes each time. These are the valid measurements at 3840x2160 on
+GitHub's Apple silicon, the one that decides first:
+
+- areas joined, up to commit 1f47f64: three of seven are within 5 ms, p95 4.783,
+  4.106, 5.815, 6.160, 5.472, 4.847 and 11.301 ms;
+- each area by itself, up to commit 7d9b47e: two of three are within 5 ms, p95
+  4.936, 4.889 and 6.613 ms.
 
 ## The rules on a real Mac
 
