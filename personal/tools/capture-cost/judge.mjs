@@ -320,7 +320,7 @@ function small(name, u, verdict) {
   const line = (label, now, then, digits, last = '') => row(label, ...cells(now, digits), last, ...cells(then, digits));
   const out = [
     old ? `The two ways took turns at reading a picture first. Left: every area by itself, the ${u.total.n} samples in which it was first. ` +
-      `Right: the areas joined, the ${old.total.n} in which that was. Only the left side is judged.`
+      `Right: the areas joined, the ${old.total.n} in which that was. ${['not judged', '–'].includes(verdict) ? 'Neither side is judged.' : 'Only the left side is judged.'}`
       : `${u.total.n} samples, every area read by itself.`, '',
     row(`B, ${name}`, 'p50', 'p95', 'max', `p95 ≤ ${LINES.updateMs} ms`, 'joined: p50', 'p95', 'max'),
     row('---', '--:', '--:', '--:', '---', '--:', '--:', '--:'),
@@ -392,7 +392,8 @@ function soFar(lines) {
     times(`A, ${state}: pictures a second`, lines.filter((l) => l.kind === 'rate' && l.state === state).map(fps), 1);
   }
   for (const source of ['captured', 'behind', 'made up', 'made up behind']) {
-    const own = lines.filter((l) => l.kind === 'update' && l.source === source && (l.changed > 0 || l.missed > 0));
+    // As in the verdict: not the pictures that the other way had already read.
+    const own = lines.filter((l) => l.kind === 'update' && l.source === source && (l.changed > 0 || l.missed > 0) && l.first !== 'joined');
     times(`B, ${source}: all four steps, ms`, own.map((l) => l.total), 3);
   }
   return out.join('\n');

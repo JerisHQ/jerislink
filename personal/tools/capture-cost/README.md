@@ -148,7 +148,10 @@ pixels, for areas that have 1 958 512 and a text that has 480 000.
 - **Areas are never joined now.** A box more costs a comparison and nothing else
   until something changes in it. Joining two reads all that is between them. So
   there is no case to look for in which joining is worth it. The one limit is
-  room: when a picture would need more than 256 boxes, it is read the old way.
+  room: a picture whose areas would need more than 256 boxes is read the old way,
+  and one with more than 256 reported areas ends the run. The output does not say
+  that a picture was read the old way; a test with 600 areas goes there, and
+  nothing is missed.
 - **The old way runs on the same pictures** in the part with a window behind.
   Its numbers are next to the new ones and decide nothing.
 - **What is told apart now:** the pixels in the areas that macOS reports, where
@@ -169,8 +172,21 @@ of commit e176157 was the first with this. It showed two mistakes in the test:
   without a window behind, where both read the same, only the new way runs.
 
 The numbers of that run were known when this was written. So its verdict on B
-stays, and only the part with a window behind is
+stays, and only the part with a window behind was
 [decided by another run](#which-runs-decide).
+
+[Run 51735744355](https://github.com/JerisHQ/jerislink/actions/runs/51735744355)
+of commit 95381eb is that other one. macOS reported the window behind this time,
+without what the text hides of it, and no pixel was missed in 9383 pictures. Each
+way over the 500 pictures in which it was first:
+
+| | pixels read | p50 | p95 |
+|---|--:|--:|--:|
+| each area by itself | 1 958 512 | 4.551 ms | **7.175 ms**, fails |
+| areas joined | 3 086 320 | 5.096 ms | 8.212 ms |
+
+So 37 % fewer pixels take 13 % less time (p95), not 37 %. Most of what is left is
+reading and comparing the window behind, in which nothing changes.
 
 The lines, the least numbers of samples and all of A are as before.
 
@@ -184,7 +200,7 @@ this from an output; it only says whether a run is eligible.
 | A | [run 51496318497](https://github.com/JerisHQ/jerislink/actions/runs/51496318497), the first complete one | fails |
 | B, areas joined | [run 51501079537](https://github.com/JerisHQ/jerislink/actions/runs/51501079537), the first complete one of the corrected program, named before it was started | passes, p95 4.783 ms; not repeatable: 3 of 7 |
 | B, each area by itself | [run 51732440777](https://github.com/JerisHQ/jerislink/actions/runs/51732440777), the first complete one of commit e176157, named before it was started | passes, p95 4.936 ms |
-| B with a window behind | the same run: cannot tell, macOS did not report that window. So the first complete one at 3840x2160 on Apple silicon of the commit that brings this row, or, if none of that commit is complete, of the next one with one | written before it was started. If macOS does not report the window then either, it stays "cannot tell", and nothing else is tried |
+| B with a window behind | [run 51735744355](https://github.com/JerisHQ/jerislink/actions/runs/51735744355), the first complete one of commit 95381eb, named before it was started. In the run above macOS did not report that window: cannot tell | fails, p95 7.175 ms |
 
 Every later run on GitHub is a repeat: it is listed and replaces none of them. So
 is what a later run says about A: A is measured as before.

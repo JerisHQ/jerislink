@@ -205,6 +205,12 @@ test('both ways next to each other, and only one is judged', () => {
       noVerdict(judge(lines), /^a picture does not say which way read it first/);
     }
   }
+  // Only here one side is judged: with the made-up pictures and in a run that broke off neither is.
+  assert.match(part, /Only the left side is judged\./);
+  const madeUp = printed.slice(printed.indexOf('B, made-up pictures with a window behind'));
+  assert.match(madeUp, /Neither side is judged\.[^]*\| not judged \|/);
+  assert.doesNotMatch(madeUp, /left side/);
+  assert.doesNotMatch(markdown(judge(run().slice(0, -1))), /left side/);
   // Where the areas are the same for both, only one was measured.
   assert.match(printed, /captured pictures: 500;[^]*\n500 samples, every area read by itself\./);
 });
@@ -487,6 +493,9 @@ test('one that does not count leaves it open, and all are listed with their numb
   assert.match(others, /\| A, cold: both layers, ms \| 20 \| 77\.0 \| 77\.0 \| 77\.0 \|/);
   assert.match(others, /\| B, captured: all four steps, ms \| 0 \| – \| – \| – \|/);
   assert.match(others, /### Start 3, does not count[^]*\| B, captured: all four steps, ms \| 500 \| 3\.210 \| 3\.210 \| 3\.210 \|/);
+  // With a window behind: without the pictures that the other way had already read.
+  assert.match(others, /\| B, behind: all four steps, ms \| 450 \| 3\.000 \| 3\.000 \| 3\.000 \|/);
+  assert.match(others, /\| B, made up behind: all four steps, ms \| 250 \| 3\.000 \| 3\.000 \| 3\.000 \|/);
   assert.doesNotMatch(others, /\b(pass|fail)\b/);
 });
 
