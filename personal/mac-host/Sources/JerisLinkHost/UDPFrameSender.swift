@@ -162,6 +162,9 @@ final class UDPFrameSender: @unchecked Sendable {
     private var paceWaits: UInt64 = 0
     private var paceWaitNanos: UInt64 = 0
     private var queuedFrames = 0
+    /// Counts `dropQueuedFrames`: a frame leaves the queue only if it was
+    /// queued since the last one.
+    private var queueEpoch: UInt64 = 0
     private var maxQueuedFrames = 0
     private var queueOverflowFrames: UInt64 = 0
     // Sliding 1 ms window over sent packets: the most bytes that left within
@@ -315,13 +318,24 @@ final class UDPFrameSender: @unchecked Sendable {
         queuedFrames += 1
         maxQueuedFrames = max(maxQueuedFrames, queuedFrames)
         abrWindowQueueMax = max(abrWindowQueueMax, queuedFrames)
+        let epoch = queueEpoch
         lock.unlock()
 
         sendQueue.async { [self] in
-            sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
-                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
+            lock.lock(); let current = epoch == queueEpoch; lock.unlock()
+            if current {
+                sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
+                          packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
+            }
             lock.lock(); queuedFrames -= 1; lock.unlock()
         }
+    }
+
+    /// captureAutoRecovery, before another capture starts: a frame of an earlier
+    /// one that still waits for its turn does not leave any more. One that is
+    /// on its way out goes out whole, before every later frame.
+    func dropQueuedFrames() {
+        lock.lock(); queueEpoch &+= 1; lock.unlock()
     }
 
     /// r9: sets the gate `streamAllowed` asks (video service: the viewer

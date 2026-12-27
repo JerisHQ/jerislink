@@ -106,6 +106,7 @@ extension DisplayFollower {
     /// goes quiet. A watcher task wakes the monitor on every idle transition
     /// for as long as this waits. `beforeIdleSignal` is for the self-test (a
     /// datagram landing between the wake and the capture loop's check).
+    /// `alsoStop`: one more reason to return nil, asked after each wake.
     static func waitForChangeOrViewerIdle<T>(isolation: isolated (any Actor)? = #isolation,
                                              monitor: DisplayChangeMonitor,
                                              since generation: UInt64,
@@ -116,7 +117,8 @@ extension DisplayFollower {
                                              settleDelays: [Duration] = DisplayFollower.settleDelays,
                                              sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) },
                                              query: () async -> T?,
-                                             isChange: (T) -> Bool) async -> T? {
+                                             isChange: (T) -> Bool,
+                                             alsoStop: () -> Bool = { false }) async -> T? {
         let idleWatch: Task<Void, Never>? = presence.map { p in
             Task {
                 await p.watchIdle(poll: idlePoll) {
@@ -129,7 +131,7 @@ extension DisplayFollower {
         return await waitForChange(isolation: isolation, monitor: monitor, since: generation,
                                    deadline: deadline, settleDelays: settleDelays, sleep: sleep,
                                    query: query, isChange: isChange,
-                                   stop: { presence.map { !$0.isActive() } ?? false })
+                                   stop: { alsoStop() || (presence.map { !$0.isActive() } ?? false) })
     }
 }
 
