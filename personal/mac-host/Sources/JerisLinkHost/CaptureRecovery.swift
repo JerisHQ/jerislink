@@ -8,8 +8,8 @@ import Foundation
 // stopped stays off until the display changes or the viewer has been quiet for
 // 15 s, and a look-up or a start that fails ends the process.
 //
-// Everything that starts or stops a capture runs in the capture loop
-// (JerisLinkHostMain), one step after the other. The callbacks only leave a
+// Everything that starts or stops a capture runs in one loop
+// (CaptureRecoveryLoop), one step after the other. The callbacks only leave a
 // note (CaptureWatch) and wake that loop.
 //
 // This file needs nothing but Foundation; CaptureRecoveryLive.swift has the
@@ -42,9 +42,9 @@ struct CaptureRecoveryLimits: Sendable {
     var start: Duration = .seconds(10)
     /// Stop the stream, and get the last frames out of the encoder.
     var stop: Duration = .seconds(10)
-    /// A start that ran out of time: how much longer it may take to end. Only
-    /// then can its stream be stopped, and only after that comes a new one.
-    var lateStart: Duration = .seconds(5)
+    /// After a start ran out of time: until it has ended and its stream is
+    /// stopped. Only after that comes a new one.
+    var lateStart: Duration = .seconds(15)
     /// The wait before each try. As many tries as there are waits.
     var retryDelays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(4), .seconds(8)]
     /// How long to wait for a display, all waits of one series together. The
@@ -80,7 +80,6 @@ final class BoundedWork<Value: Sendable>: @unchecked Sendable {
     private var result: Result<Value, any Error>?
     private var waiter: CheckedContinuation<Void, Never>?
     private var timer: Task<Void, Never>?
-    private var whenDone: (@Sendable (Result<Value, any Error>) -> Void)?
     private let timeLimit: @Sendable (Duration) async -> Void
 
     /// Starts at once. `timeLimit` sleeps for a limit.
@@ -92,9 +91,9 @@ final class BoundedWork<Value: Sendable>: @unchecked Sendable {
         }
     }
 
-    /// The result, or nil when the work still runs after `limit`. One caller
-    /// at a time.
-    func result(within limit: Duration) async -> Result<Value, any Error>? {
+    /// The result, or nil when the work still runs after `limit` (nil: waits as
+    /// long as it takes). One caller at a time.
+    func result(within limit: Duration?) async -> Result<Value, any Error>? {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             lock.lock()
             if result != nil {
@@ -103,25 +102,20 @@ final class BoundedWork<Value: Sendable>: @unchecked Sendable {
                 return
             }
             waiter = c
-            timer = Task.detached { [self] in
-                await timeLimit(limit)
-                if !Task.isCancelled { wakeWaiter() }
+            if let limit {
+                timer = Task.detached { [self] in
+                    await timeLimit(limit)
+                    if !Task.isCancelled { wakeWaiter() }
+                }
             }
             lock.unlock()
         }
-        return current()
+        return finished
     }
 
-    /// Runs `body` when the work ends; at once if it already has.
-    func whenDone(_ body: @escaping @Sendable (Result<Value, any Error>) -> Void) {
-        lock.lock()
-        let done = result
-        if done == nil { whenDone = body }
-        lock.unlock()
-        if let done { body(done) }
-    }
-
-    private func current() -> Result<Value, any Error>? {
+    /// The result if there is one, without waiting. It stays: whoever looks
+    /// later does not miss it.
+    var finished: Result<Value, any Error>? {
         lock.lock(); defer { lock.unlock() }
         return result
     }
@@ -129,11 +123,8 @@ final class BoundedWork<Value: Sendable>: @unchecked Sendable {
     private func ended(_ r: Result<Value, any Error>) {
         lock.lock()
         result = r
-        let body = whenDone
-        whenDone = nil
         lock.unlock()
         wakeWaiter()
-        body?(r)
     }
 
     private func wakeWaiter() {
@@ -149,8 +140,8 @@ final class BoundedWork<Value: Sendable>: @unchecked Sendable {
 }
 
 /// What a capture's callbacks go through. Each capture has its own, and only
-/// the newest one's counts, from `CaptureWatch.begin` until that capture
-/// reports its end or the loop is done with it. Any thread.
+/// the newest one's counts: its frames until it reports its end or the loop
+/// ends it, and why it ended until the next one begins. Any thread.
 final class CaptureTicket: @unchecked Sendable {
     let generation: UInt64
     private let watch: CaptureWatch
@@ -165,7 +156,8 @@ final class CaptureTicket: @unchecked Sendable {
     /// For every captured frame: false drops it.
     func frameArrived() -> Bool { watch.frameArrived(generation) }
 
-    /// The capture ended by itself. False: a capture that no longer counts.
+    /// The capture ended by itself. False: the loop had already begun to end
+    /// it, or another one has begun.
     func stopReported(_ failure: CaptureFailure) -> Bool {
         lock.lock(); reported = true; lock.unlock()
         return watch.stopReported(generation, failure)
@@ -189,10 +181,13 @@ final class CaptureWatch: @unchecked Sendable {
     private let wake: @Sendable () -> Void
 
     private var generation: UInt64 = 0
-    /// The newest capture's callbacks count.
+    /// The newest capture runs, as far as anybody has said.
     private var open = false
     private var firstFrameAt: UInt64?
-    private var report: (failure: CaptureFailure, at: UInt64)?
+    private var stoppedAt: UInt64?
+    /// Why the newest capture ended, unless the loop ended it.
+    private var reason: CaptureFailure?
+    private var attention = false
     private var viewers: UInt64 = 0
 
     init(now: @escaping @Sendable () -> UInt64, log: @escaping @Sendable (String) -> Void,
@@ -208,14 +203,27 @@ final class CaptureWatch: @unchecked Sendable {
         generation &+= 1
         open = true
         firstFrameAt = nil
-        report = nil
+        stoppedAt = nil
+        reason = nil
+        attention = false
         return CaptureTicket(generation, self)
     }
 
     /// The running capture ended by itself: the loop has something to do.
     var needsAttention: Bool {
         lock.lock(); defer { lock.unlock() }
-        return report != nil
+        return attention
+    }
+
+    /// Why the newest capture ended; nil when the loop ended it.
+    var ending: CaptureFailure? {
+        lock.lock(); defer { lock.unlock() }
+        return reason
+    }
+
+    /// The viewer that the newest capture was for has left.
+    fileprivate func forgetEnding() {
+        lock.lock(); reason = nil; lock.unlock()
     }
 
     /// A viewer connected (a new session). A running capture stays as it is;
@@ -241,17 +249,22 @@ final class CaptureWatch: @unchecked Sendable {
 
     fileprivate func stopReported(_ number: UInt64, _ failure: CaptureFailure) -> Bool {
         lock.lock()
-        guard open, number == generation else {
-            lock.unlock()
-            log("capture.late_stop_ignored capture=\(number) reason=\"\(failure.text)\"")
-            return false
+        let first = open && number == generation
+        // While the capture is being ended a report changes nothing any more,
+        // unless it says that there must be no other one.
+        let final = number == generation && reason?.kind != .stoppedByUser
+            && (failure.kind == .stoppedByUser || failure.kind == .notAllowed)
+        if first {
+            open = false
+            stoppedAt = now()
+            attention = true
         }
-        open = false
-        report = (failure, now())
+        if first || final { reason = failure }
         lock.unlock()
-        log("capture.stopped capture=\(number) reason=\"\(failure.text)\"")
-        wake()
-        return true
+        let line = first || final ? "capture.stopped" : "capture.late_stop_ignored"
+        log("\(line) capture=\(number) reason=\"\(failure.text)\"")
+        if first { wake() }
+        return first
     }
 
     fileprivate func frameSent(_ number: UInt64) {
@@ -262,21 +275,19 @@ final class CaptureWatch: @unchecked Sendable {
         if counts { log("capture.new_frame_sent capture=\(number)") }
     }
 
-    /// The loop is done with the newest capture: its callbacks count no more.
-    /// `ranFor`: from its first frame until now, or until it stopped by itself.
-    fileprivate func close() -> (failure: CaptureFailure?, ranFor: UInt64) {
+    /// The loop begins to end the newest capture: no frame counts any more.
+    /// Returns how long it ran, from its first frame until now, or until it
+    /// stopped by itself.
+    fileprivate func close() -> UInt64 {
         lock.lock(); defer { lock.unlock() }
         open = false
-        let end = report?.at ?? now()
-        let ran = firstFrameAt.map { end > $0 ? end - $0 : 0 } ?? 0
-        let failure = report?.failure
-        report = nil
-        return (failure, ran)
+        attention = false
+        let end = stoppedAt ?? now()
+        return firstFrameAt.map { end > $0 ? end - $0 : 0 } ?? 0
     }
 }
 
-/// The decisions of the capture loop when captureAutoRecovery is on. The loop
-/// calls, over and over: `nextTarget`, `watch.begin`, `start`, `stop`.
+/// The decisions of CaptureRecoveryLoop.
 ///
 /// Tries are counted in a series. A series has `retryDelays.count` tries and
 /// `displayWait` of waiting for a display; after that it gives up. The count
@@ -286,10 +297,13 @@ final class CaptureWatch: @unchecked Sendable {
 /// - after giving up: a viewer connected since the series began, or macOS
 ///   reported a display change since the last look-up. One series for each.
 ///
-/// Two ends are final for longer: when somebody at the Mac stopped the capture,
-/// only a viewer that comes back after nobody was left starts a new one; and
-/// when a capture is not known to have ended, nothing does, because its stream
-/// may still run. Then the video agent has to be restarted by hand.
+/// When somebody at the Mac stopped the capture, only a viewer that comes back
+/// after nobody was left starts a new one.
+///
+/// While a capture is not known to have ended, none starts: its stream may
+/// still run. If it does end later, stream, callbacks and encoder, that is one
+/// failure like any other. If ending it fails, the video agent has to be
+/// restarted by hand.
 actor CaptureRecovery<Target: Sendable> {
     struct Environment: Sendable {
         /// Looks up the display; throws CaptureFailure.
@@ -316,8 +330,21 @@ actor CaptureRecovery<Target: Sendable> {
         case clean
         /// It ended after a failure; `nextTarget` sees to it.
         case failed
-        /// Nobody knows whether it ended. No capture starts any more.
+        /// Nobody knows whether it ended. No capture starts until it has.
         case notStopped
+    }
+
+    /// The end of a capture that took too long or failed.
+    private struct Teardown {
+        let generation: UInt64
+        let began: UInt64
+        /// Gives the time when all of the capture had ended.
+        let work: BoundedWork<UInt64>
+        /// What the loop knew it ended for. The capture's own report wins.
+        let why: CaptureFailure
+        let started: Bool
+        var viewerLeft = false
+        var logged = false
     }
 
     private enum GaveUp: String {
@@ -346,6 +373,8 @@ actor CaptureRecovery<Target: Sendable> {
     private var noDisplaySince: UInt64?
     private var waitedForDisplay: UInt64 = 0
     private var gaveUp: GaveUp?
+    /// With `gaveUp == .notStopped`, and only then.
+    private var teardown: Teardown?
     private var viewersSeen: UInt64 = 0
     private var displayChangesSeen: UInt64 = 0
     /// A look-up that ran out of time and still runs.
@@ -359,6 +388,10 @@ actor CaptureRecovery<Target: Sendable> {
 
     private var recovering: Bool { failure != nil || noDisplaySince != nil }
 
+    /// A timed run is over.
+    nonisolated var isOver: Bool { env.ended() }
+    nonisolated var viewerIsGone: Bool { env.viewer() == .gone }
+
     // MARK: - The capture loop's steps
 
     /// The display to capture next, once it is time for it. nil: nobody is left
@@ -367,12 +400,13 @@ actor CaptureRecovery<Target: Sendable> {
         while await waitForTurn() {
             switch await lookUp() {
             case .display(let target):
-                if recovering {
-                    // Again: the look-up took its time.
-                    guard env.viewer() == .ready else { continue }
-                    displayIsBack()
-                    if tries > 0 { env.log("capture.retry try=\(tries)/\(limits.retryDelays.count)") }
+                // Again: the look-up took its time.
+                guard env.viewer() == .ready else { continue }
+                if let why = watch.ending, why.kind == .stoppedByUser {
+                    noteFailure(why)
+                    continue
                 }
+                if failure != nil, tries > 0 { env.log("capture.retry try=\(tries)/\(limits.retryDelays.count)") }
                 return target
             case .none(let why):
                 noteNoDisplay(why)
@@ -395,64 +429,53 @@ actor CaptureRecovery<Target: Sendable> {
     func start(_ ticket: CaptureTicket, _ begin: @escaping @Sendable () async throws -> Void,
                stop: @escaping @Sendable () async throws -> Void) async -> Bool {
         let work = BoundedWork(timeLimit: env.timeLimit, begin)
-        var why: CaptureFailure
-        var report: CaptureFailure?
+        let why: CaptureFailure
+        let ended: Bool
         switch await work.result(within: limits.start) {
         case .success:
             failure = nil
+            displayIsBack()
             return true
         case .failure(let error):
+            _ = watch.close()
             why = Self.failure(error)
-            report = watch.close().failure
             env.log("capture.start_failed capture=\(ticket.generation) reason=\"\(why.text)\"")
+            ended = await end(ticket.generation, why, started: false, within: limits.stop, stop)
         case nil:
             // Not started in time is not the same as not started. Its stream
-            // can still come up, so first wait for the start to end.
-            report = watch.close().failure
-            env.log("capture.start_timed_out capture=\(ticket.generation) after_s=\(limits.start.logSeconds)")
-            guard await work.result(within: limits.lateStart) != nil else {
-                let log = env.log
-                work.whenDone { result in
-                    guard case .success = result else { return }
-                    // It came up after all, with nobody waiting for it.
-                    Task.detached {
-                        do {
-                            try await stop()
-                            log("capture.late_start_stopped capture=\(ticket.generation)")
-                        } catch {
-                            log("capture.late_start_not_stopped capture=\(ticket.generation) reason=\"\(Self.failure(error).text)\"")
-                        }
-                    }
-                }
-                giveUp(.notStopped)
-                return false
-            }
+            // can still come up, so the start has to end before the stop.
+            _ = watch.close()
             why = CaptureFailure(.other, "the start took longer than \(limits.start.logSeconds) s")
+            env.log("capture.start_timed_out capture=\(ticket.generation) after_s=\(limits.start.logSeconds)")
+            ended = await end(ticket.generation, why, started: false, within: limits.lateStart) {
+                _ = await work.result(within: nil)
+                try await stop()
+            }
         }
-        // Its own report says more than the start's error.
-        if let report { why = report }
-        if await end(ticket.generation, stop) { noteFailure(why) }
+        if ended { noteEnd(why, started: false) }
         return false
     }
 
     /// Ends the running capture.
     func stop(_ ticket: CaptureTicket, _ stop: @escaping @Sendable () async throws -> Void) async -> StopResult {
-        let capture = watch.close()
-        if capture.ranFor >= limits.healthy.wholeNanoseconds { startNewCount() }
-        guard await end(ticket.generation, stop) else { return .notStopped }
-        guard let why = capture.failure else { return .clean }
+        if watch.close() >= limits.healthy.wholeNanoseconds { startNewCount() }
+        let late = CaptureFailure(.other, "the stop took longer than \(limits.stop.logSeconds) s")
+        guard await end(ticket.generation, late, started: true, within: limits.stop, stop) else { return .notStopped }
+        // Asked only now: somebody at the Mac may have stopped it meanwhile.
+        guard let why = watch.ending else { return .clean }
         noteFailure(why)
         return .failed
     }
 
     /// The loop found that no viewer is left.
     func viewerLeft() {
-        guard gaveUp != .notStopped else { return }
-        if recovering { env.log("capture.recovery_over reason=viewer_left") }
+        if recovering, teardown == nil { env.log("capture.recovery_over reason=viewer_left") }
         failure = nil
         noDisplaySince = nil
-        gaveUp = nil
         startNewCount()
+        watch.forgetEnding()
+        teardown?.viewerLeft = true
+        if teardown == nil { gaveUp = nil }
     }
 
     /// Sleeps while a capture runs, but not on after it stopped by itself.
@@ -473,15 +496,32 @@ actor CaptureRecovery<Target: Sendable> {
             if env.ended() { return false }
             let viewer = env.viewer()
             if viewer == .gone { return false }
+            lookAtTeardown()
             if let reason = gaveUp {
                 if let why = newChance(after: reason) { countAgain(why); continue }
-            } else if !recovering {
-                return true
             } else if viewer == .ready, env.now() >= notBefore {
-                if env.mayCapture() { return true }
+                if !recovering || env.mayCapture() { return true }
                 giveUp(.notAllowed)
             }
             await env.sleep(limits.poll)
+        }
+    }
+
+    /// Whether the capture that took too long to end has ended by now.
+    private func lookAtTeardown() {
+        guard let late = teardown, let result = late.work.finished else { return }
+        switch result {
+        case .failure(let error):
+            guard !late.logged else { return }
+            teardown?.logged = true
+            env.log("capture.late_stop_ended capture=\(late.generation) result=failed reason=\"\(Self.failure(error).text)\"")
+        case .success(let at):
+            env.log("capture.late_stop_ended capture=\(late.generation) result=stopped after_s=\(Duration.nanoseconds(at - late.began).logSeconds)")
+            teardown = nil
+            gaveUp = nil
+            // The one after it has to wait its turn, unless it is for a viewer
+            // that came later.
+            if !late.viewerLeft { noteEnd(late.why, started: late.started) }
         }
     }
 
@@ -507,7 +547,9 @@ actor CaptureRecovery<Target: Sendable> {
         env.log("capture.counting_again reason=\(why)")
         gaveUp = nil
         startNewCount()
+        // Used up here, whatever comes of it.
         viewersSeen = watch.viewersConnected
+        displayChangesSeen = env.displayChanges()
         notBefore = env.now()
         if noDisplaySince != nil { noDisplaySince = notBefore }
         if failure != nil {
@@ -542,12 +584,19 @@ actor CaptureRecovery<Target: Sendable> {
         }
     }
 
+    /// A capture started: that settles it, a display in the list does not.
     private func displayIsBack() {
         guard let since = noDisplaySince else { return }
         let waited = env.now() - since
         waitedForDisplay += waited
         noDisplaySince = nil
         env.log("capture.display_back waited_s=\(Duration.nanoseconds(waited).logSeconds)")
+    }
+
+    /// A capture has ended, all of it. `why` is what the loop knew.
+    private func noteEnd(_ why: CaptureFailure, started: Bool) {
+        let why = watch.ending ?? why
+        if !started, why.kind == .noDisplay { noteNoDisplay(why) } else { noteFailure(why) }
     }
 
     private func noteFailure(_ why: CaptureFailure) {
@@ -580,7 +629,7 @@ actor CaptureRecovery<Target: Sendable> {
         case .triesUsed, .noDisplay: "a viewer connects or the display changes"
         case .notAllowed: "Screen Recording is allowed for the host and a viewer connects; if it is allowed, restart the video agent"
         case .stoppedByUser: "the viewer leaves and one connects again"
-        case .notStopped: "the video agent is restarted by hand"
+        case .notStopped: "the old capture has ended or the video agent is restarted by hand"
         }
         env.log("capture.gave_up reason=\(reason.rawValue) no_capture_until=\"\(next)\"")
     }
@@ -610,25 +659,123 @@ actor CaptureRecovery<Target: Sendable> {
         }
     }
 
-    /// Runs `stop`. True only when the capture is known to have ended; without
-    /// that no other one may start.
-    private func end(_ generation: UInt64, _ stop: @escaping @Sendable () async throws -> Void) async -> Bool {
-        let work = BoundedWork(timeLimit: env.timeLimit, stop)
-        switch await work.result(within: limits.stop) {
+    /// Runs `stop`. True only when the capture is known to have ended; until
+    /// then no other one may start.
+    private func end(_ generation: UInt64, _ why: CaptureFailure, started: Bool, within limit: Duration,
+                     _ stop: @escaping @Sendable () async throws -> Void) async -> Bool {
+        let now = env.now
+        let began = now()
+        let work = BoundedWork<UInt64>(timeLimit: env.timeLimit) {
+            try await stop()
+            return now()
+        }
+        var late = Teardown(generation: generation, began: began, work: work, why: why, started: started)
+        switch await work.result(within: limit) {
         case .success:
             return true
         case .failure(let error):
             env.log("capture.stop_failed capture=\(generation) reason=\"\(Self.failure(error).text)\"")
+            late.logged = true
         case nil:
-            env.log("capture.stop_timed_out capture=\(generation) after_s=\(limits.stop.logSeconds)")
-            let log = env.log
-            work.whenDone { _ in log("capture.late_stop_ended capture=\(generation)") }
+            env.log("capture.stop_timed_out capture=\(generation) after_s=\(limit.logSeconds)")
         }
+        teardown = late
         giveUp(.notStopped)
         return false
     }
 
     private static func failure(_ error: any Error) -> CaptureFailure {
         error as? CaptureFailure ?? CaptureFailure(.other, error.localizedDescription)
+    }
+}
+
+/// Frame ids that go on from one capture to the next.
+///
+/// A viewer (v0.4.1) takes ids that start again at 1 for the old stream as long
+/// as that had no more than three frames: it drops the new keyframe, and then
+/// gives its decoder the frames after it. An id that goes on is never old.
+///
+/// A new size leaves one id out. The viewer then marks the keyframe for its
+/// decoder as the start of something else, as it does after a restart.
+struct StreamFrameIDs {
+    private var made: (width: Int32, height: Int32, after: UInt64)?
+    private var sentSize: (width: Int32, height: Int32)?
+
+    /// For a new capture: the id that its first frame comes after. `lastSent`:
+    /// the last one of the captures before, 0 for none.
+    mutating func next(width: Int32, height: Int32, lastSent: UInt64) -> UInt64 {
+        // A capture that never sent a frame has shown the viewer no size.
+        if let made, lastSent > made.after { sentSize = (made.width, made.height) }
+        let after = sentSize.map { $0 != (width, height) } ?? false ? lastSent + 1 : lastSent
+        made = (width, height, after)
+        return after
+    }
+}
+
+/// One capture, made for a display and not started yet.
+struct RecoverableCapture<Target: Sendable> {
+    enum Ending {
+        case displayChanged(Target), failed, viewerLeft, over
+    }
+    /// Its number in CapturedPicture.
+    let number: UInt64
+    let start: @Sendable () async throws -> Void
+    /// Returns once all of it has ended; throws when nobody knows.
+    let stop: @Sendable () async throws -> Void
+    /// Whether the display is another one, or changed.
+    let isChange: (Target) -> Bool
+    /// It ran, and has ended.
+    let ended: (Ending) -> Void
+}
+
+/// The capture loop with captureAutoRecovery: one capture after the other until
+/// a timed run ends. The host and the self-test both run this one.
+enum CaptureRecoveryLoop {
+    /// Runs in the caller's isolation, so the closures are not sent anywhere.
+    static func run<Target>(isolation: isolated (any Actor)? = #isolation,
+                            _ recovery: CaptureRecovery<Target>, picture: CapturedPicture,
+                            monitor: DisplayChangeMonitor, deadline: Date? = nil, presence: ViewerPresence? = nil,
+                            waitForViewer: () async -> Void,
+                            make: (Target, CaptureTicket) throws -> RecoverableCapture<Target>) async throws {
+        /// The capture last made; its area can still be in use.
+        var last: UInt64?
+        while !recovery.isOver {
+            if recovery.viewerIsGone {
+                if let last { picture.end(last) }
+                await recovery.viewerLeft()
+                await waitForViewer()
+                // Nor does anything count that happened while nobody was there.
+                await recovery.viewerLeft()
+                continue
+            }
+            let generation = monitor.currentGeneration
+            guard let target = await recovery.nextTarget() else { continue }
+            let ticket = recovery.watch.begin()
+            let capture = try make(target, ticket)
+            last = capture.number
+            guard await recovery.start(ticket, capture.start, stop: capture.stop) else {
+                picture.end(capture.number)
+                continue
+            }
+            let changed: Target? = await DisplayFollower.waitForChangeOrViewerIdle(
+                isolation: isolation, monitor: monitor, since: generation, deadline: deadline, presence: presence,
+                sleep: { await recovery.sleep($0) },
+                query: { await recovery.currentTarget() },
+                isChange: capture.isChange,
+                alsoStop: { recovery.watch.needsAttention || recovery.viewerIsGone || recovery.isOver })
+            let result = await recovery.stop(ticket, capture.stop)
+            if result == .clean, let changed {
+                // Its area holds until the next one's first frame.
+                capture.ended(.displayChanged(changed))
+                continue
+            }
+            picture.end(capture.number)
+            switch result {
+            // Its encoder may hang: nobody asks it anything.
+            case .notStopped: break
+            case .failed: capture.ended(.failed)
+            case .clean: capture.ended(recovery.isOver ? .over : .viewerLeft)
+            }
+        }
     }
 }

@@ -257,11 +257,12 @@ With the key set, the video agent:
 
 - starts the capture again, with the same codec and settings and the display's size at that moment, after macOS stopped it, did not start it, or did not answer in time. It does so only while a viewer is connected, Screen Recording is allowed and there is a display;
 - tries five times, 0.5, 1, 2, 4 and 8 s after the failure before, and then gives up;
-- waits up to 180 s for a display while there is none, also when it starts, with one look a second. That uses no tries;
+- waits up to 180 s for a display while there is none, also when it starts or when macOS finds nothing to capture, with one look a second. That uses no tries;
 - counts again from zero after a capture ran for 60 s from its first frame, or after no viewer was left and one comes back. Once it has given up, a viewer that connected since the failures began or a display change is worth one more round;
 - leaves a capture alone that somebody at the Mac stopped (Stop Sharing), until the viewer has left and one comes back;
-- waits 5 s for a look at the displays, 10 s for a start (and 5 s more for a late one to end) and 10 s for a stop. When it does not know that the old capture has ended, it starts no other one, and the video agent has to be restarted by hand.
+- waits 5 s for a look at the displays, 10 s for a start, 10 s for a stop, and 15 s for the end of a start that came too late. While it does not know that the old capture has ended, it starts no other one. If the old one does end later, it goes on as after any other failure; if ending it fails, the video agent has to be restarted by hand;
+- numbers the frames on from one capture to the next, so that the viewer never takes a new picture for an old one.
 
-What it did is in `/tmp/jerislink-host.log`: `capture.stopped`, `capture.no_display`, `capture.display_back`, `capture.start_failed`, `capture.start_timed_out`, `capture.will_retry`, `capture.retry try=1/5`, `capture.new_frame_captured`, `capture.new_frame_sent`, `capture.gave_up reason=… no_capture_until="…"`. `new_frame_sent` means that the frame went out on the network; the host cannot tell whether the viewer shows it.
+What it did is in `/tmp/jerislink-host.log`: `capture.stopped`, `capture.no_display`, `capture.display_back`, `capture.start_failed`, `capture.start_timed_out`, `capture.will_retry`, `capture.retry try=1/5`, `capture.new_frame_captured`, `capture.new_frame_sent`, `capture.gave_up reason=… no_capture_until="…"`, `capture.late_stop_ended result=stopped` or `result=failed`. `new_frame_sent` means that the frame went out on the network; the host cannot tell whether the viewer shows it.
 
 It does not help with everything: a viewer that got no picture for 8 s may be back on its start screen and needs Connect again, and wrong colours, green rows and lost connections are not capture failures.

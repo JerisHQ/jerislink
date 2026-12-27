@@ -597,7 +597,8 @@ struct JerisLinkHostMain {
             } else {
                 capturedPicture = CapturedPicture { pictureArea.set($0) }
             }
-            // captureAutoRecovery. nil: the loop below is as it was without it.
+            // captureAutoRecovery has a loop of its own. nil: the one further down,
+            // as it was before there was a choice.
             let recovery: CaptureRecovery<CaptureTarget>? = o.captureAutoRecovery
                 ? .live(pinnedDisplayID: o.displayID, presence: presence, session: sessionState, deadline: deadline) : nil
             if let recovery {
@@ -607,26 +608,11 @@ struct JerisLinkHostMain {
             /// The capture last started; its area can still be in use.
             var captureNumber: UInt64?
             var sessionIndex = 0
-            while deadline.map({ Date() < $0 }) ?? true {
-                if let presence, !presence.isActive() {
-                    // No viewer: no capture, no encode, nothing sent.
-                    if let captureNumber { capturedPicture.end(captureNumber) }
-                    await recovery?.viewerLeft()
-                    print("video.viewer_wait capture=off")
-                    fflush(stdout)
-                    guard await presence.wait(active: true, deadline: deadline) else { break }
-                    print("video.viewer_active capture=on datagrams=\(presence.datagramsHeard)")
-                    fflush(stdout)
-                }
-                sessionIndex += 1
-                let displayGeneration = DisplayChangeMonitor.shared.currentGeneration
-                let target: CaptureTarget
-                if let recovery {
-                    guard let next = await recovery.nextTarget() else { continue }
-                    target = next
-                } else {
-                    target = try await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID)
-                }
+            var streamIDs = StreamFrameIDs()
+            /// The encoder and the capture for a display, with everything that
+            /// talks to them; not started. `ticket`: with captureAutoRecovery.
+            func makeCapture(_ target: CaptureTarget, _ ticket: CaptureTicket? = nil) throws
+                -> (capture: ScreenCaptureHost, encoder: any FrameEncoder, picture: PictureArea, number: UInt64) {
                 // Capture follows the native framebuffer; ScreenCaptureKit scales
                 // it down to the encoded size when it is over the ceiling.
                 let stream = o.encodeLimit.streamSize(width: target.pixelWidth, height: target.pixelHeight)
@@ -639,6 +625,10 @@ struct JerisLinkHostMain {
                 }
                 print("Capture session \(sessionIndex): \(target.summary) target=\(targetWidth)x\(targetHeight)\(capped ? " (capped from \(target.pixelWidth)x\(target.pixelHeight))" : "") refresh=\(String(format: "%.2f", target.refreshRate))Hz")
 
+                // Without captureAutoRecovery every capture starts at 1.
+                let idsBefore = ticket == nil ? 0
+                    : streamIDs.next(width: targetWidth, height: targetHeight, lastSent: sender?.endCapture() ?? 0)
+
                 let baseEncoder: any FrameEncoder
                 switch o.codec {
                 case .h264:
@@ -650,13 +640,13 @@ struct JerisLinkHostMain {
                                               maxFrameDelayCount: o.maxFrameDelayCount,
                                               profile: o.h264Profile,
                                               prioritizeSpeed: o.prioritizeSpeed,
-                                              outputURL: outputURL, udpSender: sender)
+                                              outputURL: outputURL, udpSender: sender, wireIDsAfter: idsBefore)
                 case .hevc:
                     baseEncoder = try HEVCEncoder(width: targetWidth, height: targetHeight, fps: o.fps,
                                               bitrate: videoBps(o.bitrateMbps * 1000),
                                               keyframeInterval: o.keyframeInterval ?? o.fps,
                                               prioritizeSpeed: o.prioritizeSpeed,
-                                              outputURL: outputURL, udpSender: sender)
+                                              outputURL: outputURL, udpSender: sender, wireIDsAfter: idsBefore)
                 }
                 // Everything below (capture, keyframe requests, ABR, stats)
                 // goes through the handoff; it forwards all but encode.
@@ -682,7 +672,6 @@ struct JerisLinkHostMain {
                 // in use until this one's first frame is sent.
                 let number = capturedPicture.begin(picture)
                 captureNumber = number
-                let ticket = recovery?.watch.begin()
                 sender?.whenNextFrameIsSent {
                     capturedPicture.firstFrameSent(number)
                     ticket?.frameSent()
@@ -743,28 +732,72 @@ struct JerisLinkHostMain {
                     abr.captureRestarted()
                     encoder.requestKeyframe()
                     keyframeGate.markForced()
-                    if recovery != nil { sender?.dropQueuedFrames() }
                 }
+                return (capture, encoder, picture, number)
+            }
+            if let recovery {
+                try await CaptureRecoveryLoop.run(
+                    recovery, picture: capturedPicture, monitor: .shared, deadline: deadline, presence: presence,
+                    waitForViewer: {
+                        print("video.viewer_wait capture=off")
+                        fflush(stdout)
+                        guard let presence, await presence.wait(active: true, deadline: deadline) else { return }
+                        print("video.viewer_active capture=on datagrams=\(presence.datagramsHeard)")
+                        fflush(stdout)
+                    },
+                    make: { target, ticket in
+                        sessionIndex += 1
+                        let index = sessionIndex, startedAt = Date()
+                        let (capture, encoder, picture, number) = try makeCapture(target, ticket)
+                        return RecoverableCapture(
+                            number: number,
+                            start: { [w = picture.width, h = picture.height, fps = o.fps, fullRange = o.colorRange == "full",
+                                      cursor = o.captureCursor, depth = o.captureQueueDepth, inputCapture = o.inputCapture] in
+                                try await capture.start(display: target.display, targetWidth: w, targetHeight: h, picture: picture,
+                                                        fps: fps, fullRange: fullRange, showsCursor: cursor,
+                                                        queueDepth: depth, inputCapture: inputCapture)
+                            },
+                            stop: { try await capture.stopConfirmed() },
+                            isChange: { current in
+                                current.displayID != target.displayID ||
+                                    (autoResolution && !current.sameCapture(as: target)) ||
+                                    !picture.holds(displayWidth: current.pixelWidth, displayHeight: current.pixelHeight)
+                            },
+                            ended: { ending in
+                                print("Capture session \(index) complete: \(encoder.statsLine()) seconds=\(String(format: "%.1f", Date().timeIntervalSince(startedAt))) \(keyframeGate.statsLine()) display_reconfigurations=\(DisplayChangeMonitor.shared.reconfigurationCount)")
+                                switch ending {
+                                case .displayChanged(let current):
+                                    print("Display changed: \(target.summary) -> \(current.summary); restarting capture\(autoResolution ? " at native framebuffer size" : "")")
+                                case .viewerLeft:
+                                    print("video.viewer_idle silence_s=\(String(format: "%.1f", presence?.silenceSeconds() ?? -1)) capture=stopped encode=stopped udp=stopped")
+                                case .failed, .over:
+                                    break
+                                }
+                                fflush(stdout)
+                            })
+                    })
+            }
+            while recovery == nil, deadline.map({ Date() < $0 }) ?? true {
+                if let presence, !presence.isActive() {
+                    // No viewer: no capture, no encode, nothing sent.
+                    if let captureNumber { capturedPicture.end(captureNumber) }
+                    print("video.viewer_wait capture=off")
+                    fflush(stdout)
+                    guard await presence.wait(active: true, deadline: deadline) else { break }
+                    print("video.viewer_active capture=on datagrams=\(presence.datagramsHeard)")
+                    fflush(stdout)
+                }
+                sessionIndex += 1
+                let displayGeneration = DisplayChangeMonitor.shared.currentGeneration
+                let target = try await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID)
+                let (capture, encoder, picture, number) = try makeCapture(target)
+                let targetWidth = picture.width, targetHeight = picture.height
                 let sessionStart = Date()
                 do {
-                    if let recovery, let ticket {
-                        let started = await recovery.start(ticket, {
-                            [w = Int(targetWidth), h = Int(targetHeight), fps = o.fps, fullRange = o.colorRange == "full",
-                             cursor = o.captureCursor, depth = o.captureQueueDepth, inputCapture = o.inputCapture] in
-                            try await capture.start(display: target.display, targetWidth: w, targetHeight: h, picture: picture,
-                                                    fps: fps, fullRange: fullRange, showsCursor: cursor,
-                                                    queueDepth: depth, inputCapture: inputCapture)
-                        }, stop: { try await capture.stopConfirmed() })
-                        guard started else {
-                            capturedPicture.end(number)
-                            continue
-                        }
-                    } else {
-                        try await capture.start(display: target.display,
-                                                targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
-                                                fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
-                                                queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
-                    }
+                    try await capture.start(display: target.display,
+                                            targetWidth: Int(targetWidth), targetHeight: Int(targetHeight), picture: picture, fps: o.fps,
+                                            fullRange: o.colorRange == "full", showsCursor: o.captureCursor,
+                                            queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
                 } catch {
                     capturedPicture.end(number)
                     throw error
@@ -780,43 +813,20 @@ struct JerisLinkHostMain {
                 // transition, not only the first).
                 let changedTarget: CaptureTarget? = await DisplayFollower.waitForChangeOrViewerIdle(
                     monitor: .shared, since: displayGeneration, deadline: deadline, presence: presence,
-                    sleep: { duration in
-                        if let recovery { await recovery.sleep(duration) } else { try? await Task.sleep(for: duration) }
-                    },
-                    query: {
-                        if let recovery { return await recovery.currentTarget() }
-                        return try? await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID)
-                    },
+                    query: { try? await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID) },
                     isChange: { current in
                         current.displayID != target.displayID ||
                             (autoResolution && !current.sameCapture(as: target)) ||
                             // --width and --height stay, the picture's place in them may not.
                             !picture.holds(displayWidth: current.pixelWidth, displayHeight: current.pixelHeight)
-                    },
-                    alsoStop: { recovery?.watch.needsAttention ?? false })
-                let stoppedByItself = recovery?.watch.needsAttention ?? false
+                    })
                 // Before the deadline, nil means the viewer went quiet.
-                let viewerIdle = changedTarget == nil && !stoppedByItself && presence != nil && (deadline.map { Date() < $0 } ?? true)
+                let viewerIdle = changedTarget == nil && presence != nil && (deadline.map { Date() < $0 } ?? true)
                 let silence = presence?.silenceSeconds() ?? -1
 
-                var recover = false
-                if let recovery, let ticket {
-                    let result = await recovery.stop(ticket) { try await capture.stopConfirmed() }
-                    if result == .notStopped {
-                        // Its encoder may hang: ask it nothing.
-                        capturedPicture.end(number)
-                        continue
-                    }
-                    recover = result == .failed
-                } else {
-                    await capture.stop()
-                }
+                await capture.stop()
                 print("Capture session \(sessionIndex) complete: \(encoder.statsLine()) seconds=\(String(format: "%.1f", Date().timeIntervalSince(sessionStart))) \(keyframeGate.statsLine()) display_reconfigurations=\(DisplayChangeMonitor.shared.reconfigurationCount)")
 
-                if recover {
-                    capturedPicture.end(number)
-                    continue
-                }
                 if let changedTarget {
                     print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture\(autoResolution ? " at native framebuffer size" : "")")
                     continue

@@ -370,78 +370,168 @@ private final class TestUDPSocket {
 }
 
 extension RetransmitSelfTest {
-    private final class HoldFirst: @unchecked Sendable {
+    /// Runs `hook` the first time the sender asks whether it may send.
+    private final class FirstAsk: @unchecked Sendable {
         private let lock = NSLock()
-        private var asked = false
-        let go = DispatchSemaphore(value: 0)
+        private var hook: (@Sendable () -> Void)?
+        func arm(_ run: @escaping @Sendable () -> Void) { lock.lock(); hook = run; lock.unlock() }
         func pass() {
             lock.lock()
-            let first = !asked
-            asked = true
+            let run = hook
+            hook = nil
             lock.unlock()
-            if first { go.wait() }
+            run?()
         }
     }
 
-    /// captureAutoRecovery: from one capture to the next, with real (software)
-    /// H.264 encoders and the paced sender, in the capture loop's order. The
-    /// old capture's first frame is held on its way out while the others queue
-    /// up. After `dropQueuedFrames` only that one still leaves, then the new
-    /// capture's keyframe; without it (the setting off) all do, as before.
-    fileprivate static func captureHandOver(_ check: (Bool, String) -> Void) {
-        func encoder(_ width: Int, _ height: Int, _ sender: UDPFrameSender) -> (any FrameEncoder, CVPixelBuffer)? {
+    /// A capture's sender side: a real (software) H.264 encoder, and a picture.
+    private struct Feed {
+        let encoder: any FrameEncoder
+        let buffer: CVPixelBuffer
+        init?(_ width: Int, _ height: Int, _ sender: UDPFrameSender, after: UInt64) {
             var made: CVPixelBuffer?
             CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nil, &made)
-            guard let buffer = made,
-                  let e = try? H264Encoder(width: Int32(width), height: Int32(height), fps: 60, bitrate: 2_000_000, hardware: false,
-                                           outputURL: URL(fileURLWithPath: "/dev/null"), udpSender: sender) else { return nil }
-            return (e, buffer)
+            guard let made, let e = try? H264Encoder(width: Int32(width), height: Int32(height), fps: 60, bitrate: 2_000_000, hardware: false,
+                                                     outputURL: URL(fileURLWithPath: "/dev/null"), udpSender: sender, wireIDsAfter: after)
+            else { return nil }
+            encoder = e
+            buffer = made
         }
-        for drop in [true, false] {
-            let name = "capture hand-over, queued frames \(drop ? "dropped" : "kept")"
-            guard let viewer = TestUDPSocket(),
-                  let sender = try? UDPFrameSender(bindIP: "127.0.0.1", clientIP: "127.0.0.1", clientPort: viewer.port, packetBytes: 1200,
-                                                   pacing: UDPPacing(mbps: 100, burstBytes: 256 * 1024), retransmit: true, videoBitrateMbps: 20),
-                  let (old, oldBuffer) = encoder(640, 352, sender) else {
-                check(false, "\(name): setup"); continue
+        func frames(_ n: Int, from start: Int) {
+            for i in start..<(start + n) {
+                encoder.encode(pixelBuffer: buffer, presentationTimeStamp: CMTime(value: Int64(i), timescale: 60), captureNanos: 0)
             }
-            defer { viewer.close() }
-            let hold = HoldFirst()
-            sender.setStreamGate { hold.pass(); return true }
-            for i in 0..<3 {
-                old.encode(pixelBuffer: oldBuffer, presentationTimeStamp: CMTime(value: Int64(i), timescale: 60), captureNanos: 0)
-            }
-            old.finish()
-            let packetsAtNotice = NackBox()
-            sender.whenNextFrameIsSent { [weak sender] in packetsAtNotice.set(sender?.sentPacketCount() ?? 0, []) }
-            sender.captureRestarted()
-            if drop { sender.dropQueuedFrames() }
-            guard let (new, newBuffer) = encoder(320, 192, sender) else {
-                hold.go.signal()
-                check(false, "\(name): new encoder"); continue
-            }
-            new.requestKeyframe()
-            new.encode(pixelBuffer: newBuffer, presentationTimeStamp: CMTime(value: 9, timescale: 60), captureNanos: 0)
-            new.finish()
-            hold.go.signal()
+        }
+    }
 
-            var packets: [Data] = []
-            let wanted = drop ? 2 : 4
-            let limit = Date().addingTimeInterval(10)
-            var quiet = false
-            while Date() < limit, !quiet {
-                let more = viewer.receiveAll(expect: 1000)
-                packets += more
-                quiet = more.isEmpty && packets.filter { $0[5] & 0x02 != 0 }.count >= wanted
+    private static func id(_ p: Data) -> UInt64 { p[6..<14].reduce(UInt64(0)) { $0 << 8 | UInt64($1) } }
+    /// The last packet of a frame, sent for the first time.
+    private static func endsFrame(_ p: Data) -> Bool { p[5] & 0x06 == 0x02 }
+
+    /// For store-receiver-ci.cpp: what the viewer got, as [length, packet].
+    private static func keep(_ packets: [Data], _ name: String) {
+        guard let dir = ProcessInfo.processInfo.environment["JERISLINK_SELFTEST_MR02_DIR"] else { return }
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let all = packets.reduce(into: Data()) { $0.append(contentsOf: [UInt8($1.count >> 8), UInt8($1.count & 0xff)]); $0.append($1) }
+        try? all.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+    }
+
+    /// From one capture to the next, with real encoders, the real sender and
+    /// UDP sockets, in the capture loop's order. `goesOn`: with
+    /// captureAutoRecovery the ids go on; without it they start again at 1, as
+    /// they always did. The old capture sends 1 to 4 frames and stands still.
+    fileprivate static func captureHandOver(_ check: (Bool, String) -> Void) {
+        for paced in [true, false] {
+            for goesOn in [true, false] {
+                for old in 1...4 {
+                    handOver(check, paced: paced, goesOn: goesOn, old: old)
+                }
             }
-            // Every frame once, by its last packet.
-            let frames = packets.filter { $0[5] & 0x02 != 0 }
-            let ids = frames.map { $0[6..<14].reduce(UInt64(0)) { $0 << 8 | UInt64($1) } }
-            let whole = frames.reduce(0) { $0 + (Int($1[16]) << 8 | Int($1[17])) } == packets.count
-            check(ids == (drop ? [1, 1] : [1, 2, 3, 1]) && whole, "\(name): the viewer gets frames \(ids), each one whole")
-            check(frames.last.map { $0[5] & 0x01 != 0 } == true && packetsAtNotice.get()?.0 == UInt64(packets.count),
-                  "\(name): the last one is the new capture's keyframe, and only that one is told as sent")
+            lostKeyframe(check, paced: paced)
+            staleResends(check, paced: paced)
         }
+        queuedFrames(check)
+    }
+
+    private static func testSender(_ viewer: TestUDPSocket, paced: Bool) -> UDPFrameSender? {
+        try? UDPFrameSender(bindIP: "127.0.0.1", clientIP: "127.0.0.1", clientPort: viewer.port, packetBytes: 1200,
+                            pacing: paced ? UDPPacing(mbps: 100, burstBytes: 256 * 1024) : .off, retransmit: true, videoBitrateMbps: 20)
+    }
+
+    /// Reads until `frames` frames have ended, for 10 s at most.
+    private static func receive(_ viewer: TestUDPSocket, frames: Int) -> [Data] {
+        var packets: [Data] = []
+        let limit = Date().addingTimeInterval(10)
+        while Date() < limit, packets.filter(endsFrame).count < frames { packets += viewer.receiveAll(expect: 1) }
+        return packets
+    }
+
+    private static func handOver(_ check: (Bool, String) -> Void, paced: Bool, goesOn: Bool, old: Int) {
+        let name = "capture hand-over, \(paced ? "paced" : "unpaced"), \(goesOn ? "ids go on" : "off"), \(old) old frames"
+        guard let viewer = TestUDPSocket(), let sender = testSender(viewer, paced: paced),
+              let first = Feed(640, 352, sender, after: 0) else { return check(false, "\(name): setup") }
+        defer { viewer.close() }
+        first.frames(old, from: 0)
+        first.encoder.finish()
+        let before = receive(viewer, frames: old)
+        let after = goesOn ? sender.endCapture() : 0
+        sender.captureRestarted()
+        guard let next = Feed(640, 352, sender, after: after) else { return check(false, "\(name): new encoder") }
+        next.encoder.requestKeyframe()
+        next.frames(3, from: old)
+        next.encoder.finish()
+        let new = receive(viewer, frames: 3)
+        let ids = new.filter(endsFrame).map(id), start = goesOn ? UInt64(old) + 1 : 1
+        check(ids == [start, start + 1, start + 2] && new.first.map { $0[5] & 0x01 != 0 } == true,
+              "\(name): the new capture's frames are \(ids), a keyframe first")
+        keep(before + new, "\(paced ? "paced" : "unpaced")-\(goesOn ? "on" : "off")-old\(old)-new\(start).mr02")
+    }
+
+    /// The new capture's keyframe gets lost, and the viewer asks for it.
+    private static func lostKeyframe(_ check: (Bool, String) -> Void, paced: Bool) {
+        let name = "capture hand-over, \(paced ? "paced" : "unpaced"), the new keyframe is lost"
+        guard let viewer = TestUDPSocket(), let sender = testSender(viewer, paced: paced) else { return check(false, "\(name): setup") }
+        defer { viewer.close() }
+        func frame(_ id: UInt64, key: Bool = false) -> [Data] {
+            sender.send(frameID: id, data: Data(repeating: UInt8(id), count: 1180 * 3), keyFrame: key)
+            return viewer.receiveAll(expect: 3)
+        }
+        let old = frame(1, key: true) + frame(2) + frame(3)
+        let after = sender.endCapture()
+        _ = frame(after + 1, key: true)
+        let answer = sender.retransmit(frameID: after + 1, ranges: [.wholeFrame])
+        let again = viewer.receiveAll(expect: 3)
+        check(after == 3 && answer == .sent(packets: 3) && again.count == 3 && again.allSatisfy { id($0) == 4 && $0[5] & 0x05 == 0x05 },
+              "\(name): it is sent again")
+        // The viewer sees that it is missing by the frame after it.
+        keep(old + frame(after + 2) + again + frame(after + 3), "\(paced ? "paced" : "unpaced")-on-old3-lost-new4.mr02")
+    }
+
+    /// The old capture ends between the moment a resend is taken out for the
+    /// viewer and the moment it leaves.
+    private static func staleResends(_ check: (Bool, String) -> Void, paced: Bool) {
+        let name = "capture hand-over, \(paced ? "paced" : "unpaced")"
+        guard let viewer = TestUDPSocket(), let sender = testSender(viewer, paced: paced) else { return check(false, "\(name): setup") }
+        defer { viewer.close() }
+        let ask = FirstAsk()
+        sender.setStreamGate { ask.pass(); return true }
+        sender.send(frameID: 7, data: Data(repeating: 1, count: 1180 * 5), keyFrame: true)
+        let first = viewer.receiveAll(expect: 5)
+        let ended = NackBox()
+        // Asked first by `retransmit` itself, then for each packet.
+        ask.arm { ask.arm { [weak sender] in ended.set(sender?.endCapture() ?? 0, []) } }
+        _ = sender.retransmit(frameID: 7, ranges: [.wholeFrame])
+        let late = viewer.receiveAll(expect: 5)
+        check(first.count == 5 && ended.get()?.0 == 7 && late.isEmpty, "\(name): no resend of the old capture leaves after its end (\(late.count))")
+        check(sender.retransmit(frameID: 7, ranges: [.wholeFrame]) == .miss, "\(name): nor can one be asked for")
+    }
+
+    /// The old capture's first frame is held on its way out, two more wait.
+    private static func queuedFrames(_ check: (Bool, String) -> Void) {
+        let name = "capture hand-over, frames in the queue"
+        guard let viewer = TestUDPSocket(), let sender = testSender(viewer, paced: true),
+              let first = Feed(640, 352, sender, after: 0) else { return check(false, "\(name): setup") }
+        defer { viewer.close() }
+        let ask = FirstAsk(), held = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        ask.arm { held.signal(); go.wait() }
+        sender.setStreamGate { ask.pass(); return true }
+        first.frames(3, from: 0)
+        first.encoder.finish()
+        held.wait()
+        let sentAtNotice = NackBox()
+        sender.whenNextFrameIsSent { [weak sender] in sentAtNotice.set(sender?.sentPacketCount() ?? 0, []) }
+        let after = sender.endCapture()
+        guard let next = Feed(320, 192, sender, after: after) else { go.signal(); return check(false, "\(name): new encoder") }
+        next.encoder.requestKeyframe()
+        next.frames(1, from: 9)
+        next.encoder.finish()
+        go.signal()
+        let packets = receive(viewer, frames: 2) + viewer.receiveAll(expect: 1000)
+        let ends = packets.filter(endsFrame)
+        let whole = ends.reduce(0) { $0 + (Int($1[16]) << 8 | Int($1[17])) } == packets.count
+        check(ends.map(id) == [1, 2] && whole && ends.last.map { $0[5] & 0x01 != 0 } == true,
+              "\(name): the one that was leaving goes out whole, then the new keyframe with the next id \(ends.map(id))")
+        check(sentAtNotice.get()?.0 == UInt64(packets.count), "\(name): only the new one is told as sent")
     }
 
     /// r10 (blocker 3): a block that lands part-way through resends (or a

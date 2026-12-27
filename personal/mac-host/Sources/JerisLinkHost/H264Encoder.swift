@@ -27,7 +27,7 @@ final class H264Encoder: FrameEncoder {
     // Pictures handed to VideoToolbox (the stats line prefix). The id on the
     // wire comes from wireNumbering, when a frame is sent.
     private var frameID: UInt64 = 0
-    private var wireNumbering = WireFrameNumbering()
+    private var wireNumbering: WireFrameNumbering
     private var encodeErrors: UInt64 = 0
     private var encodedFrames: UInt64 = 0
     // Capture (SCStreamFrameInfo.displayTime) -> encoded frame out of VT:
@@ -68,7 +68,8 @@ final class H264Encoder: FrameEncoder {
          profile: String = "constrained-high",
          hardware: Bool = true,
          prioritizeSpeed: Bool = false,
-         outputURL: URL, udpSender: UDPFrameSender? = nil) throws {
+         outputURL: URL, udpSender: UDPFrameSender? = nil, wireIDsAfter: UInt64 = 0) throws {
+        wireNumbering = WireFrameNumbering(after: wireIDsAfter)
         self.fps = fps
         self.hardwareRequired = hardware
         self.udpSender = udpSender

@@ -220,11 +220,14 @@ enum CaptureClock {
 /// the screen. Only frames that are sent get an id, so a dropped frame
 /// leaves no hole. Not thread safe: the encoder holds its stats lock.
 struct WireFrameNumbering {
-    private(set) var lastID: UInt64 = 0
+    private(set) var lastID: UInt64
     /// Frames rate control dropped, and of those, frames that carried a
     /// forced keyframe request.
     private(set) var dropped: UInt64 = 0
     private(set) var droppedForcedKeyframes: UInt64 = 0
+
+    /// `last`: the first frame gets the id after it.
+    init(after last: UInt64 = 0) { lastID = last }
 
     /// The id of a frame that is about to be sent.
     mutating func next() -> UInt64 {

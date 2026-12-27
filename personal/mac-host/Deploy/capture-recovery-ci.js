@@ -3,8 +3,9 @@
 // service on this machine and gets a picture; then this script ends macOS's
 // capture daemon (replayd), which ScreenCaptureKit reports as a stopped stream.
 //
-//   node capture-recovery-ci.js <JerisLinkHost>
+//   node capture-recovery-ci.js <JerisLinkHost> [<store-receiver>]
 //
+// store-receiver (store-receiver-ci.cpp) then gets the packets too.
 // It ends replayd for the whole user session, so it runs only where CI=true.
 'use strict';
 const { spawn, spawnSync } = require('child_process');
@@ -14,9 +15,9 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 
-const host = process.argv[2];
+const [host, receiver] = process.argv.slice(2);
 if (process.env.CI !== 'true' || !host) {
-  console.error('only for CI: node capture-recovery-ci.js <JerisLinkHost>');
+  console.error('only for CI: node capture-recovery-ci.js <JerisLinkHost> [<store-receiver>]');
   process.exit(2);
 }
 const lo = '127.0.0.1', ports = { control: 38400, mouse: 38412, video: 38402 };
@@ -62,10 +63,11 @@ async function session(on, script) {
   };
   const services = [start('control'), start('video')];
   const log = () => fs.readFileSync(file('video.log'), 'utf8');
-  const frames = [];  // the first packet of each: { id, key }
+  const packets = [], frames = [];  // frames: the first packet of each: { id, key }
   const video = dgram.createSocket('udp4');
   video.on('message', b => {
-    if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
+    packets.push(b);
+    if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0 && (b[5] & 4) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
   });
   await new Promise(r => video.bind(ports.video, lo, r));
   let line, mouse, timer;
@@ -79,7 +81,7 @@ async function session(on, script) {
     timer = setInterval(() => { mouse.send(ping(), ports.mouse, lo); line.write(control(0x01, [1, 2, 3, 4])); }, 1000);
     if (!await until(30, () => frames.length > 0)) throw new Error('no first picture');
     await sleep(1500);
-    await script({ log, frames, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
+    await script({ log, file, packets, frames, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
   } catch (e) {
     check(false, `${on ? 'on' : 'off'}: ${e.message}`);
   }
@@ -96,13 +98,13 @@ async function session(on, script) {
 
 const captures = v => (v.log().match(/^Capture session \d+: /gm) || []).length;
 const daemon = () => spawnSync('pgrep', ['-x', 'replayd'], { encoding: 'utf8' }).stdout.trim().split(/\s+/).join(' ');
-// SIGKILL: with a stream open, replayd does not end on SIGTERM.
+// SIGKILL: after a SIGTERM the stream just goes on.
 async function endCaptureDaemon() {
-  const before = daemon();
-  if (!before) throw new Error('no replayd to end');
+  const before = daemon().split(' ').filter(Boolean);
+  if (!before.length) throw new Error('no replayd to end');
   spawnSync('pkill', ['-KILL', '-x', 'replayd']);
-  await sleep(500);
-  console.log(`replayd: ${before} ended, now ${daemon() || 'none'}`);
+  const gone = await until(5, () => !daemon().split(' ').some(pid => before.includes(pid)));
+  check(gone, `replayd ${before.join(' ')} has ended, now ${daemon() || 'none'}`);
 }
 
 (async () => {
@@ -118,8 +120,17 @@ async function endCaptureDaemon() {
     await endCaptureDaemon();
     check(await until(15, () => v.log().includes('capture.stopped capture=1')), 'on: ScreenCaptureKit reports that the stream stopped');
     check(await until(30, () => v.log().includes('capture.new_frame_sent capture=2')), 'on: a new capture runs, and its first frame went out');
-    const next = await until(5, () => v.frames.slice(before).find(f => f.id === 1));
-    check(next && next.key, 'on: the viewer gets it, a keyframe with id 1');
+    const next = await until(5, () => v.frames[before]);
+    const ids = v.frames.map(f => f.id);
+    check(next && next.key && ids.every((id, i) => i === 0 || id === ids[i - 1] + 1),
+      `on: the viewer gets it, a keyframe, and the ids go on: ${before} frames, then ${next && next.id}`);
+    if (receiver && next) {
+      const kept = v.file(`live-on-old${before}-new${next.id}.mr02`);
+      fs.writeFileSync(kept, Buffer.concat(v.packets.flatMap(p => [Buffer.from([p.length >> 8, p.length & 255]), p])));
+      const r = spawnSync(receiver, [kept], { encoding: 'utf8' });
+      console.log(r.stdout.trimEnd());
+      check(r.status === 0, 'on: the Store viewer would show it');
+    }
     check(v.videoRuns() && !v.log().includes('Fatal'), 'on: the video service did not end');
   });
   await session(false, async v => {
