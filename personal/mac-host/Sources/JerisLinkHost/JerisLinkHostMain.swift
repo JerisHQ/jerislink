@@ -756,6 +756,7 @@ struct JerisLinkHostMain {
                                 try await capture.start(display: target.display, targetWidth: w, targetHeight: h, picture: picture,
                                                         fps: fps, fullRange: fullRange, showsCursor: cursor,
                                                         queueDepth: depth, inputCapture: inputCapture)
+                                print("Capture started. Move windows around to create motion.")
                             },
                             stop: { try await capture.stopConfirmed() },
                             isChange: { current in

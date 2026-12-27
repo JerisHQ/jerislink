@@ -21,6 +21,8 @@ enum CaptureRecoverySelfTest {
         await stopNeverReturns(check)
         await endsLate(check)
         await stoppedByUserMeanwhile(check)
+        await betweenTwoViewers(check)
+        await justBeforeTheStart(check)
         await lookUpNeverReturns(check)
         await lateCallbacks(check)
         await newViewer(check)
@@ -51,6 +53,8 @@ enum CaptureRecoverySelfTest {
     }
 
     private static let broken = CaptureFailure(.other, "the stream broke")
+    private static let byUser = CaptureFailure(.stoppedByUser, "stopped at the Mac")
+    private static let noPermission = CaptureFailure(.notAllowed, "not allowed")
 
     // MARK: - Tests
 
@@ -216,7 +220,6 @@ enum CaptureRecoverySelfTest {
 
     /// Somebody at the Mac stops the capture while the loop is ending it.
     private static func stoppedByUserMeanwhile(_ check: Check) async {
-        let byUser = CaptureFailure(.stoppedByUser, "stopped at the Mac")
         for (first, late, name) in [(nil, false, "for a display change"), (broken, false, "after a failure"),
                                     (broken, true, "and it ends late")] as [(CaptureFailure?, Bool, String)] {
             let w = World()
@@ -230,12 +233,10 @@ enum CaptureRecoverySelfTest {
             w.whenLogged("gave_up reason=stopped_at_the_mac") {
                 w.viewerConnects()
                 w.displayChanges()
-                let gone = w.now + 100
-                w.at(gone) { w.viewer = .gone }
-                w.at(gone + 30) { w.viewer = .ready; w.readyAt = gone + 30 }
+                w.anotherViewer()
             }
             let over = await w.run()
-            check(over && w.startsAt.count == 2 && w.readyAt > 0 && w.startsAt[1] >= Int(w.readyAt * 1000),
+            check(over && w.startsAt.count == 2 && w.readyAt > 0 && w.startsAt[1] >= Int(w.readyAt * 1000) && !w.logged.contains("retry"),
                   "stopped at the Mac while it is being ended, \(name): only a later viewer gets a new capture \(w.startsAt)")
         }
 
@@ -261,6 +262,121 @@ enum CaptureRecoverySelfTest {
         check(oldOver && old.sent == ["1 1920x1080", "2 3840x2160", "2 3840x2160"]
                   && !old.logged.contains("will_retry") && !old.logged.contains("gave_up"),
               "a report of the capture before does not count, nor why the stream broke while it was being ended \(old.sent)")
+    }
+
+    /// The viewer has left, the old capture takes its time to end, and another
+    /// viewer comes. Meanwhile somebody stops the capture at the Mac or takes the
+    /// permission away.
+    private static func betweenTwoViewers(_ check: Check) async {
+        func world() -> World {
+            let w = World()
+            w.answers[1] = .init(stop: .never)
+            w.whileRunning(1) { c in c.frame(); w.viewer = .gone }
+            return w
+        }
+        // The next viewer is there, and the loop has not looked yet.
+        let w = world()
+        w.at(60) { w.viewer = .ready; w.capture(1).stopsByItself(byUser) }
+        w.at(61) { w.letGo() }
+        w.whenLogged("gave_up reason=stopped_at_the_mac") { w.anotherViewer() }
+        let over = await w.run()
+        check(over && w.startsAt.count == 2 && w.readyAt > 0 && w.startsAt[1] >= Int(w.readyAt * 1000),
+              "stopped at the Mac when the next viewer has just come: only the one after it gets a capture \(w.startsAt)")
+
+        // Nobody is there: the next viewer connects after the stop.
+        let nobody = world()
+        nobody.at(60) { nobody.capture(1).stopsByItself(byUser); nobody.letGo() }
+        nobody.at(5000) { nobody.viewer = .ready }
+        let nobodyOver = await nobody.run()
+        check(nobodyOver && nobody.startsAt.count == 2 && nobody.startsAt[1] >= 5_000_000,
+              "stopped at the Mac while nobody is there: the next viewer gets a capture \(nobody.startsAt)")
+
+        // The permission is asked for, however many viewers came and went.
+        let refused = world()
+        refused.at(60) { refused.allowed = false; refused.capture(1).stopsByItself(noPermission); refused.letGo() }
+        refused.at(5000) { refused.viewer = .ready }
+        refused.whenLogged("gave_up reason=screen_recording_not_allowed") {
+            refused.anotherViewer()
+            refused.whenLogged("gave_up reason=screen_recording_not_allowed") {
+                refused.allowed = true
+                refused.anotherViewer()
+            }
+        }
+        let refusedOver = await refused.run()
+        check(refusedOver && refused.startsAt.count == 2 && refused.startsAt[1] >= Int(refused.readyAt * 1000)
+                  && refused.logged.filter { $0 == "gave_up" }.count == 3,
+              "the permission is taken away while nobody is there: no capture until it is back \(refused.startsAt)")
+        let back = world()
+        back.at(60) { back.allowed = false; back.capture(1).stopsByItself(noPermission); back.letGo() }
+        back.at(4000) { back.allowed = true }
+        back.at(5000) { back.viewer = .ready }
+        let backOver = await back.run()
+        check(backOver && back.startsAt.count == 2 && !back.log.contains { $0.contains("screen_recording_not_allowed") },
+              "taken away and given back: the next viewer gets a capture \(back.startsAt)")
+
+        // The loop must not miss that nobody was there, or nobody ever gets in.
+        // Seen once by the loop, or only when the next one connects.
+        for seen in [true, false] {
+            let blink = World()
+            blink.whileRunning(1) { c in c.frame(); c.stopsByItself(byUser) }
+            blink.at(50) {
+                if seen { return blink.viewerBlinks() }
+                blink.viewer = .gone
+                blink.viewerConnects()
+                blink.viewer = .ready
+            }
+            let blinkOver = await blink.run()
+            check(blinkOver && blink.startsAt.count == 2 && blink.startsAt[1] >= 50_000,
+                  "one viewer goes and the next one is there at once, \(seen ? "seen" : "not seen") by the loop: it gets a capture \(blink.startsAt)")
+        }
+        let again = World()
+        again.answersAfter = .init(start: .fails(broken))
+        again.at(50) { again.viewerBlinks() }
+        again.end(at: 3600)
+        let againOver = await again.run()
+        check(againOver && again.startsAt.count == 12, "after giving up, a viewer that was gone for a moment starts a new count (\(again.startsAt.count))")
+        let fast = World()
+        fast.whileRunning(1) { c in
+            c.frame()
+            fast.viewer = .gone
+            c.stopsByItself(byUser)
+            fast.viewer = .ready
+        }
+        let fastOver = await fast.run()
+        check(fastOver && fast.startsAt.count == 2, "stopped at the Mac between two viewers: the second one gets a capture \(fast.startsAt)")
+        // The whole change happens while the loop waits for the old capture.
+        let busy = World()
+        busy.whileRunning(1) { c in c.frame(); busy.display = .big; busy.displayChanges() }
+        busy.whenStopping(1) { c in
+            c.stopsByItself(byUser)
+            busy.viewer = .gone
+            busy.viewerConnects()
+            busy.viewer = .ready
+        }
+        let busyOver = await busy.run()
+        check(busyOver && busy.startsAt.count == 2, "the viewer changes while the loop is busy: the second one gets a capture \(busy.startsAt)")
+    }
+
+    /// Between the loop's last question and the start of the next capture. The
+    /// line for a retry is the last thing before that.
+    private static func justBeforeTheStart(_ check: Check) async {
+        for (why, name) in [(byUser, "stopped at the Mac"), (noPermission, "the permission is taken away")] {
+            let w = World()
+            w.whileRunning(1) { c in c.frame(); c.stopsByItself(broken) }
+            w.whenLogged("capture.retry") {
+                if why == noPermission { w.allowed = false }
+                w.capture(1).stopsByItself(why)
+            }
+            w.whenLogged("gave_up") { w.allowed = true; w.anotherViewer() }
+            let over = await w.run()
+            check(over && w.startsAt.count == 2 && w.readyAt > 0 && w.startsAt[1] >= Int(w.readyAt * 1000),
+                  "\(name) after the last look and before the start: no start \(w.startsAt)")
+        }
+
+        let late = World()
+        late.whenLookingUp(1) { late.finish() }
+        let lateOver = await late.run()
+        check(lateOver && late.startsAt.isEmpty, "a timed run that ends during the look-up starts no capture")
     }
 
     private static func lookUpNeverReturns(_ check: Check) async {
@@ -641,14 +757,14 @@ enum CaptureRecoverySelfTest {
 
         let wakes = Count()
         let watch = CaptureWatch(now: { 1 }, log: { _ in }, wake: { wakes.add() })
-        let old = watch.begin()
+        let old = try! watch.begin().get()
         let encoder = CountingEncoder()
         let first = ScreenCaptureHost(encoder: encoder, ticket: old, onError: { ends.add() })
         first.stopped(gone)
         first.stopped(gone)
         check(ends.value == 3 && wakes.value == 1 && watch.needsAttention && !old.frameArrived(),
               "on: the first stop report wakes the capture loop, and then the capture counts no more")
-        let new = watch.begin()
+        let new = try! watch.begin().get()
         first.stopped(gone)
         check(ends.value == 3 && wakes.value == 1 && !watch.needsAttention && !old.frameArrived() && new.frameArrived(),
               "on: a late one does not touch the next capture")
@@ -682,7 +798,7 @@ enum CaptureRecoverySelfTest {
         func ends(_ stream: FakeStream?, reports: Bool = false) async -> (known: Bool, encoders: Int) {
             let watch = CaptureWatch(now: { 1 }, log: { _ in }, wake: {})
             let encoder = CountingEncoder()
-            let host = ScreenCaptureHost(encoder: encoder, ticket: watch.begin(), onError: {})
+            let host = ScreenCaptureHost(encoder: encoder, ticket: try! watch.begin().get(), onError: {})
             if let stream { try? await host.start(stream) }
             if reports { host.stopped(SCStreamError(.internalError)) }
             do { try await host.stopConfirmed() } catch { return (false, encoder.finished) }
@@ -750,7 +866,7 @@ enum CaptureRecoverySelfTest {
         let given = await withTaskGroup(of: Bool.self) { group in
             for (n, recovery) in recoveries.enumerated() {
                 group.addTask {
-                    let ticket = recovery.watch.begin()
+                    guard let ticket = try? recovery.watch.begin().get() else { return false }
                     let host = ScreenCaptureHost(encoder: stuck[n], ticket: ticket, onError: {})
                     // One of them hangs in a callback instead.
                     if n == 0 { host.queue.async { callback.wait() } }
@@ -764,7 +880,7 @@ enum CaptureRecoverySelfTest {
         check(given == count && !freed.isSet, "\(count) teardowns that hang: the loop goes on after its time limit (\(given))")
         free()
         let next = await recoveries[0].nextTarget()
-        check(next == 1, "once such a teardown has ended there can be a new capture")
+        check(next?.target == 1, "once such a teardown has ended there can be a new capture")
         rescue.cancel()
     }
 
@@ -849,6 +965,7 @@ private final class World: @unchecked Sendable {
     private var stopScripts: [Int: @Sendable (Capture) -> Void] = [:]
     private var logScripts: [(text: String, run: @Sendable () -> Void)] = []
     private var _readyAt = 0.0
+    private var blinks = false
     private var _answers: [Int: Answers] = [:]
     private var _answersAfter = Answers()
     private var _lookUpAnswers: [Int: Answer] = [:]
@@ -917,6 +1034,14 @@ private final class World: @unchecked Sendable {
         // And a moment for whoever waits for that answer.
         usleep(20_000)
     }
+    /// The viewer leaves in 100 s, and 30 s later another one is there.
+    func anotherViewer() {
+        let gone = now + 100
+        at(gone) { [self] in viewer = .gone }
+        at(gone + 30) { [self] in viewer = .ready; readyAt = gone + 30 }
+    }
+    /// Another viewer takes its place: whoever asks next sees nobody, once.
+    func viewerBlinks() { locked { blinks = true } }
     /// Moves the clock, with everything that happens on the way.
     func pass(_ seconds: Double) { advance(UInt64(seconds * 1e9)) }
 
@@ -1102,7 +1227,12 @@ private final class World: @unchecked Sendable {
     private func loop() async {
         let recovery = CaptureRecovery<Display>(.init(
             findTarget: { [self] in try await lookUp() },
-            viewer: { [self] in viewer },
+            viewer: { [self] in
+                locked {
+                    defer { blinks = false }
+                    return blinks ? .gone : _viewer
+                }
+            },
             mayCapture: { [self] in allowed },
             displayChanges: { [self] in locked { changes } },
             ended: { [self] in ended },

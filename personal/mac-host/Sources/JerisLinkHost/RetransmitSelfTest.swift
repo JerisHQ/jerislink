@@ -426,6 +426,7 @@ extension RetransmitSelfTest {
                 for old in 1...4 {
                     handOver(check, paced: paced, goesOn: goesOn, old: old)
                 }
+                if goesOn { handOver(check, paced: paced, goesOn: true, old: 3, newSize: true) }
             }
             lostKeyframe(check, paced: paced)
             staleResends(check, paced: paced)
@@ -446,25 +447,29 @@ extension RetransmitSelfTest {
         return packets
     }
 
-    private static func handOver(_ check: (Bool, String) -> Void, paced: Bool, goesOn: Bool, old: Int) {
+    private static func handOver(_ check: (Bool, String) -> Void, paced: Bool, goesOn: Bool, old: Int, newSize: Bool = false) {
         let name = "capture hand-over, \(paced ? "paced" : "unpaced"), \(goesOn ? "ids go on" : "off"), \(old) old frames"
+            + (newSize ? ", a new size" : "")
+        var streamIDs = StreamFrameIDs()
         guard let viewer = TestUDPSocket(), let sender = testSender(viewer, paced: paced),
-              let first = Feed(640, 352, sender, after: 0) else { return check(false, "\(name): setup") }
+              let first = Feed(640, 352, sender, after: streamIDs.next(width: 640, height: 352, lastSent: 0))
+        else { return check(false, "\(name): setup") }
         defer { viewer.close() }
         first.frames(old, from: 0)
         first.encoder.finish()
         let before = receive(viewer, frames: old)
-        let after = goesOn ? sender.endCapture() : 0
+        let (width, height) = newSize ? (320, 192) : (640, 352)
+        let after = goesOn ? streamIDs.next(width: Int32(width), height: Int32(height), lastSent: sender.endCapture()) : 0
         sender.captureRestarted()
-        guard let next = Feed(640, 352, sender, after: after) else { return check(false, "\(name): new encoder") }
+        guard let next = Feed(width, height, sender, after: after) else { return check(false, "\(name): new encoder") }
         next.encoder.requestKeyframe()
         next.frames(3, from: old)
         next.encoder.finish()
         let new = receive(viewer, frames: 3)
-        let ids = new.filter(endsFrame).map(id), start = goesOn ? UInt64(old) + 1 : 1
+        let ids = new.filter(endsFrame).map(id), start = goesOn ? UInt64(old) + (newSize ? 2 : 1) : 1
         check(ids == [start, start + 1, start + 2] && new.first.map { $0[5] & 0x01 != 0 } == true,
               "\(name): the new capture's frames are \(ids), a keyframe first")
-        keep(before + new, "\(paced ? "paced" : "unpaced")-\(goesOn ? "on" : "off")-old\(old)-new\(start).mr02")
+        keep(before + new, "\(paced ? "paced" : "unpaced")-\(goesOn ? "on" : "off")-old\(old)\(newSize ? "-size" : "")-new\(start).mr02")
     }
 
     /// The new capture's keyframe gets lost, and the viewer asks for it.
