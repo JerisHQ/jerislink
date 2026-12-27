@@ -284,15 +284,20 @@ enum CaptureRecoverySelfTest {
               "stopped at the Mac when the next viewer has just come: only the one after it gets a capture \(w.startsAt)")
 
         // MouseMoveUDPServer has told the recovery of the next viewer, and has
-        // not counted it as heard yet.
-        let half = world()
-        half.at(60) { half.viewerConnects(); half.capture(1).stopsByItself(byUser) }
-        half.at(60.1) { half.viewer = .ready }
-        half.at(61) { half.letGo() }
-        half.whenLogged("gave_up reason=stopped_at_the_mac") { half.anotherViewer() }
-        let halfOver = await half.run()
-        check(halfOver && half.startsAt.count == 2 && half.readyAt > 0 && half.startsAt[1] >= Int(half.readyAt * 1000),
-              "stopped at the Mac while the next viewer is just connecting: only the one after it gets a capture \(half.startsAt)")
+        // not counted it as heard yet, for however long. At 1 s the loop is
+        // still ending the old capture, and then it keeps looking for a viewer;
+        // at 60 s it is waiting for one.
+        for (connects, wait) in [(60.0, 0.1), (1, 0.1), (1, 20), (1, 5000)] {
+            let half = world()
+            half.at(connects) { half.viewerConnects(heard: false); half.capture(1).stopsByItself(byUser) }
+            half.at(61) { half.letGo() }
+            half.at(connects + wait) { half.viewer = .ready }
+            half.at(6000) { half.viewer = .gone }
+            half.at(6030) { half.viewer = .ready }
+            let halfOver = await half.run()
+            check(halfOver && half.startsAt.count == 2 && half.startsAt[1] >= 6_030_000 && half.log.contains { $0.contains("gave_up reason=stopped_at_the_mac") },
+                  "stopped at the Mac while the next viewer is connecting, from \(connects) s on for \(wait) s: only the one after it gets a capture \(half.startsAt)")
+        }
         // It does not count as being there for longer than it is.
         let short = world()
         short.at(60) { short.viewerConnects(); short.viewer = .ready }
@@ -302,6 +307,21 @@ enum CaptureRecoverySelfTest {
         let shortOver = await short.run()
         check(shortOver && short.startsAt.count == 2 && short.startsAt[1] >= 5_000_000,
               "stopped at the Mac after that viewer has left as well: the next one gets a capture \(short.startsAt)")
+        // Nor when it came and left while the loop waited for the old capture.
+        let unseen = World()
+        unseen.whileRunning(1) { c in c.frame(); unseen.viewer = .gone }
+        unseen.whenStopping(1) { c in
+            unseen.viewerConnects()
+            unseen.viewer = .ready
+            c.stopsByItself(byUser)
+            unseen.pass(20)
+            unseen.viewer = .gone
+            unseen.viewerConnects()
+            unseen.viewer = .ready
+        }
+        let unseenOver = await unseen.run()
+        check(unseenOver && unseen.startsAt.count == 2 && !unseen.logged.contains("gave_up"),
+              "stopped at the Mac for a viewer that came and left unseen: the next one gets a capture \(unseen.startsAt)")
 
         // Nobody is there: the next viewer connects after the stop.
         let nobody = world()
@@ -1036,6 +1056,7 @@ private final class World: @unchecked Sendable {
     private var _lookUpAnswers: [Int: Answer] = [:]
     private var _display: Display? = .small
     private var _viewer = CaptureViewer.ready
+    private var _heard: UInt64 = 0
     private var _allowed = true
     private var changes: UInt64 = 0
     private var captures: [Capture] = []
@@ -1066,7 +1087,10 @@ private final class World: @unchecked Sendable {
     var viewer: CaptureViewer {
         get { locked { _viewer } }
         // As ViewerPresence does it: only a viewer that is gone wakes the loop.
-        set { locked { _viewer = newValue }; if newValue == .gone { monitor.signal() } }
+        set {
+            locked { _viewer = newValue; if newValue != .gone { _heard += 1 } }
+            if newValue == .gone { monitor.signal() }
+        }
     }
     /// What happens while capture `n` runs. A capture without a script sends a
     /// frame, and the test ends with that.
@@ -1093,7 +1117,11 @@ private final class World: @unchecked Sendable {
     // What a test does.
     func finish() { locked { endAt = clockNs }; monitor.signal() }
     func displayChanges() { locked { changes += 1 }; monitor.signal() }
-    func viewerConnects() { locked { watch }?.viewerConnected() }
+    /// Its first datagram counts right after that, or once `viewer` is set.
+    func viewerConnects(heard: Bool = true) {
+        locked { watch }?.viewerConnected()
+        if heard { locked { _heard += 1 } }
+    }
     var needsAttention: Bool { locked { watch }?.needsAttention ?? false }
     func capture(_ n: Int) -> Capture { locked { captures[n - 1] } }
     /// Everything that never answered does now.
