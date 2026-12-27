@@ -451,11 +451,11 @@ extension RetransmitSelfTest {
         defer { server.stop() }
         let watch = CaptureWatch(now: { DispatchTime.now().uptimeNanoseconds }, viewer: { presence.isActive() ? .ready : .gone },
                                  log: { _ in }, wake: {})
-        let ping: [UInt8] = [0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8]
+        func ping(_ seq: UInt8) -> [UInt8] { [0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, seq, 1, 2, 3, 4, 5, 6, 7, 8] }
         // A slow machine can take longer than the viewer stays: once more then.
         var begun: CaptureTicket?
-        for _ in 0..<20 where begun == nil {
-            first.send(ping, toPort: port)
+        for seq in UInt8(1)...20 where begun == nil {
+            first.send(ping(seq), toPort: port)
             _ = first.receiveAll(expect: 1)
             if case .ticket(let ticket) = watch.begin() { begun = ticket }
         }
@@ -468,8 +468,9 @@ extension RetransmitSelfTest {
             heard.set(presence.isActive() ? 1 : 0, [])
             _ = old.stopReported(CaptureFailure(.stoppedByUser, "stopped at the Mac"))
         }
-        second.send(ping, toPort: port)
-        let answered = second.receiveAll(expect: 1).count == 1
+        second.send(ping(1), toPort: port)
+        var answered = false
+        for _ in 0..<25 where !answered { answered = second.receiveAll(expect: 1).count == 1 }
         check(answered && heard.get()?.0 == 0 && watch.isStoppedByUser, "\(name): the stop is meant for the new viewer")
     }
 
