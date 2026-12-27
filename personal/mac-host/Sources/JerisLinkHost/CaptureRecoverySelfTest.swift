@@ -263,7 +263,7 @@ enum CaptureRecoverySelfTest {
         waiting.at(30) { waiting.display = .small }
         waiting.end(at: 600)
         let waitingOver = await waiting.run()
-        check(waitingOver && waiting.startsAt.isEmpty && waiting.lookUps <= 21,
+        check(waitingOver && waiting.startsAt.isEmpty && waiting.lookUps <= 21 && waiting.logged == ["no_display", "recovery_over"],
               "waiting for a display ends when the viewer leaves")
     }
 
