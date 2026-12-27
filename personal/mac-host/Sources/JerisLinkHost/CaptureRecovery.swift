@@ -199,6 +199,7 @@ final class CaptureWatch: @unchecked Sendable {
     private let log: @Sendable (String) -> Void
     private let wake: @Sendable () -> Void
     private let viewer: @Sendable () -> CaptureViewer
+    private let datagramsHeard: @Sendable () -> UInt64
 
     private var generation: UInt64 = 0
     /// The newest capture runs, as far as anybody has said.
@@ -212,13 +213,16 @@ final class CaptureWatch: @unchecked Sendable {
     private var timesPermissionLost: UInt64 = 0
     private var attention = false
     private var viewers: UInt64 = 0
-    private var connectedAt: UInt64?
+    /// `datagramsHeard` when the newest viewer connected.
+    private var heardBefore: UInt64?
 
-    /// `now` and `viewer` run under the lock.
+    /// `now`, `viewer` and `datagramsHeard` run under the lock.
     init(now: @escaping @Sendable () -> UInt64, viewer: @escaping @Sendable () -> CaptureViewer = { .ready },
+         datagramsHeard: @escaping @Sendable () -> UInt64 = { 0 },
          log: @escaping @Sendable (String) -> Void, wake: @escaping @Sendable () -> Void) {
         self.now = now
         self.viewer = viewer
+        self.datagramsHeard = datagramsHeard
         self.log = log
         self.wake = wake
     }
@@ -253,19 +257,20 @@ final class CaptureWatch: @unchecked Sendable {
     }
 
     /// Under the lock.
+    ///
+    /// A viewer that has just connected is there, though `viewer` does not know
+    /// it before its first datagram has been counted. One thread does both, so
+    /// the next one counted is that one, however long it takes; from then on
+    /// only `viewer` says who is there. The count is read first: if it has moved
+    /// on, `viewer` knows.
     private func whoIsThere() -> CaptureViewer {
+        let connecting = heardBefore == datagramsHeard()
         let there = viewer()
         guard there == .gone else { return there }
-        if let connectedAt, now() - connectedAt < Self.connecting.wholeNanoseconds { return .noSession }
+        if connecting { return .noSession }
         stoppedByUser = nil
         return .gone
     }
-
-    /// How long a viewer that has just connected counts as being there though
-    /// `viewer` does not know it yet. It is known a moment later, with its first
-    /// datagram, and then for at least this long after that. So this never makes
-    /// a viewer stay that has left.
-    private static let connecting = Duration.seconds(ViewerPresence.idleSeconds)
 
     /// Counts how often the permission was lost; nil while it is not. With it,
     /// `permissionIsBack` knows whether it was lost again since.
@@ -309,7 +314,7 @@ final class CaptureWatch: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         viewers &+= 1
         _ = whoIsThere()
-        connectedAt = now()
+        heardBefore = datagramsHeard()
     }
 
     var viewersConnected: UInt64 {
@@ -402,6 +407,9 @@ actor CaptureRecovery<Target: Sendable> {
         /// Looks up the display; throws CaptureFailure.
         var findTarget: @Sendable () async throws -> Target
         var viewer: @Sendable () -> CaptureViewer
+        /// How many datagrams `viewer` goes by. It moves on with the first one
+        /// of a new viewer, right after `viewerConnected`.
+        var datagramsHeard: @Sendable () -> UInt64
         /// Screen Recording is allowed.
         var mayCapture: @Sendable () -> Bool
         /// How many display changes macOS has reported.
@@ -476,7 +484,7 @@ actor CaptureRecovery<Target: Sendable> {
     init(_ env: Environment, limits: CaptureRecoveryLimits = CaptureRecoveryLimits()) {
         self.env = env
         self.limits = limits
-        watch = CaptureWatch(now: env.now, viewer: env.viewer, log: env.log, wake: env.wake)
+        watch = CaptureWatch(now: env.now, viewer: env.viewer, datagramsHeard: env.datagramsHeard, log: env.log, wake: env.wake)
     }
 
     private var recovering: Bool { failure != nil || noDisplaySince != nil }

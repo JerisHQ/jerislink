@@ -457,7 +457,7 @@ extension RetransmitSelfTest {
             clock.set(1, [])
             let pass: @Sendable (UInt64) -> Void = { clock.set((clock.get()?.0 ?? 0) + $0 * 1_000_000_000, []) }
             let watch = CaptureWatch(now: { clock.get()?.0 ?? 0 }, viewer: { presence.isActive() ? .ready : .gone },
-                                     log: { _ in }, wake: {})
+                                     datagramsHeard: { presence.datagramsHeard }, log: { _ in }, wake: {})
             func ping(_ seq: UInt8) -> [UInt8] { [0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, seq, 1, 2, 3, 4, 5, 6, 7, 8] }
             /// A slow machine can take longer than the viewer stays: once more then.
             func captureFor(_ viewer: TestUDPSocket) -> CaptureTicket? {

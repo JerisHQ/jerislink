@@ -52,6 +52,7 @@ extension CaptureRecovery where Target == CaptureTarget {
                 guard presence?.isActive() ?? true else { return .gone }
                 return session.map { $0.session != nil } ?? true ? .ready : .noSession
             },
+            datagramsHeard: { presence?.datagramsHeard ?? 0 },
             mayCapture: { CGPreflightScreenCaptureAccess() },
             displayChanges: { DisplayChangeMonitor.shared.reconfigurationCount },
             ended: { deadline.map { Date() >= $0 } ?? false },

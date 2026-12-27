@@ -298,6 +298,21 @@ enum CaptureRecoverySelfTest {
             check(halfOver && half.startsAt.count == 2 && half.startsAt[1] >= 6_030_000 && half.log.contains { $0.contains("gave_up reason=stopped_at_the_mac") },
                   "stopped at the Mac while the next viewer is connecting, from \(connects) s on for \(wait) s: only the one after it gets a capture \(half.startsAt)")
         }
+        // It is counted just after somebody has asked who is there.
+        let left = Flag(), asked = Flag(), counted = Flag()
+        let watch = CaptureWatch(now: { 0 }, viewer: {
+            if !left.isSet || counted.isSet { return .ready }
+            if asked.isSet { counted.set() }
+            return .gone
+        }, datagramsHeard: { counted.isSet ? 2 : 1 }, log: { _ in }, wake: {})
+        if case .ticket(let old) = watch.begin() {
+            left.set()
+            watch.viewerConnected()
+            _ = old.stopReported(byUser)
+            asked.set()
+        }
+        _ = watch.lookForViewer()
+        check(counted.isSet && watch.isStoppedByUser, "the next viewer is counted while somebody looks who is there: the stop holds")
         // It does not count as being there for longer than it is.
         let short = world()
         short.at(60) { short.viewerConnects(); short.viewer = .ready }
@@ -943,7 +958,7 @@ enum CaptureRecoverySelfTest {
         limits.retryDelays = [.milliseconds(10)]
         let recoveries = (0..<count).map { _ in
             CaptureRecovery<Int>(.init(
-                findTarget: { 1 }, viewer: { .ready }, mayCapture: { true }, displayChanges: { 0 }, ended: { false },
+                findTarget: { 1 }, viewer: { .ready }, datagramsHeard: { 0 }, mayCapture: { true }, displayChanges: { 0 }, ended: { false },
                 now: { DispatchTime.now().uptimeNanoseconds }, sleep: sleep, timeLimit: sleep, log: { _ in }, wake: {}), limits: limits)
         }
         let given = await withTaskGroup(of: Bool.self) { group in
@@ -1330,6 +1345,7 @@ private final class World: @unchecked Sendable {
                     return blinks ? .gone : _viewer
                 }
             },
+            datagramsHeard: { [self] in locked { _heard } },
             mayCapture: { [self] in
                 let answer = allowed
                 locked { defer { askedScript = nil }; return askedScript }?()
