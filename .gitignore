@@ -19,6 +19,7 @@ setup_payload/
 
 # Runtime/test artifacts
 *.log
+core.[0-9]*
 *.bmp
 *.h264
 .DS_Store
