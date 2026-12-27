@@ -85,8 +85,7 @@ struct PersistedVideoSettings: Equatable {
         if let pixels = Self.wholeNumber(dict["maxEncodePixels"]), Self.maxEncodePixelsRange.contains(pixels) {
             maxEncodePixels = pixels
         }
-        captureAutoRecovery = dict["captureAutoRecovery"] != nil
-        if captureAutoRecovery { nack = false }
+        captureAutoRecovery = Self.bool(dict["captureAutoRecovery"]) ?? false
     }
 
     var pacing: UDPPacing {
@@ -103,7 +102,7 @@ struct PersistedVideoSettings: Equatable {
     }
 
     var summary: String {
-        "codec=\(codec) bitrate=\(bitrateMbps) Mbps fps=\(fps) captureQueueDepth=\(captureQueueDepth) keepDisplayAwake=\(keepDisplayAwake) \(pacing.summary) nack=\(nack ? "on" : "off") abr=\(abr ? "on" : "off") audio=\(audio ? "on" : "off")\(maxEncodePixels.map { " maxEncodePixels=\($0)" } ?? "")\(captureAutoRecovery ? "" : " captureAutoRecovery=off")"
+        "codec=\(codec) bitrate=\(bitrateMbps) Mbps fps=\(fps) captureQueueDepth=\(captureQueueDepth) keepDisplayAwake=\(keepDisplayAwake) \(pacing.summary) nack=\(nack ? "on" : "off") abr=\(abr ? "on" : "off") audio=\(audio ? "on" : "off")\(maxEncodePixels.map { " maxEncodePixels=\($0)" } ?? "")\(captureAutoRecovery ? " captureAutoRecovery=on" : "")"
     }
 
     private static func isBool(_ n: NSNumber) -> Bool { CFGetTypeID(n) == CFBooleanGetTypeID() }
