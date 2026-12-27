@@ -347,7 +347,10 @@ final class UDPFrameSender: @unchecked Sendable {
     func endCapture() -> UInt64 {
         resendGate.lock(); defer { resendGate.unlock() }
         lock.lock(); defer { lock.unlock() }
-        return 0
+        epoch &+= 1
+        cache.removeAll()
+        pendingRetransmit.removeAll()
+        return lastFrameStarted
     }
 
     /// r9: sets the gate `streamAllowed` asks (video service: the viewer

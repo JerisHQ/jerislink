@@ -107,7 +107,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 
     func stop() async {
         guard let stream else { return }
-        do { try await stream.stop() } catch { return }
+        try? await stream.stop()
         self.stream = nil
         encoder.finish()
     }
@@ -125,7 +125,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
             } catch {
                 // It reported its end itself, or ScreenCaptureKit knows no such
                 // running stream.
-                guard ticket?.hasReportedStop != nil || CaptureFailure.meansAlreadyStopped(error)
+                guard ticket?.hasReportedStop == true || CaptureFailure.meansAlreadyStopped(error)
                 else { throw CaptureFailure(error) }
             }
         }
@@ -133,7 +133,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         // On a thread of its own: both can hang, and then they must not take
         // one of the few threads that Swift's tasks share.
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            do {
+            DispatchQueue(label: "jerislink.capture.teardown", qos: .userInitiated).async { [self] in
                 // A callback that comes now does nothing. After the one that may
                 // be running, the encoder gets no more frames.
                 queue.sync {}
@@ -195,10 +195,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 
     /// Without a ticket every report counts.
     func stopped(_ error: any Error) {
-        if let ticket {
-            if !ticket.stopReported(CaptureFailure(error)) { onError() }
-        } else if askedToStart { return }
-        askedToStart = true
+        if let ticket, !ticket.stopReported(CaptureFailure(error)) { return }
         onError()
     }
 }

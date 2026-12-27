@@ -15,6 +15,7 @@ extension CaptureFailure {
             switch code {
             case .noDisplayList, .noCaptureSource: kind = .noDisplay
             case .userDeclined: kind = .notAllowed
+            case .userStopped: kind = .stoppedByUser
             default: kind = .other
             }
         } else if ns.domain == DisplayModeResolver.noDisplayDomain || ns.domain == DisplayModeResolver.noSizeDomain {
@@ -29,7 +30,7 @@ extension CaptureFailure {
     /// ScreenCaptureKit's answer to stopping a stream that has already stopped
     /// or never ran.
     static func meansAlreadyStopped(_ error: any Error) -> Bool {
-        (error as? SCStreamError) != nil
+        (error as? SCStreamError)?.code == .attemptToStopStreamState
     }
 }
 

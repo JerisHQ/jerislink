@@ -38,7 +38,6 @@ jobs:
           JERISLINK_SELFTEST_CAPTURE: '1'
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
       - name: Capture hand-over packets through the receiver of the Store viewer (v0.4.1)
-        if: always()
         run: |
           mkdir "$RUNNER_TEMP/store"
           git fetch --depth 1 origin refs/tags/v0.4.1:refs/tags/v0.4.1
