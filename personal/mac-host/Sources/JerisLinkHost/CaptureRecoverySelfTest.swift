@@ -176,17 +176,19 @@ enum CaptureRecoverySelfTest {
             c.frame()
             c.stopsByItself(broken)
         }
+        let touched = Flag()
         w.whileRunning(2) { c in
             w.capture(1).frame()
             c.frame()
             w.capture(1).frame()
             w.capture(1).stopsByItself(broken)
+            if w.needsAttention { touched.set() }
             w.pass(5)
             c.frame()
             w.finish()
         }
         let over = await w.run()
-        check(over && w.startsAt == [0, 500], "a late stop report of the old capture does not stop the new one \(w.startsAt)")
+        check(over && !touched.isSet && w.startsAt == [0, 500], "a late stop report of the old capture does not stop the new one \(w.startsAt)")
         check(w.sent == ["1 1920x1080", "2 1920x1080", "2 1920x1080"],
               "frames of a capture that has stopped, and of an old one, are not sent \(w.sent)")
         check(w.logged.filter { $0 == "stopped" }.count == 1 && w.logged.filter { $0 == "late_stop_ignored" }.count == 2,
