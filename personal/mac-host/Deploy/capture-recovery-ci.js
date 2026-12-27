@@ -91,24 +91,31 @@ async function session(on, script) {
   await sleep(1000);
   for (const s of services) s.kill('SIGKILL');
   console.log(`--- the video service's log, setting ${on ? 'on' : 'off'}\n` + log().split('\n')
-    .filter(l => /starting video|capture\.|^Capture session|viewer_|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
+    .filter(l => /starting video|capture\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
 }
 
-const count = (text, what) => text.split(what).length - 1;
-function endCaptureDaemon() {
-  const r = spawnSync('pkill', ['-x', 'replayd']);
-  if (r.status !== 0) throw new Error(`no replayd to end (${r.status})`);
+const captures = v => (v.log().match(/^Capture session \d+: /gm) || []).length;
+const daemon = () => spawnSync('pgrep', ['-x', 'replayd'], { encoding: 'utf8' }).stdout.trim().split(/\s+/).join(' ');
+// SIGKILL: with a stream open, replayd does not end on SIGTERM.
+async function endCaptureDaemon() {
+  const before = daemon();
+  if (!before) throw new Error('no replayd to end');
+  spawnSync('pkill', ['-KILL', '-x', 'replayd']);
+  await sleep(500);
+  console.log(`replayd: ${before} ended, now ${daemon() || 'none'}`);
 }
 
 (async () => {
   await session(true, async v => {
+    const sessions = () => v.log().split('MouseMove UDP new session').length - 1;
+    const first = sessions();
     v.newMouse();
-    check(await until(5, () => v.log().includes('video.viewer_new_session')) !== false, 'on: a second viewer session is noticed');
+    check(await until(5, () => sessions() > first), 'on: a second viewer session is noticed');
     await sleep(2000);
-    check(count(v.log(), 'Capture started.') === 1, 'on: it does not restart the capture that runs');
+    check(captures(v) === 1, 'on: it does not restart the capture that runs');
 
     const before = v.frames.length;
-    endCaptureDaemon();
+    await endCaptureDaemon();
     check(await until(15, () => v.log().includes('capture.stopped capture=1')), 'on: ScreenCaptureKit reports that the stream stopped');
     check(await until(30, () => v.log().includes('capture.new_frame_sent capture=2')), 'on: a new capture runs, and its first frame went out');
     const next = await until(5, () => v.frames.slice(before).find(f => f.id === 1));
@@ -116,10 +123,10 @@ function endCaptureDaemon() {
     check(v.videoRuns() && !v.log().includes('Fatal'), 'on: the video service did not end');
   });
   await session(false, async v => {
-    endCaptureDaemon();
+    await endCaptureDaemon();
     check(await until(15, () => v.log().includes('ScreenCaptureKit stopped:')), 'off: ScreenCaptureKit reports that the stream stopped');
     await sleep(8000);
-    check(count(v.log(), 'Capture started.') === 1 && !v.log().includes('capture.stopped') && !v.log().includes('captureAutoRecovery'),
+    check(captures(v) === 1 && !v.log().includes('capture.stopped') && !v.log().includes('captureAutoRecovery'),
       'off: no other capture, and nothing new in the log');
   });
   console.log(failures === 0 ? 'capture recovery: ok' : `capture recovery: ${failures} failed`);

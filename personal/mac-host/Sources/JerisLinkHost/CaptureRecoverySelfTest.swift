@@ -586,7 +586,8 @@ private final class World: @unchecked Sendable {
     var allowed: Bool { get { locked { _allowed } } set { locked { _allowed = newValue } } }
     var viewer: CaptureViewer {
         get { locked { _viewer } }
-        set { locked { _viewer = newValue }; monitor.signal() }
+        // As ViewerPresence does it: only a viewer that is gone wakes the loop.
+        set { locked { _viewer = newValue }; if newValue == .gone { monitor.signal() } }
     }
     /// What happens while capture `n` runs. A capture without a script sends a
     /// frame, and the test ends with that.
