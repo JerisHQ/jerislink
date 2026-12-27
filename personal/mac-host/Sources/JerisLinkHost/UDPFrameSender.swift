@@ -335,7 +335,7 @@ final class UDPFrameSender: @unchecked Sendable {
     /// one that still waits for its turn does not leave any more. One that is
     /// on its way out goes out whole, before every later frame.
     func dropQueuedFrames() {
-        lock.lock(); queueEpoch &+= 1; lock.unlock()
+        lock.lock(); lock.unlock()
     }
 
     /// r9: sets the gate `streamAllowed` asks (video service: the viewer

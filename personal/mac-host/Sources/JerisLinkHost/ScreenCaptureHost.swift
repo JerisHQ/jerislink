@@ -112,7 +112,6 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         // A callback that comes now does nothing. After the one that may be
         // running, the encoder gets no more frames.
         queue.sync {}
-        encoder.finish()
     }
 
     func stream(
@@ -167,7 +166,9 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 
     /// Without a ticket every report counts.
     func stopped(_ error: any Error) {
-        if let ticket, !ticket.stopReported(CaptureFailure(error)) { return }
+        if ticket == nil, started { return }
+        started = true
+        _ = ticket?.stopReported(CaptureFailure(error))
         onError()
     }
 }
