@@ -32,6 +32,12 @@ jobs:
           # labels and removes them again. No JerisLink is installed here.
           JERISLINK_SELFTEST_LAUNCHD: '1'
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
+      # Ends macOS's capture daemon while a small viewer gets a picture.
+      - name: Capture recovery with the real services and ScreenCaptureKit (captureAutoRecovery on, off)
+        timeout-minutes: 5
+        run: >
+          node personal/mac-host/Deploy/capture-recovery-ci.js
+          "$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost"
       - name: Encode latency bench (capture handoff, queue depth; names the encoder VideoToolbox picked)
         timeout-minutes: 15
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --encode-bench 3 any no-speed'

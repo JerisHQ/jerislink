@@ -1,0 +1,127 @@
+// For CI: captureAutoRecovery with the real host services and the real
+// ScreenCaptureKit. A small viewer connects to the control and the video
+// service on this machine and gets a picture; then this script ends macOS's
+// capture daemon (replayd), which ScreenCaptureKit reports as a stopped stream.
+//
+//   node capture-recovery-ci.js <JerisLinkHost>
+//
+// It ends replayd for the whole user session, so it runs only where CI=true.
+'use strict';
+const { spawn, spawnSync } = require('child_process');
+const dgram = require('dgram');
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+
+const host = process.argv[2];
+if (process.env.CI !== 'true' || !host) {
+  console.error('only for CI: node capture-recovery-ci.js <JerisLinkHost>');
+  process.exit(2);
+}
+const lo = '127.0.0.1', ports = { control: 38400, mouse: 38412, video: 38402 };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let failures = 0;
+const check = (ok, name) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); if (!ok) failures++; };
+
+async function until(seconds, holds) {
+  for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(50)) {
+    const got = await holds();
+    if (got) return got;
+  }
+  return false;
+}
+
+const u16 = v => [v >> 8 & 255, v & 255];
+const control = (type, payload) => Buffer.from([0x4d, 0x52, 0x43, 0x31, 1, type, ...u16(payload.length), ...payload]);
+let sequence = 0;
+function ping() {
+  const b = Buffer.from([0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  b.writeUInt32BE(++sequence, 6);
+  return b;
+}
+const connect = port => new Promise(resolve => {
+  const s = net.connect(port, lo);
+  s.once('connect', () => { s.on('error', () => {}); resolve(s); });
+  s.once('error', () => resolve(null));
+});
+
+async function session(on, script) {
+  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'jl-recovery-'));
+  const file = name => path.join(folder, name);
+  fs.writeFileSync(file('video-settings.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+    `<key>codec</key><string>h264</string>${on ? '<key>captureAutoRecovery</key><true/>' : ''}</dict></plist>\n`);
+  const env = {
+    ...process.env, XPC_SERVICE_NAME: '0', JERISLINK_BIND_IP: lo, JERISLINK_CLIENT_IP: lo,
+    JERISLINK_VIDEO_SETTINGS: file('video-settings.plist'), JERISLINK_LISTEN_PLIST: file('listen.plist'),
+    JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'),
+  };
+  const start = service => {
+    const log = fs.openSync(file(`${service}.log`), 'w');
+    return spawn(host, ['--service', service], { env, stdio: ['ignore', log, log] });
+  };
+  const services = [start('control'), start('video')];
+  const log = () => fs.readFileSync(file('video.log'), 'utf8');
+  const frames = [];  // the first packet of each: { id, key }
+  const video = dgram.createSocket('udp4');
+  video.on('message', b => {
+    if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
+  });
+  await new Promise(r => video.bind(ports.video, lo, r));
+  let line, mouse, timer;
+  // Another source port is another viewer session for the host.
+  const newMouse = () => { if (mouse) mouse.close(); mouse = dgram.createSocket('udp4'); mouse.send(ping(), ports.mouse, lo); };
+  try {
+    line = await until(20, () => connect(ports.control));
+    if (!line) throw new Error('no control connection');
+    line.on('data', () => {});
+    newMouse();
+    timer = setInterval(() => { mouse.send(ping(), ports.mouse, lo); line.write(control(0x01, [1, 2, 3, 4])); }, 1000);
+    if (!await until(30, () => frames.length > 0)) throw new Error('no first picture');
+    await sleep(1500);
+    await script({ log, frames, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
+  } catch (e) {
+    check(false, `${on ? 'on' : 'off'}: ${e.message}`);
+  }
+  clearInterval(timer);
+  if (line) line.destroy();
+  if (mouse) mouse.close();
+  video.close();
+  for (const s of services) s.kill('SIGTERM');
+  await sleep(1000);
+  for (const s of services) s.kill('SIGKILL');
+  console.log(`--- the video service's log, setting ${on ? 'on' : 'off'}\n` + log().split('\n')
+    .filter(l => /starting video|capture\.|^Capture session|viewer_|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
+}
+
+const count = (text, what) => text.split(what).length - 1;
+function endCaptureDaemon() {
+  const r = spawnSync('pkill', ['-x', 'replayd']);
+  if (r.status !== 0) throw new Error(`no replayd to end (${r.status})`);
+}
+
+(async () => {
+  await session(true, async v => {
+    v.newMouse();
+    check(await until(5, () => v.log().includes('video.viewer_new_session')) !== false, 'on: a second viewer session is noticed');
+    await sleep(2000);
+    check(count(v.log(), 'Capture started.') === 1, 'on: it does not restart the capture that runs');
+
+    const before = v.frames.length;
+    endCaptureDaemon();
+    check(await until(15, () => v.log().includes('capture.stopped capture=1')), 'on: ScreenCaptureKit reports that the stream stopped');
+    check(await until(30, () => v.log().includes('capture.new_frame_sent capture=2')), 'on: a new capture runs, and its first frame went out');
+    const next = await until(5, () => v.frames.slice(before).find(f => f.id === 1));
+    check(next && next.key, 'on: the viewer gets it, a keyframe with id 1');
+    check(v.videoRuns() && !v.log().includes('Fatal'), 'on: the video service did not end');
+  });
+  await session(false, async v => {
+    endCaptureDaemon();
+    check(await until(15, () => v.log().includes('ScreenCaptureKit stopped:')), 'off: ScreenCaptureKit reports that the stream stopped');
+    await sleep(8000);
+    check(count(v.log(), 'Capture started.') === 1 && !v.log().includes('capture.stopped') && !v.log().includes('captureAutoRecovery'),
+      'off: no other capture, and nothing new in the log');
+  });
+  console.log(failures === 0 ? 'capture recovery: ok' : `capture recovery: ${failures} failed`);
+  process.exit(failures === 0 ? 0 : 1);
+})();

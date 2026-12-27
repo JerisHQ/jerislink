@@ -65,6 +65,13 @@ enum CaptureRecoverySelfTest {
               "the log has a line for each step \(w.logged)")
         check(!w.log.contains { $0.contains("shown") || $0.contains("received") },
               "the log does not claim what the viewer sees")
+
+        // While the loop looks at the display again and again after a change.
+        let settling = World()
+        settling.whileRunning(1) { c in c.frame(); settling.displayChanges() }
+        settling.at(1.5) { settling.capture(1).stopsByItself(broken) }
+        let settled = await settling.run()
+        check(settled && settling.startsAt == [0, 2000], "also while the loop waits for a display change to settle \(settling.startsAt)")
     }
 
     private static func startFails(_ check: Check) async {
@@ -189,13 +196,19 @@ enum CaptureRecoverySelfTest {
     private static func newViewer(_ check: Check) async {
         // While a capture runs well.
         let well = World()
+        let touched = Flag()
         well.whileRunning(1) { c in
             c.frame()
-            for _ in 1...5 { well.pass(1); well.viewerConnects(); c.frame() }
+            for _ in 1...5 {
+                well.pass(1)
+                well.viewerConnects()
+                if well.needsAttention || !c.frame() { touched.set() }
+            }
             well.finish()
         }
         let wellOver = await well.run()
-        check(wellOver && well.startsAt == [0] && well.stops == [1], "a new viewer does not restart a capture that runs")
+        check(wellOver && !touched.isSet && well.startsAt == [0] && well.stops == [1] && well.sent.count == 6,
+              "a new viewer does not restart a capture that runs")
 
         // Between two tries: the schedule stays, and there is one capture.
         let retry = World()
@@ -587,6 +600,7 @@ private final class World: @unchecked Sendable {
     func finish() { locked { endAt = clockNs }; monitor.signal() }
     func displayChanges() { locked { changes += 1 }; monitor.signal() }
     func viewerConnects() { locked { watch }?.viewerConnected() }
+    var needsAttention: Bool { locked { watch }?.needsAttention ?? false }
     func capture(_ n: Int) -> Capture { locked { captures[n - 1] } }
     /// Everything that never answered does now.
     func letGo() { locked { released.formUnion(waiting) } }
