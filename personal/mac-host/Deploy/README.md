@@ -240,7 +240,7 @@ A viewer left open, or opened during steps 2 to 4, can have the wrong picture si
 
 ### Restart a broken screen capture by itself
 
-Off by default, and not yet tried on a Mac in daily use. Without it, a screen capture that macOS stopped stays off until the display changes or the viewer has been quiet for 15 s, and the video agent ends when it finds no display or cannot start the capture.
+Off by default, and not yet tried on a Mac in daily use. Without it, a screen capture that macOS stopped stays off until the display changes or the viewer has been quiet for 15 s, and the video agent ends, and launchd starts it again, when it finds no display or cannot start the capture.
 
 To turn it on, set the key and restart the video agent. That interrupts a running session:
 
