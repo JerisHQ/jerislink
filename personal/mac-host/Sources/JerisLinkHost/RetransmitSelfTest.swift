@@ -115,6 +115,7 @@ enum RetransmitSelfTest {
         r9StreamBlock(expect)
         r10ResendBlock(expect)
         captureHandOver(expect)
+        newViewerIsThereAtOnce(expect)
         return failures == 0 ? 0 : 1
     }
 
@@ -432,6 +433,44 @@ extension RetransmitSelfTest {
             staleResends(check, paced: paced)
         }
         queuedFrames(check)
+    }
+
+    /// captureAutoRecovery with the real MouseMoveUDPServer and ViewerPresence:
+    /// one viewer has been quiet for too long, and another one's first datagram
+    /// arrives. The server tells the recovery before it counts that viewer as
+    /// heard. Somebody stops the old capture at the Mac just between the two.
+    fileprivate static func newViewerIsThereAtOnce(_ check: (Bool, String) -> Void) {
+        let name = "capture recovery, a new viewer's first datagram"
+        guard let first = TestUDPSocket(), let second = TestUDPSocket(), let port = TestUDPSocket.freePort() else {
+            return check(false, "\(name): sockets")
+        }
+        defer { first.close(); second.close() }
+        let presence = ViewerPresence(idleSeconds: 0.3, fallbackSeconds: 0.3)
+        let server = MouseMoveUDPServer(bindIP: "127.0.0.1", allowedClientIP: "127.0.0.1", port: port, presence: presence)
+        guard (try? server.start()) != nil else { return check(false, "\(name): server") }
+        defer { server.stop() }
+        let watch = CaptureWatch(now: { DispatchTime.now().uptimeNanoseconds }, viewer: { presence.isActive() ? .ready : .gone },
+                                 log: { _ in }, wake: {})
+        let ping: [UInt8] = [0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8]
+        // A slow machine can take longer than the viewer stays: once more then.
+        var begun: CaptureTicket?
+        for _ in 0..<20 where begun == nil {
+            first.send(ping, toPort: port)
+            _ = first.receiveAll(expect: 1)
+            if case .success(let ticket) = watch.begin() { begun = ticket }
+        }
+        guard let old = begun else { return check(false, "\(name): the first viewer") }
+        let limit = Date().addingTimeInterval(10)
+        while presence.isActive(), Date() < limit { usleep(10_000) }
+        let heard = NackBox()
+        server.setNewSessionHandler {
+            watch.viewerConnected()
+            heard.set(presence.isActive() ? 1 : 0, [])
+            _ = old.stopReported(CaptureFailure(.stoppedByUser, "stopped at the Mac"))
+        }
+        second.send(ping, toPort: port)
+        let answered = second.receiveAll(expect: 1).count == 1
+        check(answered && heard.get()?.0 == 0 && watch.isStoppedByUser, "\(name): the stop is meant for the new viewer")
     }
 
     private static func testSender(_ viewer: TestUDPSocket, paced: Bool) -> UDPFrameSender? {
