@@ -407,7 +407,7 @@ enum CaptureRecoverySelfTest {
             }
             w.at(100) { w.viewer = .ready }
             let over = await w.run()
-            check(over && !early.isSet, "\(name) after the last look and before the start: no start \(w.startsAt)")
+            check(over && !early.isSet, "\(name) as the retry is logged: the next capture has begun by then \(w.startsAt)")
 
             let waits = World()
             waits.whileRunning(1) { c in c.frame(); c.stopsByItself(broken) }
@@ -418,6 +418,18 @@ enum CaptureRecoverySelfTest {
                       && waits.logged.filter { $0 == "retry" }.count == (gone == .gone ? 0 : 1),
                   "\(name) after the look-up: it waits, and that is no try \(waits.startsAt)")
         }
+
+        // Allowed, says macOS, and right after that it is not any more.
+        let again = World()
+        again.whileRunning(1) { c in c.frame(); c.stopsByItself(noPermission) }
+        again.whenLogged("gave_up") { again.anotherViewer() }
+        again.whenLookedUp(2) {
+            again.whenAsked { again.allowed = false; again.capture(1).stopsByItself(noPermission) }
+            again.whenLogged("gave_up") { again.allowed = true; again.anotherViewer() }
+        }
+        let againOver = await again.run()
+        check(againOver && again.startsAt.count == 2 && again.startsAt[1] >= Int(again.readyAt * 1000) && again.lookUps == 3,
+              "the permission is taken away again right after the question: no start \(again.startsAt)")
 
         let late = World()
         late.whenLookingUp(1) { late.finish() }
@@ -793,7 +805,7 @@ enum CaptureRecoverySelfTest {
     }
 
     private static func ticket(_ watch: CaptureWatch) -> CaptureTicket {
-        guard case .success(let ticket) = watch.begin() else { fatalError("no ticket") }
+        guard case .ticket(let ticket) = watch.begin() else { fatalError("no ticket") }
         return ticket
     }
 
@@ -1014,6 +1026,7 @@ private final class World: @unchecked Sendable {
     private var anyScript: (@Sendable (Capture) async -> Void)?
     private var lookUpScripts: [Int: @Sendable () -> Void] = [:]
     private var lookedUpScripts: [Int: @Sendable () -> Void] = [:]
+    private var askedScript: (@Sendable () -> Void)?
     private var stopScripts: [Int: @Sendable (Capture) -> Void] = [:]
     private var logScripts: [(text: String, run: @Sendable () -> Void)] = []
     private var _readyAt = 0.0
@@ -1062,6 +1075,8 @@ private final class World: @unchecked Sendable {
     func whenLookingUp(_ n: Int, _ script: @escaping @Sendable () -> Void) { locked { lookUpScripts[n] = script } }
     /// After look-up `n`, before anything else is asked.
     func whenLookedUp(_ n: Int, _ script: @escaping @Sendable () -> Void) { locked { lookedUpScripts[n] = script } }
+    /// Once, right after macOS has said whether capturing is allowed.
+    func whenAsked(_ script: @escaping @Sendable () -> Void) { locked { askedScript = script } }
     /// While capture `n` is being ended.
     func whenStopping(_ n: Int, _ script: @escaping @Sendable (Capture) -> Void) { locked { stopScripts[n] = script } }
     /// Once, right after the first line with `text`.
@@ -1287,7 +1302,11 @@ private final class World: @unchecked Sendable {
                     return blinks ? .gone : _viewer
                 }
             },
-            mayCapture: { [self] in allowed },
+            mayCapture: { [self] in
+                let answer = allowed
+                locked { defer { askedScript = nil }; return askedScript }?()
+                return answer
+            },
             displayChanges: { [self] in locked { changes } },
             ended: { [self] in
                 locked { lookedUpScripts.removeValue(forKey: lookUpTimes.count) }?()

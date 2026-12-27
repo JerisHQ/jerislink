@@ -457,7 +457,7 @@ extension RetransmitSelfTest {
         for _ in 0..<20 where begun == nil {
             first.send(ping, toPort: port)
             _ = first.receiveAll(expect: 1)
-            if case .success(let ticket) = watch.begin() { begun = ticket }
+            if case .ticket(let ticket) = watch.begin() { begun = ticket }
         }
         guard let old = begun else { return check(false, "\(name): the first viewer") }
         let limit = Date().addingTimeInterval(10)

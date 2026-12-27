@@ -259,7 +259,7 @@ With the key set, the video agent:
 - tries five times, 0.5, 1, 2, 4 and 8 s after the failure before, and then gives up;
 - waits up to 180 s for a display while there is none, also when it starts or when macOS finds nothing to capture, with one look a second. That uses no tries;
 - counts again from zero after a capture ran for 60 s from its first frame, or after no viewer was left and one comes back. Once it has given up, a viewer that connected since the failures began or a display change is worth one more round;
-- leaves a capture alone that somebody at the Mac stopped (Stop Sharing) as long as a viewer is there. Once no viewer has been heard for 15 s, the next one gets a capture again; so does the next one after a stop while nobody was connected. When Screen Recording was taken away, no viewer gets one until it is allowed again;
+- leaves a capture alone that somebody at the Mac stopped (Stop Sharing) as long as a viewer is there. Once no viewer has been heard for 15 s (60 s after one that left before its first keep-alive), the next one gets a capture again; so does the next one after a stop while nobody was connected. When Screen Recording was taken away, no viewer gets one until it is allowed again;
 - waits 5 s for a look at the displays, 10 s for a start, 10 s for a stop, and 15 s for the end of a start that came too late. While it does not know that the old capture has ended, it starts no other one. If the old one does end later, it goes on as after any other failure; if ending it fails, the video agent has to be restarted by hand;
 - numbers the frames on from one capture to the next, so that the viewer never takes a new picture for an old one.
 

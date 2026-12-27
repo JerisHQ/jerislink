@@ -60,7 +60,8 @@ struct CaptureRecoveryLimits: Sendable {
 /// Whether there is somebody to capture for.
 enum CaptureViewer: Sendable {
     case ready
-    /// Heard a moment ago, but without a session: nothing would be sent.
+    /// Heard a moment ago, but without a session: nothing would be sent. Or
+    /// just connecting.
     case noSession
     case gone
 }
@@ -198,7 +199,6 @@ final class CaptureWatch: @unchecked Sendable {
     private let log: @Sendable (String) -> Void
     private let wake: @Sendable () -> Void
     private let viewer: @Sendable () -> CaptureViewer
-    private let mayCapture: @Sendable () -> Bool
 
     private var generation: UInt64 = 0
     /// The newest capture runs, as far as anybody has said.
@@ -209,45 +209,75 @@ final class CaptureWatch: @unchecked Sendable {
     private var reason: CaptureFailure?
     private var stoppedByUser: CaptureFailure?
     private var permissionLost: CaptureFailure?
+    private var timesPermissionLost: UInt64 = 0
     private var attention = false
     private var viewers: UInt64 = 0
+    private var connectedAt: UInt64?
 
-    /// `now`, `viewer` and `mayCapture` run under the lock.
+    /// `now` and `viewer` run under the lock.
     init(now: @escaping @Sendable () -> UInt64, viewer: @escaping @Sendable () -> CaptureViewer = { .ready },
-         mayCapture: @escaping @Sendable () -> Bool = { true },
          log: @escaping @Sendable (String) -> Void, wake: @escaping @Sendable () -> Void) {
         self.now = now
         self.viewer = viewer
-        self.mayCapture = mayCapture
         self.log = log
         self.wake = wake
     }
 
-    /// Before a capture starts: from now on only its callbacks count. Fails
-    /// when the newest one was stopped for good; every start comes through here.
-    func begin() -> Result<CaptureTicket, CaptureFailure> {
+    enum Start {
+        case ticket(CaptureTicket)
+        /// The newest capture was stopped for good.
+        case refused(CaptureFailure)
+        case noViewer
+    }
+
+    /// Before a capture starts: from now on only its callbacks count. Every
+    /// start comes through here, and here is where it is decided.
+    func begin() -> Start {
         lock.lock(); defer { lock.unlock() }
-        if let stoppedByUser { return .failure(stoppedByUser) }
-        if let permissionLost {
-            guard mayCapture() else { return .failure(permissionLost) }
-            self.permissionLost = nil
-        }
+        guard whoIsThere() == .ready else { return .noViewer }
+        if let why = stoppedByUser ?? permissionLost { return .refused(why) }
         generation &+= 1
         open = true
         firstFrameAt = nil
         stoppedAt = nil
         reason = nil
         attention = false
-        return .success(CaptureTicket(generation, self))
+        return .ticket(CaptureTicket(generation, self))
     }
 
-    /// Who is there. The loop asks only through this: once nobody is there, a
-    /// stop from before that is over.
+    /// Who is there. The loop asks only through this and `begin`: once nobody
+    /// is there, a stop from before that is over.
     func lookForViewer() -> CaptureViewer {
         lock.lock(); defer { lock.unlock() }
-        let now = viewer()
-        if now == .gone { stoppedByUser = nil }
-        return now
+        return whoIsThere()
+    }
+
+    /// Under the lock.
+    private func whoIsThere() -> CaptureViewer {
+        let there = viewer()
+        guard there == .gone else { return there }
+        if let connectedAt, now() - connectedAt < Self.connecting.wholeNanoseconds { return .noSession }
+        stoppedByUser = nil
+        return .gone
+    }
+
+    /// How long a viewer that has just connected counts as being there though
+    /// `viewer` does not know it yet. It is known a moment later, with its first
+    /// datagram, and then for at least this long after that. So this never makes
+    /// a viewer stay that has left.
+    private static let connecting = Duration.seconds(ViewerPresence.idleSeconds)
+
+    /// Counts how often the permission was lost; nil while it is not. With it,
+    /// `permissionIsBack` knows whether it was lost again since.
+    var permissionLoss: UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        return permissionLost == nil ? nil : timesPermissionLost
+    }
+
+    /// macOS said that it is allowed, asked after `loss` was read.
+    func permissionIsBack(_ loss: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if loss == timesPermissionLost { permissionLost = nil }
     }
 
     /// "Stop Sharing" still holds.
@@ -273,11 +303,13 @@ final class CaptureWatch: @unchecked Sendable {
     ///
     /// MouseMoveUDPServer says so before it counts the viewer as heard. So this
     /// still sees that nobody was there, however short that was and whatever the
-    /// loop was waiting for.
+    /// loop was waiting for. In the same step the new viewer is there: a stop
+    /// that comes next is meant for it.
     func viewerConnected() {
         lock.lock(); defer { lock.unlock() }
         viewers &+= 1
-        if viewer() == .gone { stoppedByUser = nil }
+        _ = whoIsThere()
+        connectedAt = now()
     }
 
     var viewersConnected: UInt64 {
@@ -311,11 +343,12 @@ final class CaptureWatch: @unchecked Sendable {
         if newest {
             switch failure.kind {
             case .stoppedByUser:
-                holds = viewer() != .gone
+                holds = whoIsThere() != .gone
                 if holds { stoppedByUser = failure }
             case .notAllowed:
                 holds = true
                 permissionLost = failure
+                timesPermissionLost &+= 1
             case .noDisplay, .other:
                 break
             }
@@ -443,7 +476,7 @@ actor CaptureRecovery<Target: Sendable> {
     init(_ env: Environment, limits: CaptureRecoveryLimits = CaptureRecoveryLimits()) {
         self.env = env
         self.limits = limits
-        watch = CaptureWatch(now: env.now, viewer: env.viewer, mayCapture: env.mayCapture, log: env.log, wake: env.wake)
+        watch = CaptureWatch(now: env.now, viewer: env.viewer, log: env.log, wake: env.wake)
     }
 
     private var recovering: Bool { failure != nil || noDisplaySince != nil }
@@ -462,11 +495,14 @@ actor CaptureRecovery<Target: Sendable> {
             switch await lookUp() {
             case .display(let target):
                 // Again: the look-up took its time.
-                guard !env.ended(), watch.lookForViewer() == .ready else { continue }
-                if failure != nil, tries > 0 { env.log("capture.retry try=\(tries)/\(limits.retryDelays.count)") }
+                guard !env.ended() else { continue }
+                if let loss = watch.permissionLoss, env.mayCapture() { watch.permissionIsBack(loss) }
                 switch watch.begin() {
-                case .success(let ticket): return (target, ticket)
-                case .failure(let why): noteFailure(why)
+                case .ticket(let ticket):
+                    if failure != nil, tries > 0 { env.log("capture.retry try=\(tries)/\(limits.retryDelays.count)") }
+                    return (target, ticket)
+                case .refused(let why): noteFailure(why)
+                case .noViewer: continue
                 }
             case .none(let why):
                 noteNoDisplay(why)
