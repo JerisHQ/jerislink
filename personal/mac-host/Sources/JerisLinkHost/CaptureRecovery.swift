@@ -578,7 +578,7 @@ actor CaptureRecovery<Target: Sendable> {
     private func logGaveUp(_ reason: GaveUp) {
         let next = switch reason {
         case .triesUsed, .noDisplay: "a viewer connects or the display changes"
-        case .notAllowed: "Screen Recording is allowed for the host and a viewer connects"
+        case .notAllowed: "Screen Recording is allowed for the host and a viewer connects; if it is allowed, restart the video agent"
         case .stoppedByUser: "the viewer leaves and one connects again"
         case .notStopped: "the video agent is restarted by hand"
         }
