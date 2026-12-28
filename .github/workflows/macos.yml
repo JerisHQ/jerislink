@@ -31,7 +31,19 @@ jobs:
           # Loads the control and the video agent into launchd under their real
           # labels and removes them again. No JerisLink is installed here.
           JERISLINK_SELFTEST_LAUNCHD: '1'
+          # The capture hand-over test writes the viewer's packets here; the
+          # step after this one gives them to the Store viewer's receiver.
+          JERISLINK_SELFTEST_MR02_DIR: ${{ runner.temp }}/mr02
+          # Asks the real ScreenCaptureKit: no permission dialog here.
+          JERISLINK_SELFTEST_CAPTURE: '1'
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
+      - name: Capture hand-over packets through the receiver of the Store viewer (v0.4.1)
+        run: |
+          mkdir "$RUNNER_TEMP/store"
+          git fetch --depth 1 origin refs/tags/v0.4.1:refs/tags/v0.4.1
+          git show v0.4.1:personal/windows-client/video_receiver.hpp > "$RUNNER_TEMP/store/video_receiver.hpp"
+          clang++ -std=c++20 -Wall -I "$RUNNER_TEMP/store" personal/mac-host/Deploy/store-receiver-ci.cpp -o "$RUNNER_TEMP/store/receiver"
+          "$RUNNER_TEMP/store/receiver" "$RUNNER_TEMP"/mr02/*.mr02
       - name: Encode latency bench (capture handoff, queue depth; names the encoder VideoToolbox picked)
         timeout-minutes: 15
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --encode-bench 3 any no-speed'
@@ -75,3 +87,10 @@ jobs:
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
       - name: Send helper self-test (Finder Service checks, alerts)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
+      # Last: it ends macOS's capture daemon while a small viewer gets a picture.
+      - name: Capture recovery with the real services and ScreenCaptureKit (captureAutoRecovery on, off)
+        timeout-minutes: 5
+        run: >
+          node personal/mac-host/Deploy/capture-recovery-ci.js
+          "$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost"
+          "$RUNNER_TEMP/store/receiver"

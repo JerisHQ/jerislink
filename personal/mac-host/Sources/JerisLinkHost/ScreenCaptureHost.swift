@@ -4,17 +4,37 @@ import CoreMedia
 import CoreVideo
 @preconcurrency import ScreenCaptureKit
 
-final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
+/// What ScreenCaptureHost asks of an SCStream; the self-test has its own.
+protocol CaptureStream: Sendable {
+    func start() async throws
+    func stop() async throws
+}
+
+private struct LiveCaptureStream: CaptureStream, @unchecked Sendable {
+    let stream: SCStream
+    func start() async throws { try await stream.startCapture() }
+    func stop() async throws { try await stream.stopCapture() }
+}
+
+/// Sendable: the capture loop uses it one step after the other, and the
+/// callbacks run on `queue` once `start` has set everything they use.
+final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let encoder: any FrameEncoder
-    private let queue = DispatchQueue(label: "jerislink.capture", qos: .userInteractive)
-    private var stream: SCStream?
+    /// The callbacks run on it.
+    let queue = DispatchQueue(label: "jerislink.capture", qos: .userInteractive)
+    private var stream: (any CaptureStream)?
     private var receivedFrames: UInt64 = 0
     private var geometryLog: CaptureGeometryLog?
     private let onError: @Sendable () -> Void
+    /// With captureAutoRecovery: whether this capture's callbacks still count.
+    private let ticket: CaptureTicket?
+    /// ScreenCaptureKit was asked to start the stream, whatever it answered.
+    private var askedToStart = false
 
     /// `onError`: ScreenCaptureKit ended the stream by itself.
-    init(encoder: any FrameEncoder, onError: @escaping @Sendable () -> Void) {
+    init(encoder: any FrameEncoder, ticket: CaptureTicket? = nil, onError: @escaping @Sendable () -> Void) {
         self.encoder = encoder
+        self.ticket = ticket
         self.onError = onError
     }
 
@@ -70,8 +90,13 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await start(LiveCaptureStream(stream: stream))
+    }
+
+    func start(_ stream: any CaptureStream) async throws {
         self.stream = stream
-        try await stream.startCapture()
+        askedToStart = true
+        try await stream.start()
     }
 
     /// With a border, say where the picture goes: the pointer is mapped with
@@ -82,9 +107,40 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() async {
         guard let stream else { return }
-        try? await stream.stopCapture()
+        try? await stream.stop()
         self.stream = nil
         encoder.finish()
+    }
+
+    /// `stop` for captureAutoRecovery: returns once this capture has ended, its
+    /// stream, its callbacks and its encoder, and throws when nobody says that
+    /// the stream has. Its ticket is closed by then.
+    ///
+    /// A start that failed is no proof: the stream may run all the same (it
+    /// does when ScreenCaptureKit answers that it had already been started).
+    func stopConfirmed() async throws {
+        if let stream, askedToStart {
+            do {
+                try await stream.stop()
+            } catch {
+                // It reported its end itself, or ScreenCaptureKit knows no such
+                // running stream.
+                guard ticket?.hasReportedStop == true || CaptureFailure.meansAlreadyStopped(error)
+                else { throw CaptureFailure(error) }
+            }
+        }
+        stream = nil
+        // On a thread of its own: both can hang, and then they must not take
+        // one of the few threads that Swift's tasks share.
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue(label: "jerislink.capture.teardown", qos: .userInitiated).async { [self] in
+                // A callback that comes now does nothing. After the one that may
+                // be running, the encoder gets no more frames.
+                queue.sync {}
+                encoder.finish()
+                done.resume()
+            }
+        }
     }
 
     func stream(
@@ -110,6 +166,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
         else {
             return
         }
+        if let ticket, !ticket.frameArrived() { return }
 
         receivedFrames &+= 1
         if let geometryLog {
@@ -133,6 +190,12 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         fputs("ScreenCaptureKit stopped: \(error.localizedDescription)\n", stderr)
+        stopped(error)
+    }
+
+    /// Without a ticket every report counts.
+    func stopped(_ error: any Error) {
+        if let ticket, !ticket.stopReported(CaptureFailure(error)) { return }
         onError()
     }
 }

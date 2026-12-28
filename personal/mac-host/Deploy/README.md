@@ -203,6 +203,7 @@ Whatever the result, check the Screen Recording, Accessibility and Login Items e
 - ScreenCaptureKit queue depth 5 at 60 fps, 2 at 30 fps (`fps` in `video-settings.plist`, default 60)
 - `keepDisplayAwake` in `video-settings.plist` keeps the display from idle sleep while the video agent runs
 - `maxEncodePixels` in `video-settings.plist` (off by default): a lower cap on the encoded picture, a whole number of pixels of area from 921600 (1280×720) to 8294400 (3840×2160, the default). For a viewer whose window is smaller than this Mac's display: fewer pixels take less encoder time. The agent then encodes the largest size within the cap that has exactly the display's aspect ratio and is a multiple of 16 both ways, so the picture has no border. For a 16:9 display: 2359296 encodes 2048×1152, 3686400 encodes 2560×1440, 5308416 encodes 3072×1728. Pick the smallest one that is not smaller than the picture in the viewer's window (2880×1620 in a 2880×1800 window). For some other shapes the largest such size is well below the cap: a 5120×2160 display with 3686400 encodes 2048×864. Small text gets softer when the picture is not exactly the size of the window, because the viewer resizes it a second time; 1920×1072 and 2880×1616 would fit common windows but need a border on a 16:9 display, so they are not used. The cap does nothing when the display already fits in it, or when no such size exists (a 3456×2234 display); the agent log then says `maxEncodePixels=… not used`. To set, change or remove it, keep to the order under "Change `maxEncodePixels`" below. Until the video agent restarts it keeps the old size, and the control agent reports that one: once the video agent holds the input port, it writes what it uses to `video-settings.plist.adopted-<its address>`, locked while it runs. While the key is in use the control agent waits up to 1.2 s for the video agent to confirm the codec and bitrate a viewer asked for; after that, or when the restart failed, it answers with an error, and the viewer goes on with H.264 at 25 Mbps and its own default picture size until it is closed and opened again (that size can be wrong and leave green rows, and when the video agent has gone over to HEVC by then, there is no usable picture until then; a viewer that asks for H.264 because it cannot open its HEVC decoder ends instead). While the key is in use, codec and bitrate only change for viewers of the video agent that launchd runs: a second control and video service started by hand on another address has the same settings file, so when a viewer there asks for settings its video service does not have, it gets that error too, and the file and launchd's agent are left alone (without the key that viewer still changes the file and restarts launchd's agent). With `--max-encode-pixels` on the video service as well, the smaller of the two counts. Only the video agent (`--service video`) uses the key: a host started any other way, the one JerisLink Support starts included, ignores it. Do not set it while a host started by hand with `--no-control-server` stands in for the video agent: the control agent then answers every viewer with that error. `JerisLinkHost --video-config` shows the value in the file when it is set
+- `captureAutoRecovery` in `video-settings.plist` (off by default) starts the screen capture again by itself after it broke, see "Restart a broken screen capture by itself" below
 - captured macOS cursor hidden; Windows renders the local cursor
 - TCP control/helper sockets suppress SIGPIPE
 
@@ -236,3 +237,32 @@ The same order for setting, changing and removing it:
 5. Open the viewer again.
 
 A viewer left open, or opened during steps 2 to 4, can have the wrong picture size, which can leave green rows until it is closed and opened again. One opened then can also wait longer than usual for its settings.
+
+### Restart a broken screen capture by itself
+
+Off by default, and not yet tried on a Mac in daily use. Without it, a screen capture that macOS stopped stays off until the display changes or the viewer has been quiet for 15 s, and the video agent ends, and launchd starts it again, when it finds no display or cannot start the capture.
+
+To turn it on, set the key and restart the video agent. That interrupts a running session:
+
+```sh
+f=~/Library/"Application Support"/JerisLink/video-settings.plist
+[ -e "$f" ] || plutil -create xml1 "$f"
+plutil -replace captureAutoRecovery -bool true "$f"
+launchctl kickstart -k gui/$(id -u)/org.jeris.jerislink.agent.video
+```
+
+The `starting video …` line in `/tmp/jerislink-host.log` then ends with `captureAutoRecovery=on`. To turn it off, `plutil -remove captureAutoRecovery` with the same file and restart the agent again.
+
+With the key set, the video agent:
+
+- starts the capture again, with the same codec and settings and the display's size at that moment, after macOS stopped it, did not start it, or did not answer in time. It does so only while a viewer is connected, Screen Recording is allowed and there is a display;
+- tries five times, 0.5, 1, 2, 4 and 8 s after the failure before, and then gives up;
+- waits up to 180 s for a display while there is none, also when it starts or when macOS finds nothing to capture, with one look a second. That uses no tries;
+- counts again from zero after a capture ran for 60 s from its first frame, or after no viewer was left and one comes back. Once it has given up, a viewer that connected since the failures began or a display change is worth one more round;
+- leaves a capture alone that somebody at the Mac stopped (Stop Sharing) as long as a viewer is there. Once no viewer has been heard for 15 s (60 s after one that left before its first keep-alive), the next one gets a capture again; so does the next one after a stop while nobody was connected. When Screen Recording was taken away, no viewer gets one until it is allowed again;
+- waits 5 s for a look at the displays, 10 s for a start, 10 s for a stop, and 15 s for the end of a start that came too late. While it does not know that the old capture has ended, it starts no other one. If the old one does end later, it goes on as after any other failure; if ending it fails, the video agent has to be restarted by hand;
+- numbers the frames on from one capture to the next, so that the viewer never takes a new picture for an old one.
+
+What it did is in `/tmp/jerislink-host.log`: `capture.stopped`, `capture.no_display`, `capture.display_back`, `capture.start_failed`, `capture.start_timed_out`, `capture.will_retry`, `capture.retry try=1/5`, `capture.new_frame_captured`, `capture.new_frame_sent`, `capture.gave_up reason=… no_capture_until="…"`, `capture.late_stop_ended result=stopped` or `result=failed`. `new_frame_sent` means that the frame went out on the network; the host cannot tell whether the viewer shows it.
+
+It does not help with everything: a viewer that got no picture for 8 s may be back on its start screen and needs Connect again, and wrong colours, green rows and lost connections are not capture failures.

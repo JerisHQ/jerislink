@@ -111,6 +111,7 @@ enum VideoService {
         o.captureQueueDepth = settings.captureQueueDepth
         o.lowerEncodeCap = settings.maxEncodePixels
         o.settingsReadAt = readAt
+        o.captureAutoRecovery = settings.captureAutoRecovery
         o.bindIP = bindIP
         // PR-C: the viewer comes from the control service over the session
         // link (any whitelisted viewer, or the password session), so

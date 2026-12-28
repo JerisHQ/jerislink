@@ -162,6 +162,14 @@ final class UDPFrameSender: @unchecked Sendable {
     private var paceWaits: UInt64 = 0
     private var paceWaitNanos: UInt64 = 0
     private var queuedFrames = 0
+    /// Counts `endCapture`: a queued frame or a resend from before the last one
+    /// does not leave any more.
+    private var epoch: UInt64 = 0
+    /// Held while a resend asks for the epoch and leaves, so none is on its way
+    /// when `endCapture` returns.
+    private let resendGate = NSLock()
+    /// The last frame that began to leave.
+    private var lastFrameStarted: UInt64 = 0
     private var maxQueuedFrames = 0
     private var queueOverflowFrames: UInt64 = 0
     // Sliding 1 ms window over sent packets: the most bytes that left within
@@ -304,6 +312,7 @@ final class UDPFrameSender: @unchecked Sendable {
 
         let enqueuedNanos = DispatchTime.now().uptimeNanoseconds
         guard pacing.enabled else {
+            lock.lock(); lastFrameStarted = frameID; lock.unlock()
             sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
                       packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: false, notice: notice)
             return
@@ -315,13 +324,33 @@ final class UDPFrameSender: @unchecked Sendable {
         queuedFrames += 1
         maxQueuedFrames = max(maxQueuedFrames, queuedFrames)
         abrWindowQueueMax = max(abrWindowQueueMax, queuedFrames)
+        let queuedIn = epoch
         lock.unlock()
 
         sendQueue.async { [self] in
-            sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
-                      packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
+            lock.lock()
+            let current = queuedIn == epoch
+            if current { lastFrameStarted = frameID }
+            lock.unlock()
+            if current {
+                sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
+                          packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
+            }
             lock.lock(); queuedFrames -= 1; lock.unlock()
         }
+    }
+
+    /// captureAutoRecovery: the capture before has ended, encoder included. Its
+    /// frames that still wait for their turn and its resends do not leave any
+    /// more. A frame that is on its way out goes out whole, before every later
+    /// one. Returns the id of the last frame that left or is leaving, 0 for none.
+    func endCapture() -> UInt64 {
+        resendGate.lock(); defer { resendGate.unlock() }
+        lock.lock(); defer { lock.unlock() }
+        epoch &+= 1
+        cache.removeAll()
+        pendingRetransmit.removeAll()
+        return lastFrameStarted
     }
 
     /// r9: sets the gate `streamAllowed` asks (video service: the viewer
@@ -446,6 +475,7 @@ final class UDPFrameSender: @unchecked Sendable {
         nackPacketsResent &+= UInt64(packets.count)
         nackBytes &+= UInt64(bytes)
         if pacing.enabled { pendingRetransmit.append(contentsOf: packets) }
+        let from = epoch
         lock.unlock()
 
         if pacing.enabled {
@@ -454,7 +484,7 @@ final class UDPFrameSender: @unchecked Sendable {
             // r10: every resend asks right before it leaves.
             for packet in packets {
                 guard streamOpen() else { return .held }
-                _ = sendCounted(packet)
+                guard resend(packet, from: from) else { return .miss }
             }
         }
         return .sent(packets: packets.count)
@@ -565,6 +595,7 @@ final class UDPFrameSender: @unchecked Sendable {
                 return
             }
             let packet = pendingRetransmit.removeFirst()
+            let from = epoch
             lock.unlock()
             if paced, takeTokens(packet.count) > 0 {
                 lock.lock(); nackPaceWaits &+= 1; let hook = afterResendPaceWait; lock.unlock()
@@ -574,8 +605,17 @@ final class UDPFrameSender: @unchecked Sendable {
                 lock.lock(); pendingRetransmit.removeAll(); lock.unlock()
                 return
             }
-            _ = sendCounted(packet)
+            _ = resend(packet, from: from)
         }
+    }
+
+    /// False: its capture has ended since (`endCapture`), it did not leave.
+    private func resend(_ packet: Data, from: UInt64) -> Bool {
+        resendGate.lock(); defer { resendGate.unlock() }
+        lock.lock(); let current = from == epoch; lock.unlock()
+        guard current else { return false }
+        _ = sendCounted(packet)
+        return true
     }
 
     /// Packets this sender wrote (r10, self-test).

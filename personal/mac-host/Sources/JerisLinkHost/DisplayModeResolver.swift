@@ -115,7 +115,9 @@ enum DisplayModeResolver {
 /// (0x0) for that display for the life of the process, while a fresh process
 /// reads the real one. ScreenCaptureKit queries the window server on every call,
 /// so the capture size comes from the SCDisplay itself (points x pointPixelScale).
-struct CaptureTarget {
+///
+/// Sendable: an SCDisplay is a description that never changes.
+struct CaptureTarget: @unchecked Sendable {
     let display: SCDisplay
     let logicalWidth: Int
     let logicalHeight: Int
@@ -137,6 +139,11 @@ struct CaptureTarget {
 
 
 extension DisplayModeResolver {
+    /// The error domains of `captureTarget`; CaptureRecovery waits for a
+    /// display after either.
+    static let noDisplayDomain = "JerisLink.ScreenCapture"
+    static let noSizeDomain = "JerisLink.DisplayMode"
+
     /// Picks the display to capture and its native framebuffer size.
     /// `pinnedDisplayID` (diagnostics, `--display-id`) wins when that display
     /// exists; otherwise the main display: the CoreGraphics main display if
@@ -150,7 +157,7 @@ extension DisplayModeResolver {
             ?? displays.first(where: { $0.frame.origin == .zero })
             ?? displays.first
         else {
-            throw NSError(domain: "JerisLink.ScreenCapture", code: 1,
+            throw NSError(domain: noDisplayDomain, code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "No captureable display found"])
         }
 
@@ -179,7 +186,7 @@ extension DisplayModeResolver {
         guard pixelWidth > 0, pixelHeight > 0,
               pixelWidth <= Int(UInt16.max), pixelHeight <= Int(UInt16.max)
         else {
-            throw NSError(domain: "JerisLink.DisplayMode", code: 2,
+            throw NSError(domain: noSizeDomain, code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Invalid framebuffer size \(pixelWidth)x\(pixelHeight) for display \(display.displayID)"])
         }
         return CaptureTarget(

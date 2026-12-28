@@ -59,6 +59,10 @@ struct PersistedVideoSettings: Equatable {
     /// a viewer smaller than the Mac's display gets a smaller picture, which the
     /// encoder finishes sooner. EncodeLimit turns it into a size.
     var maxEncodePixels: Int?
+    /// captureAutoRecovery: missing = off. On starts the screen capture again
+    /// after ScreenCaptureKit stopped it or did not start it, and waits for a
+    /// display while there is none (CaptureRecovery).
+    var captureAutoRecovery = false
     static let maxEncodePixelsRange = (1280 * 720)...DisplayModeResolver.defaultMaxEncodePixels
 
     /// Apple's ScreenCaptureKit 60 fps sample uses queueDepth 5. With depth 2 a
@@ -81,6 +85,7 @@ struct PersistedVideoSettings: Equatable {
         if let pixels = Self.wholeNumber(dict["maxEncodePixels"]), Self.maxEncodePixelsRange.contains(pixels) {
             maxEncodePixels = pixels
         }
+        captureAutoRecovery = Self.bool(dict["captureAutoRecovery"]) ?? false
     }
 
     var pacing: UDPPacing {
@@ -97,7 +102,7 @@ struct PersistedVideoSettings: Equatable {
     }
 
     var summary: String {
-        "codec=\(codec) bitrate=\(bitrateMbps) Mbps fps=\(fps) captureQueueDepth=\(captureQueueDepth) keepDisplayAwake=\(keepDisplayAwake) \(pacing.summary) nack=\(nack ? "on" : "off") abr=\(abr ? "on" : "off") audio=\(audio ? "on" : "off")\(maxEncodePixels.map { " maxEncodePixels=\($0)" } ?? "")"
+        "codec=\(codec) bitrate=\(bitrateMbps) Mbps fps=\(fps) captureQueueDepth=\(captureQueueDepth) keepDisplayAwake=\(keepDisplayAwake) \(pacing.summary) nack=\(nack ? "on" : "off") abr=\(abr ? "on" : "off") audio=\(audio ? "on" : "off")\(maxEncodePixels.map { " maxEncodePixels=\($0)" } ?? "")\(captureAutoRecovery ? " captureAutoRecovery=on" : "")"
     }
 
     private static func isBool(_ n: NSNumber) -> Bool { CFGetTypeID(n) == CFBooleanGetTypeID() }

@@ -27,7 +27,7 @@ final class HEVCEncoder: FrameEncoder {
     // Pictures handed to VideoToolbox (stats); the wire id comes from
     // wireNumbering when a frame is sent.
     private var frameID: UInt64 = 0
-    private var wireNumbering = WireFrameNumbering()
+    private var wireNumbering: WireFrameNumbering
     private var encodedFrames: UInt64 = 0
     // Capture (SCStreamFrameInfo.displayTime) -> encoded frame out of VT:
     // window since the previous stats line, and the whole session.
@@ -74,7 +74,8 @@ final class HEVCEncoder: FrameEncoder {
          keyframeInterval: Int32? = nil,
          hardware: Bool = true,
          prioritizeSpeed: Bool = false,
-         outputURL: URL, udpSender: UDPFrameSender? = nil) throws {
+         outputURL: URL, udpSender: UDPFrameSender? = nil, wireIDsAfter: UInt64 = 0) throws {
+        wireNumbering = WireFrameNumbering(after: wireIDsAfter)
         self.fps = fps
         self.hardwareRequired = hardware
         self.udpSender = udpSender
