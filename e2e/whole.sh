@@ -455,7 +455,7 @@ install() {
   local x; minutes "$1"; [ ! -e "$D/current" ] || stop "$(cat "$D/current") restore$(now)"; [ ! -e "$D/kept" ] || stop "$(now)"
   heal "${N%/*}" $N2; known || stop "${WHY}"; fit
   x=$(cat "$D/drilled" 2>/dev/null) && [ -n "$x" ] && [ $(($(secs)-x)) -lt 43200 ] || stop ' 12  drill'
-  off || stop "$(timer)"; within 5 turn || stop ''; on $1 || { x=$WHY; stand_down; stop "${x}$(timer)"; }
+  within 5 turn || stop ''; [ ! -e "$D/current" ] && off || stop "$(timer)"; on $1 || { x=$WHY; stand_down; stop "${x}$(timer)"; }
   ask install; x=$?; case $x in 125) stand_down; stop "$(timer)";; 126) say " status $(timer)"; exit 3;; esac
   [ -e "$D/current" ] || within 30 off || timer; cat "$OUT"; exit $x
 }
