@@ -303,22 +303,56 @@ struct CaptureFormat: Equatable {
     }
 }
 
+/// One audio capture, from before it starts. Its stream reports to it, maybe
+/// when another one has long taken its place.
+final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let streamer: AudioStreamer
+    // `AudioStreamer.lock`.
+    /// `CaptureWatch.viewersConnected` when it was last asked for: without
+    /// sessions a viewer can go on with the sound of the one before. 0: its
+    /// viewer has been replaced.
+    fileprivate var viewer: UInt64
+    /// "Stop Sharing" ended it.
+    fileprivate var stoppedAtTheMac = false
+    /// Its stream said itself that it ended.
+    fileprivate var reportedEnd = false
+
+    init(_ streamer: AudioStreamer, viewer: UInt64) {
+        self.streamer = streamer
+        self.viewer = viewer
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) { streamer.stopped(self, error) }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio { streamer.received(sampleBuffer, from: self) }
+    }
+}
+
 /// Audio-only ScreenCaptureKit stream, separate from the video stream, that
 /// runs only while a viewer asks for audio (MRM1 0x45 at least every 10 s;
 /// the viewer sends one per second, the slack covers a viewer main loop held
 /// up by a long window drag). It never selects or changes a Mac output device.
-final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+///
+/// While "Stop Sharing" holds (`watch`), it captures nothing and sends nothing,
+/// however often the viewer asks.
+final class AudioStreamer: @unchecked Sendable {
+    /// A stream that is not started yet, with its callbacks.
+    typealias MakeStream = @Sendable (AudioCapture) async throws -> any CaptureStream
     static let requestTimeoutNs: UInt64 = 10_000_000_000
     static let logIntervalNs: UInt64 = 5_000_000_000
 
     private let send: (Data, UInt16, UDPPeerSession.ID?) -> Bool
-    private let state = DispatchQueue(label: "JerisLink.AudioState", qos: .userInitiated)
-    private let sampleQueue = DispatchQueue(label: "JerisLink.AudioCapture", qos: .userInteractive)
+    private let watch: CaptureWatch?
+    private let makeStream: MakeStream
+    /// Not private for the self-test.
+    let state = DispatchQueue(label: "JerisLink.AudioState", qos: .userInitiated)
+    private static let sampleQueue = DispatchQueue(label: "JerisLink.AudioCapture", qos: .userInteractive)
     private let lock = NSLock()
 
     // `state` queue only.
-    private var stream: SCStream?
-    private var starting = false
+    private var running: (stream: any CaptureStream, capture: AudioCapture)?
+    private var starting: AudioCapture?
     private var requestedUntilNs: UInt64 = 0
     private var lastStartAttemptNs: UInt64 = 0
     private var timer: DispatchSourceTimer?
@@ -328,6 +362,10 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var failureLog = RepeatLogGate()
 
     // `lock`.
+    /// The one that counts, from before it starts until it is ended.
+    private var capture: AudioCapture?
+    /// `CaptureWatch.viewersConnected` at the last request.
+    private var viewer: UInt64 = 0
     private var port: UInt16 = 0
     /// r3 (Pepper's PR-C r2 review, item 5): the session generation the
     /// request came in; the sender drops audio for any other session.
@@ -357,10 +395,17 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var startFailures: UInt64 = 0
     private var stalls: UInt64 = 0
 
-    init(send: @escaping (Data, UInt16, UDPPeerSession.ID?) -> Bool) {
+    init(watch: CaptureWatch? = nil, makeStream: @escaping MakeStream = AudioStreamer.liveStream,
+         send: @escaping (Data, UInt16, UDPPeerSession.ID?) -> Bool) {
         self.send = send
-        super.init()
+        self.watch = watch
+        self.makeStream = makeStream
+        watch?.whenSharingStops { [weak self] in self?.sharingStopped() }
     }
+
+    enum Phase { case off, starting, running }
+    /// For the self-test, after all that was asked before.
+    var phase: Phase { state.sync { running != nil ? .running : starting != nil ? .starting : .off } }
 
     static func log(_ message: String) {
         print("audio: \(message)")
@@ -370,8 +415,11 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// MRM1 0x45 from the allowed viewer. enable=false stops at once.
     /// opus: the viewer decodes MRA1 v2 (request flag 0x02).
     func noteRequest(enable: Bool, port: UInt16, opus: Bool = false, generation: UDPPeerSession.ID? = nil) {
+        // The thread that takes in the requests also says who connects.
+        let viewer = watch?.viewersConnected ?? 0
         state.async { [self] in
             requests &+= 1
+            goOver(to: generation)
             if !enable || port == 0 {
                 requestedUntilNs = 0
                 stopStream()
@@ -381,6 +429,8 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let portChanged = self.port != port || self.generation != generation
             self.port = port
             self.generation = generation
+            self.viewer = viewer
+            capture?.viewer = viewer
             let codecChanged = self.opus != opus || (opus && encoder == nil)
             var encoderFailed = false
             if codecChanged {
@@ -401,7 +451,8 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             if portChanged { Self.log("viewer audio port=\(port) gen=\(generation.map { "\($0)" } ?? "none")") }
             if encoderFailed { Self.log("opus encoder init failed; sending PCM") }
             if codecChanged { Self.log("viewer audio codec=\(codec)") }
-            requestedUntilNs = DispatchTime.now().uptimeNanoseconds + Self.requestTimeoutNs
+            // Nothing is kept for later while "Stop Sharing" holds.
+            if watch?.isStoppedByUser != true { requestedUntilNs = DispatchTime.now().uptimeNanoseconds + Self.requestTimeoutNs }
             ensureTimer()
             startIfNeeded()
         }
@@ -412,16 +463,35 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// forgotten and capture stops; the new viewer's own MRM1 0x45 starts
     /// audio again, to its own port.
     func sessionChanged(to current: UDPPeerSession.ID?) {
+        // At once: what its stream reports from now on is nobody's.
+        lock.lock()
+        if generation != nil, generation != current { capture?.viewer = 0; capture = nil }
+        lock.unlock()
         state.async { [self] in
-            lock.lock()
-            let stale = generation != nil && generation != current
-            if stale { port = 0; generation = nil }
-            lock.unlock()
-            guard stale else { return }
-            requestedUntilNs = 0
-            stopStream()
-            Self.log("session changed gen=\(current.map { "\($0)" } ?? "none"); waiting for the new viewer's request")
+            if goOver(to: current) {
+                Self.log("session changed gen=\(current.map { "\($0)" } ?? "none"); waiting for the new viewer's request")
+            }
         }
+    }
+
+    /// `state` queue. True: whoever asked before had another session, and is
+    /// forgotten together with what is captured or still starting for it.
+    @discardableResult private func goOver(to session: UDPPeerSession.ID?) -> Bool {
+        lock.lock()
+        let stale = generation != nil && generation != session
+        if stale { port = 0; generation = nil; capture?.viewer = 0; capture = nil }
+        lock.unlock()
+        if stale { startOver() }
+        return stale
+    }
+
+    /// `state` queue. The next viewer has nothing to do with what was before.
+    private func startOver() {
+        starting = nil  // ended once it has started
+        stopStream()
+        requestedUntilNs = 0
+        backoff.succeeded()
+        lastStartAttemptNs = 0
     }
 
     /// `lock` held.
@@ -451,11 +521,11 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     private func tick() {
         let now = DispatchTime.now().uptimeNanoseconds
-        if stream != nil || starting {
+        if running != nil || starting != nil {
             if now > requestedUntilNs {
                 Self.log("viewer stopped asking for audio; stopping capture")
                 stopStream()
-            } else if stream != nil, checkStall(now) {
+            } else if running != nil, checkStall(now) {
                 return
             } else if now - lastLogNs >= Self.logIntervalNs {
                 lastLogNs = now
@@ -504,54 +574,38 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func startIfNeeded() {
-        guard stream == nil, !starting else { return }
+        guard running == nil, starting == nil, watch?.isStoppedByUser != true else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if lastStartAttemptNs != 0 && now - lastStartAttemptNs < backoff.delayNs { return }
         lastStartAttemptNs = now
-        starting = true
         lock.lock()
+        let c = AudioCapture(self, viewer: viewer)
+        capture = c
         chunker.reset()
         nextFlags = MRA1.flagRestart
         lock.unlock()
+        starting = c
         Task { [self] in
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let display = content.displays.first else {
-                    throw NSError(domain: "JerisLink.Audio", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "no display for the audio content filter"])
-                }
-                let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-                let config = SCStreamConfiguration()
-                config.capturesAudio = true
-                config.excludesCurrentProcessAudio = true
-                config.sampleRate = MRA1.sampleRate
-                config.channelCount = MRA1.channels
-                // The video side of this stream is a 2x2 frame once a second;
-                // the real video comes from the separate video stream.
-                config.width = 2
-                config.height = 2
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-                config.showsCursor = false
-                let s = SCStream(filter: filter, configuration: config, delegate: self)
-                try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
-                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-                try await s.startCapture()
+                let s = try await makeStream(c)
+                if mayRun(c) { try await s.start() }
                 state.async { [self] in
-                    starting = false
+                    if starting === c { starting = nil }
                     starts &+= 1
-                    if DispatchTime.now().uptimeNanoseconds > requestedUntilNs {
-                        Task { try? await s.stopCapture() }
-                        return
-                    }
-                    stream = s
+                    // Stopped at the Mac or replaced while it was starting, or
+                    // nobody asks any more.
+                    guard mayRun(c), DispatchTime.now().uptimeNanoseconds <= requestedUntilNs else { return end(s, c) }
+                    running = (s, c)
                     lastLogNs = DispatchTime.now().uptimeNanoseconds
                     streamStartedNs = lastLogNs
                     Self.log("capture started (ScreenCaptureKit system audio, 48 kHz stereo, own process excluded; output device untouched)")
                 }
             } catch {
+                let byUser = stoppedAtTheMac(c, error)
                 state.async { [self] in
-                    starting = false
+                    if starting === c { starting = nil }
                     startFailures &+= 1
+                    guard !byUser, counts(c) else { return }
                     backoff.failed()
                     let reason = error.localizedDescription
                     if failureLog.shouldLog("start:" + reason) {
@@ -563,13 +617,81 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
+    /// The real stream.
+    static let liveStream: MakeStream = { c in
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+            throw NSError(domain: "JerisLink.Audio", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "no display for the audio content filter"])
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        let config = SCStreamConfiguration()
+        config.capturesAudio = true
+        config.excludesCurrentProcessAudio = true
+        config.sampleRate = MRA1.sampleRate
+        config.channelCount = MRA1.channels
+        // The video side of this stream is a 2x2 frame once a second;
+        // the real video comes from the separate video stream.
+        config.width = 2
+        config.height = 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        config.showsCursor = false
+        let s = SCStream(filter: filter, configuration: config, delegate: c)
+        try s.addStreamOutput(c, type: .audio, sampleHandlerQueue: sampleQueue)
+        try s.addStreamOutput(c, type: .screen, sampleHandlerQueue: sampleQueue)
+        return LiveCaptureStream(stream: s, callbacks: c)
+    }
+
     private func stopStream() {
-        guard let s = stream else { return }
-        stream = nil
+        guard let (stream, c) = running else { return }
+        running = nil
         stops &+= 1
         logLevels()
-        Task { try? await s.stopCapture() }
+        end(stream, c)
         Self.log("capture stopped \(statsLine())")
+    }
+
+    private func counts(_ c: AudioCapture) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return capture === c
+    }
+    private func mayRun(_ c: AudioCapture) -> Bool { counts(c) && watch?.isStoppedByUser != true }
+
+    /// "Stop Sharing" holds from now on.
+    private func sharingStopped() {
+        lock.lock()
+        capture?.stoppedAtTheMac = true
+        capture = nil
+        lock.unlock()
+        state.async { [self] in startOver() }
+    }
+
+    /// Nothing of it is sent any more, whatever ScreenCaptureKit answers.
+    private func end(_ s: any CaptureStream, _ c: AudioCapture) {
+        lock.lock()
+        if capture === c { capture = nil }
+        let atTheMac = c.stoppedAtTheMac, reportedEnd = c.reportedEnd
+        lock.unlock()
+        Task { [watch] in
+            var notEnded: CaptureFailure?
+            do { try await s.stop() } catch {
+                if !reportedEnd, !CaptureFailure.meansAlreadyStopped(error) { notEnded = CaptureFailure(error) }
+            }
+            if atTheMac { watch?.logEnd(.sound, notEnded) }
+        }
+    }
+
+    /// On the thread that learns it: from then on nothing leaves, however long
+    /// `state` takes. True: `error` is "Stop Sharing". It counts for whoever is
+    /// connected, unless it comes late, from a capture of a viewer before.
+    private func stoppedAtTheMac(_ c: AudioCapture, _ error: any Error) -> Bool {
+        let why = CaptureFailure(error)
+        guard why.kind == .stoppedByUser, let watch else { return false }
+        watch.stoppedAtTheMac(.sound, why) { viewer in
+            lock.lock(); defer { lock.unlock() }
+            return capture === c || c.viewer == viewer
+        }
+        return true
     }
 
     func statsLine() -> String {
@@ -577,13 +699,17 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return "audio_requests=\(requests) audio_starts=\(starts) audio_stops=\(stops) audio_start_failures=\(startFailures) audio_stalls=\(stalls) audio_format_changes=\(formatChanges) audio_packets_sent=\(packetsSent) audio_send_errors=\(sendErrors) audio_format_errors=\(formatErrors) audio_codec=\(opus ? "opus" : "pcm") audio_encode_errors=\(encodeErrors) audio_payload_bytes=\(payloadBytes)"
     }
 
-    // MARK: SCStreamDelegate
+    // MARK: What a capture's stream reports
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
+    func stopped(_ c: AudioCapture, _ error: any Error) {
+        lock.lock(); c.reportedEnd = true; lock.unlock()
+        let byUser = stoppedAtTheMac(c, error)
         state.async { [self] in
-            guard self.stream === stream else { return }
-            self.stream = nil
+            guard counts(c), running != nil else { return }
+            lock.lock(); capture = nil; lock.unlock()
+            running = nil
             stops &+= 1
+            if byUser { return }
             // First stop: restart on the next tick. Repeated stops back off.
             backoff.failed()
             if backoff.failures == 1 { lastStartAttemptNs = 0 }
@@ -595,10 +721,8 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    // MARK: SCStreamOutput
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, CMSampleBufferIsValid(sampleBuffer),
+    func received(_ sampleBuffer: CMSampleBuffer, from c: AudioCapture) {
+        guard CMSampleBufferIsValid(sampleBuffer),
               let fd = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fd) else { return }
         let asbd = asbdPtr.pointee
@@ -611,8 +735,13 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 converted = AudioConvert.toStereoInt16(abl, asbd: asbd)
             }
         }
-        let fmt = CaptureFormat(asbd)
+        received(converted, CaptureFormat(asbd), micros: micros, from: c)
+    }
+
+    /// nil: a format that cannot be converted.
+    func received(_ converted: [Int16]?, _ fmt: CaptureFormat, micros: UInt64, from c: AudioCapture) {
         lock.lock()
+        guard capture === c else { lock.unlock(); return }
         buffers &+= 1
         lastBufferNs = DispatchTime.now().uptimeNanoseconds
         var formatLine: String?
@@ -665,7 +794,7 @@ final class AudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         lock.unlock()
         if let formatLine { Self.log(formatLine) }
         var sent: UInt64 = 0, errors: UInt64 = 0
-        for p in packets {
+        for p in packets where mayRun(c) {
             if send(p, port, generation) { sent &+= 1 } else { errors &+= 1 }
         }
         if !packets.isEmpty {

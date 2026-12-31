@@ -1016,7 +1016,8 @@ private final class Flag: @unchecked Sendable {
 
 // MARK: - The made-up Mac
 
-private final class World: @unchecked Sendable {
+/// StopSharingSelfTest adds the sound to it.
+final class World: @unchecked Sendable {
     struct Display: Sendable, Equatable {
         var width: Int
         var height: Int
@@ -1089,6 +1090,7 @@ private final class World: @unchecked Sendable {
     private var waited: Set<String> = []
     private var notice: (@Sendable () -> Void)?
     private var watch: CaptureWatch?
+    private var readyScript: (@Sendable (CaptureWatch) -> Void)?
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -1116,6 +1118,8 @@ private final class World: @unchecked Sendable {
     func whenLookedUp(_ n: Int, _ script: @escaping @Sendable () -> Void) { locked { lookedUpScripts[n] = script } }
     /// Once, right after macOS has said whether capturing is allowed.
     func whenAsked(_ script: @escaping @Sendable () -> Void) { locked { askedScript = script } }
+    /// Before the capture loop begins.
+    func whenReady(_ script: @escaping @Sendable (CaptureWatch) -> Void) { locked { readyScript = script } }
     /// While capture `n` is being ended.
     func whenStopping(_ n: Int, _ script: @escaping @Sendable (Capture) -> Void) { locked { stopScripts[n] = script } }
     /// Once, right after the first line with `text`.
@@ -1372,7 +1376,7 @@ private final class World: @unchecked Sendable {
                 runs.forEach { $0() }
             },
             wake: { [self] in monitor.signal() }), limits: Self.limits)
-        locked { watch = recovery.watch }
+        locked { watch = recovery.watch; return readyScript }?(recovery.watch)
         let picture = CapturedPicture { [self] area in locked { _pictures.append(area?.text ?? "none") } }
         try? await CaptureRecoveryLoop.run(
             recovery, picture: picture, monitor: monitor,

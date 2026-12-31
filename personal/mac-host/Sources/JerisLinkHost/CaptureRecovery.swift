@@ -6,7 +6,8 @@ import Foundation
 //
 // Without it the capture loop is as it was: a capture that ScreenCaptureKit
 // stopped stays off until the display changes or the viewer has been quiet for
-// 15 s, and a look-up or a start that fails ends the process.
+// 15 s, and a look-up or a start that fails ends the process. Only the rule for
+// "Stop Sharing" (CaptureWatch) is the same with and without it.
 //
 // Everything that starts or stops a capture runs in one loop
 // (CaptureRecoveryLoop), one step after the other. The callbacks only leave a
@@ -178,7 +179,9 @@ final class CaptureTicket: @unchecked Sendable {
 ///
 /// Two of them outlive the capture they are about, and refuse the next one:
 ///
-/// **Somebody at the Mac stopped it** ("Stop Sharing"). That holds for whoever
+/// **Somebody at the Mac stopped it** ("Stop Sharing"). That ends the picture and
+/// the sound, whichever of the two streams macOS says it of: macOS 26 ends the
+/// one that its menu shows, and says nothing of the other. It holds for whoever
 /// is connected at that moment: no capture starts until nobody is there. So the
 /// viewer has to leave, and one that connects after that gets a capture. If
 /// nobody is connected when it happens, that condition is met at once, and the
@@ -196,7 +199,7 @@ final class CaptureTicket: @unchecked Sendable {
 final class CaptureWatch: @unchecked Sendable {
     private let lock = NSLock()
     private let now: @Sendable () -> UInt64
-    private let log: @Sendable (String) -> Void
+    let log: @Sendable (String) -> Void
     private let wake: @Sendable () -> Void
     private let viewer: @Sendable () -> CaptureViewer
     private let datagramsHeard: @Sendable () -> UInt64
@@ -209,6 +212,13 @@ final class CaptureWatch: @unchecked Sendable {
     /// Why the newest capture ended, unless the loop ended it.
     private var reason: CaptureFailure?
     private var stoppedByUser: CaptureFailure?
+    private var onStopSharing: [@Sendable () -> Void] = []
+    private var stops: UInt64 = 0
+    /// There while "Stop Sharing" holds (`keepStop`).
+    private var stopFile: URL?
+    /// Until then somebody may be connected who has not been heard since this
+    /// process started.
+    private var unheardUntil: UInt64 = 0
     private var permissionLost: CaptureFailure?
     private var timesPermissionLost: UInt64 = 0
     private var attention = false
@@ -227,6 +237,102 @@ final class CaptureWatch: @unchecked Sendable {
         self.wake = wake
     }
 
+    /// For each step that can begin or end "Stop Sharing": `unlock` says so.
+    private func lockForStop() -> Bool { lock.lock(); return stoppedByUser != nil }
+    private func unlock(_ held: Bool) {
+        let holds = stoppedByUser != nil
+        var failed: String?
+        // All of it under the lock: nobody can find that a stop is over before
+        // everything is closed, and the file never says what held before.
+        if holds, !held {
+            stops &+= 1
+            onStopSharing.forEach { $0() }
+            if let stopFile, !FileManager.default.createFile(atPath: stopFile.path, contents: nil) {
+                failed = "made after_a_restart=\"picture and sound are allowed again at once\""
+            }
+        } else if held, !holds, let stopFile {
+            do { try FileManager.default.removeItem(at: stopFile) } catch CocoaError.fileNoSuchFile {} catch {
+                failed = "removed code=\((error as NSError).code) after_a_restart=\"it holds until \(Self.untilNobody)\""
+            }
+        }
+        lock.unlock()
+        if let failed { log("sharing.stop_file_not_\(failed)") }
+        if held, !holds { log("sharing.allowed_again reason=no_viewer_left") }
+    }
+
+    /// `run` is called when "Stop Sharing" begins to hold, by whoever learned it
+    /// and under the lock: it must not ask this object anything.
+    func whenSharingStops(_ run: @escaping @Sendable () -> Void) { lock.lock(); onStopSharing.append(run); lock.unlock() }
+
+    /// "Stop Sharing" outlives this process: a viewer that asks for another codec
+    /// or bitrate restarts it, and must not get picture and sound back that way.
+    func keepStop(in file: URL) {
+        lock.lock()
+        stopFile = file
+        let held = FileManager.default.fileExists(atPath: file.path)
+        if held {
+            stoppedByUser = CaptureFailure(.stoppedByUser, "before this video service started")
+            unheardUntil = now() + UInt64(ViewerPresence.idleSeconds * 1e9)
+        }
+        lock.unlock()
+        if held { log("sharing.still_stopped no_picture_or_sound_until=\"\(Self.untilNobody)\"") }
+    }
+
+    enum Stream: String { case picture, sound }
+
+    /// macOS says that somebody at the Mac stopped `stream`. A picture with a
+    /// ticket says so there. What else runs has to end too.
+    ///
+    /// `counts` is asked in the same step, with `viewersConnected`: nobody can
+    /// connect in between. False: the report is about the stream of a viewer
+    /// before, and changes nothing. The way out is closed when this returns.
+    func stoppedAtTheMac(_ stream: Stream, _ why: CaptureFailure, if counts: (UInt64) -> Bool = { _ in true }) {
+        let held = lockForStop()
+        guard counts(viewers) else {
+            unlock(held)
+            return log("sharing.late_stop_ignored stream=\(stream.rawValue)")
+        }
+        let holds = whoIsThere() != .gone
+        if holds {
+            stoppedByUser = why
+            if open { open = false; stoppedAt = now(); attention = true; reason = why }
+        }
+        unlock(held)
+        logStop(stream, why, holds)
+        if holds { wake() }
+    }
+
+    private func logStop(_ stream: Stream, _ why: CaptureFailure, _ holds: Bool) {
+        log("sharing.stopped_at_the_mac stream=\(stream.rawValue) reason=\"\(why.text)\" no_picture_or_sound_until=\"\(holds ? Self.untilNobody : "the next viewer connects")\"")
+    }
+    private static let untilNobody = "no viewer has been heard for \(Int(ViewerPresence.idleSeconds)) s and one connects after that"
+
+    /// What became of a stream after "Stop Sharing": it has ended, or why not.
+    func logEnd(_ stream: Stream, _ failure: CaptureFailure? = nil) {
+        log(failure.map { "sharing.stop_failed stream=\(stream.rawValue) reason=\"\($0.text)\"" } ?? "sharing.ended stream=\(stream.rawValue)")
+    }
+
+    /// How often "Stop Sharing" has begun to hold. The capture loop without
+    /// captureAutoRecovery goes by it: a stop can be over again before the loop
+    /// looks, and the capture that it was for has to end all the same.
+    var timesStopped: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return stops
+    }
+
+    /// For the same loop: sleeps, but not on after a stop at the Mac.
+    func sleep(_ duration: Duration, since stops: UInt64) async {
+        let end = ContinuousClock.now + duration
+        while timesStopped == stops, .now < end { try? await Task.sleep(until: min(end, .now + .milliseconds(100)), clock: .continuous) }
+    }
+
+    /// For the same loop: waits while "Stop Sharing" holds.
+    func waitWhileStopped(deadline: Date?) async {
+        while isStoppedByUser, deadline.map({ Date() < $0 }) ?? true {
+            if lookForViewer() != .gone { try? await Task.sleep(for: .milliseconds(100)) }
+        }
+    }
+
     enum Start {
         case ticket(CaptureTicket)
         /// The newest capture was stopped for good.
@@ -237,7 +343,7 @@ final class CaptureWatch: @unchecked Sendable {
     /// Before a capture starts: from now on only its callbacks count. Every
     /// start comes through here, and here is where it is decided.
     func begin() -> Start {
-        lock.lock(); defer { lock.unlock() }
+        let held = lockForStop(); defer { unlock(held) }
         guard whoIsThere() == .ready else { return .noViewer }
         if let why = stoppedByUser ?? permissionLost { return .refused(why) }
         generation &+= 1
@@ -252,7 +358,7 @@ final class CaptureWatch: @unchecked Sendable {
     /// Who is there. The loop asks only through this and `begin`: once nobody
     /// is there, a stop from before that is over.
     func lookForViewer() -> CaptureViewer {
-        lock.lock(); defer { lock.unlock() }
+        let held = lockForStop(); defer { unlock(held) }
         return whoIsThere()
     }
 
@@ -267,7 +373,7 @@ final class CaptureWatch: @unchecked Sendable {
         let connecting = heardBefore == datagramsHeard()
         let there = viewer()
         guard there == .gone else { return there }
-        if connecting { return .noSession }
+        if connecting || (stoppedByUser != nil && now() < unheardUntil) { return .noSession }
         stoppedByUser = nil
         return .gone
     }
@@ -311,7 +417,7 @@ final class CaptureWatch: @unchecked Sendable {
     /// loop was waiting for. In the same step the new viewer is there: a stop
     /// that comes next is meant for it.
     func viewerConnected() {
-        lock.lock(); defer { lock.unlock() }
+        let held = lockForStop(); defer { unlock(held) }
         viewers &+= 1
         _ = whoIsThere()
         heardBefore = datagramsHeard()
@@ -333,7 +439,7 @@ final class CaptureWatch: @unchecked Sendable {
     }
 
     fileprivate func stopReported(_ number: UInt64, _ failure: CaptureFailure) -> Bool {
-        lock.lock()
+        let held = lockForStop()
         let newest = number == generation
         let first = open && newest
         if first {
@@ -358,9 +464,10 @@ final class CaptureWatch: @unchecked Sendable {
                 break
             }
         }
-        lock.unlock()
+        unlock(held)
         let line = first || holds ? "capture.stopped" : "capture.late_stop_ignored"
         log("\(line) capture=\(number) reason=\"\(failure.text)\"")
+        if failure.kind == .stoppedByUser, newest { logStop(.picture, failure, holds) }
         if first { wake() }
         return first
     }
@@ -624,6 +731,7 @@ actor CaptureRecovery<Target: Sendable> {
             env.log("capture.late_stop_ended capture=\(late.generation) result=failed reason=\"\(Self.failure(error).text)\"")
         case .success(let at):
             env.log("capture.late_stop_ended capture=\(late.generation) result=stopped after_s=\(Duration.nanoseconds(at - late.began).logSeconds)")
+            if watch.ending?.kind == .stoppedByUser { watch.logEnd(.picture) }
             teardown = nil
             gaveUp = nil
             // The one after it has to wait its turn, unless it is for a viewer
@@ -778,15 +886,20 @@ actor CaptureRecovery<Target: Sendable> {
             return now()
         }
         var late = Teardown(generation: generation, began: began, work: work, why: why, started: started)
+        let notEnded: CaptureFailure
         switch await work.result(within: limit) {
         case .success:
+            if watch.ending?.kind == .stoppedByUser { watch.logEnd(.picture) }
             return true
         case .failure(let error):
-            env.log("capture.stop_failed capture=\(generation) reason=\"\(Self.failure(error).text)\"")
+            notEnded = Self.failure(error)
+            env.log("capture.stop_failed capture=\(generation) reason=\"\(notEnded.text)\"")
             late.logged = true
         case nil:
+            notEnded = CaptureFailure(.other, "it takes longer than \(limit.logSeconds) s")
             env.log("capture.stop_timed_out capture=\(generation) after_s=\(limit.logSeconds)")
         }
+        if watch.ending?.kind == .stoppedByUser { watch.logEnd(.picture, notEnded) }
         teardown = late
         giveUp(.notStopped)
         return false

@@ -7,6 +7,7 @@
 //
 // store-receiver (store-receiver-ci.cpp) then gets the packets too.
 // It ends replayd for the whole user session, so it runs only where CI=true.
+// stop-sharing-ci.js uses its viewer as well.
 'use strict';
 const { spawn, spawnSync } = require('child_process');
 const dgram = require('dgram');
@@ -20,7 +21,7 @@ if (process.env.CI !== 'true' || !host) {
   console.error('only for CI: node capture-recovery-ci.js <JerisLinkHost> [<store-receiver>]');
   process.exit(2);
 }
-const lo = '127.0.0.1', ports = { control: 38400, mouse: 38412, video: 38402 };
+const lo = '127.0.0.1', ports = { control: 38400, mouse: 38412, video: 38402, sound: 38146 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); if (!ok) failures++; };
@@ -36,18 +37,22 @@ async function until(seconds, holds) {
 const u16 = v => [v >> 8 & 255, v & 255];
 const control = (type, payload) => Buffer.from([0x4d, 0x52, 0x43, 0x31, 1, type, ...u16(payload.length), ...payload]);
 let sequence = 0;
-function ping() {
-  const b = Buffer.from([0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+function mouseMessage(type, payload) {
+  const b = Buffer.from([0x4d, 0x52, 0x4d, 0x31, 1, type, 0, 0, 0, 0, ...payload]);
   b.writeUInt32BE(++sequence, 6);
   return b;
 }
+const ping = () => mouseMessage(0x43, [0, 0, 0, 0, 0, 0, 0, 0]);
+const askForSound = () => mouseMessage(0x45, [3, ...u16(ports.sound)]);  // on, as Opus
+// All of frame `id` once more.
+const nack = id => mouseMessage(0x41, [...u16(Math.floor(id / 2 ** 48)), ...u16(Math.floor(id / 2 ** 32)), ...u16(id >>> 16), ...u16(id), 1, 0, 0, 0xff, 0xff]);
 const connect = port => new Promise(resolve => {
   const s = net.connect(port, lo);
   s.once('connect', () => { s.on('error', () => {}); resolve(s); });
   s.once('error', () => resolve(null));
 });
 
-async function session(on, script) {
+async function session(on, script, videoEnv = {}) {
   const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'jl-recovery-'));
   const file = name => path.join(folder, name);
   fs.writeFileSync(file('video-settings.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
@@ -57,19 +62,29 @@ async function session(on, script) {
     JERISLINK_VIDEO_SETTINGS: file('video-settings.plist'), JERISLINK_LISTEN_PLIST: file('listen.plist'),
     JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'),
   };
-  const start = service => {
-    const log = fs.openSync(file(`${service}.log`), 'w');
-    return spawn(host, ['--service', service], { env, stdio: ['ignore', log, log] });
+  const start = (service, more) => {
+    const log = fs.openSync(file(`${service}.log`), 'a');
+    return spawn(host, ['--service', service], { env: { ...env, ...more }, stdio: ['ignore', log, log] });
   };
-  const services = [start('control'), start('video')];
+  const services = [start('control'), start('video', videoEnv)];
   const log = () => fs.readFileSync(file('video.log'), 'utf8');
   const packets = [], frames = [];  // frames: the first packet of each: { id, key }
+  // sound: how many packets of it. marks: what stop-sharing-ci.m sent, and how many packets of that kind had come before.
+  const viewer = { there: true, wantsSound: false, sound: 0, marks: [] };
+  const isMark = (b, kind, before) => {
+    const [, word, ms] = b.toString('latin1').match(/^(SOON|SHUT|DONE) ([\d.]+)$/) || [];
+    return word && viewer.marks.push({ word, ms: Number(ms), kind, before });
+  };
   const video = dgram.createSocket('udp4');
   video.on('message', b => {
+    if (isMark(b, 'picture', packets.length)) return;
     packets.push(b);
     if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0 && (b[5] & 4) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
   });
   await new Promise(r => video.bind(ports.video, lo, r));
+  const ear = dgram.createSocket('udp4');
+  ear.on('message', b => { if (!isMark(b, 'sound', viewer.sound)) viewer.sound++; });
+  await new Promise(r => ear.bind(ports.sound, lo, r));
   let line, mouse, timer;
   // Another source port is another viewer session for the host.
   const newMouse = () => { if (mouse) mouse.close(); mouse = dgram.createSocket('udp4'); mouse.send(ping(), ports.mouse, lo); };
@@ -78,10 +93,24 @@ async function session(on, script) {
     if (!line) throw new Error('no control connection');
     line.on('data', () => {});
     newMouse();
-    timer = setInterval(() => { mouse.send(ping(), ports.mouse, lo); line.write(control(0x01, [1, 2, 3, 4])); }, 1000);
+    timer = setInterval(() => {
+      line.write(control(0x01, [1, 2, 3, 4]));
+      if (viewer.there) mouse.send(ping(), ports.mouse, lo);
+      if (viewer.there && viewer.wantsSound) mouse.send(askForSound(), ports.mouse, lo);
+    }, 1000);
     if (!await until(30, () => frames.length > 0)) throw new Error('no first picture');
     await sleep(1500);
-    await script({ log, file, packets, frames, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
+    await script({
+      log, file, packets, frames, viewer, newMouse,
+      videoRuns: () => services[1].exitCode === null && services[1].signalCode === null,
+      // As after a loss: its last frames once more.
+      asksAgain: () => { for (const f of frames.slice(-8)) mouse.send(nack(f.id), ports.mouse, lo); },
+      restartVideo: async () => {
+        services[1].kill('SIGKILL');
+        await sleep(300);
+        services[1] = start('video', videoEnv);
+      },
+    });
   } catch (e) {
     check(false, `${on ? 'on' : 'off'}: ${e.message}`);
   }
@@ -89,11 +118,12 @@ async function session(on, script) {
   if (line) line.destroy();
   if (mouse) mouse.close();
   video.close();
+  ear.close();
   for (const s of services) s.kill('SIGTERM');
   await sleep(1000);
   for (const s of services) s.kill('SIGKILL');
   console.log(`--- the video service's log, setting ${on ? 'on' : 'off'}\n` + log().split('\n')
-    .filter(l => /starting video|capture\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
+    .filter(l => /starting video|capture\.|sharing\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
 }
 
 const captures = v => (v.log().match(/^Capture session \d+: /gm) || []).length;
@@ -107,7 +137,8 @@ async function endCaptureDaemon() {
   check(gone, `replayd ${before.join(' ')} has ended, now ${daemon() || 'none'}`);
 }
 
-(async () => {
+module.exports = { check, sleep, until, session, captures, failed: () => failures };
+if (require.main === module) (async () => {
   await session(true, async v => {
     const sessions = () => v.log().split('MouseMove UDP new session').length - 1;
     const first = sessions();
@@ -116,16 +147,16 @@ async function endCaptureDaemon() {
     await sleep(2000);
     check(captures(v) === 1, 'on: it does not restart the capture that runs');
 
-    const before = v.frames.length;
     await endCaptureDaemon();
     check(await until(15, () => v.log().includes('capture.stopped capture=1')), 'on: ScreenCaptureKit reports that the stream stopped');
     check(await until(30, () => v.log().includes('capture.new_frame_sent capture=2')), 'on: a new capture runs, and its first frame went out');
-    const next = await until(5, () => v.frames[before]);
-    const ids = v.frames.map(f => f.id);
-    check(next && next.key && ids.every((id, i) => i === 0 || id === ids[i - 1] + 1),
-      `on: the viewer gets it, a keyframe, and the ids go on: ${before} frames, then ${next && next.id}`);
+    // The id of the first capture's last frame. Some of its frames can have been on their way when it was ended.
+    const last = Number((v.log().match(/^Capture session 1 complete: .* wire=(\d+)/m) || [])[1]);
+    const next = await until(5, () => v.frames.find(f => f.id > last));
+    check(next && next.key && next.id === last + 1 && v.frames.every((f, i) => i === 0 || f.id > v.frames[i - 1].id),
+      `on: the viewer gets it, a keyframe, and the ids go on: frame ${last}, then ${next && next.id}`);
     if (receiver && next) {
-      const kept = v.file(`live-on-old${before}-new${next.id}.mr02`);
+      const kept = v.file(`live-on-old${v.frames.indexOf(next)}-new${next.id}.mr02`);
       fs.writeFileSync(kept, Buffer.concat(v.packets.flatMap(p => [Buffer.from([p.length >> 8, p.length & 255]), p])));
       const r = spawnSync(receiver, [kept], { encoding: 'utf8' });
       console.log(r.stdout.trimEnd());
