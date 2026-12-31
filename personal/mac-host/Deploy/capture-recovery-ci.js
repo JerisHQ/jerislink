@@ -69,17 +69,21 @@ async function session(on, script, videoEnv = {}) {
   const services = [start('control'), start('video', videoEnv)];
   const log = () => fs.readFileSync(file('video.log'), 'utf8');
   const packets = [], frames = [];  // frames: the first packet of each: { id, key }
-  // sound: how many packets of it. marks: how many there were of each when stop-sharing-ci.m said that the stop had been reported.
-  const viewer = { there: true, wantsSound: false, sound: 0, marks: {} };
+  // sound: how many packets of it. marks: what stop-sharing-ci.m sent, and how many packets of that kind had come before.
+  const viewer = { there: true, wantsSound: false, sound: 0, marks: [] };
+  const isMark = (b, kind, before) => {
+    const [, word, ms] = b.toString('latin1').match(/^(SOON|SHUT|DONE) ([\d.]+)$/) || [];
+    return word && viewer.marks.push({ word, ms: Number(ms), kind, before });
+  };
   const video = dgram.createSocket('udp4');
   video.on('message', b => {
-    if (b.toString('latin1') === 'STOP') { viewer.marks.picture = packets.length; return; }
+    if (isMark(b, 'picture', packets.length)) return;
     packets.push(b);
     if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0 && (b[5] & 4) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
   });
   await new Promise(r => video.bind(ports.video, lo, r));
   const ear = dgram.createSocket('udp4');
-  ear.on('message', b => { if (b.toString('latin1') === 'STOP') viewer.marks.sound = viewer.sound; else viewer.sound++; });
+  ear.on('message', b => { if (!isMark(b, 'sound', viewer.sound)) viewer.sound++; });
   await new Promise(r => ear.bind(ports.sound, lo, r));
   let line, mouse, timer;
   // Another source port is another viewer session for the host.

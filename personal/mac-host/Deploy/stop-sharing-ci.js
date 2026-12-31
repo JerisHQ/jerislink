@@ -2,8 +2,15 @@
 // and without it. The host services, their ScreenCaptureKit streams, the network
 // and the viewer are real. Only the button is not pressed: stop-sharing-ci.m ends
 // one of the streams and reports it in macOS's words, so that every order can be
-// tried. Once the host has taken the report, it sends the viewer a mark: every
-// packet that arrives after the mark has left after the stop.
+// tried. It also sends the viewer three marks: SOON right before it tells the
+// host, SHUT when the host has closed its way out, DONE when the host has taken
+// the report. All of it comes from one process over loopback and arrives in order.
+//
+// What comes between SOON and SHUT left before the host had closed anything. That
+// is right, and how much it is depends on the machine: it is printed, not judged.
+// Between SHUT and DONE only a packet can come that was past the sender's last
+// question: one of the picture and one of the sound, as each is sent by one thread
+// (the service paces). After DONE nothing may come.
 //
 //   node stop-sharing-ci.js <JerisLinkHost> <stop-sharing-ci.dylib>
 //
@@ -35,23 +42,28 @@ for (let n = 0; ; n++) {
 async function stops(name, v) {
   const { viewer } = v, count = text => v.log().split(text).length - 1;
   const again = () => v.packets.filter(p => p[5] & 4).length, runs = () => `${captures(v)} ${count('audio: capture started')}`;
-  // Every datagram, of the picture and of the sound. One of each can have been in the system call.
-  const late = () => [v.packets.length - viewer.marks.picture, viewer.sound - viewer.marks.sound], quiet = () => late().every(n => n <= 1);
+  const kinds = ['picture', 'sound'], words = ['SOON', 'SHUT', 'DONE'], mark = (word, kind) => viewer.marks.find(m => m.word === word && m.kind === kind);
+  const between = (from, to) => kinds.map(k => mark(to, k).before - mark(from, k).before);
+  // Every datagram, of the picture and of the sound.
+  const late = () => [v.packets.length - mark('DONE', 'picture').before, viewer.sound - mark('DONE', 'sound').before], quiet = () => late().every(n => n === 0);
   viewer.wantsSound = true;
   // In the last one the picture's stream does not end when the host ends it.
-  for (const [n, words] of [['picture'], ['sound'], ['sound', 'picture'], ['stays', 'sound']].entries()) {
-    const stays = words[0] === 'stays', order = words.slice(stays ? 1 : 0), other = order[0] === 'picture' ? 'sound' : 'picture';
+  for (const [n, says] of [['picture'], ['sound'], ['sound', 'picture'], ['stays', 'sound']].entries()) {
+    const stays = says[0] === 'stays', order = says.slice(stays ? 1 : 0), other = order[0] === 'picture' ? 'sound' : 'picture';
     const what = `${name}, ${order.join(' then ')}${stays ? ', and the picture does not end' : ''}`;
     const said = s => count(`sharing.stopped_at_the_mac stream=${s}`), ended = () => count(`sharing.${stays ? 'stop_failed' : 'ended'} stream=${other}`), over = () => count('sharing.allowed_again');
     const was = { frames: v.frames.length, sound: viewer.sound, again: again(), said: order.map(said), ended: ended(), over: over() };
     check(await until(20, () => v.frames.length > was.frames + 5 && viewer.sound > was.sound + 50), `${what}: the viewer gets picture and sound`);
     v.asksAgain();
     check(await until(2, () => again() > was.again), `${what}: and once more the frames that it asks for again`);
-    viewer.marks = {};
-    fs.writeFileSync(`${file}.new`, words.join(' '));
+    viewer.marks = [];
+    fs.writeFileSync(`${file}.new`, says.join(' '));
     fs.renameSync(`${file}.new`, file);
-    check(await until(8, () => Object.keys(viewer.marks).length === 2), `${what}: the host takes the report`);
+    const told = await until(8, () => viewer.marks.length === 6);
     v.asksAgain();
+    check(told && kinds.every(k => viewer.marks.filter(m => m.kind === k).map(m => m.word).join() === words.join()), `${what}: the host takes the report, and closes its way out before it returns`);
+    if (!told) break;
+    check(between('SHUT', 'DONE').every(n => n <= 1), `${what}: at most one packet of each was past the last question (${between('SHUT', 'DONE')}; ${between('SOON', 'SHUT')} before that, in ${mark('SHUT', 'sound').ms} ms; it returned after ${mark('DONE', 'sound').ms} ms)`);
     check(await until(8, () => order.every((s, i) => said(s) > was.said[i]) && ended() > was.ended), `${what}: the log says so, and that the ${other} ${stays ? 'did not end' : 'ended too'}`);
     const then = runs();
     await sleep(3000);
