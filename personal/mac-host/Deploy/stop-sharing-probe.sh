@@ -21,8 +21,9 @@ for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/App
 done
 sudo killall tccd 2> /dev/null; ls -la "$HOME/Library/Group Containers/group.com.apple.replayd/" 2>&1 | head; plutil -p "$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist" 2>&1 | head -20
 open -n --stdout "$PWD/app.txt" --stderr "$PWD/app.txt" "$A"; sleep 7; cat app.txt; dump app-0; bar
-press '/^AXButton.*Allow/' ; sleep 3; tail -2 app.txt
-center; dump app-1
-press '/SharingProbe/'; sleep 2; dump app-2; said
-press '/Stop/'; sleep 3; dump app-3; said
-bar; sleep 3; echo "== all of it"; cat app.txt
+press '/^AXButton Allow/' ; sleep 3; tail -1 app.txt
+controls() { limit 30 osascript -e 'tell application "System Events" to tell process "ControlCenter" to click (first menu bar item of menu bar 1 whose description starts with "Audio and Video")' 2>&1; sleep 2; }
+controls; dump app-1
+press '/Stop/'; sleep 3; dump app-2; said; bar
+controls; dump app-3; press '/Stop/'; sleep 3; said; bar
+sleep 2; echo "== all of it"; cat app.txt
