@@ -87,6 +87,19 @@ jobs:
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Helpers/JerisLink Input Helper.app/Contents/MacOS/JerisLinkInputHelper" --self-test'
       - name: Send helper self-test (Finder Service checks, alerts)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
+      # A library in the video service ends one of its streams and says what
+      # macOS says after "Stop Sharing": nobody can click there. It is only loaded
+      # into a copy that is signed without the hardened runtime.
+      - name: Stop Sharing ends picture and sound (real services and ScreenCaptureKit, captureAutoRecovery on, off)
+        timeout-minutes: 8
+        run: |
+          mkdir "$RUNNER_TEMP/stop"
+          cp -R "$RUNNER_TEMP/build/JerisLink.app" "$RUNNER_TEMP/stop/"
+          service="$RUNNER_TEMP/stop/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app"
+          codesign --force --sign - "$service"
+          clang -dynamiclib -fno-objc-arc -Wall -Werror -framework Foundation -framework ScreenCaptureKit \
+            personal/mac-host/Deploy/stop-sharing-ci.m -o "$RUNNER_TEMP/stop/stop-sharing-ci.dylib"
+          node personal/mac-host/Deploy/stop-sharing-ci.js "$service/Contents/MacOS/JerisLinkHost" "$RUNNER_TEMP/stop/stop-sharing-ci.dylib"
       # Last: it ends macOS's capture daemon while a small viewer gets a picture.
       - name: Capture recovery with the real services and ScreenCaptureKit (captureAutoRecovery on, off)
         timeout-minutes: 5

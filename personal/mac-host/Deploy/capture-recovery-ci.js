@@ -7,6 +7,7 @@
 //
 // store-receiver (store-receiver-ci.cpp) then gets the packets too.
 // It ends replayd for the whole user session, so it runs only where CI=true.
+// stop-sharing-ci.js uses its viewer as well.
 'use strict';
 const { spawn, spawnSync } = require('child_process');
 const dgram = require('dgram');
@@ -20,7 +21,7 @@ if (process.env.CI !== 'true' || !host) {
   console.error('only for CI: node capture-recovery-ci.js <JerisLinkHost> [<store-receiver>]');
   process.exit(2);
 }
-const lo = '127.0.0.1', ports = { control: 38400, mouse: 38412, video: 38402 };
+const lo = '127.0.0.1', ports = { control: 38400, mouse: 38412, video: 38402, sound: 38146 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); if (!ok) failures++; };
@@ -36,18 +37,20 @@ async function until(seconds, holds) {
 const u16 = v => [v >> 8 & 255, v & 255];
 const control = (type, payload) => Buffer.from([0x4d, 0x52, 0x43, 0x31, 1, type, ...u16(payload.length), ...payload]);
 let sequence = 0;
-function ping() {
-  const b = Buffer.from([0x4d, 0x52, 0x4d, 0x31, 1, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+function mouseMessage(type, payload) {
+  const b = Buffer.from([0x4d, 0x52, 0x4d, 0x31, 1, type, 0, 0, 0, 0, ...payload]);
   b.writeUInt32BE(++sequence, 6);
   return b;
 }
+const ping = () => mouseMessage(0x43, [0, 0, 0, 0, 0, 0, 0, 0]);
+const askForSound = () => mouseMessage(0x45, [3, ...u16(ports.sound)]);  // on, as Opus
 const connect = port => new Promise(resolve => {
   const s = net.connect(port, lo);
   s.once('connect', () => { s.on('error', () => {}); resolve(s); });
   s.once('error', () => resolve(null));
 });
 
-async function session(on, script) {
+async function session(on, script, moreEnv = {}) {
   const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'jl-recovery-'));
   const file = name => path.join(folder, name);
   fs.writeFileSync(file('video-settings.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
@@ -55,7 +58,7 @@ async function session(on, script) {
   const env = {
     ...process.env, XPC_SERVICE_NAME: '0', JERISLINK_BIND_IP: lo, JERISLINK_CLIENT_IP: lo,
     JERISLINK_VIDEO_SETTINGS: file('video-settings.plist'), JERISLINK_LISTEN_PLIST: file('listen.plist'),
-    JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'),
+    JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'), ...moreEnv,
   };
   const start = service => {
     const log = fs.openSync(file(`${service}.log`), 'w');
@@ -70,6 +73,10 @@ async function session(on, script) {
     if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0 && (b[5] & 4) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
   });
   await new Promise(r => video.bind(ports.video, lo, r));
+  const viewer = { there: true, wantsSound: false, sound: 0 };  // sound: how many packets of it
+  const ear = dgram.createSocket('udp4');
+  ear.on('message', b => { if (b.toString('latin1', 0, 4) === 'MRA1') viewer.sound++; });
+  await new Promise(r => ear.bind(ports.sound, lo, r));
   let line, mouse, timer;
   // Another source port is another viewer session for the host.
   const newMouse = () => { if (mouse) mouse.close(); mouse = dgram.createSocket('udp4'); mouse.send(ping(), ports.mouse, lo); };
@@ -78,10 +85,14 @@ async function session(on, script) {
     if (!line) throw new Error('no control connection');
     line.on('data', () => {});
     newMouse();
-    timer = setInterval(() => { mouse.send(ping(), ports.mouse, lo); line.write(control(0x01, [1, 2, 3, 4])); }, 1000);
+    timer = setInterval(() => {
+      line.write(control(0x01, [1, 2, 3, 4]));
+      if (viewer.there) mouse.send(ping(), ports.mouse, lo);
+      if (viewer.there && viewer.wantsSound) mouse.send(askForSound(), ports.mouse, lo);
+    }, 1000);
     if (!await until(30, () => frames.length > 0)) throw new Error('no first picture');
     await sleep(1500);
-    await script({ log, file, packets, frames, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
+    await script({ log, file, packets, frames, viewer, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
   } catch (e) {
     check(false, `${on ? 'on' : 'off'}: ${e.message}`);
   }
@@ -89,11 +100,12 @@ async function session(on, script) {
   if (line) line.destroy();
   if (mouse) mouse.close();
   video.close();
+  ear.close();
   for (const s of services) s.kill('SIGTERM');
   await sleep(1000);
   for (const s of services) s.kill('SIGKILL');
   console.log(`--- the video service's log, setting ${on ? 'on' : 'off'}\n` + log().split('\n')
-    .filter(l => /starting video|capture\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
+    .filter(l => /starting video|capture\.|sharing\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
 }
 
 const captures = v => (v.log().match(/^Capture session \d+: /gm) || []).length;
@@ -107,7 +119,8 @@ async function endCaptureDaemon() {
   check(gone, `replayd ${before.join(' ')} has ended, now ${daemon() || 'none'}`);
 }
 
-(async () => {
+module.exports = { check, sleep, until, session, captures, failed: () => failures };
+if (require.main === module) (async () => {
   await session(true, async v => {
     const sessions = () => v.log().split('MouseMove UDP new session').length - 1;
     const first = sessions();
