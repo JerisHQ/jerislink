@@ -6,9 +6,9 @@ import Foundation
 
 /// `JerisLinkHost --self-test` part for "Stop Sharing": it ends the picture and
 /// the sound, whichever of the two macOS says it of. The AudioStreamer, the
-/// CaptureWatch and the CaptureRecoveryLoop are the real ones. The streams, the
-/// viewers and the picture's clock are made up, and so is macOS's report: nobody
-/// clicks anything here.
+/// CaptureWatch, the CaptureRecoveryLoop and the UDPFrameSender with its sockets
+/// are the real ones. The streams, the viewers and the picture's clock are made
+/// up, and so is macOS's report: nobody clicks anything here.
 enum StopSharingSelfTest {
     static func run() async -> Int32 {
         let check = Check()
@@ -17,8 +17,12 @@ enum StopSharingSelfTest {
         await otherReasons(check)
         await whileItStarts(check)
         await saysSoLate(check)
+        await atOnce(check)
+        await sessionChanges(check)
         await nobodyConnected(check)
         await stopFails(check)
+        onItsWay(check)
+        await afterARestart(check)
         await withoutRecovery(check)
         return check.failures == 0 ? 0 : 1
     }
@@ -79,16 +83,16 @@ enum StopSharingSelfTest {
             sound.over()
             check(over && w.stops == [1, 2] && frames.value == 0 && w.startsAt == [0, 60_000],
                   "\(name): the picture ends, and only a viewer that comes later gets one, whatever the display does \(w.startsAt)")
-            check(sound.streams == 2 && sound.stream(1).stops == (order.first == .sound ? 0 : 1) && inVain.value == 8,
+            check(sound.streams == 2 && sound.stream(1).stops == 1 && inVain.value == 8,
                   "\(name): the sound ends, and asking for it once a second does not bring it back (\(inVain.value) of 8 in vain)")
             check(sound.sent == [1, 1, 1, 1, 2, 2, 2, 2], "\(name): no packet leaves after that, and the later viewer hears again \(sound.sent)")
             let lines = w.log.filter { $0.hasPrefix("sharing.") }.map { $0.split(separator: " ").prefix(2).joined(separator: " ") }
             let said = order.map { "sharing.stopped_at_the_mac stream=\($0.rawValue)" }
             check(lines.filter { $0.contains("stopped_at") } == said && lines.last == "sharing.allowed_again reason=no_viewer_left"
                       && lines.filter { $0.contains("allowed") }.count == 1 && lines.contains("sharing.ended stream=picture")
-                      && lines.contains("sharing.ended stream=sound") == (order.first == .picture)
+                      && lines.contains("sharing.ended stream=sound")
                       && w.log.contains { $0.contains("-3817)") && $0.contains("no_picture_or_sound_until=\"no viewer has been heard for 15 s") },
-                  "\(name): the log says which stream, that it was stopped at the Mac, when the other one ended and when it is over \(lines)")
+                  "\(name): the log says which stream, that it was stopped at the Mac, when both had ended and when it is over \(lines)")
         }
     }
 
@@ -139,6 +143,8 @@ enum StopSharingSelfTest {
             for nextIsThere in [false, true] {
                 let w = World(), sound = Sound(w)
                 sound.answers[1] = answers
+                // Without sessions nothing else tells the next viewer's sound from this one.
+                sound.sessions = !nextIsThere
                 whileFirstRuns(w) { c in
                     c.frame()
                     sound.asks(1)
@@ -150,6 +156,8 @@ enum StopSharingSelfTest {
                 }
                 for t in 1...8 { w.at(Double(t)) { sound.asks(1) } }
                 w.at(23) { w.viewer = .gone }
+                // Over, and nobody has asked for anything yet.
+                w.at(50) { sound.stream(1).hands() }
                 w.at(60) { w.viewerConnects(); w.viewer = .ready; sound.asks(2) }
                 w.whileRunning(2) { c in
                     c.frame()
@@ -239,9 +247,11 @@ enum StopSharingSelfTest {
         check(takenOver && taken.startsAt == [0] && other.sent == [1, 1, 1, 1, 2, 2, 2, 2] && !taken.log.contains { $0.contains("sharing.stopped") },
               "nor when the next viewer has taken over from one that was still there \(other.sent)")
         // The same viewer wants no more sound, and then the stream says so. It
-        // had begun for this viewer, or this one went on with it.
+        // had begun for this viewer, or this one went on with it: without
+        // sessions a viewer can.
         for (viewer, name) in [(1, ""), (2, ", also when it had begun for the viewer before")] {
             let same = World(), quiet = Sound(same)
+            quiet.sessions = false
             whileFirstRuns(same) { c in
                 c.frame()
                 await quiet.plays(1, for: 1)
@@ -257,6 +267,196 @@ enum StopSharingSelfTest {
             check(sameOver && same.stops == [1] && same.startsAt == [0] && quiet.streams == 1 && quiet.sent.count == 4,
                   "one of the viewer that is still there counts, though it had been ended before\(name)")
         }
+    }
+
+    /// The one who reports it closes the way out: whatever the sound's own queue
+    /// is busy with, nothing leaves in the meantime.
+    private static func atOnce(_ check: Check) async {
+        for starts in [false, true] {
+            let watch = CaptureWatch(now: { 0 }, log: { _ in }, wake: {}), sound = Sound(watch)
+            if starts { sound.answers[1] = .init(start: .lateThenFails) }
+            if starts { sound.asks(1); await sound.waits() } else { await sound.plays(1, for: 1) }
+            sound.streamer.state.suspend()
+            if starts { sound.letGo() } else { sound.stream(1).reports(byUser) }
+            let told = await Sound.eventually { watch.isStoppedByUser }
+            sound.stream(1).hands()
+            let sent = sound.sent.count
+            sound.streamer.state.resume()
+            sound.over()
+            check(told && sent == (starts ? 0 : 4), "\(starts ? "a start that fails because of it" : "a report") counts at once: not one packet leaves after it (\(sent))")
+        }
+    }
+
+    /// Another session takes over while the sound for the one before is still
+    /// starting. The next viewer does not go on with that one, does not wait for
+    /// it, and is not stopped by what it reports later.
+    private static func sessionChanges(_ check: Check) async {
+        enum Order: CaseIterable { case reportsAfterItConnected, reportsBefore, asksBeforeItIsAnnounced }
+        for order in Order.allCases {
+            let log = Lines(), watch = CaptureWatch(now: { 0 }, log: { log.add($0) }, wake: {}), sound = Sound(watch)
+            sound.answers = [1: .init(start: .late), 2: .init(start: .late)]
+            watch.viewerConnected()
+            sound.asks(1)
+            await sound.waits(1)
+            if order == .reportsBefore {
+                // As soon as it is announced, whatever the sound's queue is busy with.
+                sound.streamer.state.suspend()
+                sound.leaves(for: 2)
+                sound.stream(1).reports(byUser)
+                sound.streamer.state.resume()
+            }
+            if order == .reportsAfterItConnected { sound.leaves(for: 2) }
+            watch.viewerConnected()
+            sound.asks(2)
+            await sound.waits(2)
+            let atOnce = sound.streams == 2
+            if order == .asksBeforeItIsAnnounced { sound.leaves(for: 2) }
+            if order != .reportsBefore { sound.stream(1).stopsByItself(byUser) }
+            // The first one ends while the second one is still starting.
+            sound.letGo(1)
+            let ended = await Sound.eventually { sound.stream(1).stops == 1 }
+            // Longer than from one try to the next.
+            if order == .reportsAfterItConnected { try? await Task.sleep(for: .milliseconds(2100)) }
+            sound.asks(2)
+            sound.letGo(2)
+            await sound.plays(2, for: 2)
+            sound.stream(1).hands()
+            if sound.streams == 2 { sound.stream(2).hands() }
+            sound.over()
+            check(atOnce && ended && !watch.isStoppedByUser && sound.sent == Array(repeating: 2, count: 8) && sound.streams == 2
+                      && log.all == ["sharing.late_stop_ignored stream=sound"],
+                  "another session while the sound is starting (\(order)): that sound is ended, and the next viewer has its own \(sound.sent) \(log.all)")
+        }
+        // A request is from whoever was there when it came, not when its turn comes.
+        let late = CaptureWatch(now: { 0 }, log: { _ in }, wake: {}), quiet = Sound(late)
+        quiet.sessions = false
+        late.viewerConnected()
+        quiet.streamer.state.suspend()
+        quiet.streamer.noteRequest(enable: true, port: 1)
+        late.viewerConnected()
+        quiet.streamer.state.resume()
+        _ = await Sound.eventually { quiet.streamer.phase == .running }
+        quiet.wantsNone(1)
+        quiet.stream(1).stopsByItself(byUser)
+        quiet.over()
+        check(!late.isStoppedByUser, "nor does a sound that has ended and was asked for by the viewer before")
+        // Whether it is about the viewer that is there now, and that it holds, is one step.
+        let watch = CaptureWatch(now: { 0 }, log: { _ in }, wake: {}), connected = Flag(), told = Counter()
+        for _ in 0..<3 { watch.whenSharingStops { told.add() } }
+        watch.viewerConnected()
+        watch.stoppedAtTheMac(.sound, CaptureFailure(byUser)) { viewer in
+            Thread.detachNewThread { watch.viewerConnected(); connected.set() }
+            usleep(50_000)
+            return viewer == 1 && !connected.isSet
+        }
+        check(watch.isStoppedByUser, "nobody can connect between the question whose sound it was and the answer")
+        watch.stoppedAtTheMac(.picture, CaptureFailure(byUser))
+        check(told.value == 3, "whoever wants to know that it begins to hold is told once (\(told.value))")
+    }
+
+    /// What had left the capture but not the Mac: the rest of a frame, frames in
+    /// the queue, resends, and what the encoder hands over only later.
+    private static func onItsWay(_ check: Check) {
+        for paced in [true, false] {
+            // The viewer had just left: the stop is over again at once.
+            for overAtOnce in [false, true] {
+                let name = "\(paced ? "paced" : "unpaced")\(overAtOnce ? ", over at once" : "")"
+                let viewer = Counter(), left = Counter(), packets = paced ? 40 : 4000
+                let watch = CaptureWatch(now: { 0 }, viewer: { viewer.value == 0 ? .ready : .gone }, log: { _ in }, wake: {})
+                guard let socket = TestUDPSocket(),
+                      let sender = try? UDPFrameSender(bindIP: "127.0.0.1", clientIP: "127.0.0.1", clientPort: socket.port, packetBytes: 1200,
+                                                       pacing: paced ? UDPPacing(mbps: 2, burstBytes: 1200) : .off, retransmit: true, videoBitrateMbps: 200)
+                else { check(false, "\(name): sockets"); continue }
+                defer { socket.close() }
+                sender.follow(watch)
+                let stop: @Sendable () -> Void = {
+                    watch.stoppedAtTheMac(.sound, CaptureFailure(byUser))
+                    if overAtOnce { viewer.add(); _ = watch.lookForViewer() }
+                }
+                // Asked while a frame leaves, every 2 ms. In the middle of the first one the stop comes.
+                sender.setStreamGate { [weak sender] in
+                    if left.value == 0, let sender, sender.sentPacketCount() > 0 { left.add(Int(sender.sentPacketCount())); stop() }
+                    return true
+                }
+                let frame = Data(repeating: 1, count: 1180 * packets)
+                for id in UInt64(1)...3 { sender.send(frameID: id, data: frame, keyFrame: id == 1) }
+                // It waits for its turn, before the rest of the frame.
+                if paced { _ = sender.retransmit(frameID: 2, ranges: [.wholeFrame]) }
+                for _ in 0..<5000 where left.value == 0 { usleep(1000) }
+                sender.send(frameID: 4, data: frame, keyFrame: true)
+                let resend = sender.retransmit(frameID: 1, ranges: [.wholeFrame])
+                let sound = sender.sendAudio(Data([1, 2, 3, 4]), port: 9)
+                if !overAtOnce { viewer.add(); _ = watch.lookForViewer() }
+                // The encoder of the capture before has not ended yet.
+                sender.send(frameID: 5, data: frame, keyFrame: true)
+                let later = (1...5).map { sender.retransmit(frameID: $0, ranges: [.wholeFrame]) }
+                usleep(100_000)
+                check(left.value > 0 && left.value < packets && sender.sentPacketCount() == UInt64(left.value) && !watch.isStoppedByUser
+                          && resend == (overAtOnce ? .miss : .held) && sound == overAtOnce && later.allSatisfy { $0 == .miss },
+                      "\(name): after packet \(left.value) of a frame of \(packets) no other one leaves, then or later (\(sender.sentPacketCount()))")
+                sender.captureBegins()
+                sender.send(frameID: 6, data: Data(repeating: 6, count: 1180 * 3), keyFrame: true)
+                for _ in 0..<2000 where sender.sentPacketCount() < UInt64(left.value) + 3 { usleep(1000) }
+                let got = socket.receiveAll(expect: left.value + 4)
+                check(got.count == left.value + 3 && got.suffix(3).allSatisfy { $0[13] == 6 } && sender.sendAudio(Data([1, 2, 3, 4]), port: 9)
+                          && sender.retransmit(frameID: 6, ranges: [.wholeFrame]) == .sent(packets: 3),
+                      "\(name): the next capture's first frame goes out whole, and its sound (\(got.count))")
+            }
+        }
+        // It comes just before a packet of the sound leaves, or of a resend.
+        let watch = CaptureWatch(now: { 0 }, log: { _ in }, wake: {}), asked = Counter()
+        guard let sender = try? UDPFrameSender(bindIP: "127.0.0.1", clientIP: "127.0.0.1", clientPort: 9, packetBytes: 1200) else { return check(false, "a sender") }
+        sender.follow(watch)
+        sender.setStreamGate {
+            asked.add()
+            if asked.value == 2 { watch.stoppedAtTheMac(.picture, CaptureFailure(byUser)) }
+            return true
+        }
+        let sound = (0..<3).map { _ in sender.sendAudio(Data([1, 2, 3, 4]), port: 9) }
+        check(sound == [true, false, false] && asked.value == 2, "the sender asks again right before a packet leaves \(sound)")
+    }
+
+    /// A viewer that asks for another codec or bitrate restarts the video service.
+    private static func afterARestart(_ check: Check) async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("jl-stop-\(getpid())")
+        try? FileManager.default.removeItem(at: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let clock = Counter(), log = Lines()
+        /// The video service as it starts: nobody has been heard yet.
+        func service() -> (CaptureWatch, ViewerPresence) {
+            let presence = ViewerPresence(), ns: @Sendable () -> UInt64 = { UInt64(clock.value + 1000) * 1_000_000_000 }
+            let watch = CaptureWatch(now: ns, viewer: { presence.isActive(nowNs: ns()) ? .ready : .gone },
+                                     datagramsHeard: { presence.datagramsHeard }, log: { log.add($0) }, wake: {})
+            watch.keepStop(in: file)
+            return (watch, presence)
+        }
+        func heard(_ s: (CaptureWatch, ViewerPresence), new: Bool = false) {
+            if new { s.0.viewerConnected() }
+            s.1.heard(type: 0x43, newSession: new, nowNs: UInt64(clock.value + 1000) * 1_000_000_000)
+        }
+        let first = service()
+        heard(first, new: true)
+        let free = !first.0.isStoppedByUser && !FileManager.default.fileExists(atPath: file.path)
+        first.0.stoppedAtTheMac(.sound, CaptureFailure(byUser))
+        // The same viewer, 3 s after the restart, and it stays for a minute.
+        let second = service(), sound = Sound(second.0)
+        clock.add(3)
+        var held = second.0.lookForViewer() != .gone && second.0.isStoppedByUser
+        for t in 0..<60 { heard(second, new: t == 0); sound.asks(1); clock.add(); if second.0.lookForViewer() != .ready || !second.0.isStoppedByUser { held = false } }
+        if case .refused = second.0.begin() {} else { held = false }
+        check(free && held && sound.streams == 0 && log.all.contains { $0.hasPrefix("sharing.still_stopped no_picture_or_sound_until=") },
+              "it holds on when the video service restarts, for a viewer that stays")
+        // And once more, but now nobody is there any more.
+        let third = service()
+        clock.add(14)
+        let early = third.0.lookForViewer() != .gone && third.0.isStoppedByUser
+        clock.add(1)
+        let over = third.0.lookForViewer() == .gone && !third.0.isStoppedByUser && log.all.last == "sharing.allowed_again reason=no_viewer_left"
+        heard(third, new: true)
+        if case .ticket = third.0.begin(), early, over { check(true, "nobody comes back within 15 s after a restart: it is over") } else { check(false, "nobody comes back within 15 s after a restart: it is over") }
+        let fourth = service()
+        check(!fourth.0.isStoppedByUser && fourth.0.lookForViewer() == .gone && !FileManager.default.fileExists(atPath: file.path), "and a restart after that knows nothing of it")
+        sound.over()
     }
 
     private static func nobodyConnected(_ check: Check) async {
@@ -298,6 +498,39 @@ enum StopSharingSelfTest {
         sound.over()
         check(over && sound.sent == [1, 1, 1, 1, 2, 2, 2, 2] && !w.log.contains("sharing.ended stream=sound"),
               "sound that ScreenCaptureKit does not end goes to nobody, and the log says that it did not end \(sound.sent)")
+        // One that has said that it ended needs no proof.
+        let lines = Lines(), ownWord = CaptureWatch(now: { 0 }, log: { lines.add($0) }, wake: {}), said = Sound(ownWord)
+        said.answers[1] = .init(stop: .fails)
+        await said.plays(1, for: 1)
+        said.stream(1).stopsByItself(byUser)
+        let proved = await Sound.eventually { lines.all.contains("sharing.ended stream=sound") }
+        check(proved, "sound whose stream has said that it ended has ended, whatever ScreenCaptureKit answers then")
+        said.over()
+        // Nor the picture's.
+        for (answer, why) in [(World.Answer.fails(CaptureFailure(.other, "no idea")), "no idea"), (.never, "it takes longer than 11.0 s")] {
+            let w = World(), sound = Sound(w), frames = Counter()
+            w.answers[1] = .init(stop: answer)
+            whileFirstRuns(w) { c in
+                c.frame()
+                await sound.plays(1, for: 1)
+                sound.stream(1).stopsByItself(byUser)
+                _ = await w.eventually { w.log.contains { $0.contains("sharing.stop_failed stream=picture") } }
+                if c.frame() { frames.add() }
+            }
+            w.end(at: 20)
+            let over = await w.run()
+            w.letGo()
+            sound.over()
+            check(over && frames.value == 0 && w.log.contains("sharing.stop_failed stream=picture reason=\"\(why)\"") && !w.log.contains("sharing.ended stream=picture"),
+                  "a picture that ScreenCaptureKit does not end goes to nobody either, and the log says so (\(why))")
+        }
+        for (error, reports, ended) in [(nil, false, true), (SCStreamError.Code.attemptToStopStreamState, false, true), (.internalError, false, false), (.internalError, true, true)] {
+            let picture = ScreenCaptureHost(encoder: Encoder(), onError: {})
+            try? await picture.start(Failing(stop: error))
+            if reports { picture.stopped(byUser) }
+            let notEnded = await picture.stop()
+            check((notEnded == nil) == ended, "off: a stop answered with \(error.map { "\($0.rawValue)" } ?? "ok")\(reports ? ", after the stream had said that it ended" : ""): \(ended ? "it has ended" : "it may still run")")
+        }
     }
 
     /// The parts that JerisLinkHostMain puts together without
@@ -325,14 +558,14 @@ enum StopSharingSelfTest {
             picture.stopped(broken)
             check(!watch.isStoppedByUser && ends.value == 1 && log.all.isEmpty && picture.frameCounts(), "off, \(first.rawValue): another reason is no stop at the Mac")
             // The loop is just waiting for a display change to settle.
-            let since = monitor.currentGeneration, began = Date()
+            let since = monitor.currentGeneration, stops = watch.timesStopped, began = Date()
             monitor.note(flags: .setModeFlag)
-            await watch.sleep(.milliseconds(20))
+            await watch.sleep(.milliseconds(20), since: stops)
             let short = Date().timeIntervalSince(began)
             let report = Task { try? await Task.sleep(for: .milliseconds(400)); if first == .picture { picture.stopped(byUser) } else { sound.stream(1).stopsByItself(byUser) } }
             let nothing: Int? = await DisplayFollower.waitForChangeOrViewerIdle(
                 monitor: monitor, since: since, deadline: Date().addingTimeInterval(30), presence: presence, settleDelays: [.seconds(20)],
-                sleep: { await watch.sleep($0) }, query: { nil }, isChange: { _ in true }, alsoStop: { watch.isStoppedByUser })
+                sleep: { await watch.sleep($0, since: stops) }, query: { nil }, isChange: { _ in true }, alsoStop: { watch.timesStopped != stops })
             let told = Date().timeIntervalSince(began)
             await report.value
             check(nothing == nil && short >= 0.02 && told < 10 && watch.isStoppedByUser && !picture.frameCounts() && ends.value == (first == .picture ? 2 : 1),
@@ -366,18 +599,19 @@ enum StopSharingSelfTest {
                                  datagramsHeard: { presence.datagramsHeard }, log: { _ in }, wake: {})
         presence.heard(type: 0x43, newSession: true, nowNs: quiet.now)
         let picture = ScreenCaptureHost(encoder: Encoder(), sharing: watch, onError: {})
-        try? await picture.start(Failing(error: byUser))
+        try? await picture.start(Failing(start: .userStopped))
         let held = watch.isStoppedByUser
         quiet.pass(16)
         watch.viewerConnected()
         presence.heard(type: 0x43, newSession: true, nowNs: quiet.now)
-        check(held && !watch.isStoppedByUser, "off: a picture that does not start because of it counts, and the next viewer ends it by connecting")
+        check(held && !watch.isStoppedByUser && watch.timesStopped == 1, "off: a picture that does not start because of it counts, and the next viewer ends it by connecting")
     }
 
     private struct Failing: CaptureStream {
-        let error: SCStreamError
-        func start() async throws { throw error }
-        func stop() async throws {}
+        var start: SCStreamError.Code?
+        var stop: SCStreamError.Code?
+        func start() async throws { if let start { throw SCStreamError(start) } }
+        func stop() async throws { if let stop { throw SCStreamError(stop) } }
     }
 
     private final class Encoder: FrameEncoder {
@@ -389,7 +623,7 @@ enum StopSharingSelfTest {
     private final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var n = 0
-        func add() { lock.lock(); n += 1; lock.unlock() }
+        func add(_ more: Int = 1) { lock.lock(); n += more; lock.unlock() }
         var value: Int { lock.lock(); defer { lock.unlock() }; return n }
     }
 
@@ -411,7 +645,7 @@ enum StopSharingSelfTest {
 /// The real AudioStreamer, with made-up streams and viewers.
 private final class Sound: @unchecked Sendable {
     /// How ScreenCaptureKit answers.
-    enum Answer { case ok, fails, late }
+    enum Answer { case ok, fails, late, lateThenFails }
     struct Answers {
         var make = Answer.ok
         var start = Answer.ok
@@ -420,21 +654,23 @@ private final class Sound: @unchecked Sendable {
 
     final class Stream: CaptureStream, @unchecked Sendable {
         private let sound: Sound
+        fileprivate let number: Int
         private let capture: AudioCapture
         let answers: Answers
         fileprivate var startCalls = 0, stopCalls = 0
         var starts: Int { sound.locked { startCalls } }
         var stops: Int { sound.locked { stopCalls } }
 
-        init(_ sound: Sound, _ capture: AudioCapture, _ answers: Answers) {
+        init(_ sound: Sound, _ number: Int, _ capture: AudioCapture, _ answers: Answers) {
             self.sound = sound
+            self.number = number
             self.capture = capture
             self.answers = answers
         }
         func start() async throws {
             sound.locked { startCalls += 1 }
-            if answers.start == .late { await sound.waitForLetGo() }
-            if answers.start == .fails { throw SCStreamError(.userStopped) }
+            if answers.start == .late || answers.start == .lateThenFails { await sound.waitForLetGo(number) }
+            if answers.start == .fails || answers.start == .lateThenFails { throw SCStreamError(.userStopped) }
         }
         func stop() async throws {
             sound.locked { stopCalls += 1 }
@@ -447,9 +683,11 @@ private final class Sound: @unchecked Sendable {
                                                    mBitsPerChannel: 32, mReserved: 0)
             sound.streamer.received([Int16](repeating: 1000, count: 1920), CaptureFormat(asbd), micros: 1, from: capture)
         }
-        /// ScreenCaptureKit reports that it ended. Returns once that was dealt with.
+        /// ScreenCaptureKit reports that it ended.
+        func reports(_ error: any Error) { sound.streamer.stopped(capture, error) }
+        /// The same. Returns once that was dealt with.
         func stopsByItself(_ error: any Error) {
-            sound.streamer.stopped(capture, error)
+            reports(error)
             _ = sound.streamer.phase
         }
     }
@@ -459,9 +697,10 @@ private final class Sound: @unchecked Sendable {
     private var _answers: [Int: Answers] = [:]
     private var _sent: [Int] = []
     private var sentScript: (@Sendable () -> Void)?
-    private var waiting = 0
-    private var released = false
+    private var waiting: Set<Int> = []
+    private var released: Set<Int> = []
     private var _streamer: AudioStreamer?
+    private var _sessions = true
     fileprivate var streamer: AudioStreamer { locked { _streamer! } }
 
     fileprivate func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
@@ -473,11 +712,11 @@ private final class Sound: @unchecked Sendable {
     private func begin(_ watch: CaptureWatch) {
         let streamer = AudioStreamer(watch: watch, makeStream: { [self] capture in
             let stream: Stream = locked {
-                let s = Stream(self, capture, _answers[made.count + 1] ?? Answers())
+                let s = Stream(self, made.count + 1, capture, _answers[made.count + 1] ?? Answers())
                 made.append(s)
                 return s
             }
-            if stream.answers.make == .late { await waitForLetGo() }
+            if stream.answers.make == .late { await waitForLetGo(stream.number) }
             return stream
         }, send: { [self] _, port, _ in
             let script = locked { _sent.append(Int(port)); defer { sentScript = nil }; return sentScript }
@@ -488,6 +727,8 @@ private final class Sound: @unchecked Sendable {
     }
 
     var answers: [Int: Answers] { get { locked { _answers } } set { locked { _answers = newValue } } }
+    /// Each viewer has a session of its own, or nobody has one.
+    var sessions: Bool { get { locked { _sessions } } set { locked { _sessions = newValue } } }
     /// Who each packet went to.
     var sent: [Int] { locked { _sent } }
     /// How many streams were made.
@@ -496,7 +737,7 @@ private final class Sound: @unchecked Sendable {
     /// Once, while the next packet leaves.
     func whenSent(_ script: @escaping @Sendable () -> Void) { locked { sentScript = script } }
 
-    private func id(_ viewer: Int) -> UDPPeerSession.ID { .init(boot: 1, generation: UInt64(viewer)) }
+    private func id(_ viewer: Int) -> UDPPeerSession.ID? { sessions ? .init(boot: 1, generation: UInt64(viewer)) : nil }
     /// A viewer asks for sound, as it does every second. False: in vain.
     @discardableResult func asks(_ viewer: Int) -> Bool {
         streamer.noteRequest(enable: true, port: UInt16(viewer), generation: id(viewer))
@@ -529,11 +770,11 @@ private final class Sound: @unchecked Sendable {
         return holds()
     }
 
-    fileprivate func waitForLetGo() async {
-        locked { waiting += 1 }
-        _ = await Self.eventually { [self] in locked { released } }
+    fileprivate func waitForLetGo(_ n: Int) async {
+        locked { _ = waiting.insert(n) }
+        _ = await Self.eventually { [self] in locked { released.contains(n) } }
     }
-    /// Until ScreenCaptureKit keeps somebody waiting.
-    func waits() async { _ = await Self.eventually { [self] in locked { waiting > 0 } } }
-    func letGo() { locked { released = true } }
+    /// Until ScreenCaptureKit keeps whoever starts stream `n` waiting.
+    func waits(_ n: Int = 1) async { _ = await Self.eventually { [self] in locked { waiting.contains(n) } } }
+    func letGo(_ n: Int = 1) { locked { _ = released.insert(n) } }
 }

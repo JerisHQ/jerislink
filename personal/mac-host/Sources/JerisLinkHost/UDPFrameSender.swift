@@ -165,6 +165,14 @@ final class UDPFrameSender: @unchecked Sendable {
     /// Counts `endCapture`: a queued frame or a resend from before the last one
     /// does not leave any more.
     private var epoch: UInt64 = 0
+    /// "Stop Sharing" (`follow`), asked right before every packet leaves.
+    private var stopped: @Sendable () -> Bool = { false }
+    /// `epoch` at the last stop: a frame from before it does not leave any
+    /// more, not even the rest of it.
+    private var cutEpoch: UInt64 = 0
+    /// Since the last stop no capture has begun: what an encoder still hands
+    /// over was captured before it.
+    private var sealed = false
     /// Held while a resend asks for the epoch and leaves, so none is on its way
     /// when `endCapture` returns.
     private let resendGate = NSLock()
@@ -300,6 +308,7 @@ final class UDPFrameSender: @unchecked Sendable {
 
         noteFrameCadence(frameID, nowMs: Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000)
         lock.lock()
+        guard !sealed else { streamHeld &+= 1; lock.unlock(); return }
         maxPacketsPerFrame = max(maxPacketsPerFrame, UInt64(packetCount))
         maxFrameBytes = max(maxFrameBytes, UInt64(data.count))
         if keyFrame { keyFrames &+= 1 }
@@ -307,13 +316,13 @@ final class UDPFrameSender: @unchecked Sendable {
             cache.insert(frameID: frameID, data: data, keyFrame: keyFrame, packetCount: packetCount,
                          now: DispatchTime.now().uptimeNanoseconds)
         }
-        let notice = frameNotice
+        let notice = frameNotice, from = epoch
         lock.unlock()
 
         let enqueuedNanos = DispatchTime.now().uptimeNanoseconds
         guard pacing.enabled else {
             lock.lock(); lastFrameStarted = frameID; lock.unlock()
-            sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
+            sendFrame(frameID: frameID, data: data, keyFrame: keyFrame, from: from,
                       packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: false, notice: notice)
             return
         }
@@ -324,16 +333,15 @@ final class UDPFrameSender: @unchecked Sendable {
         queuedFrames += 1
         maxQueuedFrames = max(maxQueuedFrames, queuedFrames)
         abrWindowQueueMax = max(abrWindowQueueMax, queuedFrames)
-        let queuedIn = epoch
         lock.unlock()
 
         sendQueue.async { [self] in
             lock.lock()
-            let current = queuedIn == epoch
+            let current = from == epoch
             if current { lastFrameStarted = frameID }
             lock.unlock()
             if current {
-                sendFrame(frameID: frameID, data: data, keyFrame: keyFrame,
+                sendFrame(frameID: frameID, data: data, keyFrame: keyFrame, from: from,
                           packetCount: packetCount, enqueuedNanos: enqueuedNanos, paced: !flush, notice: notice)
             }
             lock.lock(); queuedFrames -= 1; lock.unlock()
@@ -353,6 +361,28 @@ final class UDPFrameSender: @unchecked Sendable {
         return lastFrameStarted
     }
 
+    /// "Stop Sharing": from the moment it begins to hold until it is over no
+    /// packet leaves, and nothing of the picture from before it ever does: not
+    /// the rest of a frame, no queued one, no resend, nothing that its encoder
+    /// still hands over.
+    func follow(_ watch: CaptureWatch) {
+        lock.lock(); stopped = { watch.isStoppedByUser }; lock.unlock()
+        watch.whenSharingStops { [weak self] in
+            guard let self else { return }
+            lock.lock(); defer { lock.unlock() }
+            epoch &+= 1
+            cutEpoch = epoch
+            sealed = true
+            cache.removeAll()
+            pendingRetransmit.removeAll()
+        }
+    }
+
+    /// The capture before has ended, encoder included, and the next one begins.
+    func captureBegins() {
+        lock.lock(); sealed = false; lock.unlock()
+    }
+
     /// r9: sets the gate `streamAllowed` asks (video service: the viewer
     /// not blocked, the journal reading).
     func setStreamGate(_ gate: @escaping @Sendable () -> Bool) {
@@ -368,13 +398,13 @@ final class UDPFrameSender: @unchecked Sendable {
 
     /// r9: true while the stream may go to the viewer; a refusal is counted.
     private func streamOpen() -> Bool {
-        lock.lock(); let gate = streamAllowed; lock.unlock()
-        if gate() { return true }
+        lock.lock(); let gate = streamAllowed, stopped = stopped; lock.unlock()
+        if !stopped(), gate() { return true }
         lock.lock(); streamHeld &+= 1; lock.unlock()
         return false
     }
 
-    private func sendFrame(frameID: UInt64, data: Data, keyFrame: Bool, packetCount: Int,
+    private func sendFrame(frameID: UInt64, data: Data, keyFrame: Bool, from: UInt64, packetCount: Int,
                            enqueuedNanos: UInt64, paced: Bool, notice: FrameNotice?) {
         // r9: a frame queued before a block does not leave after it.
         guard streamOpen() else { return }
@@ -403,6 +433,8 @@ final class UDPFrameSender: @unchecked Sendable {
                 guard streamOpen() else { return }
                 checkedAt = now
             }
+            lock.lock(); let cut = from < cutEpoch; lock.unlock()
+            guard !cut else { return }
 
             if sendCounted(packet) { packetsOut += 1 } else { frameHadError = true }
 
@@ -651,7 +683,11 @@ final class UDPFrameSender: @unchecked Sendable {
                         checkGeneration: Bool = false) -> (sent: Bool, bytes: Int) {
         var dest = destination
         if let port { dest.sin_port = port }
-        lock.lock(); let state = udpSession; lock.unlock()
+        lock.lock(); let state = udpSession, stopped = stopped; lock.unlock()
+        guard !stopped() else {
+            lock.lock(); streamHeld &+= 1; lock.unlock()
+            return (false, 0)
+        }
         var sendTagger: UDPTagger?
         if let state {
             guard let snap = state.snapshot else {

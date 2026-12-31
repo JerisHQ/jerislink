@@ -306,7 +306,7 @@ private final class NackBox: @unchecked Sendable {
 }
 
 /// A viewer-side UDP socket on 127.0.0.1 with a 200 ms receive timeout.
-private final class TestUDPSocket {
+final class TestUDPSocket {
     let fd: Int32
     let port: UInt16
 

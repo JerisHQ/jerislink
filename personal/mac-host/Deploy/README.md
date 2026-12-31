@@ -212,13 +212,14 @@ Whatever the result, check the Screen Recording, Accessibility and Login Items e
 
 The picture and the sound are two ScreenCaptureKit streams. The purple item in the menu bar shows one of them at a time, and its Stop Sharing button ends only that one (seen on macOS 26). The video agent then ends the other one too, whichever it is, with and without `captureAutoRecovery`:
 
-- No picture and no sound goes to whoever is connected at that moment, however often its viewer asks and whatever the display does. Sound that was just starting is ended as well, before any of it is sent.
+- From the moment macOS reports it, nothing goes to whoever is connected: no picture, no sound, nothing that was still in the encoder or waiting to be sent, and no packet once more, however often its viewer asks and whatever the display does. Only a packet that is just leaving can still leave. Sound that was just starting is ended as well, before any of it is sent.
 - This is over once no viewer has been heard for 15 s (60 s after one that left before its first keep-alive). A viewer that connects after that gets both again; one that connects sooner gets neither. After a stop while nobody was connected, the next viewer gets both.
-- It is not a lock: it does not outlive the video agent, so a restart of the agent, also the one for another codec or bitrate, ends it. To keep a viewer out, use the connection settings.
+- A restart of the video agent does not end it, neither the one for another codec or bitrate nor one by hand. While it holds there is an empty file `video-settings.plist.stopped-<its address>` next to the settings, and after a restart whoever was connected has 15 s to be heard again.
+- It is not a lock: a viewer that stays away for 15 s gets both again. To keep a viewer out, use the connection settings.
 
 A stream that ended for another reason has nothing to do with this: the sound starts again while the viewer asks for it, and the picture as described below.
 
-`/tmp/jerislink-host.log` has `sharing.stopped_at_the_mac stream=picture` or `stream=sound` for each report, `sharing.ended stream=…` when the video agent has ended the other one, and for the picture after its own report as well (`sharing.stop_failed` when ScreenCaptureKit did not end the sound; nothing of it is sent all the same), `sharing.allowed_again` when it is over, and `sharing.late_stop_ignored stream=sound` for a report about the sound of a viewer before.
+`/tmp/jerislink-host.log` has `sharing.stopped_at_the_mac stream=picture` or `stream=sound` for each report, `sharing.ended stream=…` for each of the two once it has ended, or `sharing.stop_failed stream=…` when ScreenCaptureKit did not end it (nothing of it is sent all the same), `sharing.allowed_again` when it is over, `sharing.still_stopped` when the video agent starts while it holds, and `sharing.late_stop_ignored stream=sound` for a report about the sound of a viewer before.
 
 ### Change `maxEncodePixels`
 

@@ -34,6 +34,10 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     private let sharing: CaptureWatch?
     /// ScreenCaptureKit was asked to start the stream, whatever it answered.
     private var askedToStart = false
+    private let lock = NSLock()
+    private var reportedEnd = false
+    /// The stream said itself that it ended.
+    private var hasReportedEnd: Bool { lock.lock(); defer { lock.unlock() }; return reportedEnd }
 
     /// `onError`: ScreenCaptureKit ended the stream by itself.
     init(encoder: any FrameEncoder, ticket: CaptureTicket? = nil, sharing: CaptureWatch? = nil, onError: @escaping @Sendable () -> Void) {
@@ -114,11 +118,16 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         if picture.hasBorder { config.destinationRect = picture.rect }
     }
 
-    func stop() async {
-        guard let stream else { return }
-        try? await stream.stop()
+    /// Returns why ScreenCaptureKit did not end the stream; nil: it has ended.
+    @discardableResult func stop() async -> CaptureFailure? {
+        guard let stream else { return nil }
+        var notEnded: CaptureFailure?
+        do { try await stream.stop() } catch {
+            if !hasReportedEnd, !CaptureFailure.meansAlreadyStopped(error) { notEnded = CaptureFailure(error) }
+        }
         self.stream = nil
         encoder.finish()
+        return notEnded
     }
 
     /// `stop` for captureAutoRecovery: returns once this capture has ended, its
@@ -210,6 +219,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 
     /// Without a ticket every report counts.
     func stopped(_ error: any Error) {
+        lock.lock(); reportedEnd = true; lock.unlock()
         let why = CaptureFailure(error)
         if let ticket, !ticket.stopReported(why) { return }
         if why.kind == .stoppedByUser { sharing?.stoppedAtTheMac(.picture, why) }

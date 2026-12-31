@@ -551,8 +551,14 @@ struct JerisLinkHostMain {
                 CaptureWatch(now: { DispatchTime.now().uptimeNanoseconds }, viewer: { p.isActive() ? .ready : .gone },
                              datagramsHeard: { p.datagramsHeard }, log: { VideoService.log($0) }, wake: { DisplayChangeMonitor.shared.signal() })
             }
-            // A viewer can connect before there is a first capture.
-            if let watch { mouseUDP?.setNewSessionHandler { watch.viewerConnected() } }
+            if let watch {
+                if o.settingsReadAt != nil, let bindIP = o.bindIP {
+                    watch.keepStop(in: URL(fileURLWithPath: "\(VideoSettingsController.defaultFileURL.path).stopped-\(bindIP)"))
+                }
+                // A viewer can connect before there is a first capture.
+                mouseUDP?.setNewSessionHandler { watch.viewerConnected() }
+                sender?.follow(watch)
+            }
             var audio: AudioStreamer?
             if o.audioEnabled, let audioSender = sender, let mouseUDP {
                 let streamer = AudioStreamer(watch: watch, send: { packet, port, generation in
@@ -629,6 +635,7 @@ struct JerisLinkHostMain {
                 }
                 print("Capture session \(sessionIndex): \(target.summary) target=\(targetWidth)x\(targetHeight)\(capped ? " (capped from \(target.pixelWidth)x\(target.pixelHeight))" : "") refresh=\(String(format: "%.2f", target.refreshRate))Hz")
 
+                sender?.captureBegins()
                 // Without captureAutoRecovery every capture starts at 1.
                 let idsBefore = ticket == nil ? 0
                     : streamIDs.next(width: targetWidth, height: targetHeight, lastSent: sender?.endCapture() ?? 0)
@@ -784,6 +791,10 @@ struct JerisLinkHostMain {
                     })
             }
             while recovery == nil, deadline.map({ Date() < $0 }) ?? true {
+                // Both before the look at the rule: a stop that comes after it
+                // wakes the loop as soon as there is a capture to end.
+                let displayGeneration = DisplayChangeMonitor.shared.currentGeneration
+                let stops = watch?.timesStopped ?? 0
                 if let watch, watch.isStoppedByUser {
                     // Not even after a display change, for whoever is there.
                     if let captureNumber { capturedPicture.end(captureNumber) }
@@ -798,9 +809,9 @@ struct JerisLinkHostMain {
                     guard await presence.wait(active: true, deadline: deadline) else { break }
                     print("video.viewer_active capture=on datagrams=\(presence.datagramsHeard)")
                     fflush(stdout)
+                    continue
                 }
                 sessionIndex += 1
-                let displayGeneration = DisplayChangeMonitor.shared.currentGeneration
                 let target = try await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID)
                 let (capture, encoder, picture, number) = try makeCapture(target)
                 let targetWidth = picture.width, targetHeight = picture.height
@@ -812,7 +823,10 @@ struct JerisLinkHostMain {
                                             queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
                 } catch {
                     capturedPicture.end(number)
-                    if watch?.isStoppedByUser == true { await capture.stop(); continue }
+                    if let watch, watch.timesStopped != stops {
+                        watch.logEnd(.picture, await capture.stop())
+                        continue
+                    }
                     throw error
                 }
                 print("Capture started. Move windows around to create motion.")
@@ -826,7 +840,7 @@ struct JerisLinkHostMain {
                 // transition, not only the first).
                 let changedTarget: CaptureTarget? = await DisplayFollower.waitForChangeOrViewerIdle(
                     monitor: .shared, since: displayGeneration, deadline: deadline, presence: presence,
-                    sleep: { if let watch { await watch.sleep($0) } else { try? await Task.sleep(for: $0) } },
+                    sleep: { if let watch { await watch.sleep($0, since: stops) } else { try? await Task.sleep(for: $0) } },
                     query: { try? await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID) },
                     isChange: { current in
                         current.displayID != target.displayID ||
@@ -834,15 +848,15 @@ struct JerisLinkHostMain {
                             // --width and --height stay, the picture's place in them may not.
                             !picture.holds(displayWidth: current.pixelWidth, displayHeight: current.pixelHeight)
                     },
-                    alsoStop: { watch?.isStoppedByUser == true })
+                    alsoStop: { watch.map { $0.timesStopped != stops } ?? false })
                 // Before the deadline, nil means the viewer went quiet.
                 let viewerIdle = changedTarget == nil && presence != nil && (deadline.map { Date() < $0 } ?? true)
                 let silence = presence?.silenceSeconds() ?? -1
 
-                await capture.stop()
+                let notEnded = await capture.stop()
                 print("Capture session \(sessionIndex) complete: \(encoder.statsLine()) seconds=\(String(format: "%.1f", Date().timeIntervalSince(sessionStart))) \(keyframeGate.statsLine()) display_reconfigurations=\(DisplayChangeMonitor.shared.reconfigurationCount)")
-                if let watch, watch.isStoppedByUser {
-                    watch.log("sharing.ended stream=picture")
+                if let watch, watch.timesStopped != stops {
+                    watch.logEnd(.picture, notEnded)
                     continue
                 }
 
