@@ -32,3 +32,7 @@ jobs:
       - name: The whole script
         timeout-minutes: 30
         run: /bin/bash e2e/run.sh "$RUNNER_TEMP/build-old/JerisLink.app" "$RUNNER_TEMP/build-new/JerisLink.app" 20dc4bfcca43a82855dc8eef560fd562fcc6abce e2e/whole.sh
+      - name: Back by hand
+        if: always()
+        timeout-minutes: 15
+        run: rm -rf ~/lab && /bin/bash e2e/hand/run.sh "$RUNNER_TEMP/build-old/JerisLink.app" e2e/hand

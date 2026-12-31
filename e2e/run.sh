@@ -10,6 +10,11 @@ gone() { ! launchctl print "gui/$(id -u)/$JOB" > /dev/null 2>&1 && [ ! -e "$HOME
 run() { echo "\$ $*"; s=$SECONDS; bash "$D/pr131.sh" "$@" 2>&1 | sed 's/^/    /'; r=${PIPESTATUS[0]}; echo "    exit $r after $((SECONDS-s)) s"; }
 sw_vers | paste -sd' ' -; csrutil status; mkdir -p "$D" "$J/trial" "$J/builds/298b339-main" "$J/builds/new" "$J/backup" "$HOME/Applications" "${S%/*}" "$HOME/Library/LaunchAgents"
 cp -R "$old" "$J/builds/298b339-main/"; cp -R "$new" "$J/builds/new/"; rm -rf "$A"; cp -R "$old" "$A"; rm -f "$S"; /usr/libexec/PlistBuddy -c 'Add :bitrateMbps integer 18' -c 'Add :codec string hevc' -c 'Add :fps integer 60' "$S" > /dev/null
+cat > "$D/netstat.sh" <<'END'
+o=$(netstat -anp tcp 2>/dev/null) && printf '%s\n' "$o" | grep '^tcp' && exit
+lsof -nP -iTCP 2>/dev/null | awk 'NR > 1 {split($9, a, "->"); l = a[1]; sub(/:[^:]*$/, ".", l); p = a[1]; sub(/.*:/, "", p); s = $10; gsub(/[()]/, "", s); print "tcp4 0 0 " l p " " (a[2] ? a[2] : "*.*") " " s}'
+END
+echo "netstat here: $(netstat -anp tcp 2>&1 | grep -c '^tcp') lines, exit $?; netstat -an: $(netstat -an 2>&1 | wc -l | tr -d ' ') lines; in its place:"; bash "$D/netstat.sh" | grep -E '38400|LISTEN' | head -3
 NM=$(whole "$old") O2=$(h "$old/$X") N2=$(h "$new/$X") NW=$(whole "$new"); sed "s/@NM@/$NM/; s/@O2@/$O2/; s/@SET@/$(h "$S")/" "$4" > "$D/pr131.sh"; bash -n "$D/pr131.sh" || exit 1
 echo "old ${NM:0:12} service ${O2:0:12}; new ${NW:0:12} service ${N2:0:12}"; [ "$O2" != "$N2" ] || exit 1
 launchctl setenv JERISLINK_BIND_IP 127.0.0.1; launchctl setenv JERISLINK_CLIENT_IP 127.0.0.1; rm -f /tmp/jerislink-*; "$A/Contents/MacOS/JerisLinkHost" --register; sleep 15; yes 'the old version runs' 'is $NM $O2'; sed 's/^/    log: /' /tmp/jerislink-host.log | cut -c1-240 | head -8

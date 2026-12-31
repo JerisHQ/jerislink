@@ -66,7 +66,7 @@ lack() { case $JOBS in *'?'*) echo 'launchd  service ';; *) echo "service $(stop
 alive() { JOBS=$(jobs); case $JOBS in ''|*'?'*) return 2;; esac; [ -z "$(stopped)" ]; }
 there() { local r; three; r=$?; [ $r != 2 ] || return 2; alive; case $? in 0) return $r;; 1) return 1;; esac; return 2; }
 viewers() {
-  local o; o=$(look 20 netstat -anp tcp) || { echo '?'; return; }
+  local o; o=$(look 20 /bin/bash "$D/netstat.sh") || { echo '?'; return; }
   printf '%s\n' "$o" | awk '$1 ~ /^tcp/ {t++} $6 == "ESTABLISHED" && $4 ~ /[.]38400$/ {e++} END {print (t > 0) ? e + 0 : "?"}'
 }
 alone() { [ "$(viewers)" = 0 ] && sleep 1 && [ "$(viewers)" = 0 ]; }
