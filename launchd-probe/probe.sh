@@ -1,5 +1,5 @@
 #!/bin/bash
-# TEMPORARY: does launchd do what a timer job of ours expects?
+# TEMPORARY: does launchd do what a timer job of ours expects? Nothing of JerisLink is in it.
 D=$HOME/probe; L=$D/lock; JOB=org.example.launchd-probe; PL="$HOME/Library/LaunchAgents/$JOB.plist"; G=gui/$(id -u); N=
 say() { echo "$*"; echo "$(date '+%F %T') $*" >> "$D/test.log"; }
 stop() { say "STOP $*"; exit 1; }
@@ -64,7 +64,7 @@ turn() { exec 8>> "$D/asking" || return 2; perl -MFcntl=:flock -e 'open(my $f, "
 took() { [ ! -e "$D/ask" ] || { poke; [ ! -e "$D/ask" ]; }; }
 said() { [ "$(sed -n 's/ .*//p' "$D/answer" 2>/dev/null)" = "$1" ]; }
 ask() {
-  local i; within 300 turn || return 126; i=$$-$(secs); echo "$1 $i" > "$D/ask.new" && mv "$D/ask.new" "$D/ask" || return 125
+  local i; within 300 turn || return 126; i=$$-$(secs); rm -f "$D"/out.*; OUT=$D/out.$i; echo "$1 $i" > "$D/ask.new" && mv "$D/ask.new" "$D/ask" || return 125
   within 90 took || ! rm "$D/ask" 2>/dev/null || return 125
   within 1500 said "$i" || return 126; set -- $(cat "$D/answer"); return $3
 }
@@ -78,19 +78,21 @@ due() {
 later() { local c; c=$(sed 's/ .*//' "$D/next" 2>/dev/null); c=$((${c:-0}+1)); [ $c -le 5 ] || c=5; echo "$c $(($(secs)+(30<<c)))" > "$D/next"; }
 beat() { secs > "$D/beat.new" && mv "$D/beat.new" "$D/beat"; }
 tick() {
-  local n v i x w; IN=1; trap '' INT TERM; n=$(secs); beat
+  local n v i x w o u; IN=1; trap '' INT TERM; n=$(secs); beat
   while v=$(due); [ "$v" != wait ]; do
     free; [ $? != 1 ] || exit 0
-    v=$(due); i=self-$n w=
+    v=$(due); i=self-$n w= u=1
     case $v in wait) exit 0;; drilled) echo "$n" > "$D/drilled"; bye;; bye) bye;; esac
     if [ -e "$D/ask" ]; then mv "$D/ask" "$D/taken" && read -r v i < "$D/taken" || exit 0
     elif [ -e "$D/back" ]; then w=''; elif [ -e "$D/in" ]; then w=''; else w=''; fi
     [ -z "$w" ] || echo "$(date '+%F %T') ${w}" >> "$D/test.log"
-    (case $v in rehearse) rehearse;; install) put;; restore) back;; *) stop "${v}";; esac) > "$D/out" 2>&1 < /dev/null; x=$?
-    if [ "$v" = restore ] && [ -e "$D/current" ]; then later; else rm -f "$D/next"; fi
+    o=$D/out; [ -n "$w" ] || o=$D/out.$i
+    (case $v in rehearse) rehearse;; install) put;; restore) back;; *) stop "${v}";; esac) > "$o" 2>&1 < /dev/null; x=$?
+    [ -e "$D/current" ] && { [ "$v" = restore ] || [ ! -e "$D/in" ] || [ -e "$D/back" ]; } || u=
+    if [ -n "$u" ]; then later; else rm -f "$D/next"; fi
     [ -e "$D/current" ] || [ "$v" = rehearse ] || rm -f "$D/timer"
     beat; rm -f "$D/taken"; echo "$i $v $x" > "$D/answer.new" && mv "$D/answer.new" "$D/answer"
-    [ "$v" != restore ] || [ ! -e "$D/current" ] || exit 0
+    [ -z "$u" ] || exit 0
   done
 }
 starter() {
@@ -110,5 +112,5 @@ END
   look 120 cc -O2 -Wall -Werror "-DSCRIPT=\"$D/probe.sh\"" -o "$D/jl-back" "$D/jl-back.c" && look 120 codesign --force --options runtime --timestamp=none --identifier "$JOB" --sign "$1" "$D/jl-back" 2>/dev/null &&
     look 60 codesign --verify --strict "$D/jl-back" 2>/dev/null && o=$(look 60 codesign -dvv "$D/jl-back" 2>&1) && printf '%s\n' "$o" | grep -q '^Identifier='
 }
-LK= IN=
+LK= IN= OUT=
 case $1 in tick) echo "tick $(date '+%T')" >> "$D/ticks"; tick;; *) . "$(dirname "$0")/steps.sh";; esac
