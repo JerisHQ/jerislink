@@ -7,7 +7,7 @@ halt() { say "HALT $1"; exit 3; }
 take() { sum "$D/jl-back"; }
 rehearse() { echo "context: $(launchctl managername) uid=$(id -u) pid=$$ parents: $(p=$$; while [ "$p" -gt 1 ]; do ps -o comm= -p $p | tr '\n' ' '; p=$(ps -o ppid= -p $p | tr -d ' '); done)"; echo "HOME=$HOME PATH=$PATH bash=$BASH_VERSION"; exit 0; }
 put() { : > "$D/current"; for i in 1 2 3 4 5 6 7 8; do echo "step $i" >> "$D/steps"; sleep 1; done; secs > "$D/in"; count "$(tv for)"; echo done; exit 0; }
-back() { echo "back" >> "$D/backs"; [ ! -e "$D/hang" ] || { rm "$D/hang"; change 3 /bin/sleep 40; }; rm -f "$D/current" "$D/in" "$D/back"; echo 'gone back'; exit 0; }
+back() { echo "back" >> "$D/backs"; : > "$D/back"; [ ! -e "$D/hang" ] || { rm "$D/hang"; change 3 /bin/sleep 40; }; rm -f "$D/current" "$D/in" "$D/back"; echo 'gone back'; exit 0; }
 sum() { local o; o=$(shasum -a 256 "$1" 2>/dev/null) && [ -n "$o" ] && echo "${o%% *}"; }
 is() { [ -n "$1" ] && [ "$1" = "$2" ]; }
 limit() {

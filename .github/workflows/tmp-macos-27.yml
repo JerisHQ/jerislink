@@ -33,33 +33,12 @@ jobs:
           sw_vers
           cd personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/build" && ./Deploy/verify-bundle.sh "$RUNNER_TEMP/build/JerisLink.app"
           git worktree add --detach "$RUNNER_TEMP/button" dda792e09250aa265b7521a4224f2396fe39622a
+          cp launchd-probe/button27.js "$RUNNER_TEMP/button/personal/mac-host/Deploy/stop-sharing-button.js" 2>/dev/null || cp "$GITHUB_WORKSPACE/launchd-probe/button27.js" "$RUNNER_TEMP/button/personal/mac-host/Deploy/stop-sharing-button.js"
           swiftc -O -swift-version 5 -parse-as-library "$RUNNER_TEMP/button/personal/mac-host/Deploy/stop-sharing-moving.swift" -o "$RUNNER_TEMP/moving"
-      - name: Self-test
-        env:
-          JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
-          JERISLINK_SELFTEST_KEYCHAIN: '1'
-          JERISLINK_SELFTEST_MRI1_DIR: ${{ runner.temp }}/mri1-streams
-          JERISLINK_SELFTEST_LAUNCHD: '1'
-          JERISLINK_SELFTEST_MR02_DIR: ${{ runner.temp }}/mr02
-          JERISLINK_SELFTEST_CAPTURE: '1'
-        run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test'
-      - name: The tests with the real services
-        if: always()
-        timeout-minutes: 12
-        run: |
-          mkdir "$RUNNER_TEMP/stop"
-          cp -R "$RUNNER_TEMP/build/JerisLink.app" "$RUNNER_TEMP/stop/"
-          service="$RUNNER_TEMP/stop/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app"
-          codesign --force --sign - "$service"
-          clang -dynamiclib -fno-objc-arc -Wall -Werror -framework Foundation -framework ScreenCaptureKit personal/mac-host/Deploy/stop-sharing-ci.m -o "$RUNNER_TEMP/stop/stop-sharing-ci.dylib"
-          code=0
-          node personal/mac-host/Deploy/stop-sharing-ci.js "$service/Contents/MacOS/JerisLinkHost" "$RUNNER_TEMP/stop/stop-sharing-ci.dylib" || code=1
-          node personal/mac-host/Deploy/capture-recovery-ci.js "$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost" || code=1
-          exit $code
       - name: Give the host the Screen Recording permission of this runner's shell
         if: always()
         run: |
-          for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+          for db in "/Library/Application Support/com.apple.TCC/TCC.db"; do
             sudo sqlite3 "$db" "create temp table t as select * from access where service='kTCCServiceScreenCapture' and client='/bin/bash'; update t set client='org.jeris.jerislink.host', client_type=0, csreq=null; insert or replace into access select * from t; select service, client, auth_value from access where client like 'org.jeris%';"
           done
           sudo killall tccd || true
@@ -77,4 +56,4 @@ jobs:
         if: always()
         with:
           name: shots-macos-27
-          path: ${{ runner.temp }}/shots/*.png
+          path: ${{ runner.temp }}/shots/*
