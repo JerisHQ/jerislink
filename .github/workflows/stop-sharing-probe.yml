@@ -1,0 +1,34 @@
+# Temporary, see the commit that removes it: what macOS does on "Stop Sharing".
+name: stop-sharing-probe
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: What is there
+        run: |
+          sw_vers; csrutil status || true
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            echo "== $db"; sudo sqlite3 "$db" "select service, client, client_type, auth_value from access where service in ('kTCCServiceAccessibility','kTCCServiceScreenCapture','kTCCServicePostEvent','kTCCServiceAppleEvents')" || true
+          done
+      - name: Two streams, and the menu bar
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe"; cd "$RUNNER_TEMP/probe"
+          swiftc -O -swift-version 5 -parse-as-library "$GITHUB_WORKSPACE/personal/mac-host/Deploy/stop-sharing-probe.swift" -o SharingProbe
+          screencapture -x before.png || true
+          ./SharingProbe > probe.txt 2>&1 &
+          sleep 6; cat probe.txt
+          screencapture -x running.png || true
+          bash "$GITHUB_WORKSPACE/personal/mac-host/Deploy/stop-sharing-probe.sh" || true
+          sleep 6; echo "== the streams"; cat probe.txt
+          kill %1 || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: probe
+          path: ${{ runner.temp }}/probe/*.png
