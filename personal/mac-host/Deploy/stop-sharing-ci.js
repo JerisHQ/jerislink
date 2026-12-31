@@ -1,7 +1,8 @@
 // For CI: "Stop Sharing" ends the picture and the sound, with captureAutoRecovery
 // and without it. The host services, their ScreenCaptureKit streams, the network
-// and the viewer are real. Nobody can click there, so stop-sharing-ci.m ends one
-// of the streams and reports it in macOS's words.
+// and the viewer are real. Only the button is not pressed: stop-sharing-ci.m ends
+// one of the streams and reports it in macOS's words, so that every order can be
+// tried.
 //
 //   node stop-sharing-ci.js <JerisLinkHost> <stop-sharing-ci.dylib>
 //

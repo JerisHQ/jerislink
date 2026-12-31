@@ -1,4 +1,4 @@
-// For CI only (stop-sharing-ci.js): "Stop Sharing" without somebody who clicks.
+// For CI only (stop-sharing-ci.js): "Stop Sharing" without the button.
 // Loaded into the video service, it ends one of the service's real streams and
 // then tells the service what ScreenCaptureKit tells it when somebody at the Mac
 // stopped that stream: SCStreamErrorUserStopped (-3817).

@@ -180,8 +180,8 @@ final class CaptureTicket: @unchecked Sendable {
 /// Two of them outlive the capture they are about, and refuse the next one:
 ///
 /// **Somebody at the Mac stopped it** ("Stop Sharing"). That ends the picture and
-/// the sound, whichever of the two streams macOS says it of: it may say so of
-/// both, one after the other, or of one only. It holds for whoever
+/// the sound, whichever of the two streams macOS says it of: macOS 26 ends the
+/// one that its menu shows, and says nothing of the other. It holds for whoever
 /// is connected at that moment: no capture starts until nobody is there. So the
 /// viewer has to leave, and one that connects after that gets a capture. If
 /// nobody is connected when it happens, that condition is met at once, and the

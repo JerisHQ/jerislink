@@ -88,8 +88,8 @@ jobs:
       - name: Send helper self-test (Finder Service checks, alerts)
         run: '"$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Send.app/Contents/MacOS/JerisLinkSend" --self-test'
       # A library in the video service ends one of its streams and says what
-      # macOS says after "Stop Sharing": nobody can click there. It is only loaded
-      # into a copy that is signed without the hardened runtime.
+      # macOS says after "Stop Sharing", so that every order can be tried. It is
+      # only loaded into a copy that is signed without the hardened runtime.
       - name: Stop Sharing ends picture and sound (real services and ScreenCaptureKit, captureAutoRecovery on, off)
         timeout-minutes: 8
         run: |
