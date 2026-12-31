@@ -253,7 +253,7 @@ A viewer left open, or opened during steps 2 to 4, can have the wrong picture si
 
 ### Restart a broken screen capture by itself
 
-Off by default, and not yet tried on a Mac in daily use. Without it, a screen capture that macOS stopped stays off until the display changes or the viewer has been quiet for 15 s, and the video agent ends, and launchd starts it again, when it finds no display or cannot start the capture.
+Off by default, and not yet tried on a Mac in daily use. Without it, a screen capture that macOS stopped by itself stays off until the display changes or the viewer has been quiet for 15 s, and the video agent ends, and launchd starts it again, when it finds no display or cannot start the capture.
 
 To turn it on, set the key and restart the video agent. That interrupts a running session:
 
@@ -272,7 +272,7 @@ With the key set, the video agent:
 - tries five times, 0.5, 1, 2, 4 and 8 s after the failure before, and then gives up;
 - waits up to 180 s for a display while there is none, also when it starts or when macOS finds nothing to capture, with one look a second. That uses no tries;
 - counts again from zero after a capture ran for 60 s from its first frame, or after no viewer was left and one comes back. Once it has given up, a viewer that connected since the failures began or a display change is worth one more round;
-- leaves a capture alone that somebody at the Mac stopped, see "Stop Sharing" below. When Screen Recording was taken away, no viewer gets one until it is allowed again;
+- leaves a capture alone that somebody at the Mac stopped, see "Stop Sharing" above. When Screen Recording was taken away, no viewer gets one until it is allowed again;
 - waits 5 s for a look at the displays, 10 s for a start, 10 s for a stop, and 15 s for the end of a start that came too late. While it does not know that the old capture has ended, it starts no other one. If the old one does end later, it goes on as after any other failure; if ending it fails, the video agent has to be restarted by hand;
 - numbers the frames on from one capture to the next, so that the viewer never takes a new picture for an old one.
 

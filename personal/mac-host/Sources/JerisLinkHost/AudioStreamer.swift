@@ -394,7 +394,7 @@ final class AudioStreamer: @unchecked Sendable {
     }
 
     enum Phase { case off, starting, running }
-    /// After all that was asked before.
+    /// For the self-test, after all that was asked before.
     var phase: Phase { state.sync { stream != nil ? .running : starting ? .starting : .off } }
 
     static func log(_ message: String) {
