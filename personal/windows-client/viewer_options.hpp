@@ -40,6 +40,11 @@ struct Options {
     std::string codec = "h264";
     uint16_t bitrateMbps = 25;
     std::string presentMode = "waitable";  // max frame latency 2; "waitable1": latency 1 (G2 behaviour); "nowait": no frame-latency object
+    // Prototype, off unless --fullscreen-proto asks for it. "borderless": a
+    // borderless window over the whole monitor, so DWM may give the swap
+    // chain independent flip instead of composing it. "tearing": the same,
+    // and the GPU presenter asks for tearing presents where Windows allows them.
+    std::string fullscreenProto = "off";
     // The CPU (GDI) presenter drawing the picture smaller (review of #106 r5, item 3).
     // "area": averaged on the video thread, WM_PAINT copies it 1:1. "halftone": StretchDIBits
     // HALFTONE in WM_PAINT, as r4 did. "nearest": COLORONCOLOR, drops 1-pixel strokes.
@@ -125,6 +130,7 @@ inline LaunchRequest resolveLaunch(const std::vector<std::string>& args,
             else if (k == "--codec") o.codec = v;
             else if (k == "--bitrate-mbps") o.bitrateMbps = static_cast<uint16_t>(std::stoul(v));
             else if (k == "--present-mode") o.presentMode = v;
+            else if (k == "--fullscreen-proto") o.fullscreenProto = v;
             else if (k == "--cpu-scale") o.cpuScale = v;
             else if (k == "--loss-recovery") o.lossRecovery = v;
             else if (k == "--nack") o.nack = v;
@@ -141,6 +147,8 @@ inline LaunchRequest resolveLaunch(const std::vector<std::string>& args,
 
     if (o.presentMode != "waitable" && o.presentMode != "waitable1" && o.presentMode != "nowait")
         return invalid("bad --present-mode");
+    if (o.fullscreenProto != "off" && o.fullscreenProto != "borderless" && o.fullscreenProto != "tearing")
+        return invalid("bad --fullscreen-proto");
     if (o.cpuScale != "area" && o.cpuScale != "halftone" && o.cpuScale != "nearest")
         return invalid("bad --cpu-scale");
     if (o.videoBackend != "auto" && o.videoBackend != "hardware" && o.videoBackend != "cpu")

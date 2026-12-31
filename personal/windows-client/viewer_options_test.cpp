@@ -121,6 +121,26 @@ int main() {
         CHECK(resolveLaunch({"--present-mode", "waitable1"}, typicalSaved(), "", tailnet).options.presentMode == "waitable1");
         CHECK(resolveLaunch({"--present-mode", "vsync"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
     }
+    // --fullscreen-proto: off unless asked for; borderless and tearing parse, nothing else.
+    {
+        CHECK(resolveLaunch({}, typicalSaved(), "", tailnet).options.fullscreenProto == "off");
+        CHECK(resolveLaunch({"--fullscreen-proto", "off"}, typicalSaved(), "", tailnet).options.fullscreenProto == "off");
+        CHECK(resolveLaunch({"--fullscreen-proto", "borderless"}, typicalSaved(), "", tailnet).options.fullscreenProto == "borderless");
+        CHECK(resolveLaunch({"--fullscreen-proto", "tearing"}, typicalSaved(), "", tailnet).options.fullscreenProto == "tearing");
+        CHECK(resolveLaunch({"--fullscreen-proto", "exclusive"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
+        CHECK(resolveLaunch({"--fullscreen-proto", "Borderless"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
+        CHECK(resolveLaunch({"--fullscreen-proto", ""}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
+        CHECK(resolveLaunch({"--fullscreen-proto"}, typicalSaved(), "", tailnet).status == LaunchStatus::InvalidArgs);
+        // The other window and present defaults stay as they are.
+        auto r = resolveLaunch({"--fullscreen-proto", "tearing"}, typicalSaved(), "", tailnet);
+        CHECK(r.status == LaunchStatus::Ok);
+        CHECK(r.options.presentMode == "waitable");
+        CHECK(r.options.startMaximized);
+        // It is kept through the launch screen and the relaunch after a session.
+        const Args args{"--fullscreen-proto", "borderless", "--source-ip", "192.0.2.30"};
+        CHECK(resolveLaunch(argsAfterLaunchScreen(args), typicalSaved(), "", tailnet).options.fullscreenProto == "borderless");
+        CHECK(resolveLaunch(argsForRelaunch(args), typicalSaved(), "", tailnet).options.fullscreenProto == "borderless");
+    }
     // --cpu-scale: area is the default, halftone and nearest still parse.
     {
         CHECK(resolveLaunch({}, typicalSaved(), "", tailnet).options.cpuScale == "area");

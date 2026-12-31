@@ -140,6 +140,11 @@ add_executable(JerislinkPictureFitTest picture_fit_test.cpp)
 # Console unit test for the CPU presenter's area-average scaler (picture_scale.hpp): weights, accuracy, SSE2 = scalar, 1-pixel strokes.
 add_executable(JerislinkPictureScaleTest picture_scale_test.cpp)
 
+# Console test for the --fullscreen-proto window rules on real windows (fullscreen_proto.hpp): a fit never raises or activates the viewer, a display or DPI change while minimized is fitted on restore, a failed fit puts the window back, tearing and the log follow the mode really in use.
+add_executable(JerislinkFullscreenProtoTest fullscreen_proto_test.cpp)
+target_compile_definitions(JerislinkFullscreenProtoTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(JerislinkFullscreenProtoTest PRIVATE user32)
+
 # Console unit test for which presented frame DXGI frame statistics confirm, for FRAME_SHOWN (present_confirm.hpp).
 add_executable(JerislinkPresentConfirmTest present_confirm_test.cpp)
 
