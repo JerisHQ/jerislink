@@ -1,0 +1,82 @@
+# Temporary, see the commit that removes it: how often one self-test goes red on macOS 27 and 26,
+# and in which order its two threads ran. The host is built from this tree as it is; for the
+# repeats only two self-test files get an addition (selftest-race/mk.mjs), no other file.
+name: tmp-selftest-race
+on:
+  push:
+    branches: [fix/mac-host-stop-sharing-sound]
+permissions:
+  contents: read
+jobs:
+  race:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: xcode-27
+            whole: 3
+          - os: macos-26
+            whole: 1
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build it as it is
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: |
+          sw_vers; sysctl -n hw.ncpu machdep.cpu.brand_string
+          git rev-parse HEAD HEAD:personal/mac-host
+          cd personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/a" > "$RUNNER_TEMP/a.log" 2>&1 || { tail -40 "$RUNNER_TEMP/a.log"; exit 1; }
+          tail -2 "$RUNNER_TEMP/a.log"
+      - name: The whole self-test, as it is
+        env:
+          JERISLINK_AUTH_VECTORS: personal/protocol/auth_vectors.json
+          JERISLINK_SELFTEST_KEYCHAIN: '1'
+          JERISLINK_SELFTEST_LAUNCHD: '1'
+          JERISLINK_SELFTEST_CAPTURE: '1'
+          WHOLE: ${{ matrix.whole }}
+        run: |
+          for i in $(seq "$WHOLE"); do
+            export JERISLINK_SELFTEST_MRI1_DIR="$RUNNER_TEMP/mri1-$i" JERISLINK_SELFTEST_MR02_DIR="$RUNNER_TEMP/mr02-$i"
+            code=0; "$RUNNER_TEMP/a/JerisLink.app/Contents/MacOS/JerisLinkHost" --self-test > "$RUNNER_TEMP/whole-$i.txt" 2>&1 || code=$?
+            echo "WHOLE $i: exit $code, $(grep -c '^PASS' "$RUNNER_TEMP/whole-$i.txt") PASS, $(grep -c '^FAIL' "$RUNNER_TEMP/whole-$i.txt") FAIL; stop sharing $(grep -c '^PASS stop sharing' "$RUNNER_TEMP/whole-$i.txt") PASS, $(grep -c '^FAIL stop sharing' "$RUNNER_TEMP/whole-$i.txt") FAIL"
+            grep '^FAIL' "$RUNNER_TEMP/whole-$i.txt" || true
+            grep -E '^(PASS|FAIL) stop sharing: (un)?paced' "$RUNNER_TEMP/whole-$i.txt"
+          done
+      - name: Build it with the repeats
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: |
+          node selftest-race/mk.mjs personal/mac-host/Sources/JerisLinkHost && git diff --stat
+          cd personal/mac-host && ./Deploy/build-apps.sh "$RUNNER_TEMP/b" > "$RUNNER_TEMP/b.log" 2>&1 || { tail -40 "$RUNNER_TEMP/b.log"; exit 1; }
+      - name: The two threads forced into the wrong order
+        run: |
+          x="$RUNNER_TEMP/b/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          for v in gap mid; do JERISLINK_LOOP="$v 25 6" "$x" --self-test > "$RUNNER_TEMP/$v.txt" 2>&1 & done; wait
+          for v in gap mid; do grep -E '^(LOOP|LEAK)' "$RUNNER_TEMP/$v.txt"; grep '^red' "$RUNNER_TEMP/$v.txt" | head -4; done
+      - name: The paced part with the times of both threads
+        run: |
+          x="$RUNNER_TEMP/b/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          JERISLINK_LOOP="traced 150 12" "$x" --self-test > "$RUNNER_TEMP/traced.txt" 2>&1
+          grep -E '^(LOOP|LEAK|red)' "$RUNNER_TEMP/traced.txt"
+      - name: The test itself, again and again
+        run: |
+          x="$RUNNER_TEMP/b/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          for i in 1 2 3; do JERISLINK_LOOP="asis 240" "$x" --self-test > "$RUNNER_TEMP/asis-$i.txt" 2>&1 & done; wait
+          grep -h '^LOOP' "$RUNNER_TEMP"/asis-*.txt
+          grep -hE '^(PASS|FAIL) stop sharing: (un)?paced' "$RUNNER_TEMP"/asis-*.txt | sed -E 's/after packet [0-9]+ of/after packet N of/; s/\([0-9]+\)$/(N)/' | sort | uniq -c
+          grep -hE '^FAIL' "$RUNNER_TEMP"/asis-*.txt | sort | uniq -c
+      - name: Noted only after the stop, the order that was meant
+        run: |
+          x="$RUNNER_TEMP/b/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          JERISLINK_LOOP="order 150 12" "$x" --self-test > "$RUNNER_TEMP/order.txt" 2>&1
+          grep -E '^(LOOP|LEAK|red)' "$RUNNER_TEMP/order.txt"
+      - name: And with every processor busy
+        run: |
+          x="$RUNNER_TEMP/b/JerisLink.app/Contents/MacOS/JerisLinkHost"
+          for i in $(seq "$(sysctl -n hw.ncpu)"); do yes > /dev/null & done
+          JERISLINK_LOOP="traced 90 12" "$x" --self-test > "$RUNNER_TEMP/busy.txt" 2>&1
+          JERISLINK_LOOP="order 90 12" "$x" --self-test > "$RUNNER_TEMP/busy2.txt" 2>&1
+          killall yes || true
+          grep -E '^(LOOP|LEAK|red)' "$RUNNER_TEMP/busy.txt"; grep -E '^(LOOP|LEAK|red)' "$RUNNER_TEMP/busy2.txt"

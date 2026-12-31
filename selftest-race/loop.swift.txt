@@ -1,0 +1,107 @@
+
+    // MARK: - TEMPORARY: `onItsWay` again and again, and its paced part with the times of both threads
+
+    private final class Times: @unchecked Sendable { var noted: UInt64 = 0, begins: UInt64 = 0, holds: UInt64 = 0, over: UInt64 = 0 }
+    private enum Order: String { case traced, gap, mid, order }
+    private struct Round { var red: Bool, early: Bool, leaked: Bool, nobody: Bool, open: Double, goesOn: Double, line: String }
+
+    /// The paced part of `onItsWay`, word for word, and when each thread did what.
+    /// traced: as it is. gap: 3 ms between the note that the test's own thread waits for and the stop.
+    /// mid: 3 ms between the stop and its end. order: noted only after the stop.
+    private static func round(_ order: Order, overAtOnce: Bool) -> Round? {
+        let t = Times(), ns: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+        let viewer = Counter(), left = Counter(), begun = Counter(), packets = 40
+        let watch = CaptureWatch(now: { 0 }, viewer: { viewer.value == 0 ? .ready : .gone }, log: { _ in }, wake: {})
+        guard let socket = TestUDPSocket(),
+              let sender = try? UDPFrameSender(bindIP: "127.0.0.1", clientIP: "127.0.0.1", clientPort: socket.port, packetBytes: 1200,
+                                               pacing: UDPPacing(mbps: 2, burstBytes: 1200), retransmit: true, videoBitrateMbps: 200)
+        else { return nil }
+        defer { socket.close() }
+        sender.follow(watch)
+        let stop: @Sendable () -> Void = {
+            t.begins = ns()
+            watch.stoppedAtTheMac(.sound, CaptureFailure(byUser))
+            t.holds = ns()
+            if order == .mid { usleep(3000) }
+            if overAtOnce { viewer.add(); _ = watch.lookForViewer() }
+            t.over = ns()
+        }
+        sender.setStreamGate { [weak sender] in
+            if order == .order {
+                if begun.value == 0, let sender, sender.sentPacketCount() > 0 { begun.add(); let n = Int(sender.sentPacketCount()); stop(); t.noted = ns(); left.add(n) }
+            } else if left.value == 0, let sender, sender.sentPacketCount() > 0 {
+                t.noted = ns(); left.add(Int(sender.sentPacketCount())); if order == .gap { usleep(3000) }; stop()
+            }
+            return true
+        }
+        let frame = Data(repeating: 1, count: 1180 * packets)
+        for id in UInt64(1)...3 { sender.send(frameID: id, data: frame, keyFrame: id == 1) }
+        _ = sender.retransmit(frameID: 2, ranges: [.wholeFrame])
+        for _ in 0..<5000 where left.value == 0 { usleep(1000) }
+        let seen = ns()
+        sender.send(frameID: 4, data: frame, keyFrame: true)
+        let asks = ns()
+        let resend = sender.retransmit(frameID: 1, ranges: [.wholeFrame])
+        let asksSound = ns()
+        let sound = sender.sendAudio(Data([1, 2, 3, 4]), port: 9)
+        let soundDone = ns()
+        let gone = ns()
+        if !overAtOnce { viewer.add(); _ = watch.lookForViewer() }
+        sender.send(frameID: 5, data: frame, keyFrame: true)
+        let later = (1...5).map { sender.retransmit(frameID: $0, ranges: [.wholeFrame]) }
+        usleep(100_000)
+        let sent = sender.sentPacketCount(), stopped = watch.isStoppedByUser
+        let wrong = [resend == (overAtOnce ? .miss : .held) ? "" : "resend", sound == overAtOnce ? "" : "sound", later.allSatisfy { $0 == .miss } ? "" : "later",
+                     !stopped ? "" : "stopped", left.value > 0 && left.value < packets && sent == UInt64(left.value) ? "" : "packets"].filter { !$0.isEmpty }
+        // What came in at the viewer's socket: the sender's own count is not asked for that.
+        let arrived = socket.receiveAll(expect: .max).count
+        sender.captureBegins()
+        sender.send(frameID: 6, data: Data(repeating: 6, count: 1180 * 3), keyFrame: true)
+        func wait(for packets: Int) { for _ in 0..<2000 where sender.sentPacketCount() < UInt64(left.value + packets) { usleep(1000) } }
+        wait(for: 3)
+        let again = sender.retransmit(frameID: 6, ranges: [.wholeFrame])
+        wait(for: 6)
+        let got = socket.receiveAll(expect: 7)
+        let next = got.count == 6 && got.allSatisfy { $0[13] == 6 } && again == .sent(packets: 3) && sender.sendAudio(Data([1, 2, 3, 4]), port: 9)
+        // The stop in question: for "over at once" it has to be over, else it has to hold.
+        let ready = overAtOnce ? t.over : t.holds
+        func after(_ x: UInt64) -> Double { (Double(x) - Double(t.noted)) / 1000 }
+        func us(_ x: UInt64) -> String { String(format: "%.1f", after(x)) }
+        // Without "over at once" the test's thread says next that the viewer has left. Before the stop that means: nobody is there,
+        // and then a stop closes nothing (`stoppedAtTheMac`: `holds`). Packets that go on then are counted on their own.
+        let nobody = !overAtOnce && gone < t.holds
+        return Round(red: !wrong.isEmpty, early: asks < ready || asksSound < ready, leaked: (sent != UInt64(left.value) || arrived != left.value || !next) && !nobody, nobody: nobody,
+                     open: after(ready), goesOn: after(seen),
+                     line: "\(overAtOnce ? "over at once" : "paced"): wrong=\(wrong.joined(separator: ",")) resend=\(resend) sound=\(sound) stopped=\(stopped) noted=\(left.value) sent=\(sent) arrived=\(arrived) next=\(next) | us after the note: stop begins \(us(t.begins)) holds \(us(t.holds)) over \(us(t.over)); test's thread goes on \(us(seen)) asks for the resend \(us(asks)) for the sound \(us(asksSound)) done \(us(soundDone))")
+    }
+
+    /// JERISLINK_LOOP="<asis|traced|gap|mid|order> <seconds> <how many at a time>"
+    static func loop(_ spec: String) -> Never {
+        let p = spec.split(separator: " ").map(String.init), end = Date().addingTimeInterval(Double(p[1]) ?? 1), jobs = p.count > 2 ? Int(p[2]) ?? 1 : 1
+        if p[0] == "asis" {
+            let check = Check(); var rounds = 0
+            while Date() < end { onItsWay(check); rounds += 1 }
+            print("LOOP asis: \(rounds) rounds, \(check.failures) red"); exit(0)
+        }
+        let order = Order(rawValue: p[0])!, lock = NSLock()
+        nonisolated(unsafe) var n = [String: Int](), leaks = 0, nobody = 0, lines: [String] = [], open = [[Double](), []], goesOn = [[Double](), []]
+        let naps = (0..<300).map { _ -> Double in let a = DispatchTime.now().uptimeNanoseconds; usleep(1000); return Double(DispatchTime.now().uptimeNanoseconds - a) / 1000 }.sorted()
+        print("LOOP usleep(1000) takes, us: p10 \(Int(naps[30])) p50 \(Int(naps[150])) p90 \(Int(naps[270]))")
+        DispatchQueue.concurrentPerform(iterations: jobs) { _ in
+            while Date() < end { for over in [false, true] {
+                guard let r = round(order, overAtOnce: over) else { continue }
+                lock.lock()
+                n["\(over ? "over at once" : "paced")\t\(r.early ? "the test's thread was early" : "the stop was first")\t\(r.red ? "RED" : "green")", default: 0] += 1
+                open[over ? 1 : 0].append(r.open); goesOn[over ? 1 : 0].append(r.goesOn); if r.nobody { nobody += 1 }
+                if r.leaked { leaks += 1; lines.append("LEAK \(r.line)") } else if r.red, lines.count < 40 { lines.append("red \(r.line)") }
+                lock.unlock()
+            } }
+        }
+        for l in lines { print(l) }
+        for (k, v) in n.sorted(by: { $0.key < $1.key }) { print("LOOP \(order.rawValue)\t\(k)\t\(v)") }
+        for (i, name) in ["paced", "over at once"].enumerated() where !open[i].isEmpty {
+            func p(_ a: [Double]) -> String { let s = a.sorted(); return [0.1, 0.5, 0.9, 0.99].map { String(format: "%.0f", s[Int(Double(s.count - 1) * $0)]) }.joined(separator: " ") }
+            print("LOOP \(order.rawValue)\t\(name)\tus after the note, p10 p50 p90 p99: the stop \(i == 0 ? "holds" : "is over") \(p(open[i])); the test's thread goes on \(p(goesOn[i]))")
+        }
+        print("LOOP \(order.rawValue): \(n.values.reduce(0, +)) rounds, \(leaks) with a packet too many or a next capture that does not come, \(nobody) in which the viewer had left before the stop"); exit(0)
+    }
