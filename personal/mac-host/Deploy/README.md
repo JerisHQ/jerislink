@@ -219,7 +219,7 @@ The picture and the sound are two ScreenCaptureKit streams. The purple item in t
 
 A stream that ended for another reason has nothing to do with this: the sound starts again while the viewer asks for it, and the picture as described below.
 
-`/tmp/jerislink-host.log` has `sharing.stopped_at_the_mac stream=picture` or `stream=sound` for each report, `sharing.ended stream=…` for each of the two once it has ended, or `sharing.stop_failed stream=…` when ScreenCaptureKit did not end it (nothing of it is sent all the same), `sharing.allowed_again` when it is over, `sharing.still_stopped` when the video agent starts while it holds, and `sharing.late_stop_ignored stream=sound` for a report about the sound of a viewer before.
+`/tmp/jerislink-host.log` has `sharing.stopped_at_the_mac stream=picture` or `stream=sound` for each report, `sharing.ended stream=…` for each of the two once it has ended, or `sharing.stop_failed stream=…` when ScreenCaptureKit did not end it (nothing of it is sent all the same), `sharing.allowed_again` when it is over, `sharing.still_stopped` when the video agent starts while it holds, `sharing.stop_file_not_made` or `sharing.stop_file_not_removed` when it could not make or remove that file, with what a restart then does, and `sharing.late_stop_ignored stream=sound` for a report about the sound of a viewer before.
 
 ### Change `maxEncodePixels`
 

@@ -240,18 +240,28 @@ final class CaptureWatch: @unchecked Sendable {
     /// For each step that can begin or end "Stop Sharing": `unlock` says so.
     private func lockForStop() -> Bool { lock.lock(); return stoppedByUser != nil }
     private func unlock(_ held: Bool) {
-        let holds = stoppedByUser != nil, run = onStopSharing
-        if holds, !held { stops &+= 1 }
-        // Under the lock, so that the file never says what held before.
-        if holds != held, let stopFile {
-            if holds { FileManager.default.createFile(atPath: stopFile.path, contents: nil) } else { try? FileManager.default.removeItem(at: stopFile) }
+        let holds = stoppedByUser != nil
+        var failed: String?
+        // All of it under the lock: nobody can find that a stop is over before
+        // everything is closed, and the file never says what held before.
+        if holds, !held {
+            stops &+= 1
+            onStopSharing.forEach { $0() }
+            if let stopFile, !FileManager.default.createFile(atPath: stopFile.path, contents: nil) {
+                failed = "made after_a_restart=\"picture and sound are allowed again at once\""
+            }
+        } else if held, !holds, let stopFile {
+            do { try FileManager.default.removeItem(at: stopFile) } catch CocoaError.fileNoSuchFile {} catch {
+                failed = "removed code=\((error as NSError).code) after_a_restart=\"it holds until \(Self.untilNobody)\""
+            }
         }
         lock.unlock()
-        if holds, !held { run.forEach { $0() } }
+        if let failed { log("sharing.stop_file_not_\(failed)") }
         if held, !holds { log("sharing.allowed_again reason=no_viewer_left") }
     }
 
-    /// `run` is called when "Stop Sharing" begins to hold, by whoever learned it.
+    /// `run` is called when "Stop Sharing" begins to hold, by whoever learned it
+    /// and under the lock: it must not ask this object anything.
     func whenSharingStops(_ run: @escaping @Sendable () -> Void) { lock.lock(); onStopSharing.append(run); lock.unlock() }
 
     /// "Stop Sharing" outlives this process: a viewer that asks for another codec

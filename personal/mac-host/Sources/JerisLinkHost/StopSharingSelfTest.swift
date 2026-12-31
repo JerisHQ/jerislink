@@ -19,10 +19,12 @@ enum StopSharingSelfTest {
         await saysSoLate(check)
         await atOnce(check)
         await sessionChanges(check)
+        await overAtOnce(check)
         await nobodyConnected(check)
         await stopFails(check)
         onItsWay(check)
         await afterARestart(check)
+        await fileFails(check)
         await withoutRecovery(check)
         return check.failures == 0 ? 0 : 1
     }
@@ -354,6 +356,103 @@ enum StopSharingSelfTest {
         check(told.value == 3, "whoever wants to know that it begins to hold is told once (\(told.value))")
     }
 
+    /// The viewer had just been quiet for long enough when the stop came. Another
+    /// thread finds that it is over, and the next viewer gets its capture and its
+    /// sound, before everybody has been told of the stop.
+    private static func overAtOnce(_ check: Check) async {
+        let viewer = Counter(), heard = Counter(), over = Flag(), begun = Flag(), holder = Holder()
+        let watch = CaptureWatch(now: { 0 }, viewer: { viewer.value == 1 ? .gone : .ready }, datagramsHeard: { UInt64(heard.value) }, log: { _ in }, wake: {})
+        guard let socket = TestUDPSocket(),
+              let sender = try? UDPFrameSender(bindIP: "127.0.0.1", clientIP: "127.0.0.1", clientPort: socket.port, packetBytes: 1200)
+        else { return check(false, "over at once: sockets") }
+        defer { socket.close() }
+        // Told first, it gives the other thread all the time that it needs.
+        watch.whenSharingStops {
+            Thread.detachNewThread {
+                viewer.add()
+                if watch.lookForViewer() == .gone, !watch.isStoppedByUser { over.set() }
+                sender.captureBegins()
+                viewer.add()
+                watch.viewerConnected()
+                heard.add()
+                for _ in 0..<2000 where holder.sound?.streamer.phase != .running { holder.sound?.asks(2); usleep(1000) }
+                begun.set()
+            }
+            for _ in 0..<150 where !begun.isSet { usleep(1000) }
+        }
+        sender.follow(watch)
+        let sound = Sound(watch)
+        holder.sound = sound
+        watch.viewerConnected()
+        heard.add()
+        await sound.plays(1, for: 1)
+        watch.stoppedAtTheMac(.picture, CaptureFailure(byUser))
+        let there = await Sound.eventually { begun.isSet }
+        // The sound's queue has nothing left to do.
+        let runs = sound.streamer.phase == .running
+        sender.send(frameID: 1, data: Data(repeating: 1, count: 1180 * 3), keyFrame: true)
+        if sound.streams == 2 { sound.stream(2).hands() }
+        let sent = sender.sentPacketCount(), stops = sound.streams == 2 ? sound.stream(2).stops : -1
+        sound.over()
+        check(there && over.isSet && watch.timesStopped == 1, "a stop that is over at once: another thread finds that it is")
+        check(sent == 3, "and it closes nothing after that: the next viewer gets its picture (\(sent) of 3 packets)")
+        check(runs && stops == 0 && sound.sent.suffix(4) == [2, 2, 2, 2], "nor does it end the next viewer's sound (\(sound.sent))")
+    }
+
+    private final class Holder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Sound?
+        var sound: Sound? { get { lock.lock(); defer { lock.unlock() }; return value } set { lock.lock(); value = newValue; lock.unlock() } }
+    }
+
+    /// The file that says that it holds cannot be made or removed.
+    private static func fileFails(_ check: Check) async {
+        let files = FileManager.default, folder = files.temporaryDirectory.appendingPathComponent("jl-stop-folder-\(getpid())"), file = folder.appendingPathComponent("stopped")
+        func may(_ write: Bool) { try? files.setAttributes([.posixPermissions: write ? 0o700 : 0o500], ofItemAtPath: folder.path) }
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { may(true); try? files.removeItem(at: folder) }
+        guard getuid() != 0 else { return print("stop sharing: the file is not tested as root") }
+        let viewer = Counter(), log = Lines()
+        func service() -> CaptureWatch {
+            let watch = CaptureWatch(now: { 0 }, viewer: { viewer.value % 2 == 0 ? .ready : .gone }, log: { log.add($0) }, wake: {})
+            watch.keepStop(in: file)
+            return watch
+        }
+        func stopsAndIsOver(_ meanwhile: () -> Void = {}) -> [String] {
+            let watch = service(), before = log.all.count
+            watch.stoppedAtTheMac(.sound, CaptureFailure(byUser))
+            let held = watch.isStoppedByUser
+            meanwhile()
+            viewer.add()
+            _ = watch.lookForViewer()
+            viewer.add()
+            return held && !watch.isStoppedByUser ? log.all.dropFirst(before).filter { $0.contains("file") } : ["it did not hold, or was not over"]
+        }
+        let fine = stopsAndIsOver(), gone = stopsAndIsOver { try? files.removeItem(at: file) }
+        may(false)
+        let notMade = stopsAndIsOver()
+        may(true)
+        let notRemoved = stopsAndIsOver { may(false) }
+        check(fine.isEmpty && gone.isEmpty && notMade == ["sharing.stop_file_not_made after_a_restart=\"picture and sound are allowed again at once\""]
+                  && notRemoved.count == 1 && notRemoved[0].hasPrefix("sharing.stop_file_not_removed code=") && notRemoved[0].contains("after_a_restart=\"it holds until no viewer has been heard for 15 s"),
+              "the log says when the file could not be made or removed, and what that means \(notMade + notRemoved)")
+        // It is still there, and the video service starts again. Nobody is connected.
+        let w = World(), sound = Sound(w, keeps: file), held = Counter()
+        w.viewer = .gone
+        for t in [1, 14.5, 16] { w.at(t) { if holderHolds(w) { held.add(t < 15 ? 1 : 100) } } }
+        w.at(20) { w.viewerConnects(); w.viewer = .ready; sound.asks(1) }
+        w.whileRunning(1) { c in
+            c.frame()
+            await sound.plays(1, for: 1)
+            w.finish()
+        }
+        let over = await w.run()
+        sound.over()
+        check(over && files.fileExists(atPath: file.path) && held.value == 2 && w.startsAt == [20_000] && w.sent.count == 1 && sound.sent == [1, 1, 1, 1],
+              "a file that stays costs the next start 15 s without a viewer, and then the next one gets picture and sound \(w.startsAt) \(sound.sent)")
+    }
+    private static func holderHolds(_ w: World) -> Bool { w.log.last { $0.hasPrefix("sharing.") }?.hasPrefix("sharing.still_stopped") == true }
+
     /// What had left the capture but not the Mac: the rest of a frame, frames in
     /// the queue, resends, and what the encoder hands over only later.
     private static func onItsWay(_ check: Check) {
@@ -567,11 +666,13 @@ enum StopSharingSelfTest {
             await watch.sleep(.milliseconds(20), since: stops)
             let short = Date().timeIntervalSince(began)
             let report = Task { try? await Task.sleep(for: .milliseconds(400)); if first == .picture { picture.stopped(byUser) } else { sound.stream(1).stopsByItself(byUser) } }
+            let looks = Counter()
             let nothing: Int? = await DisplayFollower.waitForChangeOrViewerIdle(
                 monitor: monitor, since: since, deadline: Date().addingTimeInterval(30), presence: presence, settleDelays: [.seconds(20)],
-                sleep: { await watch.sleep($0, since: stops) }, query: { nil }, isChange: { _ in true }, alsoStop: { watch.timesStopped != stops })
+                sleep: { await watch.sleep($0, since: stops) }, query: { looks.add(); return nil }, isChange: { _ in true }, alsoStop: { watch.timesStopped != stops })
             let told = Date().timeIntervalSince(began)
             await report.value
+            check(looks.value == 0, "off, \(first.rawValue): then it does not look for a display any more")
             check(nothing == nil && short >= 0.02 && told < 10 && watch.isStoppedByUser && !picture.frameCounts() && ends.value == (first == .picture ? 2 : 1),
                   "off, \(first.rawValue): the capture loop is told at once, also just after a display change, and no frame goes out any more")
             await sound.isOff()
@@ -710,8 +811,13 @@ private final class Sound: @unchecked Sendable {
     fileprivate func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
     init(_ watch: CaptureWatch) { begin(watch) }
-    /// With a World's capture loop.
-    init(_ world: World) { world.whenReady { [self] in begin($0) } }
+    /// With a World's capture loop. `keeps`: the file that says that a stop holds.
+    init(_ world: World, keeps file: URL? = nil) {
+        world.whenReady { [self] in
+            if let file { $0.keepStop(in: file) }
+            begin($0)
+        }
+    }
 
     private func begin(_ watch: CaptureWatch) {
         let streamer = AudioStreamer(watch: watch, makeStream: { [self] capture in
