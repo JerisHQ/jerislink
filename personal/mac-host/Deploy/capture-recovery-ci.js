@@ -129,10 +129,11 @@ if (require.main === module) (async () => {
     await sleep(2000);
     check(captures(v) === 1, 'on: it does not restart the capture that runs');
 
-    const before = v.frames.length;
     await endCaptureDaemon();
     check(await until(15, () => v.log().includes('capture.stopped capture=1')), 'on: ScreenCaptureKit reports that the stream stopped');
     check(await until(30, () => v.log().includes('capture.new_frame_sent capture=2')), 'on: a new capture runs, and its first frame went out');
+    // All that the first capture sent: some of it was still on its way when it was ended.
+    const before = Number((v.log().match(/^Capture session 1 complete: .* wire=(\d+)/m) || [])[1]);
     const next = await until(5, () => v.frames[before]);
     const ids = v.frames.map(f => f.id);
     check(next && next.key && ids.every((id, i) => i === 0 || id === ids[i - 1] + 1),
