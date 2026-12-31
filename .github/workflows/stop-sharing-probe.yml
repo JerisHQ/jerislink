@@ -14,11 +14,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/probe"; cd "$RUNNER_TEMP/probe"; sh="$GITHUB_WORKSPACE/personal/mac-host/Deploy/stop-sharing-probe.sh"
           swiftc -O -swift-version 5 -parse-as-library "$GITHUB_WORKSPACE/personal/mac-host/Deploy/stop-sharing-probe.swift" -o SharingProbe
-          ./SharingProbe > runner.txt 2>&1 & p=$!
-          sleep 5; cat runner.txt; bash "$sh" runner || true; kill $p; sleep 3
-          printf '#!/bin/bash\n%s/SharingProbe > %s/terminal.txt 2>&1\n' "$PWD" "$PWD" > probe.command; chmod +x probe.command
-          open -a Terminal probe.command; sleep 10; cat terminal.txt; screencapture -x terminal-0.png; bash "$sh" terminal || true
-          echo "== the streams"; cat terminal.txt
+          bash "$sh"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

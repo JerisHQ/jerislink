@@ -1,44 +1,28 @@
 #!/bin/bash
-# Temporary: opens Control Center while somebody captures the screen, says what is in it, and presses what stops the sharing.
+# Temporary: an app captures the screen and the sound; what does the menu bar offer, and what does macOS report when it is pressed?
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
-dump() {
-  echo "== $1"; screencapture -x "$1.png"; limit 90 osascript <<'OSA' 2>&1 | head -120
-tell application "System Events"
-  set out to ""
-  repeat with pn in {"ControlCenter", "SystemUIServer", "UserNotificationCenter"}
-    if exists process pn then
-      tell process pn
-        set out to out & pn & " windows " & (count of windows) & linefeed
-        repeat with w in windows
-          repeat with e in (entire contents of w)
-            set l to ""
-            try
-              set l to role of e
-            end try
-            repeat with a in {"AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXHelp"}
-              try
-                set l to l & " | " & ((value of attribute (contents of a) of e) as text)
-              on error
-                set l to l & " | -"
-              end try
-            end repeat
-            try
-              set {x, y} to position of e
-              set {a1, b1} to size of e
-              set l to l & " | " & x & "," & y & " " & a1 & "x" & b1
-            end try
-            set out to out & l & linefeed
-          end repeat
-        end repeat
-      end tell
-    end if
-  end repeat
-  return out
-end tell
-OSA
-}
-at() { echo "click at $1"; limit 20 osascript -e "tell application \"System Events\" to click at {$1}" 2>&1; }
+js() { limit 80 osascript -l JavaScript - "$@" 2>&1; }
+LIB='const se = Application("System Events"); const get = f => { try { const v = f(); return v === null || v === undefined ? "" : String(v) } catch (e) { return "-" } };
+const words = e => [get(() => e.role()), get(() => e.title()), get(() => e.description()), get(() => e.value()), get(() => e.attributes.byName("AXIdentifier").value()), get(() => e.help())];
+const all = () => { const r = []; for (const n of ["ControlCenter", "SystemUIServer", "UserNotificationCenter", "universalAccessAuthWarn", "SharingProbe"]) { let ws = []; try { ws = se.processes.byName(n).windows() } catch (e) {} for (const w of ws) { let es = []; try { es = w.entireContents() } catch (e) {} r.push([n, w]); for (const e of es) r.push([n, e]) } } return r };'
+dump() { echo "== $1"; screencapture -x "$1.png"; { echo "$LIB"; echo 'all().map(([n, e]) => n + " | " + words(e).join(" | ") + " | " + get(() => e.position()) + " | " + get(() => e.size()) + " | " + get(() => e.actions.name())).join("\n")'; } | js | cut -c1-260 | head -90; }
+bar() { { echo "$LIB"; echo 'const o = []; for (const p of se.processes()) { const n = get(() => p.name()); let bars = []; try { bars = p.menuBars() } catch (e) {} bars.forEach((b, i) => { if (i === 0 && !["ControlCenter", "SystemUIServer"].includes(n)) return; try { for (const m of b.menuBarItems()) o.push("bar | " + n + " | " + get(() => m.title()) + " | " + get(() => m.description()) + " | " + get(() => m.position())) } catch (e) {} }) } o.join("\n")'; } | js; }
+press() { { echo "$LIB"; echo "const want = $1; let r = 'nothing like ' + want;"; cat <<'JS'
+for (const [n, e] of all()) { const t = words(e).join(" "); if (want.test(t)) { const a = get(() => e.actions.name()); if (a.includes("AXPress")) { e.actions.byName("AXPress").perform(); r = "pressed " + t; break } } } r
+JS
+} | js | cut -c1-200; }
 center() { limit 30 osascript -e 'tell application "System Events" to tell process "ControlCenter" to click (first menu bar item of menu bar 1 whose description starts with "Control Center")' 2>&1; sleep 2; }
-said() { grep REPORT "$1"; tail -1 "$1"; }
-center; at '864, 50'; sleep 2; dump "$1-1"
-at '864, 50'; sleep 2; dump "$1-2"; said "$1.txt"
+said() { grep -E 'REPORT|rror' app.txt; tail -1 app.txt; }
+A="$PWD/SharingProbe.app"; mkdir -p "$A/Contents/MacOS"; cp SharingProbe "$A/Contents/MacOS/"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.jeris.sharingprobe</string><key>CFBundleName</key><string>SharingProbe</string><key>CFBundleExecutable</key><string>SharingProbe</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>1.0</string></dict></plist>\n' > "$A/Contents/Info.plist"
+codesign --force --sign - "$A"
+for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+  sudo sqlite3 "$db" "create temp table t as select * from access where service='kTCCServiceScreenCapture' and client='/bin/bash'; update t set client='org.jeris.sharingprobe', client_type=0, csreq=null; insert or replace into access select * from t; select service, client, auth_value from access where client like 'org.jeris%';"
+done
+sudo killall tccd 2> /dev/null; ls -la "$HOME/Library/Group Containers/group.com.apple.replayd/" 2>&1 | head; plutil -p "$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist" 2>&1 | head -20
+open -n --stdout "$PWD/app.txt" --stderr "$PWD/app.txt" "$A"; sleep 7; cat app.txt; dump app-0; bar
+press '/^AXButton.*Allow/' ; sleep 3; tail -2 app.txt
+center; dump app-1
+press '/SharingProbe/'; sleep 2; dump app-2; said
+press '/Stop/'; sleep 3; dump app-3; said
+bar; sleep 3; echo "== all of it"; cat app.txt
