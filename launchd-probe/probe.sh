@@ -78,12 +78,14 @@ due() {
 later() { local c; c=$(sed 's/ .*//' "$D/next" 2>/dev/null); c=$((${c:-0}+1)); [ $c -le 5 ] || c=5; echo "$c $(($(secs)+(30<<c)))" > "$D/next"; }
 beat() { secs > "$D/beat.new" && mv "$D/beat.new" "$D/beat"; }
 tick() {
-  local n v i x; IN=1; trap '' INT TERM; n=$(secs); beat
+  local n v i x w; IN=1; trap '' INT TERM; n=$(secs); beat
   while v=$(due); [ "$v" != wait ]; do
     free; [ $? != 1 ] || exit 0
     v=$(due); i=self-$n
     case $v in wait) exit 0;; drilled) echo "$n" > "$D/drilled"; bye;; bye) bye;; esac
-    if [ -e "$D/ask" ]; then mv "$D/ask" "$D/taken" && read -r v i < "$D/taken" || exit 0; fi
+    if [ -e "$D/ask" ]; then mv "$D/ask" "$D/taken" && read -r v i < "$D/taken" || exit 0
+    elif [ -e "$D/back" ]; then w=''; elif [ -e "$D/in" ]; then w=''; else w=''; fi
+    [ -e "$D/taken" ] || echo "$(date '+%F %T') ${w}" >> "$D/test.log"
     (case $v in rehearse) rehearse;; install) put;; restore) back;; *) stop "${v}";; esac) > "$D/out" 2>&1 < /dev/null; x=$?
     if [ "$v" = restore ] && [ -e "$D/current" ]; then later; else rm -f "$D/next"; fi
     [ -e "$D/current" ] || [ "$v" = rehearse ] || rm -f "$D/timer"
