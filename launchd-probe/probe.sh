@@ -49,7 +49,7 @@ on() {
   WHY=' jl-back '; is "$(sum "$D/jl-back")" "$(take starter)" || return 1
   WHY=''; p=$(plist); [ "$(cat "$PL" 2>/dev/null)" = "$p" ] || { printf '%s\n' "$p" > "$PL.new" && mv "$PL.new" "$PL"; } && look 20 plutil -lint "$PL" > /dev/null || return 1
   WHY='launchd '; job; case $? in 1) look 30 launchctl bootstrap "$G" "$PL" > /dev/null 2>&1;; 2) return 1;; esac
-  WHY='launchd '; within 40 beaten $n || return 1; WHY=
+  WHY='launchd '; within 90 beaten $n || return 1; WHY=
 }
 stand_down() {
   rm -f "$D/timer" "$D/drill" "$D/ask" "$PL"; job; [ $? = 1 ] || look 30 launchctl bootout "$G/$JOB" > /dev/null 2>&1; within 20 off
@@ -81,11 +81,11 @@ tick() {
   local n v i x w; IN=1; trap '' INT TERM; n=$(secs); beat
   while v=$(due); [ "$v" != wait ]; do
     free; [ $? != 1 ] || exit 0
-    v=$(due); i=self-$n
+    v=$(due); i=self-$n w=
     case $v in wait) exit 0;; drilled) echo "$n" > "$D/drilled"; bye;; bye) bye;; esac
     if [ -e "$D/ask" ]; then mv "$D/ask" "$D/taken" && read -r v i < "$D/taken" || exit 0
     elif [ -e "$D/back" ]; then w=''; elif [ -e "$D/in" ]; then w=''; else w=''; fi
-    [ -e "$D/taken" ] || echo "$(date '+%F %T') ${w}" >> "$D/test.log"
+    [ -z "$w" ] || echo "$(date '+%F %T') ${w}" >> "$D/test.log"
     (case $v in rehearse) rehearse;; install) put;; restore) back;; *) stop "${v}";; esac) > "$D/out" 2>&1 < /dev/null; x=$?
     if [ "$v" = restore ] && [ -e "$D/current" ]; then later; else rm -f "$D/next"; fi
     [ -e "$D/current" ] || [ "$v" = rehearse ] || rm -f "$D/timer"
