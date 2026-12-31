@@ -4,14 +4,16 @@ import CoreMedia
 import CoreVideo
 @preconcurrency import ScreenCaptureKit
 
-/// What ScreenCaptureHost asks of an SCStream; the self-test has its own.
+/// What ScreenCaptureHost and AudioStreamer ask of an SCStream; the self-test has its own.
 protocol CaptureStream: Sendable {
     func start() async throws
     func stop() async throws
 }
 
-private struct LiveCaptureStream: CaptureStream, @unchecked Sendable {
+struct LiveCaptureStream: CaptureStream, @unchecked Sendable {
     let stream: SCStream
+    /// Kept as long as the stream.
+    var callbacks: AudioCapture?
     func start() async throws { try await stream.startCapture() }
     func stop() async throws { try await stream.stopCapture() }
 }
@@ -28,13 +30,16 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     private let onError: @Sendable () -> Void
     /// With captureAutoRecovery: whether this capture's callbacks still count.
     private let ticket: CaptureTicket?
+    /// Without it: only for "Stop Sharing".
+    private let sharing: CaptureWatch?
     /// ScreenCaptureKit was asked to start the stream, whatever it answered.
     private var askedToStart = false
 
     /// `onError`: ScreenCaptureKit ended the stream by itself.
-    init(encoder: any FrameEncoder, ticket: CaptureTicket? = nil, onError: @escaping @Sendable () -> Void) {
+    init(encoder: any FrameEncoder, ticket: CaptureTicket? = nil, sharing: CaptureWatch? = nil, onError: @escaping @Sendable () -> Void) {
         self.encoder = encoder
         self.ticket = ticket
+        self.sharing = sharing
         self.onError = onError
     }
 
@@ -96,7 +101,11 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     func start(_ stream: any CaptureStream) async throws {
         self.stream = stream
         askedToStart = true
-        try await stream.start()
+        do { try await stream.start() } catch {
+            // Stopped at the Mac while it was starting.
+            if CaptureFailure(error).kind == .stoppedByUser { stopped(error) }
+            throw error
+        }
     }
 
     /// With a border, say where the picture goes: the pointer is mapped with
@@ -166,7 +175,7 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         else {
             return
         }
-        if let ticket, !ticket.frameArrived() { return }
+        guard frameCounts() else { return }
 
         receivedFrames &+= 1
         if let geometryLog {
@@ -188,6 +197,12 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         encoder.encode(pixelBuffer: imageBuffer, presentationTimeStamp: pts, captureNanos: captureNanos)
     }
 
+    /// For every captured frame: false drops it.
+    func frameCounts() -> Bool {
+        if let ticket { return ticket.frameArrived() }
+        return sharing?.isStoppedByUser != true
+    }
+
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         fputs("ScreenCaptureKit stopped: \(error.localizedDescription)\n", stderr)
         stopped(error)
@@ -195,7 +210,9 @@ final class ScreenCaptureHost: NSObject, SCStreamOutput, SCStreamDelegate, @unch
 
     /// Without a ticket every report counts.
     func stopped(_ error: any Error) {
-        if let ticket, !ticket.stopReported(CaptureFailure(error)) { return }
+        let why = CaptureFailure(error)
+        if let ticket, !ticket.stopReported(why) { return }
+        if why.kind == .stoppedByUser { sharing?.stoppedAtTheMac(.picture, why) }
         onError()
     }
 }

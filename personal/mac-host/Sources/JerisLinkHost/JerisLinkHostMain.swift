@@ -245,6 +245,7 @@ struct JerisLinkHostMain {
             let audio = AudioSelfTest.run()
             let display = await DisplayFollowerSelfTest.run()
             let recovery = await CaptureRecoverySelfTest.run()
+            let stopSharing = await StopSharingSelfTest.run()
             let presence = await ViewerPresenceSelfTest.run()
             let video = VideoDiagSelfTest.run()
             let encodeLimit = EncodeLimitSelfTest.run()
@@ -256,7 +257,7 @@ struct JerisLinkHostMain {
             let handoff = CaptureHandoffSelfTest.run()
             let inputProbe = InputProbeSelfTest.run()
             let bundle = JerisLinkBundle.selfTest()
-            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && recovery == 0 && presence == 0 && video == 0 && encodeLimit == 0 && pictureArea == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
+            exit(peer == 0 && listen == 0 && control == 0 && nack == 0 && abr == 0 && logs == 0 && audio == 0 && display == 0 && recovery == 0 && stopSharing == 0 && presence == 0 && video == 0 && encodeLimit == 0 && pictureArea == 0 && files == 0 && auth == 0 && udpAuth == 0 && connSettings == 0 && handoff == 0 && inputProbe == 0 && bundle == 0 ? 0 : 1)
         }
         // PR-C: the 連線設定 window on its own (also a button in the launcher).
         if rawArgs.count == 2, rawArgs[1] == "--connection-settings" {
@@ -538,9 +539,23 @@ struct JerisLinkHostMain {
             }
             defer { control?.stop() }
             defer { mouseUDP?.stop() }
+            // nil: run until stopped (the video service). A finite --duration
+            // is for benches.
+            let deadline: Date? = o.durationSeconds.isFinite ? Date().addingTimeInterval(o.durationSeconds) : nil
+            // captureAutoRecovery has a loop of its own. nil: the one further down,
+            // as it was before there was a choice.
+            let recovery: CaptureRecovery<CaptureTarget>? = o.captureAutoRecovery
+                ? .live(pinnedDisplayID: o.displayID, presence: presence, session: sessionState, deadline: deadline) : nil
+            // "Stop Sharing" ends picture and sound with either loop.
+            let watch = recovery?.watch ?? presence.map { p in
+                CaptureWatch(now: { DispatchTime.now().uptimeNanoseconds }, viewer: { p.isActive() ? .ready : .gone },
+                             datagramsHeard: { p.datagramsHeard }, log: { VideoService.log($0) }, wake: { DisplayChangeMonitor.shared.signal() })
+            }
+            // A viewer can connect before there is a first capture.
+            if let watch { mouseUDP?.setNewSessionHandler { watch.viewerConnected() } }
             var audio: AudioStreamer?
             if o.audioEnabled, let audioSender = sender, let mouseUDP {
-                let streamer = AudioStreamer(send: { packet, port, generation in
+                let streamer = AudioStreamer(watch: watch, send: { packet, port, generation in
                     audioSender.sendAudio(packet, port: port, generation: generation)
                 })
                 mouseUDP.setAudioRequestHandler { enable, port, opus, generation in
@@ -577,9 +592,6 @@ struct JerisLinkHostMain {
             }
             print("ABR: \(abr.enabled ? "on ceiling=\(o.bitrateMbps)Mbps floor=\(min(6, o.bitrateMbps))Mbps idr_cap=\(AbrHost.idrCapFrames)x pace_follows=\(o.udpPaceAuto)" : "off")")
 
-            // nil: run until stopped (the video service). A finite --duration
-            // is for benches.
-            let deadline: Date? = o.durationSeconds.isFinite ? Date().addingTimeInterval(o.durationSeconds) : nil
             let displayEvents = DisplayChangeMonitor.shared.register()
             print("Display changes: \(displayEvents ? "CoreGraphics reconfiguration callback" : "callback not registered; only the captured frames show them")")
             let keyframeGate = KeyframeRequestGate(minimumInterval: 0.15)
@@ -596,14 +608,6 @@ struct JerisLinkHostMain {
                 }
             } else {
                 capturedPicture = CapturedPicture { pictureArea.set($0) }
-            }
-            // captureAutoRecovery has a loop of its own. nil: the one further down,
-            // as it was before there was a choice.
-            let recovery: CaptureRecovery<CaptureTarget>? = o.captureAutoRecovery
-                ? .live(pinnedDisplayID: o.displayID, presence: presence, session: sessionState, deadline: deadline) : nil
-            if let recovery {
-                // A viewer can connect before there is a first capture.
-                mouseUDP?.setNewSessionHandler { recovery.watch.viewerConnected() }
             }
             /// The capture last started; its area can still be in use.
             var captureNumber: UInt64?
@@ -676,7 +680,8 @@ struct JerisLinkHostMain {
                     capturedPicture.firstFrameSent(number)
                     ticket?.frameSent()
                 }
-                let capture = ScreenCaptureHost(encoder: captureEncoder, ticket: ticket, onError: { capturedPicture.end(number) })
+                let capture = ScreenCaptureHost(encoder: captureEncoder, ticket: ticket, sharing: ticket == nil ? watch : nil,
+                                                onError: { capturedPicture.end(number) })
                 mouseUDP?.setKeyframeRequestHandler {
                     // The viewer asks again every ~100 ms while it waits, and each
                     // forced IDR is ~250 UDP packets at 4K, so forward at most one
@@ -717,7 +722,7 @@ struct JerisLinkHostMain {
                     // A viewer connected or reconnected: send it an IDR now
                     // instead of waiting up to 10 s for the periodic one.
                     print("video.viewer_new_session forcing keyframe")
-                    recovery?.watch.viewerConnected()
+                    watch?.viewerConnected()
                     if let change = abr.reset() { applyAbr(change) }
                     nackSender?.clearRetransmitCache()
                     encoder.requestKeyframe()
@@ -779,6 +784,12 @@ struct JerisLinkHostMain {
                     })
             }
             while recovery == nil, deadline.map({ Date() < $0 }) ?? true {
+                if let watch, watch.isStoppedByUser {
+                    // Not even after a display change, for whoever is there.
+                    if let captureNumber { capturedPicture.end(captureNumber) }
+                    await watch.waitWhileStopped(deadline: deadline)
+                    continue
+                }
                 if let presence, !presence.isActive() {
                     // No viewer: no capture, no encode, nothing sent.
                     if let captureNumber { capturedPicture.end(captureNumber) }
@@ -801,6 +812,7 @@ struct JerisLinkHostMain {
                                             queueDepth: o.captureQueueDepth, inputCapture: o.inputCapture)
                 } catch {
                     capturedPicture.end(number)
+                    if watch?.isStoppedByUser == true { await capture.stop(); continue }
                     throw error
                 }
                 print("Capture started. Move windows around to create motion.")
@@ -820,13 +832,18 @@ struct JerisLinkHostMain {
                             (autoResolution && !current.sameCapture(as: target)) ||
                             // --width and --height stay, the picture's place in them may not.
                             !picture.holds(displayWidth: current.pixelWidth, displayHeight: current.pixelHeight)
-                    })
+                    },
+                    alsoStop: { watch?.isStoppedByUser == true })
                 // Before the deadline, nil means the viewer went quiet.
                 let viewerIdle = changedTarget == nil && presence != nil && (deadline.map { Date() < $0 } ?? true)
                 let silence = presence?.silenceSeconds() ?? -1
 
                 await capture.stop()
                 print("Capture session \(sessionIndex) complete: \(encoder.statsLine()) seconds=\(String(format: "%.1f", Date().timeIntervalSince(sessionStart))) \(keyframeGate.statsLine()) display_reconfigurations=\(DisplayChangeMonitor.shared.reconfigurationCount)")
+                if let watch, watch.isStoppedByUser {
+                    watch.log("sharing.ended stream=picture")
+                    continue
+                }
 
                 if let changedTarget {
                     print("Display changed: \(target.summary) -> \(changedTarget.summary); restarting capture\(autoResolution ? " at native framebuffer size" : "")")
