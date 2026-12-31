@@ -1,0 +1,52 @@
+# Temporary, see the commit that removes it: macOS's own "Stop Sharing" button
+# against the host of this branch and against the host of main.
+name: stop-sharing-button
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  button:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [this-branch]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: Build
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: |
+          source="$GITHUB_WORKSPACE"
+          if [ '${{ matrix.host }}' != this-branch ]; then
+            source="$RUNNER_TEMP/main"
+            git worktree add --detach "$source" 7a28ab17e974b307f2765fd54820148020c1d37c
+          fi
+          git -C "$source" log -1 --format='the host is built from %H'
+          cd "$source/personal/mac-host" && ./Deploy/build-apps.sh "$RUNNER_TEMP/build"
+          swiftc -O -swift-version 5 -parse-as-library "$GITHUB_WORKSPACE/personal/mac-host/Deploy/stop-sharing-moving.swift" -o "$RUNNER_TEMP/moving"
+      - name: Give the host the Screen Recording permission of this runner's shell
+        run: |
+          for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+            sudo sqlite3 "$db" "create temp table t as select * from access where service='kTCCServiceScreenCapture' and client='/bin/bash'; update t set client='org.jeris.jerislink.host', client_type=0, csreq=null; insert or replace into access select * from t; select service, client, auth_value from access where client like 'org.jeris%';"
+          done
+          sudo killall tccd || true
+      - name: Press it
+        timeout-minutes: 12
+        run: |
+          sw_vers
+          mkdir "$RUNNER_TEMP/shots"; export SHOTS="$RUNNER_TEMP/shots"
+          "$RUNNER_TEMP/moving" & moving=$!
+          code=0
+          node personal/mac-host/Deploy/stop-sharing-button-ci.js "$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost" || code=$?
+          kill $moving
+          exit $code
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: shots-${{ matrix.host }}
+          path: ${{ runner.temp }}/shots/*.png

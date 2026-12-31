@@ -66,20 +66,36 @@ async function session(on, script, videoEnv = {}) {
     const log = fs.openSync(file(`${service}.log`), 'a');
     return spawn(host, ['--service', service], { env: { ...env, ...more }, stdio: ['ignore', log, log] });
   };
-  const services = [start('control'), start('video', videoEnv)];
+  const agent = (label => ({
+    begin() {
+      const words = o => Object.entries(o).filter(([k]) => k.startsWith('JERISLINK_')).map(([k, v]) => `<key>${k}</key><string>${v}</string>`).join('');
+      fs.writeFileSync(file('agent.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+        `<key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>${host}</string><string>--service</string><string>video</string></array>` +
+        `<key>EnvironmentVariables</key><dict>${words(env)}</dict><key>StandardOutPath</key><string>${file('video.log')}</string><key>StandardErrorPath</key><string>${file('video.log')}</string><key>RunAtLoad</key><true/></dict></plist>\n`);
+      fs.writeFileSync(file('video.log'), '');
+      const r = spawnSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, file('agent.plist')], { encoding: 'utf8' });
+      console.log(`launchd runs the video service: ${r.status} ${r.stderr.trim()}`);
+      return this;
+    },
+    kill() { if (this.gone) return; this.gone = true; spawnSync('launchctl', ['bootout', `gui/${process.getuid()}/${label}`]); },
+    get exitCode() { return /\bpid = \d+/.test(spawnSync('launchctl', ['print', `gui/${process.getuid()}/${label}`], { encoding: 'utf8' }).stdout) ? null : 1; },
+    signalCode: null,
+  }))('org.jeris.jerislink.ci.video');
+  const services = [start('control'), videoEnv.launchd ? agent.begin() : start('video', videoEnv)];
   const log = () => fs.readFileSync(file('video.log'), 'utf8');
   const packets = [], frames = [];  // frames: the first packet of each: { id, key }
   // sound: how many packets of it. marks: how many there were of each when stop-sharing-ci.m said that the stop had been reported.
-  const viewer = { there: true, wantsSound: false, sound: 0, marks: {} };
+  const viewer = { there: true, wantsSound: false, sound: 0, marks: {}, times: { picture: [], sound: [] } };
   const video = dgram.createSocket('udp4');
   video.on('message', b => {
     if (b.toString('latin1') === 'STOP') { viewer.marks.picture = packets.length; return; }
     packets.push(b);
+    viewer.times.picture.push(performance.timeOrigin + performance.now());
     if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0 && (b[5] & 4) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
   });
   await new Promise(r => video.bind(ports.video, lo, r));
   const ear = dgram.createSocket('udp4');
-  ear.on('message', b => { if (b.toString('latin1') === 'STOP') viewer.marks.sound = viewer.sound; else viewer.sound++; });
+  ear.on('message', b => { if (b.toString('latin1') === 'STOP') viewer.marks.sound = viewer.sound; else { viewer.sound++; viewer.times.sound.push(performance.timeOrigin + performance.now()); } });
   await new Promise(r => ear.bind(ports.sound, lo, r));
   let line, mouse, timer;
   // Another source port is another viewer session for the host.
@@ -119,7 +135,7 @@ async function session(on, script, videoEnv = {}) {
   await sleep(1000);
   for (const s of services) s.kill('SIGKILL');
   console.log(`--- the video service's log, setting ${on ? 'on' : 'off'}\n` + log().split('\n')
-    .filter(l => /starting video|capture\.|sharing\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
+    .filter(l => /audio: capture|audio: session|starting video|capture\.|sharing\.|^Capture session|viewer_|new session|Picture area|ScreenCaptureKit|Fatal/.test(l)).map(l => l.slice(0, 260)).join('\n'));
 }
 
 const captures = v => (v.log().match(/^Capture session \d+: /gm) || []).length;
