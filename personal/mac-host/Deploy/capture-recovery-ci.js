@@ -44,6 +44,8 @@ function mouseMessage(type, payload) {
 }
 const ping = () => mouseMessage(0x43, [0, 0, 0, 0, 0, 0, 0, 0]);
 const askForSound = () => mouseMessage(0x45, [3, ...u16(ports.sound)]);  // on, as Opus
+// All of frame `id` once more.
+const nack = id => mouseMessage(0x41, [...u16(Math.floor(id / 2 ** 48)), ...u16(Math.floor(id / 2 ** 32)), ...u16(id >>> 16), ...u16(id), 1, 0, 0, 0xff, 0xff]);
 const connect = port => new Promise(resolve => {
   const s = net.connect(port, lo);
   s.once('connect', () => { s.on('error', () => {}); resolve(s); });
@@ -61,21 +63,23 @@ async function session(on, script, videoEnv = {}) {
     JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'),
   };
   const start = (service, more) => {
-    const log = fs.openSync(file(`${service}.log`), 'w');
+    const log = fs.openSync(file(`${service}.log`), 'a');
     return spawn(host, ['--service', service], { env: { ...env, ...more }, stdio: ['ignore', log, log] });
   };
   const services = [start('control'), start('video', videoEnv)];
   const log = () => fs.readFileSync(file('video.log'), 'utf8');
   const packets = [], frames = [];  // frames: the first packet of each: { id, key }
+  // sound: how many packets of it. marks: how many there were of each when stop-sharing-ci.m said that the stop had been reported.
+  const viewer = { there: true, wantsSound: false, sound: 0, marks: {} };
   const video = dgram.createSocket('udp4');
   video.on('message', b => {
+    if (b.toString('latin1') === 'STOP') { viewer.marks.picture = packets.length; return; }
     packets.push(b);
     if (b.toString('latin1', 0, 4) === 'MR02' && b.readUInt16BE(14) === 0 && (b[5] & 4) === 0) frames.push({ id: Number(b.readBigUInt64BE(6)), key: (b[5] & 1) !== 0 });
   });
   await new Promise(r => video.bind(ports.video, lo, r));
-  const viewer = { there: true, wantsSound: false, sound: 0 };  // sound: how many packets of it
   const ear = dgram.createSocket('udp4');
-  ear.on('message', b => { if (b.toString('latin1', 0, 4) === 'MRA1') viewer.sound++; });
+  ear.on('message', b => { if (b.toString('latin1') === 'STOP') viewer.marks.sound = viewer.sound; else viewer.sound++; });
   await new Promise(r => ear.bind(ports.sound, lo, r));
   let line, mouse, timer;
   // Another source port is another viewer session for the host.
@@ -92,7 +96,17 @@ async function session(on, script, videoEnv = {}) {
     }, 1000);
     if (!await until(30, () => frames.length > 0)) throw new Error('no first picture');
     await sleep(1500);
-    await script({ log, file, packets, frames, viewer, newMouse, videoRuns: () => services[1].exitCode === null && services[1].signalCode === null });
+    await script({
+      log, file, packets, frames, viewer, newMouse,
+      videoRuns: () => services[1].exitCode === null && services[1].signalCode === null,
+      // As after a loss: its last frames once more.
+      asksAgain: () => { for (const f of frames.slice(-8)) mouse.send(nack(f.id), ports.mouse, lo); },
+      restartVideo: async () => {
+        services[1].kill('SIGKILL');
+        await sleep(300);
+        services[1] = start('video', videoEnv);
+      },
+    });
   } catch (e) {
     check(false, `${on ? 'on' : 'off'}: ${e.message}`);
   }
@@ -132,14 +146,13 @@ if (require.main === module) (async () => {
     await endCaptureDaemon();
     check(await until(15, () => v.log().includes('capture.stopped capture=1')), 'on: ScreenCaptureKit reports that the stream stopped');
     check(await until(30, () => v.log().includes('capture.new_frame_sent capture=2')), 'on: a new capture runs, and its first frame went out');
-    // All that the first capture sent: some of it was still on its way when it was ended.
-    const before = Number((v.log().match(/^Capture session 1 complete: .* wire=(\d+)/m) || [])[1]);
-    const next = await until(5, () => v.frames[before]);
-    const ids = v.frames.map(f => f.id);
-    check(next && next.key && ids.every((id, i) => i === 0 || id === ids[i - 1] + 1),
-      `on: the viewer gets it, a keyframe, and the ids go on: ${before} frames, then ${next && next.id}`);
+    // The id of the first capture's last frame. Some of its frames can have been on their way when it was ended.
+    const last = Number((v.log().match(/^Capture session 1 complete: .* wire=(\d+)/m) || [])[1]);
+    const next = await until(5, () => v.frames.find(f => f.id > last));
+    check(next && next.key && next.id === last + 1 && v.frames.every((f, i) => i === 0 || f.id > v.frames[i - 1].id),
+      `on: the viewer gets it, a keyframe, and the ids go on: frame ${last}, then ${next && next.id}`);
     if (receiver && next) {
-      const kept = v.file(`live-on-old${before}-new${next.id}.mr02`);
+      const kept = v.file(`live-on-old${v.frames.indexOf(next)}-new${next.id}.mr02`);
       fs.writeFileSync(kept, Buffer.concat(v.packets.flatMap(p => [Buffer.from([p.length >> 8, p.length & 255]), p])));
       const r = spawnSync(receiver, [kept], { encoding: 'utf8' });
       console.log(r.stdout.trimEnd());
