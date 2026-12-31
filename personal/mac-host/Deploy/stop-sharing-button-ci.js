@@ -3,6 +3,7 @@
 //   node stop-sharing-button-ci.js <JerisLinkHost of the service's app>
 'use strict';
 const { spawn } = require('child_process');
+const dgram = require('dgram');
 const fs = require('fs');
 const path = require('path');
 const { check, sleep, until, session, failed } = require('./capture-recovery-ci.js');
@@ -16,6 +17,9 @@ const run = (command, ...args) => new Promise(done => {
 });
 const button = what => run('osascript', '-l', 'JavaScript', path.join(__dirname, 'stop-sharing-button.js'), what);
 const clock = () => performance.timeOrigin + performance.now();
+// To the viewer's own two ports: what had arrived there before comes out before it.
+const marker = dgram.createSocket('udp4');
+const mark = () => { marker.send('STOP', 38402, '127.0.0.1'); marker.send('STOP', 38146, '127.0.0.1'); };
 let shot = 0;
 const look = name => run('screencapture', '-x', `${process.env.SHOTS}/${String(++shot).padStart(2, '0')}-${name}.png`);
 
@@ -31,10 +35,12 @@ async function stops(name, v) {
     for (let i = 0; i < 10 && shown !== 'yes'; i++) shown = await button('shown');
     // The host's line, looked for every 2 ms. The viewer asks for its last frames again at once.
     let size = fs.statSync(v.file('video.log')).size, told;
+    v.viewer.marks = {};
     const began = size, watching = setInterval(() => {
       const now = fs.statSync(v.file('video.log')).size;
       if (told || now === size) return;
       size = now;
+      mark();  // the last one is right after the line
       const m = fs.readFileSync(v.file('video.log')).subarray(began).toString().match(/sharing\.stopped_at_the_mac stream=(\w+)/);
       if (m) { told = { at: clock(), stream: m[1] }; v.asksAgain(); }
     }, 2);
@@ -54,8 +60,9 @@ async function stops(name, v) {
       console.log(`  ${k}: ${between(k, press - 1000, press)} packets in the second before the press, ${between(k, press, told.at)} from the press to the line, `
         + `${between(k, told.at, Infinity)} after it; the last one ${ms(last)} ms after the press began, ${(last - told.at).toFixed(1)} ms after the line`);
     }
-    // In one turn of its loop node looks at the clock first and takes in what had arrived before after that.
-    const quiet = () => kinds.every(k => between(k, told.at + 20, Infinity) === 0);
+    // After the mark, so without the time that node took to read what had arrived before.
+    const late = () => [v.packets.length - v.viewer.marks.picture, v.viewer.sound - v.viewer.marks.sound], quiet = () => late().every(n => n === 0);
+    console.log(`  after the mark that was sent when the line was seen: picture ${late()[0]}, sound ${late()[1]}`);
     check(quiet(), `${what}: nothing after the line, for 6 s, though the viewer asks for sound every second and for its last frames again`);
     await look(`${name}-${how}-after`);
     console.log(`  ${await button('close')}; the menu bar still shows it: ${await button('shown')}`);

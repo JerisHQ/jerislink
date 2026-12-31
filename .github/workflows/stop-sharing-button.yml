@@ -45,6 +45,19 @@ jobs:
           node personal/mac-host/Deploy/stop-sharing-button-ci.js "$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost" || code=$?
           kill $moving
           exit $code
+      - name: And the two tests that stay
+        if: always()
+        timeout-minutes: 9
+        run: |
+          mkdir "$RUNNER_TEMP/stop"
+          cp -R "$RUNNER_TEMP/build/JerisLink.app" "$RUNNER_TEMP/stop/"
+          service="$RUNNER_TEMP/stop/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app"
+          codesign --force --sign - "$service"
+          clang -dynamiclib -fno-objc-arc -Wall -Werror -framework Foundation -framework ScreenCaptureKit personal/mac-host/Deploy/stop-sharing-ci.m -o "$RUNNER_TEMP/stop/stop-sharing-ci.dylib"
+          code=0
+          node personal/mac-host/Deploy/stop-sharing-ci.js "$service/Contents/MacOS/JerisLinkHost" "$RUNNER_TEMP/stop/stop-sharing-ci.dylib" || code=1
+          node personal/mac-host/Deploy/capture-recovery-ci.js "$RUNNER_TEMP/build/JerisLink.app/Contents/Library/Helpers/JerisLink Service.app/Contents/MacOS/JerisLinkHost" || code=1
+          exit $code
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
