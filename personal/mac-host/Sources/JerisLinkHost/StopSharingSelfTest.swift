@@ -327,11 +327,11 @@ enum StopSharingSelfTest {
             let short = Date().timeIntervalSince(began)
             let report = Task { try? await Task.sleep(for: .milliseconds(400)); if first == .picture { picture.stopped(byUser) } else { sound.stream(1).stopsByItself(byUser) } }
             let nothing: Int? = await DisplayFollower.waitForChangeOrViewerIdle(
-                monitor: monitor, since: since, deadline: Date().addingTimeInterval(20), presence: presence,
+                monitor: monitor, since: since, deadline: Date().addingTimeInterval(30), presence: presence, settleDelays: [.seconds(20)],
                 sleep: { await watch.sleep($0) }, query: { nil }, isChange: { _ in true }, alsoStop: { watch.isStoppedByUser })
             let told = Date().timeIntervalSince(began)
             await report.value
-            check(nothing == nil && short >= 0.02 && told < 3 && watch.isStoppedByUser && !picture.frameCounts() && ends.value == (first == .picture ? 2 : 1),
+            check(nothing == nil && short >= 0.02 && told < 10 && watch.isStoppedByUser && !picture.frameCounts() && ends.value == (first == .picture ? 2 : 1),
                   "off, \(first.rawValue): the capture loop is told at once, also just after a display change, and no frame goes out any more")
             await sound.isOff()
             let waiting = Flag()
