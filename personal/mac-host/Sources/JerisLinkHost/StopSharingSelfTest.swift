@@ -238,21 +238,25 @@ enum StopSharingSelfTest {
         other.over()
         check(takenOver && taken.startsAt == [0] && other.sent == [1, 1, 1, 1, 2, 2, 2, 2] && !taken.log.contains { $0.contains("sharing.stopped") },
               "nor when the next viewer has taken over from one that was still there \(other.sent)")
-        // The same viewer: it is told to be quiet, and then the stream says so.
-        let same = World(), quiet = Sound(same)
-        whileFirstRuns(same) { c in
-            c.frame()
-            await quiet.plays(1, for: 1)
-            quiet.wantsNone(1)
-            quiet.stream(1).hands()
-            quiet.stream(1).stopsByItself(byUser)
+        // The same viewer wants no more sound, and then the stream says so. It
+        // had begun for this viewer, or this one went on with it.
+        for (viewer, name) in [(1, ""), (2, ", also when it had begun for the viewer before")] {
+            let same = World(), quiet = Sound(same)
+            whileFirstRuns(same) { c in
+                c.frame()
+                await quiet.plays(1, for: 1)
+                if viewer == 2 { same.viewerConnects(); quiet.asks(2) }
+                quiet.wantsNone(viewer)
+                quiet.stream(1).hands()
+                quiet.stream(1).stopsByItself(byUser)
+            }
+            same.at(1) { quiet.asks(viewer) }
+            same.end(at: 10)
+            let sameOver = await same.run()
+            quiet.over()
+            check(sameOver && same.stops == [1] && same.startsAt == [0] && quiet.streams == 1 && quiet.sent.count == 4,
+                  "one of the viewer that is still there counts, though it had been ended before\(name)")
         }
-        same.at(1) { quiet.asks(1) }
-        same.end(at: 10)
-        let sameOver = await same.run()
-        quiet.over()
-        check(sameOver && same.stops == [1] && same.startsAt == [0] && quiet.streams == 1 && quiet.sent.count == 4,
-              "one of the viewer that is still there counts, though it had been ended before")
     }
 
     private static func nobodyConnected(_ check: Check) async {

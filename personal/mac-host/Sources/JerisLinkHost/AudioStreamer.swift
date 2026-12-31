@@ -307,8 +307,9 @@ struct CaptureFormat: Equatable {
 /// when another one has long taken its place.
 final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let streamer: AudioStreamer
-    /// `CaptureWatch.viewersConnected` when it was made.
-    let viewers: UInt64
+    /// `CaptureWatch.viewersConnected` when it was last asked for: a viewer can
+    /// go on with the sound of the one before. `state` queue.
+    fileprivate var viewers: UInt64
 
     init(_ streamer: AudioStreamer, viewers: UInt64) {
         self.streamer = streamer
@@ -431,8 +432,9 @@ final class AudioStreamer: @unchecked Sendable {
                 chunker = AudioChunker(framesPerPacket: self.opus ? MRA1.opusFramesPerPacket : MRA1.framesPerPacket)
                 nextFlags = MRA1.flagRestart
             }
-            let codec = self.codecSummaryLocked()
+            let codec = self.codecSummaryLocked(), current = capture
             lock.unlock()
+            if let watch { current?.viewers = watch.viewersConnected }
             if portChanged { Self.log("viewer audio port=\(port) gen=\(generation.map { "\($0)" } ?? "none")") }
             if encoderFailed { Self.log("opus encoder init failed; sending PCM") }
             if codecChanged { Self.log("viewer audio codec=\(codec)") }
