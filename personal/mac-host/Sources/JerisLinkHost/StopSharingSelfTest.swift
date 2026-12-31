@@ -275,17 +275,21 @@ enum StopSharingSelfTest {
     /// is busy with, nothing leaves in the meantime.
     private static func atOnce(_ check: Check) async {
         for starts in [false, true] {
-            let watch = CaptureWatch(now: { 0 }, log: { _ in }, wake: {}), sound = Sound(watch)
+            let gone = Flag(), watch = CaptureWatch(now: { 0 }, viewer: { gone.isSet ? .gone : .ready }, log: { _ in }, wake: {}), sound = Sound(watch)
             if starts { sound.answers[1] = .init(start: .lateThenFails) }
             if starts { sound.asks(1); await sound.waits() } else { await sound.plays(1, for: 1) }
             sound.streamer.state.suspend()
             if starts { sound.letGo() } else { sound.stream(1).reports(byUser) }
             let told = await Sound.eventually { watch.isStoppedByUser }
             sound.stream(1).hands()
+            gone.set()
+            let over = watch.lookForViewer() == .gone && !watch.isStoppedByUser
+            sound.stream(1).hands()
             let sent = sound.sent.count
             sound.streamer.state.resume()
             sound.over()
-            check(told && sent == (starts ? 0 : 4), "\(starts ? "a start that fails because of it" : "a report") counts at once: not one packet leaves after it (\(sent))")
+            check(told && over && sent == (starts ? 0 : 4),
+                  "\(starts ? "a start that fails because of it" : "a report") counts at once: not one packet leaves after it, also when it is over before the sound's queue has got to it (\(sent))")
         }
     }
 
