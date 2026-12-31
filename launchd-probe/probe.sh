@@ -48,7 +48,7 @@ on() {
   local n p; WHY=''; n=$(secs) && count $1 || return 1
   WHY=' jl-back '; is "$(sum "$D/jl-back")" "$(take starter)" || return 1
   WHY=''; p=$(plist); [ "$(cat "$PL" 2>/dev/null)" = "$p" ] || { printf '%s\n' "$p" > "$PL.new" && mv "$PL.new" "$PL"; } && look 20 plutil -lint "$PL" > /dev/null || return 1
-  WHY='launchd '; job; case $? in 1) look 30 launchctl bootstrap "$G" "$PL" > /dev/null 2>&1;; 2) return 1;; esac
+  WHY='launchd '; job; case $? in 1) rm -f "$D/ask"; look 30 launchctl bootstrap "$G" "$PL" > /dev/null 2>&1;; 2) return 1;; esac
   WHY='launchd '; within 90 beaten $n || return 1; WHY=
 }
 stand_down() {
@@ -63,10 +63,11 @@ watched() {
 turn() { exec 8>> "$D/asking" || return 2; perl -MFcntl=:flock -e 'open(my $f, ">&=", 8) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)'; }
 took() { [ ! -e "$D/ask" ] || { poke; [ ! -e "$D/ask" ]; }; }
 said() { [ "$(sed -n 's/ .*//p' "$D/answer" 2>/dev/null)" = "$1" ]; }
+served() { said "$1" || { [ ! -e "$D/taken" ] && { job; [ $? = 1 ]; }; }; }
 ask() {
   local i; within 300 turn || return 126; i=$$-$(secs); rm -f "$D"/out.*; OUT=$D/out.$i; echo "$1 $i" > "$D/ask.new" && mv "$D/ask.new" "$D/ask" || return 125
   within 90 took || ! rm "$D/ask" 2>/dev/null || return 125
-  within 1500 said "$i" || return 126; set -- $(cat "$D/answer"); return $3
+  within 1500 served "$i" || return 126; said "$i" || return 125; set -- $(cat "$D/answer"); return $3
 }
 due() {
   local n t; if [ -e "$D/ask" ]; then sed 's/ .*//' "$D/ask"; return; fi
