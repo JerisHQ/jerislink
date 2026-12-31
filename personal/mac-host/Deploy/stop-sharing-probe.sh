@@ -23,7 +23,11 @@ sudo killall tccd 2> /dev/null; ls -la "$HOME/Library/Group Containers/group.com
 open -n --stdout "$PWD/app.txt" --stderr "$PWD/app.txt" "$A"; sleep 7; cat app.txt; dump app-0; bar
 press '/^AXButton Allow/' ; sleep 3; tail -1 app.txt
 controls() { limit 30 osascript -e 'tell application "System Events" to tell process "ControlCenter" to click (first menu bar item of menu bar 1 whose description starts with "Audio and Video")' 2>&1; sleep 2; }
-controls; dump app-1
-press '/Stop/'; sleep 3; dump app-2; said; bar
-controls; dump app-3; press '/Stop/'; sleep 3; said; bar
+# "Stop Sharing" has no words for a script: it is the one wide button.
+stop() { { echo "$LIB"; cat <<'JS'
+let r = 'no wide button'; for (const [n, e] of all()) { if (n === 'ControlCenter' && get(() => e.role()) === 'AXButton' && Number(get(() => e.size()).split(',')[0]) > 200) { e.actions.byName('AXPress').perform(); r = 'pressed the wide button at ' + get(() => e.position()) } } r
+JS
+} | js; }
+controls; dump app-1; echo "t0 $(tail -1 app.txt)"; stop; sleep 1; said; sleep 3; dump app-2; said; bar
+controls; dump app-3; stop; sleep 4; dump app-4; said; bar
 sleep 2; echo "== all of it"; cat app.txt
