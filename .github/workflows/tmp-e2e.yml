@@ -1,0 +1,34 @@
+# Temporary, see the commit that removes it: two versions of the host, real services and the real
+# launchd: one replaces the other, and the timer job puts the first one back.
+name: tmp-e2e
+on:
+  push:
+    branches: [fix/mac-host-stop-sharing-sound]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: Build both versions
+        env:
+          JERISLINK_ALLOW_ADHOC: '1'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/old" 298b339f43c986324694293494414f00a47d646f
+          git worktree add --detach "$RUNNER_TEMP/new" 20dc4bfcca43a82855dc8eef560fd562fcc6abce
+          for v in old new; do (cd "$RUNNER_TEMP/$v/personal/mac-host" && ./Deploy/build-apps.sh "$RUNNER_TEMP/build-$v" > "$RUNNER_TEMP/$v.log" 2>&1) || { tail -40 "$RUNNER_TEMP/$v.log"; exit 1; }; done
+      - name: Give the host the Screen Recording permission of this runner's shell
+        run: |
+          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "create temp table t as select * from access where service='kTCCServiceScreenCapture' and client='/bin/bash'; update t set client='org.jeris.jerislink.host', client_type=0, csreq=null; insert or replace into access select * from t; select service, client, auth_value from access where client like 'org.jeris%';" || true
+          sudo killall tccd || true
+      - name: The whole script
+        timeout-minutes: 30
+        run: /bin/bash e2e/run.sh "$RUNNER_TEMP/build-old/JerisLink.app" "$RUNNER_TEMP/build-new/JerisLink.app" 20dc4bfcca43a82855dc8eef560fd562fcc6abce e2e/whole.sh
