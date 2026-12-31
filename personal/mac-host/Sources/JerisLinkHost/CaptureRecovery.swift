@@ -721,6 +721,7 @@ actor CaptureRecovery<Target: Sendable> {
             env.log("capture.late_stop_ended capture=\(late.generation) result=failed reason=\"\(Self.failure(error).text)\"")
         case .success(let at):
             env.log("capture.late_stop_ended capture=\(late.generation) result=stopped after_s=\(Duration.nanoseconds(at - late.began).logSeconds)")
+            if watch.ending?.kind == .stoppedByUser { watch.logEnd(.picture) }
             teardown = nil
             gaveUp = nil
             // The one after it has to wait its turn, unless it is for a viewer

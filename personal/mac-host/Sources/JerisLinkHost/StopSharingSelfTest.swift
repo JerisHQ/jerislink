@@ -394,13 +394,16 @@ enum StopSharingSelfTest {
                 check(left.value > 0 && left.value < packets && sender.sentPacketCount() == UInt64(left.value) && !watch.isStoppedByUser
                           && resend == (overAtOnce ? .miss : .held) && sound == overAtOnce && later.allSatisfy { $0 == .miss },
                       "\(name): after packet \(left.value) of a frame of \(packets) no other one leaves, then or later (\(sender.sentPacketCount()))")
+                _ = socket.receiveAll(expect: .max)
                 sender.captureBegins()
                 sender.send(frameID: 6, data: Data(repeating: 6, count: 1180 * 3), keyFrame: true)
-                for _ in 0..<2000 where sender.sentPacketCount() < UInt64(left.value) + 3 { usleep(1000) }
-                let got = socket.receiveAll(expect: left.value + 4)
-                check(got.count == left.value + 3 && got.suffix(3).allSatisfy { $0[13] == 6 } && sender.sendAudio(Data([1, 2, 3, 4]), port: 9)
-                          && sender.retransmit(frameID: 6, ranges: [.wholeFrame]) == .sent(packets: 3),
-                      "\(name): the next capture's first frame goes out whole, and its sound (\(got.count))")
+                func wait(for packets: Int) { for _ in 0..<2000 where sender.sentPacketCount() < UInt64(left.value + packets) { usleep(1000) } }
+                wait(for: 3)
+                let again = sender.retransmit(frameID: 6, ranges: [.wholeFrame])
+                wait(for: 6)
+                let got = socket.receiveAll(expect: 7)
+                check(got.count == 6 && got.allSatisfy { $0[13] == 6 } && again == .sent(packets: 3) && sender.sendAudio(Data([1, 2, 3, 4]), port: 9),
+                      "\(name): the next capture's first frame goes out whole, also once more, and its sound (\(got.count), \(again))")
             }
         }
         // It comes just before a packet of the sound leaves, or of a resend.
@@ -507,7 +510,7 @@ enum StopSharingSelfTest {
         check(proved, "sound whose stream has said that it ended has ended, whatever ScreenCaptureKit answers then")
         said.over()
         // Nor the picture's.
-        for (answer, why) in [(World.Answer.fails(CaptureFailure(.other, "no idea")), "no idea"), (.never, "it takes longer than 11.0 s")] {
+        for (answer, why, endsLate) in [(World.Answer.fails(CaptureFailure(.other, "no idea")), "no idea", false), (.never, "it takes longer than 11.0 s", true)] {
             let w = World(), sound = Sound(w), frames = Counter()
             w.answers[1] = .init(stop: answer)
             whileFirstRuns(w) { c in
@@ -515,14 +518,15 @@ enum StopSharingSelfTest {
                 await sound.plays(1, for: 1)
                 sound.stream(1).stopsByItself(byUser)
                 _ = await w.eventually { w.log.contains { $0.contains("sharing.stop_failed stream=picture") } }
-                if c.frame() { frames.add() }
+                if w.log.contains("sharing.ended stream=picture") || c.frame() { frames.add() }
+                w.letGo()
+                if endsLate { _ = await w.eventually { w.log.contains("sharing.ended stream=picture") } }
+                w.finish()
             }
-            w.end(at: 20)
             let over = await w.run()
-            w.letGo()
             sound.over()
-            check(over && frames.value == 0 && w.log.contains("sharing.stop_failed stream=picture reason=\"\(why)\"") && !w.log.contains("sharing.ended stream=picture"),
-                  "a picture that ScreenCaptureKit does not end goes to nobody either, and the log says so (\(why))")
+            check(over && frames.value == 0 && w.log.contains("sharing.stop_failed stream=picture reason=\"\(why)\"") && w.log.contains("sharing.ended stream=picture") == endsLate,
+                  "a picture that ScreenCaptureKit does not end goes to nobody either, and the log says so (\(why))\(endsLate ? ", and that it ended later" : "")")
         }
         for (error, reports, ended) in [(nil, false, true), (SCStreamError.Code.attemptToStopStreamState, false, true), (.internalError, false, false), (.internalError, true, true)] {
             let picture = ScreenCaptureHost(encoder: Encoder(), onError: {})
