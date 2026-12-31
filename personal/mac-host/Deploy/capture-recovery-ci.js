@@ -50,7 +50,7 @@ const connect = port => new Promise(resolve => {
   s.once('error', () => resolve(null));
 });
 
-async function session(on, script, moreEnv = {}) {
+async function session(on, script, videoEnv = {}) {
   const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'jl-recovery-'));
   const file = name => path.join(folder, name);
   fs.writeFileSync(file('video-settings.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
@@ -58,13 +58,13 @@ async function session(on, script, moreEnv = {}) {
   const env = {
     ...process.env, XPC_SERVICE_NAME: '0', JERISLINK_BIND_IP: lo, JERISLINK_CLIENT_IP: lo,
     JERISLINK_VIDEO_SETTINGS: file('video-settings.plist'), JERISLINK_LISTEN_PLIST: file('listen.plist'),
-    JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'), ...moreEnv,
+    JERISLINK_NETWORK_CONF: file('network.conf'), JERISLINK_AUTH_PENDING: file('pending'), JERISLINK_SESSION_SOCKET: file('s'),
   };
-  const start = service => {
+  const start = (service, more) => {
     const log = fs.openSync(file(`${service}.log`), 'w');
-    return spawn(host, ['--service', service], { env, stdio: ['ignore', log, log] });
+    return spawn(host, ['--service', service], { env: { ...env, ...more }, stdio: ['ignore', log, log] });
   };
-  const services = [start('control'), start('video')];
+  const services = [start('control'), start('video', videoEnv)];
   const log = () => fs.readFileSync(file('video.log'), 'utf8');
   const packets = [], frames = [];  // frames: the first packet of each: { id, key }
   const video = dgram.createSocket('udp4');

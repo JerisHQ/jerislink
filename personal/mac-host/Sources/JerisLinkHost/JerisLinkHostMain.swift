@@ -826,6 +826,7 @@ struct JerisLinkHostMain {
                 // transition, not only the first).
                 let changedTarget: CaptureTarget? = await DisplayFollower.waitForChangeOrViewerIdle(
                     monitor: .shared, since: displayGeneration, deadline: deadline, presence: presence,
+                    sleep: { if let watch { await watch.sleep($0) } else { try? await Task.sleep(for: $0) } },
                     query: { try? await DisplayModeResolver.captureTarget(pinnedDisplayID: o.displayID) },
                     isChange: { current in
                         current.displayID != target.displayID ||

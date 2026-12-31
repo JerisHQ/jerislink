@@ -264,8 +264,14 @@ final class CaptureWatch: @unchecked Sendable {
         log("sharing.stopped_at_the_mac stream=\(stream.rawValue) reason=\"\(why.text)\" no_picture_or_sound_until=\"\(until)\"")
     }
 
-    /// For the capture loop without captureAutoRecovery: waits while "Stop
-    /// Sharing" holds.
+    /// For the capture loop without captureAutoRecovery: sleeps, but not on
+    /// after a stop at the Mac.
+    func sleep(_ duration: Duration) async {
+        let end = ContinuousClock.now + duration
+        while !isStoppedByUser, .now < end { try? await Task.sleep(until: min(end, .now + .milliseconds(100)), clock: .continuous) }
+    }
+
+    /// For the same loop: waits while "Stop Sharing" holds.
     func waitWhileStopped(deadline: Date?) async {
         while isStoppedByUser, deadline.map({ Date() < $0 }) ?? true {
             if lookForViewer() != .gone { try? await Task.sleep(for: .milliseconds(100)) }
